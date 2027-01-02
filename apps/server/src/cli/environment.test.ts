@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ExecutionEnvironmentDescriptor } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,6 +20,14 @@ import * as ServerConfig from "../config.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
+
+// The Windows data root must be off the system drive even when TEMP is on C:.
+const testHome = {
+  prefix: "che-environment-",
+  ...(isNonSystemWindowsDrivePath(import.meta.dirname)
+    ? { directory: import.meta.dirname.slice(0, 3) }
+    : {}),
+};
 
 const runCli = (args: ReadonlyArray<string>) => Command.runWith(cli, { version: "0.0.0" })(args);
 
@@ -41,7 +50,7 @@ it.effect("links a file of environments, reports each line, and fails when one d
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-environment-cli-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped(testHome);
       const { settingsPath } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
       yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
       yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
@@ -140,4 +149,42 @@ it.effect("links a file of environments, reports each line, and fails when one d
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("refreshes a verified pairing in place and keeps it after a refused code", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped(testHome);
+    const { settingsPath } = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+    yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+    yield* fs.writeFileString(settingsPath, JSON.stringify({ linkedEnvironmentsEnabled: true }));
+    const peer = yield* serveMachine(descriptorOf("environment-vm", "VM"));
+    const newCode = (access: "auto" | "read-only") =>
+      peer.auth
+        .issuePairingCredential({ access, purpose: "peer-link" })
+        .pipe(Effect.map((pairing) => pairing.credential));
+    const link = (code: string, access: string) =>
+      runCli([
+        "environment",
+        "link",
+        peer.url,
+        "--pairing-code",
+        code,
+        "--access",
+        access,
+        "--base-dir",
+        baseDir,
+      ]);
+    const first = yield* newCode("auto");
+    yield* link(first, "auto");
+    const second = yield* newCode("read-only");
+    yield* link(second, "read-only");
+    yield* link(first, "auto").pipe(Effect.flip);
+    yield* runCli(["environment", "list", "--base-dir", baseDir]);
+    const output = (yield* TestConsole.logLines).join("\n");
+    expect(output.match(/VM \(environment-vm\)\n/g)).toHaveLength(1);
+    expect(output).toContain("access read-only, expires");
+    expect(output).not.toContain(first);
+    expect(output).not.toContain(second);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

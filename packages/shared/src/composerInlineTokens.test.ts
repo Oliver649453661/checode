@@ -73,28 +73,26 @@ describe("collectComposerInlineTokens", () => {
     ]);
   });
 
-  it.each(["@expo/ui"])("keeps scoped package reference %s as plain text", (reference) => {
-    expect(collectComposerInlineTokens(`Install ${reference} next`)).toEqual([]);
+  it("keeps scoped package reference as plain text", () => {
+    expect(collectComposerInlineTokens("Install @expo/ui next")).toEqual([]);
   });
 
-  it.each(["@namespace.foo(bar)"])("keeps decorator call %s as plain text", (reference) => {
-    expect(collectComposerInlineTokens(`${reference}\nclass Example {}`)).toEqual([]);
+  it("keeps decorator call as plain text", () => {
+    expect(collectComposerInlineTokens("@namespace.foo(bar)\nclass Example {}")).toEqual([]);
   });
 
-  it.each([[String.raw`@"C:\My Files\notes.md"`, String.raw`C:\My Files\notes.md`]])(
-    "decodes quoted file mention %s without losing path characters",
-    (source, value) => {
-      expect(collectComposerInlineTokens(`${source} `)).toEqual([
-        {
-          type: "mention",
-          value,
-          source,
-          start: 0,
-          end: source.length,
-        },
-      ]);
-    },
-  );
+  it("decodes quoted file mention without losing path characters", () => {
+    const source = String.raw`@"C:\My Files\notes.md"`;
+    expect(collectComposerInlineTokens(`${source} `)).toEqual([
+      {
+        type: "mention",
+        value: String.raw`C:\My Files\notes.md`,
+        source,
+        start: 0,
+        end: source.length,
+      },
+    ]);
+  });
 
   it("drops trailing sentence punctuation from unquoted file mentions", () => {
     expect(collectComposerInlineTokens("Read @AGENTS.md. Thanks")).toEqual([

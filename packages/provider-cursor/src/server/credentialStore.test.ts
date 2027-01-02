@@ -85,13 +85,7 @@ it.effect(
     }).pipe(Effect.provide(layerHost)),
 );
 
-it.effect.each([
-  {
-    name: "both optional fields undefined",
-    optionalFields: { email: undefined, apiKeyExpiresAtMs: undefined },
-    expectedFields: {},
-  },
-])("restores SDK credentials with $name in a new store", ({ optionalFields, expectedFields }) =>
+it.effect("restores SDK credentials with both optional fields undefined in a new store", () =>
   Effect.gen(function* () {
     const instanceId = ProviderInstanceId.make("personal");
     const { store } = yield* makeCursorCredentialStore(instanceId);
@@ -103,13 +97,10 @@ it.effect.each([
     };
     const credentials = { ...requiredFields };
     // Match the SDK's runtime values without relying on its stricter declarations.
-    Object.assign(credentials, optionalFields);
+    Object.assign(credentials, { email: undefined, apiKeyExpiresAtMs: undefined });
     yield* Effect.promise(() => store.save(credentials));
 
     const restored = yield* makeCursorCredentialStore(instanceId);
-    assert.deepEqual(yield* Effect.promise(() => restored.store.load()), {
-      ...requiredFields,
-      ...expectedFields,
-    });
+    assert.deepEqual(yield* Effect.promise(() => restored.store.load()), requiredFields);
   }).pipe(Effect.provide(layerHost)),
 );

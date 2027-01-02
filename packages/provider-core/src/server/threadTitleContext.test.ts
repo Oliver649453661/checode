@@ -4,7 +4,7 @@ import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@cheche/shared/composerContext
 import { formatThreadTitleContext } from "./threadTitleContext.ts";
 
 describe("thread title context", () => {
-  it.each([""])("keeps attachments without bootstrap text (%j)", (prefix) => {
+  it("keeps attachments without bootstrap text", () => {
     const attachments = [
       {
         type: "image" as const,
@@ -14,7 +14,7 @@ describe("thread title context", () => {
         sizeBytes: 10,
       },
     ];
-    const text = prefix + ATTACHMENT_ONLY_BOOTSTRAP_PROMPT;
+    const text = ATTACHMENT_ONLY_BOOTSTRAP_PROMPT;
     expect(formatThreadTitleContext([{ role: "user", text, attachments }])).toEqual({
       message: "USER:\n[Attachments: diagram.png]",
       attachments,

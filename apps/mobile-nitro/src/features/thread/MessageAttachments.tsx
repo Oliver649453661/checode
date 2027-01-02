@@ -10,11 +10,11 @@ import type { View as NativeView } from "nitro-ui-renderer/hybrids";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { useAssetUrlState } from "../../state/assets.ts";
+import { useImageAssetUrlState } from "../../state/assets.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { fileIconName, Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
-import { imageLoaderFor } from "../../ui/RemoteImage.tsx";
+import { useAssetImageLoader } from "../../ui/assetImages.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { shareUrl } from "../../ui/uikit.ts";
 import { MediaMenu, shareMediaUrl } from "../files/FilePreviews.tsx";
@@ -83,8 +83,11 @@ export function AttachmentImage(props: {
 }) {
   const { attachment, views } = props;
   const open = useOpenAttachment(props.threadRef);
-  const state = useAssetUrlState(props.threadRef.environmentId, attachmentResource(attachment));
+  const { environmentId } = props.threadRef;
+  const resource = attachmentResource(attachment);
+  const state = useImageAssetUrlState(environmentId, resource);
   const url = state._tag === "Success" ? state.url : null;
+  const loader = useAssetImageLoader(environmentId, resource, state);
   const cacheKey = `${props.threadRef.environmentId}:attachment:${attachment.id}`;
   const serverDimensions = state._tag === "Success" ? state.imageDimensions : undefined;
   rememberImageDimensions(cacheKey, serverDimensions);
@@ -94,22 +97,20 @@ export function AttachmentImage(props: {
 
   // Older servers send no dimensions; the decoded image gives them.
   useEffect(() => {
-    if (fit === undefined || url === null || dimensions !== undefined) return;
+    if (fit === undefined || loader === null || dimensions !== undefined) return;
     let live = true;
-    imageLoaderFor(url)
-      .loadImage()
-      .then(
-        (loaded) => {
-          const next = { width: loaded.width, height: loaded.height };
-          rememberImageDimensions(cacheKey, next);
-          if (live) setMeasured(next);
-        },
-        () => undefined,
-      );
+    loader.loadImage().then(
+      (loaded) => {
+        const next = { width: loaded.width, height: loaded.height };
+        rememberImageDimensions(cacheKey, next);
+        if (live) setMeasured(next);
+      },
+      () => undefined,
+    );
     return () => {
       live = false;
     };
-  }, [cacheKey, dimensions, fit, url]);
+  }, [cacheKey, dimensions, fit, loader]);
 
   const layout =
     fit === undefined
@@ -118,7 +119,7 @@ export function AttachmentImage(props: {
         ? { width: Math.min(fit, 480), height: Math.round(Math.min(fit, 480) / 1.3) }
         : displaySize(fit, dimensions);
   const style = { background: props.background, cornerRadius: props.cornerRadius };
-  if (url === null) {
+  if (url === null || loader === null) {
     return (
       <View layout={{ ...layout, alignItems: "center", justifyContent: "center" }} style={style}>
         {state._tag === "Failure" ? null : <ActivityIndicator />}
@@ -136,7 +137,7 @@ export function AttachmentImage(props: {
               if (views.get(attachment.id) === view) views.delete(attachment.id);
             };
           }}
-          image={imageLoaderFor(url)}
+          image={loader}
           resizeMode="cover"
           layout={{ ...layout, overflow: "hidden" }}
           style={style}
@@ -151,7 +152,7 @@ function AttachmentVideo(props: {
   readonly attachment: ChatAttachment;
   readonly width: number;
 }) {
-  const state = useAssetUrlState(props.environmentId, attachmentResource(props.attachment));
+  const state = useImageAssetUrlState(props.environmentId, attachmentResource(props.attachment));
   return (
     <View layout={{ width: props.width }}>
       <VideoFilePreview
@@ -287,7 +288,7 @@ export function AttachmentFileCard(props: {
   const locale = useFormattingLocale();
   const { attachment } = props;
   const open = useOpenAttachment(props.threadRef);
-  const url = useAssetUrlState(
+  const url = useImageAssetUrlState(
     props.download ? props.threadRef.environmentId : null,
     attachmentResource(attachment),
   );

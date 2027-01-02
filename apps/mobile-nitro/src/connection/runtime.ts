@@ -168,7 +168,7 @@ const layerConnection = Layer.mergeAll(
 ).pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
-      routeOrder: Platform.OS === "android" ? "saved" : "responsive",
+      routeOrder: Platform.OS === "android" ? "saved" : "mobile",
       ...serverConfigOptions,
       directWebSocketHeaders: true,
       pingInterval: "10 seconds",

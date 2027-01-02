@@ -15,22 +15,10 @@ import { whenProtectedDataAvailable } from "./protectedData";
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
-function configuredRelayUrl(): string {
-  return resolveCloudPublicConfig().relay.url ?? "http://relay.invalid";
-}
-
 const layerHttpClient = layerRemoteHttpClient(fetch);
 
-type RuntimeLayerSource =
-  | ReturnType<typeof ManagedRelayLayer.layer>
-  | typeof NativeWebSocket.layer
-  | typeof Dpop.layer
-  | typeof layerHttpClient
-  | typeof Persistence.layer
-  | typeof Tracing.layer;
-
 const layerRuntime = Layer.merge(
-  ManagedRelayLayer.layer(configuredRelayUrl()),
+  ManagedRelayLayer.layer(resolveCloudPublicConfig().relay.url ?? "http://relay.invalid"),
   NativeWebSocket.layer,
 ).pipe(
   Layer.provideMerge(Dpop.layer),
@@ -42,15 +30,9 @@ const layerRuntime = Layer.merge(
   Layer.provide(Layer.effectDiscard(Effect.promise(whenProtectedDataAvailable))),
 );
 
-export const runtime: ManagedRuntime.ManagedRuntime<
-  Layer.Success<RuntimeLayerSource>,
-  Layer.Error<RuntimeLayerSource>
-> = ManagedRuntime.make(layerRuntime);
+export const runtime = ManagedRuntime.make(layerRuntime);
 
-export const layer: Layer.Layer<
-  Layer.Success<RuntimeLayerSource>,
-  Layer.Error<RuntimeLayerSource>
-> = Layer.effectContext(runtime.contextEffect);
+export const layer = Layer.effectContext(runtime.contextEffect);
 
 disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () =>
   runtime.dispose(),

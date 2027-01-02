@@ -80,6 +80,7 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -146,6 +147,7 @@ import {
 import {
   assertTargetWithinLimits,
   isLiveCallerShell,
+  launchCommandId,
   readableDelegatedTaskId,
   threadNotFound,
 } from "./threadAccess.ts";
@@ -168,7 +170,7 @@ const TASK_WAKE_EVENTS = [
 ] as const;
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 const SECRET_REQUEST_STEER_DELIVERY_WAIT_MS = 500;
-const MAX_LISTED_TASKS = 10;
+const MAX_LISTED_TASKS = 50;
 const DEFAULT_THREAD_LIST_LIMIT = 10;
 const DEFAULT_THREAD_READ_LIMIT = 10;
 const DEFAULT_THREAD_RUN_LIMIT = 10;
@@ -178,7 +180,7 @@ const THREAD_READ_TRUNCATED_NOTE =
 const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 // Claude Code saves MCP results over ~25k tokens to a file instead of showing them. Bytes, not
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
-const THREAD_READ_RESULT_MAX_BYTES = 30_000;
+const THREAD_RESULT_MAX_BYTES = 30_000;
 
 const titleGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -1263,6 +1265,7 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
         toolName: item.toolName,
         input: withoutWebhookSigningSecret(item.input),
         output: item.output,
+        outputExpired: item.outputExpired,
       });
   }
 }
@@ -1281,49 +1284,6 @@ function textPageStart(text: string | null, offset: number): number {
   const code = text.charCodeAt(offset);
   const prev = text.charCodeAt(offset - 1);
   return code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff ? offset - 1 : offset;
-}
-
-function timelineItem(input: {
-  readonly row: OrchestrationV2ThreadProjection["visibleTurnItems"][number];
-  readonly maxChars: number;
-  readonly textOffset?: number;
-  readonly messagesByThreadId: ReadonlyMap<ThreadId, OrchestrationV2ThreadProjection["messages"]>;
-}): OrchestratorMcpThreadTimelineItem {
-  const itemText = turnItemText(input.row.item);
-  const text = itemText === null ? null : withoutWebhookUrlToken(itemText);
-  const offset = textPageStart(text, input.textOffset ?? 0);
-  const end = textPageEnd(text, offset, input.maxChars);
-  const textTruncated = text !== null && text.length > end;
-  const messageId =
-    input.row.item.type === "user_message" || input.row.item.type === "assistant_message"
-      ? input.row.item.messageId
-      : null;
-  const message =
-    messageId === null
-      ? undefined
-      : input.messagesByThreadId
-          .get(input.row.sourceThreadId)
-          ?.find((candidate) => candidate.id === messageId);
-  return {
-    position: input.row.position,
-    visibility: input.row.visibility,
-    sourceThreadId: input.row.sourceThreadId,
-    itemId: input.row.sourceItemId,
-    ...(input.row.item.type === "subagent" ? { subagentId: input.row.item.subagentId } : {}),
-    runId: input.row.item.runId,
-    messageId,
-    createdBy:
-      message === undefined ? null : idleCompactionOf(message) ? "system" : message.createdBy,
-    creationSource: message?.creationSource ?? null,
-    ...(message?.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
-    type: input.row.item.type,
-    status: input.row.item.status,
-    title: input.row.item.title,
-    text: text === null ? null : text.slice(offset, end),
-    textTruncated,
-    nextTextOffset: textTruncated ? end : null,
-    updatedAt: DateTime.formatIso(input.row.item.updatedAt),
-  };
 }
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -1345,15 +1305,15 @@ function longestFitting(low: number, high: number, fits: (length: number) => boo
 
 /** The item with its text cut, and an oversized title too, until its JSON fits `maxBytes`. */
 function timelineItemWithin(
-  input: Parameters<typeof timelineItem>[0],
+  slice: (chars: number, title?: string) => OrchestratorMcpThreadTimelineItem,
+  maxChars: number,
   maxBytes: number,
 ): OrchestratorMcpThreadTimelineItem {
-  const longestText = (title: string | null) => {
-    const withText = (maxChars: number) => ({ ...timelineItem({ ...input, maxChars }), title });
-    const chars = longestFitting(2, input.maxChars - 1, (n) => jsonBytes(withText(n)) <= maxBytes);
-    return withText(Math.max(chars, 1));
+  const longestText = (title?: string) => {
+    const chars = longestFitting(2, maxChars - 1, (n) => jsonBytes(slice(n, title)) <= maxBytes);
+    return slice(Math.max(chars, 1), title);
   };
-  const item = longestText(input.row.item.title);
+  const item = longestText();
   const title = item.title;
   if (title === null || jsonBytes(item) <= maxBytes) return item;
   // Half the budget for the title keeps `textOffset` pages of the text useful.
@@ -1369,37 +1329,119 @@ function timelineItemWithin(
 
 /**
  * The items, read from the end the caller pages toward, whose result fits
- * THREAD_READ_RESULT_MAX_BYTES; `start` is the first kept index. Never empty for a non-empty page.
+ * THREAD_RESULT_MAX_BYTES; `start` is the first kept index. Never empty for a non-empty page.
  */
 function timelineItemsWithinBudget(
   envelope: Omit<OrchestratorMcpThreadReadResult, "items">,
-  inputs: ReadonlyArray<Parameters<typeof timelineItem>[0]>,
+  rows: OrchestrationV2ThreadProjection["visibleTurnItems"],
   newestFirst: boolean,
+  maxChars: number,
+  textOffset: number,
+  messagesByThreadId: ReadonlyMap<ThreadId, OrchestrationV2ThreadProjection["messages"]>,
 ): { readonly items: Array<OrchestratorMcpThreadTimelineItem>; readonly start: number } {
   // An oversized envelope (say, a huge thread title) must not starve items to one char per read.
   const budget = Math.max(
-    THREAD_READ_RESULT_MAX_BYTES - jsonBytes({ ...envelope, items: [] }),
-    THREAD_READ_RESULT_MAX_BYTES / 2,
+    THREAD_RESULT_MAX_BYTES - jsonBytes({ ...envelope, items: [] }),
+    THREAD_RESULT_MAX_BYTES / 2,
   );
   const items: Array<OrchestratorMcpThreadTimelineItem> = [];
   let bytes = 0;
-  for (const input of newestFirst ? inputs.toReversed() : inputs) {
-    const item = timelineItem(input);
-    bytes += jsonBytes(item) + (items.length === 0 ? 0 : 1);
+  for (const row of newestFirst ? rows.toReversed() : rows) {
+    const { item, position, visibility, sourceThreadId } = row;
+    const itemText = turnItemText(item);
+    const text = itemText === null ? null : withoutWebhookUrlToken(itemText);
+    const offset = textPageStart(text, textOffset);
+    const messageId =
+      item.type === "user_message" || item.type === "assistant_message" ? item.messageId : null;
+    const message =
+      messageId === null
+        ? undefined
+        : messagesByThreadId.get(sourceThreadId)?.find((candidate) => candidate.id === messageId);
+    const fields = {
+      position,
+      visibility,
+      sourceThreadId,
+      itemId: row.sourceItemId,
+      ...(item.type === "subagent" ? { subagentId: item.subagentId } : {}),
+      runId: item.runId,
+      messageId,
+      createdBy:
+        message === undefined ? null : idleCompactionOf(message) ? "system" : message.createdBy,
+      creationSource: message?.creationSource ?? null,
+      ...(message?.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+      type: item.type,
+      status: item.status,
+    } as const;
+    const updatedAt = DateTime.formatIso(item.updatedAt);
+    const slice = (chars: number, title = item.title) => {
+      const end = textPageEnd(text, offset, chars);
+      const textTruncated = text !== null && text.length > end;
+      return {
+        ...fields,
+        title,
+        text: text === null ? null : text.slice(offset, end),
+        textTruncated,
+        nextTextOffset: textTruncated ? end : null,
+        updatedAt,
+      };
+    };
+    const entry = slice(maxChars);
+    bytes += jsonBytes(entry) + (items.length === 0 ? 0 : 1);
     if (bytes <= budget) {
-      items.push(item);
+      items.push(entry);
       continue;
     }
-    if (items.length === 0) items.push(timelineItemWithin(input, budget));
+    if (items.length === 0) items.push(timelineItemWithin(slice, maxChars, budget));
     break;
   }
   return newestFirst
-    ? { items: items.toReversed(), start: inputs.length - items.length }
+    ? { items: items.toReversed(), start: rows.length - items.length }
     : { items, start: 0 };
+}
+
+/** Keep a nonempty page moving even when one thread has an exceptionally large task list. */
+function threadListRowsWithinBudget(
+  envelope: Omit<OrchestratorMcpThreadListResult, "threads" | "nextCursor">,
+  rows: ReadonlyArray<OrchestratorMcpThreadListItem>,
+) {
+  let remaining =
+    THREAD_RESULT_MAX_BYTES -
+    Math.max(
+      jsonBytes({ ...envelope, threads: [], nextCursor: null }),
+      jsonBytes({ ...envelope, threads: [], nextCursor: envelope.total }),
+    );
+  const page: OrchestratorMcpThreadListItem[] = [];
+  for (const row of rows) {
+    const size = jsonBytes(row) + (page.length === 0 ? 0 : 1);
+    if (size > remaining) {
+      if (page.length === 0) {
+        // Details are recoverable from the thread. Never cut an identifier or the middle of a link.
+        const { pendingBackgroundTasks: _tasks, pullRequests: _prs, ...summary } = row;
+        if (jsonBytes(summary) <= remaining) page.push(summary);
+        else {
+          const { link: _link, ...compact } = summary;
+          const length = longestFitting(
+            0,
+            compact.title.length,
+            (n) => jsonBytes({ ...compact, title: compact.title.slice(0, n) + "…" }) <= remaining,
+          );
+          page.push({
+            ...compact,
+            title: compact.title.slice(0, length).replace(/[\uD800-\uDBFF]$/u, "") + "…",
+          });
+        }
+      }
+      break;
+    }
+    remaining -= size;
+    page.push(row);
+  }
+  return page;
 }
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -2121,6 +2163,29 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
+    const requests =
+      isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
+        ? { hasPendingQuestion: false, pendingApproval: null }
+        : pendingTaskRequests(
+            childControls,
+            () => followupRuns ?? delegatedTaskRuns(childControls, task.id, childRun?.id),
+          );
+    const approval = requests.pendingApproval;
+    // Report the user's actual options. The task API has no authority to approve a child.
+    const approvalItem =
+      approval === null
+        ? undefined
+        : (yield* loadThreadRecords(task.childThreadId, ["turnItems"], {
+            turnItemTypes: ["approval_request"],
+            turnItemRunIds: [approval.runId],
+          })).turnItems.find(
+            (item) => item.type === "approval_request" && item.requestId === approval.requestId,
+          );
+    const sessionChoice =
+      approvalItem?.type === "approval_request" &&
+      approvalItem.options?.filter((option) => option.decision === "acceptForSession").length === 1;
+    const pendingApproval =
+      approval && sessionChoice ? { ...approval, allowForSession: true as const } : approval;
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -2147,12 +2212,8 @@ const make = Effect.gen(function* () {
         latestTerminalResultContextTransferId === resultContextTransferId
           ? null
           : latestTerminalResultContextTransferId,
-      ...(isTerminalTaskStatus(status) || task.completionDelivery?.state === "disposed"
-        ? { hasPendingQuestion: false, pendingApproval: null }
-        : pendingTaskRequests(
-            childControls,
-            () => followupRuns ?? delegatedTaskRuns(childControls, task.id, childRun?.id),
-          )),
+      hasPendingQuestion: requests.hasPendingQuestion,
+      pendingApproval,
       waitTimedOut,
     } satisfies OrchestratorMcpDelegateTaskResult;
     if (
@@ -3693,7 +3754,7 @@ const make = Effect.gen(function* () {
                 model: resolvedModelSelection.model,
               } satisfies OrchestratorMcpCreatedThread;
             }),
-          { concurrency: 1 },
+          { concurrency: 8 },
         );
         return { threads: created };
       },
@@ -3712,85 +3773,144 @@ const make = Effect.gen(function* () {
       }
       const listFailure = (error: unknown) =>
         failure("orchestration_error", `Unable to list threads: ${errorMessage(error)}`);
-      const projectThreads = yield* threadManagement
-        .listProjectThreads({
-          projectId: projectId ?? undefined,
-          includeSubagents: input.includeSubagents !== false,
-        })
-        .pipe(Effect.mapError(listFailure));
+      const launchedId =
+        input.clientRequestId === undefined
+          ? undefined
+          : ThreadId.make(
+              yield* launchCommandId(scope.requestNamespace, input.clientRequestId).pipe(
+                Effect.provideService(Digest.Digest, digest),
+              ),
+            );
+      // A lookup is read-only. Resolve the caller-scoped launch id without enumerating unrelated projects.
+      const launched =
+        launchedId === undefined
+          ? undefined
+          : (yield* threadManagement
+              .getShellSnapshot({ location: "active", threadIds: [launchedId] })
+              .pipe(Effect.mapError(listFailure))).threads.find(
+              (thread) =>
+                thread.id === launchedId &&
+                (projectId === null || thread.projectId === projectId) &&
+                !thread.lineage.sideChat &&
+                (input.includeSubagents !== false ||
+                  thread.lineage.relationshipToParent !== "subagent"),
+            );
       const nowMs = yield* Clock.currentTimeMillis;
       // An empty list is no filter: clients that fill every optional field send `[]`.
       const statuses =
         input.statuses === undefined || input.statuses.length === 0
           ? null
           : new Set(input.statuses);
-      const titleContains = input.titleContains?.normalize("NFC").toLocaleLowerCase();
-      // A live status needs a source the index's mayBeLive covers, so a live-only filter
-      // skips building shells for every thread that cannot match.
-      const mayBeLiveIds =
-        statuses !== null &&
-        [...statuses].every((status) => LIVE_LISTED_THREAD_STATUSES.has(status))
-          ? new Set(
-              (yield* threadManagement
-                .listActiveShellIndex()
-                .pipe(Effect.mapError(listFailure))).flatMap((entry) =>
-                entry.mayBeLive ? [entry.id] : [],
-              ),
-            )
-          : null;
-      const candidates = projectThreads
-        .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
-        .filter(
-          (thread) =>
-            input.settled === undefined || threadSettlement(thread).settled === input.settled,
-        )
-        .filter(
-          (thread) =>
-            titleContains === undefined ||
-            thread.title.normalize("NFC").toLocaleLowerCase().includes(titleContains),
-        )
-        // Only a snooze that ends later can hold, so the rest skip building a shell.
-        .filter(
-          (thread) =>
-            input.snoozed !== true ||
-            (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
-        );
+      const cursor = input.cursor ?? 0;
+      const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
       // Shells are the costly part, so build them only for the threads the page needs.
       const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
         threads.length === 0
           ? Effect.succeed([])
-          : threadManagement
-              .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
-              .pipe(
-                Effect.map((snapshot) => {
-                  const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
-                  return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
-                }),
-                Effect.mapError(listFailure),
-              );
-      const cursor = input.cursor ?? 0;
-      const limit = input.limit ?? DEFAULT_THREAD_LIST_LIMIT;
+          : launched
+            ? Effect.succeed([launched])
+            : threadManagement
+                .getShellSnapshot({ location: "active", threadIds: threads.map(({ id }) => id) })
+                .pipe(
+                  Effect.map((snapshot) => {
+                    const shellsById = new Map(snapshot.threads.map((shell) => [shell.id, shell]));
+                    return threads.flatMap(({ id }) => shellsById.get(id) ?? []);
+                  }),
+                  Effect.mapError(listFailure),
+                );
       let page: ReadonlyArray<OrchestrationV2ThreadShell>;
+      // What `cursor` counts. A thread with no shell is in here and not in `page`.
+      let counted: ReadonlyArray<{ readonly id: ThreadId }>;
       let total: number;
-      if (statuses === null && input.snoozed === undefined) {
-        total = candidates.length;
-        page = yield* shellsOf(candidates.slice(cursor, cursor + limit));
+      if (
+        threadManagement.listActiveThreadPage !== undefined &&
+        launchedId === undefined &&
+        input.includeSubagents !== false &&
+        input.titleContains === undefined &&
+        input.settled === undefined &&
+        statuses === null &&
+        input.snoozed === undefined
+      ) {
+        const listing = yield* threadManagement
+          .listActiveThreadPage({ projectId, cursor, limit })
+          .pipe(Effect.mapError(listFailure));
+        total = listing.total;
+        counted = listing.threads;
+        page = yield* shellsOf(counted);
       } else {
-        // Status and snooze state are derived from the shell.
-        const filtered = (yield* shellsOf(candidates))
-          .filter((thread) => statuses === null || statuses.has(threadStatus(thread)))
+        const projectThreads =
+          launchedId === undefined
+            ? yield* threadManagement
+                .listProjectThreads({
+                  projectId: projectId ?? undefined,
+                  includeSubagents: input.includeSubagents !== false,
+                })
+                .pipe(Effect.mapError(listFailure))
+            : launched
+              ? [launched]
+              : [];
+        const titleContains = input.titleContains?.normalize("NFC").toLocaleLowerCase();
+        // A live status needs a source the index's mayBeLive covers, so a live-only filter
+        // skips building shells for every thread that cannot match.
+        const mayBeLiveIds =
+          launchedId === undefined &&
+          statuses !== null &&
+          [...statuses].every((status) => LIVE_LISTED_THREAD_STATUSES.has(status))
+            ? new Set(
+                (yield* threadManagement
+                  .listActiveShellIndex()
+                  .pipe(Effect.mapError(listFailure))).flatMap((entry) =>
+                  entry.mayBeLive ? [entry.id] : [],
+                ),
+              )
+            : null;
+        const candidates = projectThreads
+          .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
           .filter(
-            (thread) => input.snoozed === undefined || isSnoozed(thread, nowMs) === input.snoozed,
+            (thread) =>
+              input.settled === undefined || threadSettlement(thread).settled === input.settled,
+          )
+          .filter(
+            (thread) =>
+              titleContains === undefined ||
+              thread.title.normalize("NFC").toLocaleLowerCase().includes(titleContains),
+          )
+          // Only a snooze that ends later can hold, so the rest skip building a shell.
+          .filter(
+            (thread) =>
+              input.snoozed !== true ||
+              (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
           );
-        total = filtered.length;
-        page = filtered.slice(cursor, cursor + limit);
+        if (statuses === null && input.snoozed === undefined) {
+          total = candidates.length;
+          counted = candidates.slice(cursor, cursor + limit);
+          page = yield* shellsOf(counted);
+        } else {
+          // Status and snooze state are derived from the shell.
+          const filtered = (yield* shellsOf(candidates))
+            .filter((thread) => statuses === null || statuses.has(threadStatus(thread)))
+            .filter(
+              (thread) => input.snoozed === undefined || isSnoozed(thread, nowMs) === input.snoozed,
+            );
+          total = filtered.length;
+          page = filtered.slice(cursor, cursor + limit);
+          counted = page;
+        }
       }
-      const nextCursor = cursor + limit < total ? cursor + limit : null;
+      const currentThreadId = parent?.thread.id ?? null;
+      const rows = page.map((shell) => listItemFromShell(scope, shell, nowMs));
+      const kept = threadListRowsWithinBudget({ projectId, currentThreadId, total }, rows);
+      // A page cut short for size resumes at the first thread left out.
+      const leftOut = page.at(kept.length);
+      const resumeAt =
+        leftOut === undefined
+          ? cursor + limit
+          : cursor + counted.findIndex(({ id }) => id === leftOut.id);
       return {
         projectId,
-        currentThreadId: parent?.thread.id ?? null,
-        threads: page.map((shell) => listItemFromShell(scope, shell, nowMs)),
-        nextCursor,
+        currentThreadId,
+        threads: kept,
+        nextCursor: resumeAt < total ? resumeAt : null,
         total,
       } satisfies OrchestratorMcpThreadListResult;
     }),
@@ -3857,13 +3977,11 @@ const make = Effect.gen(function* () {
           earlierPosition: null,
           note: THREAD_READ_TRUNCATED_NOTE,
         },
-        timeline.items.map((row) => ({
-          row,
-          maxChars,
-          messagesByThreadId,
-          ...(input.itemId === undefined ? {} : { textOffset: input.textOffset ?? 0 }),
-        })),
+        timeline.items,
         newestFirst,
+        maxChars,
+        input.itemId === undefined ? 0 : (input.textOffset ?? 0),
+        messagesByThreadId,
       );
       const page = timeline.items.slice(start, start + items.length);
       // A read past the end of an item's text shows the agent nothing to acknowledge.
@@ -4165,6 +4283,7 @@ export const layer: Layer.Layer<
   OrchestratorMcpService,
   never,
   | SecureRandom.SecureRandom
+  | Digest.Digest
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver

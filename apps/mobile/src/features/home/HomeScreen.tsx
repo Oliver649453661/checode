@@ -1,3 +1,5 @@
+import { ThreadGroupMenu } from "../threads/ThreadGroupMenu";
+import { createThreadGroupDestinationsCache } from "@cheche/client-runtime/state/thread-groups";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -16,7 +18,12 @@ import {
 import { pickableProjectGroups } from "@cheche/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@cheche/client-runtime/state/thread-search";
 import type { ThreadSelectionState } from "@cheche/client-runtime/state/thread-selection";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@cheche/contracts";
+import {
+  type EnvironmentId,
+  type ScopedProjectRef,
+  type SidebarProjectGroupingMode,
+  type ThreadGroup,
+} from "@cheche/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -70,6 +77,7 @@ import {
 import { useSidebarRowThreadKey } from "../threads/useSidebarRowThreadKey";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSearchScrollRestoration } from "../layout/workspace/useSearchScrollRestoration";
+import { ThreadJumpHintBadge } from "../keyboard/ThreadJumpHintBadge";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
@@ -109,6 +117,7 @@ import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-s
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import {
   buildHomeProjectScopes,
+  homeProjectDisplayNamesByKey,
   homeProjectIconFallbacksByKey,
   findHomeProjectScope,
   type HomeProjectSortOrder,
@@ -186,6 +195,7 @@ interface HomeScreenProps {
   readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
+  readonly onNewThreadInGroup: (group: ThreadGroup, projectRef: ScopedProjectRef) => void;
 }
 
 const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
@@ -332,8 +342,22 @@ export function HomeScreen(props: HomeScreenProps) {
   };
   // Status-bar, accessibility and programmatic scrolls bypass the gate; activate visible rows after settling.
   const activationTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastScrollAtRef = useRef(0);
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- clears the row activation timer on unmount
   useEffect(() => () => clearTimeout(activationTimerRef.current), []);
+  const scheduleRowActivation = () => {
+    if (activationTimerRef.current !== undefined) return;
+    const poll = () => {
+      const remaining = 200 - (Date.now() - lastScrollAtRef.current);
+      if (remaining > 16) {
+        activationTimerRef.current = setTimeout(poll, remaining);
+        return;
+      }
+      activationTimerRef.current = undefined;
+      activateVisibleRows(listRef.current?.getState().data ?? []);
+    };
+    activationTimerRef.current = setTimeout(poll, 200);
+  };
   const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     onFabScroll?.(event);
     if (workspace)
@@ -341,11 +365,8 @@ export function HomeScreen(props: HomeScreenProps) {
         "threads",
         Math.max(0, event.nativeEvent.contentOffset.y + contentTopInset),
       );
-    clearTimeout(activationTimerRef.current);
-    activationTimerRef.current = setTimeout(
-      () => activateVisibleRows(listRef.current?.getState().data ?? []),
-      200,
-    );
+    lastScrollAtRef.current = Date.now();
+    scheduleRowActivation();
   };
   const trackListTouches = (event: GestureResponderEvent, started: boolean) => {
     const { changedTouches, touches } = event.nativeEvent;
@@ -391,20 +412,9 @@ export function HomeScreen(props: HomeScreenProps) {
     pickableProjectGroups(projectScopes),
     v2ProjectScopeKey,
   );
-  const v2ProjectTitleByProjectKey = useMemo(
-    () =>
-      new Map(
-        projectScopes.flatMap((scope) =>
-          scope.projectRefs.map(
-            (projectRef) =>
-              [
-                scopedProjectKey(projectRef.environmentId, projectRef.projectId),
-                scope.title,
-              ] as const,
-          ),
-        ),
-      ),
-    [projectScopes],
+  const projectDisplayNameByKey = useMemo(
+    () => homeProjectDisplayNamesByKey(props.projects, projectScopes),
+    [props.projects, projectScopes],
   );
   const environmentLabelsById = useSavedEnvironmentLabels();
   const {
@@ -485,8 +495,11 @@ export function HomeScreen(props: HomeScreenProps) {
     titleRegenerationEnvironmentIds,
   } = listEnvironments;
   const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
-  const { locale: snoozeMenuLocale, presetsByEnvironment: resolvedSnoozePresets } =
-    useThreadListV2SnoozePresets(snoozePresetsByEnvironmentId, now);
+  const {
+    locale: snoozeMenuLocale,
+    minute: snoozePresetMinute,
+    presetsByEnvironment: resolvedSnoozePresets,
+  } = useThreadListV2SnoozePresets(snoozePresetsByEnvironmentId, now);
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const {
@@ -602,7 +615,12 @@ export function HomeScreen(props: HomeScreenProps) {
     v2ScopedProjectGroup?.key ?? null,
     () => listRef.current?.getState(),
   );
-  useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
+  const jumpHintByKey = useThreadJumpShortcuts(
+    threadListV2Items,
+    props.visible,
+    selectThread,
+    props.onSelectPendingTask,
+  );
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on those rows
   useEffect(() => {
     if (swipeEnabled) activateVisibleRows(homeListItems);
@@ -618,7 +636,55 @@ export function HomeScreen(props: HomeScreenProps) {
     return false;
   };
 
+  const [readGroupDestinations] = useState(createThreadGroupDestinationsCache);
+  const groupDestinationsOf = readGroupDestinations({
+    threads: props.threads,
+    projectLabel: (projectRef) => {
+      const key = scopedProjectKey(projectRef.environmentId, projectRef.projectId);
+      const project = projectByKey.get(key);
+      return project &&
+        project.archivedAt == null &&
+        props.environments.some(
+          (environment) =>
+            environment.environmentId === projectRef.environmentId &&
+            environment.connectionState === "connected",
+        ) &&
+        rowPermissionsByEnvironmentId.get(projectRef.environmentId)?.canGroupThreads === true
+        ? (projectDisplayNameByKey.get(key) ?? project.title)
+        : null;
+    },
+    environmentLabel: (environmentId) => environmentLabelsById.get(environmentId) ?? null,
+  });
   const renderV2Item = ({ item }: { readonly item: HomeListItem }) => {
+    // Pending rows place their own hint, below the section divider they may start with.
+    const jumpHint = item.type === "v2-pending" ? undefined : jumpHintByKey?.get(item.key);
+    // Always a fragment, so the hint coming and going never remounts the row under it.
+    return (
+      <>
+        {item.type === "v2-thread" &&
+        item.item.outline?.menu &&
+        item.item.outline.heading &&
+        !selectionMode ? (
+          <ThreadGroupMenu
+            key={item.item.outline.menu.key}
+            heading={item.item.outline.menu}
+            label={item.item.outline.heading}
+            environments={listEnvironments}
+            permissions={rowPermissionsByEnvironmentId}
+            presets={resolvedSnoozePresets.get(item.item.outline.menu.environmentIds[0]!)}
+            actions={props.bulkActions}
+            newThreadDestinations={groupDestinationsOf(item.item.outline.menu.group.id)}
+            onNewThreadInGroup={props.onNewThreadInGroup}
+          />
+        ) : null}
+        <View>
+          {renderRow(item)}
+          {jumpHint ? <ThreadJumpHintBadge label={jumpHint} /> : null}
+        </View>
+      </>
+    );
+  };
+  const renderRow = (item: HomeListItem) => {
     if (item.type === "v2-shelf-spacer") {
       return <ThreadListV2ShelfSpacer store={shelfAnchor.store} />;
     }
@@ -646,6 +712,7 @@ export function HomeScreen(props: HomeScreenProps) {
           }
           environmentMachine={machineByEnvironmentId.get(item.pendingTask.environmentId)}
           showPendingDivider={item.showPendingDivider}
+          jumpHint={jumpHintByKey?.get(item.key)}
           showTrailingDivider={item.showTrailingDivider}
           onSelectPendingTask={props.onSelectPendingTask}
           onDeletePendingTask={props.onDeletePendingTask}
@@ -727,16 +794,16 @@ export function HomeScreen(props: HomeScreenProps) {
         snoozed={item.item.snoozed}
         pinned={item.item.pinned}
         wokeAt={item.item.wokeAt}
-        snoozePresetMinute={item.snoozePresetMinute}
-        resolvedSnoozePresets={
-          item.snoozePresetMinute === undefined
-            ? undefined
-            : resolvedSnoozePresets.get(thread.environmentId)
-        }
+        snoozePresetMinute={snoozePresetMinute}
+        resolvedSnoozePresets={resolvedSnoozePresets.get(thread.environmentId)}
         snoozeWakeLabelText={item.snoozeWakeLabelText}
         timeLabel={item.timeLabel}
         showTrailingDivider={item.showTrailingDivider}
         project={projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null}
+        projectDisplayName={
+          projectDisplayNameByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+          null
+        }
         projectIconFallbacks={projectIconFallbacksByKey.get(
           scopedProjectKey(thread.environmentId, thread.projectId),
         )}
@@ -795,13 +862,14 @@ export function HomeScreen(props: HomeScreenProps) {
   };
   const v2KeyExtractor = (item: HomeListItem) => item.key;
 
-  // extraData changes invalidate every visible row; put reorder support and the minute clock on items to limit updates.
+  // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
   const v2ExtraData = {
+    jumpHintByKey,
     snoozeMenuLocale,
     activeNewTask,
     projectByKey,
     projectIconFallbacksByKey,
-    projectTitleByProjectKey: v2ProjectTitleByProjectKey,
+    projectDisplayNameByKey,
     providersByEnvironmentId,
     machineByEnvironmentId,
     settlementEnvironmentIds,

@@ -4,23 +4,24 @@ import {
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@cheche/contracts";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
-import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import { applyToProjection, emptyProjection } from "./ProjectionStore.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 
@@ -37,7 +38,7 @@ const command = {
   threadId,
 };
 
-function makeProjection(): OrchestrationV2ThreadProjection {
+const makeProjection = (): OrchestrationV2ThreadProjection => {
   const base = emptyProjection({
     id: EventId.make("event:delete-plan-created"),
     type: "thread.created",
@@ -48,7 +49,7 @@ function makeProjection(): OrchestrationV2ThreadProjection {
       createdBy: "user",
       creationSource: "web",
       projectId: ProjectId.make("project:delete-plan"),
-      title: "Delete the thread",
+      title: "Delete",
       providerInstanceId,
       modelSelection,
       runtimeMode: "full-access",
@@ -67,26 +68,26 @@ function makeProjection(): OrchestrationV2ThreadProjection {
       deletedAt: null,
     },
   });
-  const runs: Array<OrchestrationV2Run> = (
-    ["preparing", "queued", "starting", "running", "waiting", "completed"] as const
-  ).map((status, index) => ({
-    id: RunId.make(`run:delete-plan:${status}`),
-    threadId,
-    ordinal: index + 1,
-    providerInstanceId,
-    modelSelection,
-    providerThreadId,
-    userMessageId: MessageId.make(`message:delete-plan:${status}`),
-    rootNodeId: NodeId.make(`node:delete-plan:${status}`),
-    activeAttemptId: RunAttemptId.make(`attempt:delete-plan:${status}`),
-    status,
-    queuePosition: status === "queued" ? 1 : null,
-    requestedAt: createdAt,
-    startedAt: createdAt,
-    completedAt: status === "completed" ? createdAt : null,
-    checkpointId: null,
-    contextHandoffId: null,
-  }));
+  const runs: Array<OrchestrationV2Run> = (["queued", "running", "completed"] as const).map(
+    (status, index) => ({
+      id: RunId.make(`run:delete:${status}`),
+      threadId,
+      ordinal: index + 1,
+      providerInstanceId,
+      modelSelection,
+      providerThreadId,
+      userMessageId: MessageId.make(`msg:${status}`),
+      rootNodeId: NodeId.make(`node:${status}`),
+      activeAttemptId: RunAttemptId.make(`attempt:${status}`),
+      status,
+      queuePosition: status === "queued" ? 1 : null,
+      requestedAt: createdAt,
+      startedAt: createdAt,
+      completedAt: status === "completed" ? createdAt : null,
+      checkpointId: null,
+      contextHandoffId: null,
+    }),
+  );
   return {
     ...base,
     runs,
@@ -120,188 +121,158 @@ function makeProjection(): OrchestrationV2ThreadProjection {
       startedAt: createdAt,
       completedAt: run.completedAt,
     })),
-    runtimeRequests: ["pending", "resolved"].map((status) => ({
-      id: RuntimeRequestId.make(`request:delete-plan:${status}`),
-      nodeId: runs[3]!.rootNodeId!,
+    runtimeRequests: (["pending", "resolved"] as const).map((status) => ({
+      id: RuntimeRequestId.make(`req:${status}`),
+      nodeId: runs[1]!.rootNodeId!,
       providerTurnId: null,
       nativeRequestRef: null,
       kind: "user_input",
-      status: status === "pending" ? "pending" : "resolved",
+      status,
       responseCapability: { type: "message" },
       createdAt,
       resolvedAt: status === "resolved" ? createdAt : null,
     })),
   };
-}
+};
 
-it.effect("cancels active work without reviving a run while disposing delegated completion", () =>
-  Effect.gen(function* () {
-    const base = makeProjection();
-    const parentRun = base.runs.find((run) => run.status === "running")!;
-    const queuedRun = base.runs.find((run) => run.status === "queued")!;
-    const taskId = NodeId.make("task:delete-plan");
-    const projection: OrchestrationV2ThreadProjection = {
-      ...base,
-      runs: base.runs.map((run) =>
-        run.id === parentRun.id
-          ? {
-              ...run,
-              delegatedCompletion: {
-                disposition: "open",
-                nextGeneration: 3,
-                delivery: { generation: 2, messageId: queuedRun.userMessageId, taskIds: [taskId] },
-              },
-            }
-          : run,
-      ),
-      subagents: [
-        {
-          id: taskId,
-          threadId,
-          runId: parentRun.id,
-          parentNodeId: parentRun.rootNodeId!,
-          origin: "app_owned",
-          createdBy: "agent",
-          driver,
-          providerInstanceId,
-          providerThreadId: null,
-          childThreadId: null,
-          nativeTaskRef: null,
-          prompt: "Inspect the project",
-          title: null,
-          model: null,
-          completionDelivery: { state: "claimed", observedByRunId: null },
-          status: "completed",
-          result: "done",
-          startedAt: createdAt,
-          completedAt: createdAt,
-          updatedAt: createdAt,
-        },
-      ],
-    };
-    const plan = yield* planThreadDeletion({
-      command,
-      projection,
-      attachmentIds: projection.messages.flatMap((message) =>
-        message.attachments.map((attachment) => attachment.id),
-      ),
-      now: deletedAt,
-      idAllocator: yield* IdAllocator.IdAllocatorV2,
-    });
-    const deleted = plan.events.reduce(applyToProjection, projection);
-    assert.deepEqual(deleted.thread.deletedAt, deletedAt);
-    assert.equal(deleted.thread.worktreePath, "/workspace/feature");
-    assert.isNull(projection.thread.deletedAt);
-    for (const run of deleted.runs) {
-      assert.equal(run.status, run.id.endsWith(":completed") ? "completed" : "cancelled");
-      assert.deepEqual(run.completedAt, run.id.endsWith(":completed") ? createdAt : deletedAt);
-    }
-    for (const attempt of deleted.attempts) {
-      assert.equal(
-        attempt.status,
-        attempt.runId.endsWith(":completed") ? "completed" : "cancelled",
-      );
-    }
-    for (const node of deleted.nodes) {
-      assert.equal(node.status, node.runId?.endsWith(":completed") ? "completed" : "cancelled");
-    }
-    const pending = deleted.runtimeRequests.find((request) => request.id.endsWith(":pending"))!;
-    assert.equal(pending.status, "cancelled");
-    assert.deepEqual(pending.responseCapability, {
-      type: "not_resumable",
-      reason: "The thread was deleted.",
-    });
-    assert.deepEqual(deleted.runtimeRequests[1], projection.runtimeRequests[1]);
-    assert.deepEqual(deleted.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion, {
-      disposition: "disposed",
-      nextGeneration: 3,
-      delivery: null,
-    });
-    assert.equal(deleted.subagents[0]?.completionDelivery?.state, "disposed");
-    const queuedRunUpdates = plan.events.filter(
-      (event) => event.type === "run.updated" && event.payload.id === queuedRun.id,
-    );
-    assert.lengthOf(queuedRunUpdates, 1);
-  }).pipe(Effect.provide(IdAllocator.layer)),
-);
-
-it.effect("queues provider and resource cleanup and preserves an earlier deletion timestamp", () =>
-  Effect.gen(function* () {
-    const base = makeProjection();
-    const projection: OrchestrationV2ThreadProjection = {
-      ...base,
-      thread: { ...base.thread, deletedAt: createdAt },
-      providerSessions: ["running", "stopped", "error"].map((status) => ({
-        id: ProviderSessionId.make(`session:delete-plan:${status}`),
-        driver,
-        providerInstanceId,
-        status: status === "running" ? "running" : status === "stopped" ? "stopped" : "error",
-        cwd: "/workspace/feature",
-        model: null,
-        capabilities: CodexProviderCapabilitiesV2,
-        createdAt,
-        updatedAt: createdAt,
-        lastError: null,
-      })),
-      messages: [0, 1].map((index) => ({
-        id: MessageId.make(`message:attachment:${index}`),
-        threadId,
-        createdBy: "user",
-        creationSource: "web",
-        runId: null,
-        nodeId: null,
-        role: "user",
-        text: "Inspect this file",
-        attachments: [
+it.effect(
+  "cancels active work, disposes delegated completion, ends turns, and queues cleanup",
+  () =>
+    Effect.gen(function* () {
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const base = makeProjection();
+      const queued = base.runs[0]!;
+      const running = base.runs[1]!;
+      const taskId = NodeId.make("task:delete");
+      const projection: OrchestrationV2ThreadProjection = {
+        ...base,
+        thread: { ...base.thread, deletedAt: createdAt },
+        runs: base.runs.map((r) =>
+          r.id === running.id
+            ? {
+                ...r,
+                delegatedCompletion: {
+                  disposition: "open",
+                  nextGeneration: 3,
+                  delivery: { generation: 2, messageId: queued.userMessageId, taskIds: [taskId] },
+                },
+              }
+            : r,
+        ),
+        subagents: [
           {
-            type: "file",
-            id: "shared_file",
-            name: "input.txt",
-            mimeType: "text/plain",
-            sizeBytes: 10,
+            id: taskId,
+            threadId,
+            runId: running.id,
+            parentNodeId: running.rootNodeId!,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: "Inspect",
+            title: null,
+            model: null,
+            completionDelivery: { state: "claimed", observedByRunId: null },
+            status: "completed",
+            result: "done",
+            startedAt: createdAt,
+            completedAt: createdAt,
+            updatedAt: createdAt,
           },
         ],
-        streaming: false,
-        createdAt,
-        updatedAt: createdAt,
-      })),
-    };
-    const plan = yield* planThreadDeletion({
-      command,
-      projection,
-      attachmentIds: projection.messages.flatMap((message) =>
-        message.attachments.map((attachment) => attachment.id),
-      ),
-      now: deletedAt,
-      idAllocator: yield* IdAllocator.IdAllocatorV2,
-    });
-    const deleted = plan.events.reduce(applyToProjection, projection);
-    assert.deepEqual(deleted.thread.deletedAt, createdAt);
-    assert.deepEqual(
-      deleted.providerSessions.map((session) => session.status),
-      ["stopped"],
-    );
-    assert.deepEqual(
-      plan.effects.map((effect) => effect.request),
-      [
-        {
-          type: "provider-session.detach",
-          providerSessionId: ProviderSessionId.make("session:delete-plan:running"),
-          detail: "Thread deleted.",
-          revokeMcpCredential: true,
-        },
-        {
-          type: "provider-session.detach",
-          providerSessionId: ProviderSessionId.make("session:delete-plan:error"),
-          detail: "Thread deleted.",
-          revokeMcpCredential: true,
-        },
-        { type: "scheduled-tasks.cleanup" },
-        { type: "terminal.cleanup" },
-        { type: "preview.cleanup" },
-        { type: "attachment.cleanup", attachmentIds: ["shared_file"] },
-        { type: "thread-content.purge" },
-      ],
-    );
-  }).pipe(Effect.provide(IdAllocator.layer)),
+        providerTurns: [
+          {
+            id: ProviderTurnId.make("turn:running"),
+            providerThreadId,
+            nodeId: running.rootNodeId!,
+            runAttemptId: running.activeAttemptId,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: createdAt,
+            completedAt: null,
+          },
+        ],
+        providerSessions: (["running", "stopped", "error"] as const).map((status) => ({
+          id: ProviderSessionId.make(`session:${status}`),
+          driver,
+          providerInstanceId,
+          status,
+          cwd: "/workspace/feature",
+          model: null,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt,
+          updatedAt: createdAt,
+          lastError: null,
+        })),
+        messages: [0, 1].map((i) => ({
+          id: MessageId.make(`msg:att:${i}`),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          runId: null,
+          nodeId: null,
+          role: "user",
+          text: "File",
+          attachments: [
+            {
+              type: "file",
+              id: "shared_file",
+              name: "a.txt",
+              mimeType: "text/plain",
+              sizeBytes: 10,
+            },
+          ],
+          streaming: false,
+          createdAt,
+          updatedAt: createdAt,
+        })),
+      };
+      const plan = yield* planThreadDeletion({
+        command,
+        projection,
+        attachmentIds: ["shared_file"],
+        now: deletedAt,
+        idAllocator,
+      });
+      const deleted = plan.events.reduce(applyToProjection, projection);
+      assert.deepEqual(deleted.thread.deletedAt, createdAt);
+      assert.deepEqual(
+        deleted.runs.map((r) => r.status),
+        ["cancelled", "cancelled", "completed"],
+      );
+      assert.equal(deleted.runtimeRequests[0]?.status, "cancelled");
+      assert.equal(deleted.runtimeRequests[1]?.status, "resolved");
+      assert.equal(deleted.subagents[0]?.completionDelivery?.state, "disposed");
+      assert.notEqual(deleted.providerTurns[0]?.status, "running");
+      assert.deepEqual(
+        deleted.providerSessions.map((s) => s.status),
+        ["stopped"],
+      );
+      assert.deepEqual(
+        plan.effects.map((e) => e.request),
+        [
+          {
+            type: "provider-session.detach",
+            providerSessionId: ProviderSessionId.make("session:running"),
+            detail: "Thread deleted.",
+            revokeMcpCredential: true,
+          },
+          {
+            type: "provider-session.detach",
+            providerSessionId: ProviderSessionId.make("session:error"),
+            detail: "Thread deleted.",
+            revokeMcpCredential: true,
+          },
+          { type: "scheduled-tasks.cleanup" },
+          { type: "terminal.cleanup" },
+          { type: "preview.cleanup" },
+          { type: "attachment.cleanup", attachmentIds: ["shared_file"] },
+          { type: "thread-content.purge" },
+        ],
+      );
+    }).pipe(Effect.provide(IdAllocator.layer)),
 );

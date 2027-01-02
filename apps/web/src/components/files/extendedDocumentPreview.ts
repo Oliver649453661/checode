@@ -1,6 +1,14 @@
 import { pipe } from "effect/Function";
 import { IMAGE_DIMENSIONS_HEADER_BYTES } from "@cheche/shared/imageDimensions";
 import { notebookOutputGroups, notebookStreamText } from "@cheche/shared/notebookOutput";
+import {
+  RTF_CHARACTERS as SHARED_RTF_CHARACTERS,
+  dosMultilingualDecoder,
+  dosUsDecoder,
+  rtfCodePageDecoder,
+  rtfFontDecoder,
+  type RtfDecoder,
+} from "@cheche/shared/rtf";
 import { decodeHTMLAttribute } from "entities";
 import type JSZip from "jszip";
 import { terminalOutputPlainText } from "@cheche/shared/terminalOutput";
@@ -723,54 +731,20 @@ export function openNotebook(bytes: ArrayBuffer): OfficeWorkerResult {
 }
 
 // Characters RTF writes as control symbols (`\~`) and control words (`\emspace`).
-const RTF_CHARACTERS = new Map([
-  ["~", "\u00a0"],
-  ["_", "\u2011"],
+const RTF_CHARACTERS = new Map<string, string>([
+  ...SHARED_RTF_CHARACTERS,
   ["-", "\u00ad"],
   ["tab", "\t"],
-  ["endash", "–"],
-  // oxlint-disable-next-line checode/no-em-dash-copy -- Preserve the RTF document's punctuation.
-  ["emdash", "—"],
-  ["bullet", "•"],
-  ["lquote", "‘"],
-  ["rquote", "’"],
-  ["ldblquote", "“"],
-  ["rdblquote", "”"],
-  ["enspace", "\u2002"],
-  ["emspace", "\u2003"],
-  ["qmspace", "\u2005"],
-  ["zwbo", "\u200b"],
-  ["zwnj", "\u200c"],
-  ["zwj", "\u200d"],
-  ["ltrmark", "\u200e"],
-  ["rtlmark", "\u200f"],
 ]);
 
 const RTF_UNDERLINE_WORD =
   /^(?:ul|uld|uldash|uldashd|uldashdd|uldb|ulhair|ulhwave|ulldash|ulth|ulthd|ulthdash|ulthdashd|ulthdashdd|ulthldash|ululdbwave|ulw|ulwave)$/;
 
-const rtfCodePageLabel = (codePage: number) =>
-  (
-    {
-      0: "windows-1252",
-      866: "ibm866",
-      65001: "utf-8",
-      932: "shift_jis",
-      936: "gbk",
-      949: "euc-kr",
-      950: "big5",
-      874: "windows-874",
-      10000: "macintosh",
-      54936: "gb18030",
-    } as Record<number, string>
-  )[codePage] ?? `windows-${codePage}`;
-
 export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
   // Keep byte offsets intact for binary destinations and multibyte code pages.
   const input = new Uint8Array(bytes);
-  let source = "";
-  for (let offset = 0; offset < input.length; offset += 8192)
-    source += String.fromCharCode(...input.subarray(offset, offset + 8192));
+  // Every byte 0x00-0xFF maps to one UTF-16 code unit under latin1, preserving 1:1 byte offsets.
+  const source = new TextDecoder("latin1").decode(input);
   if (!source.startsWith("{\\rtf")) throw new PreviewError({ code: "rtf-invalid" });
   let state = {
     skip: false,
@@ -788,11 +762,11 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
     font: 0,
     fontTable: false,
     fontFile: false,
-    decoder: new TextDecoder("windows-1252"),
+    decoder: new TextDecoder("windows-1252") as RtfDecoder,
   };
   // A font's \cpg, else its \fcharset, encodes the bytes written in that font. A \cpg inside
   // \fontfile encodes the font's file name instead.
-  const fonts = new Map<number, TextDecoder>();
+  const fonts = new Map<number, RtfDecoder>();
   let defaultFont = 0;
   const stack: (typeof state)[] = [];
   let html = "";
@@ -872,6 +846,10 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
       encoded[encodedLength++] = value;
     }
   };
+  const textRun = /[^\\{}\r\n]*/y;
+  const hexByte = /[\da-f]{2}/iy;
+  const unicodeControlWord = /uc?-?\d/y;
+  const controlWord = /([a-z]+)(-?\d+)? ?/iy;
   const nestedTablePropertiesHeader = /[\r\n]*\\\*[\r\n]*\\nesttableprops(?![A-Za-z])/y;
   const keptOptionalDestination = /\*[\r\n]*\\(?:shpinst|footnote)(?![A-Za-z])/y;
   // \upr pairs an ANSI group with a {\*\ud} Unicode group; find where the Unicode text starts.
@@ -917,15 +895,17 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
     } else if (char === "\\") {
       const next = source[i];
       if (next === "'") {
-        const hex = source.slice(i + 1, i + 3);
-        if (!/^[\da-f]{2}$/i.test(hex)) throw new PreviewError({ code: "rtf-byte-escape" });
+        hexByte.lastIndex = i + 1;
+        const hex = hexByte.exec(source);
+        if (!hex) throw new PreviewError({ code: "rtf-byte-escape" });
         i += 3;
-        emitByte(Number.parseInt(hex, 16));
+        emitByte(Number.parseInt(hex[0], 16));
         continue;
       }
       // \u, \uc and skipped fallbacks change no formatting, so a character written as two \u
       // words stays in one run.
-      if (fallback === 0 && !/^uc?-?\d/.test(source.slice(i, i + 4))) flush();
+      unicodeControlWord.lastIndex = i;
+      if (fallback === 0 && !unicodeControlWord.test(source)) flush();
       if (next === "\\" || next === "{" || next === "}") {
         i++;
         emit(next);
@@ -938,7 +918,8 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
         i++;
         continue;
       }
-      const match = /^([a-z]+)(-?\d+)? ?/i.exec(source.slice(i));
+      controlWord.lastIndex = i;
+      const match = controlWord.exec(source);
       if (!match) {
         const character = RTF_CHARACTERS.get(next!);
         if (character) emit(character);
@@ -972,28 +953,11 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
       } else if (word === "deff") state.font = defaultFont = arg;
       else if (word === "f") state.font = arg;
       else if (word === "fcharset" && state.fontTable) {
-        const label = (
-          {
-            0: "windows-1252",
-            1: state.decoder.encoding,
-            77: "macintosh",
-            128: "shift_jis",
-            129: "euc-kr",
-            134: "gbk",
-            136: "big5",
-            161: "windows-1253",
-            162: "windows-1254",
-            163: "windows-1258",
-            177: "windows-1255",
-            178: "windows-1256",
-            186: "windows-1257",
-            204: "windows-1251",
-            222: "windows-874",
-            238: "windows-1250",
-            255: "ibm866",
-          } as Record<number, string>
-        )[arg];
-        if (label) fonts.set(state.font, new TextDecoder(label));
+        if (arg === 1) fonts.set(state.font, state.decoder);
+        else {
+          const fontDecoder = rtfFontDecoder(arg);
+          if (fontDecoder) fonts.set(state.font, fontDecoder);
+        }
       } else if (word === "fontfile") state.fontFile = true;
       else if (word === "upr") {
         const body = unicodeBody(i);
@@ -1003,11 +967,8 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
           i = body;
         }
       } else if (word === "cpg" && state.fontTable && !state.fontFile) {
-        try {
-          fonts.set(state.font, new TextDecoder(rtfCodePageLabel(arg)));
-        } catch {
-          // An unknown font code page leaves the font on its \fcharset.
-        }
+        const fontDecoder = rtfCodePageDecoder(arg);
+        if (fontDecoder) fonts.set(state.font, fontDecoder);
       } else if (
         [
           "colortbl",
@@ -1034,13 +995,14 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
         ].includes(word!)
       )
         state.skip = true;
+      else if (word === "ansi") state.decoder = rtfCodePageDecoder(0)!;
       else if (word === "mac") state.decoder = new TextDecoder("macintosh");
+      else if (word === "pc") state.decoder = dosUsDecoder;
+      else if (word === "pca") state.decoder = dosMultilingualDecoder;
       else if (word === "ansicpg") {
-        try {
-          state.decoder = new TextDecoder(rtfCodePageLabel(arg));
-        } catch {
-          throw new PreviewError({ code: "rtf-code-page" });
-        }
+        const documentDecoder = rtfCodePageDecoder(arg);
+        if (!documentDecoder) throw new PreviewError({ code: "rtf-code-page" });
+        state.decoder = documentDecoder;
       } else if (word === "b") state.bold = arg !== 0;
       else if (word === "i") state.italic = arg !== 0;
       else if (RTF_UNDERLINE_WORD.test(word!)) state.underline = arg !== 0;
@@ -1120,7 +1082,20 @@ export function openRtf(bytes: ArrayBuffer): OfficeWorkerResult {
         const character = RTF_CHARACTERS.get(word!);
         if (character) emit(character);
       }
-    } else if (char !== "\r" && char !== "\n" && char) emitByte(char.charCodeAt(0));
+    } else if (char !== "\r" && char !== "\n" && char) {
+      if (fallback > 0) {
+        emitByte(input[i - 1]!);
+        continue;
+      }
+      textRun.lastIndex = i;
+      textRun.test(source);
+      if (!hidden()) {
+        startParagraph();
+        encoded.set(input.subarray(i - 1, textRun.lastIndex), encodedLength);
+        encodedLength += textRun.lastIndex - i + 1;
+      }
+      i = textRun.lastIndex;
+    }
   }
   if (stack.length) throw new PreviewError({ code: "rtf-damaged" });
   flush();

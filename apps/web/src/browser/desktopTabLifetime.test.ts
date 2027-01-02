@@ -1,42 +1,36 @@
 import { DEFAULT_CLIENT_SETTINGS } from "@cheche/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-
-const { closeTab, createTab, stopBrowserRecording } = vi.hoisted(() => ({
-  closeTab: vi.fn<(tabId: string) => Promise<void>>(async () => undefined),
-  createTab: vi.fn<() => Promise<void>>(),
-  stopBrowserRecording: vi.fn(async () => null),
-}));
-
-vi.mock("~/components/preview/previewBridge", () => ({
-  previewBridge: { closeTab, createTab },
-}));
-
-vi.mock("./browserRecording", () => ({
-  stopBrowserRecording,
-}));
-
-import { acquireDesktopTab } from "./desktopTabLifetime";
-import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 describe("desktopTabLifetime", () => {
-  beforeEach(() => {
-    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
-    closeTab.mockClear();
-    createTab.mockClear();
-    stopBrowserRecording.mockClear();
-    vi.stubGlobal("window", globalThis);
-  });
-
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.resetModules();
   });
 
   it("waits for an in-flight close before recreating a reacquired tab", async () => {
     vi.useFakeTimers();
+    const closeTab = vi.fn<(tabId: string) => Promise<void>>(async () => undefined);
+    const createTab = vi.fn<() => Promise<void>>(async () => undefined);
+    vi.stubGlobal("window", {
+      setTimeout,
+      clearTimeout,
+      desktopBridge: {
+        getAppBranding: () => null,
+        getLocalEnvironmentEnabled: () => true,
+        getRelayTelemetryEnabled: () => false,
+        preview: { closeTab, createTab },
+      },
+    });
+    vi.resetModules();
+    const [{ acquireDesktopTab }, { __setClientSettingsForTests }] = await Promise.all([
+      import("./desktopTabLifetime"),
+      import("~/hooks/useSettings"),
+    ]);
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
     let resolveClose: (() => void) | undefined;
-    createTab.mockResolvedValue(undefined);
     closeTab.mockReturnValueOnce(
       new Promise<void>((resolve) => {
         resolveClose = resolve;

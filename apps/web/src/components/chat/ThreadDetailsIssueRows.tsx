@@ -26,6 +26,7 @@ import {
 import { ThreadDetailsControl, ThreadDetailsMoreButton } from "./ThreadDetailsControl";
 import { preloadIssueDetailPanel } from "./rightPanelSurfacePreload";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { IssueBadges } from "../issue/IssueBadges";
 
 function LinkedIssueRow({
   link,
@@ -146,6 +147,7 @@ function LinkedIssueRow({
             ) : null}
             {trackerIcon}
             <span className="truncate">{link.scope}</span>
+            <IssueBadges issue={detail ?? link} />
           </>
         }
         updatedAt={detail?.updatedAt ?? link.linkedAt}

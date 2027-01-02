@@ -6,6 +6,7 @@ import {
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
 import {
+  canReclaimDatabase,
   databaseReclaimMinutes,
   type DatabaseStorageStatus,
   type EnvironmentId,
@@ -73,7 +74,7 @@ export function DatabaseStorageNotice({
           (environment) => environment.environmentId === recommendation.environmentId,
         )?.label ?? recommendation.environmentId,
       reclaimable:
-        recommendation.status.canReclaim === true &&
+        canReclaimDatabase(recommendation.status) &&
         permissions[environmentIds.indexOf(recommendation.environmentId)] === true,
     }));
   if (visible.length === 0) return null;
@@ -84,7 +85,7 @@ export function DatabaseStorageNotice({
         description={
           visible.every((recommendation) => recommendation.reclaimable)
             ? gt`These databases still hold space freed by history cleanup.`
-            : gt`These databases still hold space freed by history cleanup. Run the command on each machine to reclaim it. It restarts the background service. Quit the desktop app first if it hosts the environment.`
+            : gt`These databases still hold space freed by history cleanup. If a machine shows a command, run it there. It restarts the background service. Quit the desktop app first if it hosts the environment.`
         }
       />
       {visible.map(({ environmentId, status, label, reclaimable }) => {
@@ -176,9 +177,11 @@ function ReclaimRow({
     <SettingsRow
       title={gt`${{ amount }} on ${{ environment: label }}`}
       description={
-        status.reclaimFailure === undefined
-          ? gt`Restarts CheCode there. It will be offline for about ${{ minutes }} min.`
-          : gt`The last attempt failed: ${{ reason: status.reclaimFailure }}`
+        status.reclaimFailure !== undefined
+          ? gt`The last attempt failed: ${{ reason: status.reclaimFailure }}`
+          : status.incrementalVacuumEnabled
+            ? gt`Shrinks on its own over time. Reclaiming it now restarts CheCode there. It will be offline for about ${{ minutes }} min.`
+            : gt`Restarts CheCode there. It will be offline for about ${{ minutes }} min.`
       }
       control={
         <div className="flex flex-wrap items-center gap-1.5">

@@ -39,6 +39,33 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
+const layerUnlinkedCloud = Layer.sync(CloudLink.CloudLink, () => {
+  const state = {
+    linked: false,
+    cloudUserId: null,
+    relayUrl: null,
+    relayIssuer: null,
+    publishAgentActivity: false,
+  };
+  const notLinked = () =>
+    Effect.fail(new CloudLink.CloudLinkInternalError({ operation: "read-relay-config" }));
+  return CloudLink.CloudLink.of({
+    linkProof: notLinked,
+    applyRelayConfig: notLinked,
+    linkState: () => Effect.succeed(state),
+    unlink: () => Effect.succeed({ status: "unlinked" } as never),
+    updatePreferences: () => Effect.fail(new CloudLink.CloudLinkNotLinkedError()),
+    updateLiveActivityPreference: () => Effect.succeed({ ok: true }),
+    answerHealthRequest: notLinked,
+    mintCredential: notLinked,
+    reconcileDesiredLinkIfStillDesired: () => Effect.succeed(null),
+    linkFromHostRequest: () => Effect.succeed(false),
+    registerManagedTunnelRecovery: () => Effect.succeed({ status: "not_linked" }),
+    recoverManagedTunnel: () => Effect.succeed(false),
+    startManagedTunnelIfOriginConfirmed: () => Effect.succeed(false),
+    releaseManagedTunnelOnShutdown: () => Effect.succeed(false),
+  });
+});
 class PeerTestApi extends HttpApi.make("environment")
   .add(EnvironmentHttpApi.groups.metadata)
   .add(EnvironmentHttpApi.groups.mcpOAuth)
@@ -121,32 +148,14 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const layerRoutes = Layer.mergeAll(
       HttpApiBuilder.layer(PeerTestApi).pipe(
         Layer.provide(
-          McpOAuthHttp.layer.pipe(
-            Layer.provide(McpOAuth.layer),
-            Layer.provide(
-              Layer.mock(CloudLink.CloudLink)({
-                linkState: () =>
-                  Effect.succeed({
-                    linked: false,
-                    cloudUserId: null,
-                    relayUrl: null,
-                    relayIssuer: null,
-                    publishAgentActivity: false,
-                  }),
-              }),
-            ),
-          ),
+          McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer), Layer.provide(layerUnlinkedCloud)),
         ),
         Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(
-        Layer.provide(
-          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-            resolve: () => Effect.undefined,
-          }),
-        ),
+        Layer.provide(McpSessionRegistry.layer),
         Layer.provide(McpOAuth.layerMcpClientAuthenticator),
       ),
       routes,

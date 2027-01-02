@@ -32,10 +32,8 @@ const PARENT = ThreadId.make("thread:snapshot-body:parent");
 const FORK = ThreadId.make("thread:snapshot-body:fork");
 const parentRun = RunId.make("run:snapshot-body:parent");
 const ITEMS = 1_200;
-// Escapes, a lone surrogate, astral and two-byte text: every JSON.stringify string rule.
 const TEXT = 'quote " slash \\ tab \t nl \n nul \u0000 lone \ud800 astral 𝄞 界';
 
-// What HttpApiBuilder sends: JSON.stringify of the endpoint's own success codec (toCodecJson).
 const encodeAsEndpoint = Schema.encodeUnknownSync(
   [...EnvironmentHttpApi.groups.orchestration.endpoints.threadSnapshot.success][0] as Schema.Codec<
     unknown,
@@ -49,7 +47,6 @@ const streamedBody = (snapshot: OrchestrationV2ThreadDetailSnapshot) =>
   encodeThreadSnapshotBody(snapshot).pipe(
     Effect.flatMap(Stream.runCollect),
     Effect.map((chunks) => ({
-      chunks: chunks.length,
       largestChunk: Math.max(...chunks.map((chunk) => chunk.byteLength)),
       bytes: Buffer.concat([...chunks]),
     })),
@@ -92,37 +89,6 @@ const threadCreated = (
   },
 });
 
-const runCreated = (threadId: ThreadId, runId: RunId, at: DateTime.Utc) => {
-  const rootNodeId = NodeId.make(`node:${runId}`);
-  return {
-    id: EventId.make(`event:${runId}:created`),
-    type: "run.created",
-    threadId,
-    runId,
-    nodeId: rootNodeId,
-    driver: ProviderDriverKind.make("codex"),
-    occurredAt: at,
-    payload: {
-      id: runId,
-      threadId,
-      ordinal: 1,
-      providerInstanceId: provider,
-      modelSelection,
-      providerThreadId: null,
-      userMessageId: MessageId.make(`message:${runId}`),
-      rootNodeId,
-      activeAttemptId: null,
-      status: "completed",
-      requestedAt: at,
-      startedAt: at,
-      completedAt: at,
-      checkpointId: null,
-      contextHandoffId: null,
-    },
-  } satisfies OrchestrationV2DomainEvent;
-};
-
-// One item of each wire-projected shape: omitted output, truncated input, a failed diff.
 const item = (
   threadId: ThreadId,
   runId: RunId | null,
@@ -174,7 +140,6 @@ const item = (
       text: TEXT.repeat(3),
       streaming: false,
     },
-    // No progress: the wire projection sets it to undefined, which the endpoint sends as null.
     {
       ...base,
       type: "subagent",
@@ -197,39 +162,56 @@ const item = (
   };
 };
 
-const seed = Effect.gen(function* () {
-  const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const at = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
-  const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
-    threadCreated(PARENT, at),
-    runCreated(PARENT, parentRun, at),
-    ...Array.from({ length: ITEMS }, (_, index) => item(PARENT, parentRun, index + 1, at)),
-    // Larger than a chunk, astral throughout, at both offsets: chunks split inside one member.
-    ...["", "x"].map((prefix, index) => {
-      const event = item(PARENT, parentRun, 1_000 * ITEMS + index * 5, at) as Extract<
-        OrchestrationV2DomainEvent,
-        { type: "turn-item.updated" }
-      >;
-      return { ...event, payload: { ...event.payload, input: prefix + "𝄞".repeat(600_000) } };
-    }),
-    threadCreated(FORK, at, parentRun),
-    ...Array.from({ length: 40 }, (_, index) => item(FORK, null, index + 1, at)),
-  ];
-  for (const event of events) yield* projections.apply(event);
-});
-
-const seededStore = <E>(events: Effect.Effect<void, E, ProjectionStore.ProjectionStoreV2>) =>
-  Layer.effectDiscard(events).pipe(
-    Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
-  );
-
-const TestLayer = seededStore(seed);
-
-const cycle: Record<string, unknown> = {};
-cycle.self = cycle;
-const sparse: Array<number> = [];
-sparse[2] = 3;
+const TestLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const at = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+    const rootNodeId = NodeId.make(`node:${parentRun}`);
+    const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+      threadCreated(PARENT, at),
+      {
+        id: EventId.make(`event:${parentRun}:created`),
+        type: "run.created",
+        threadId: PARENT,
+        runId: parentRun,
+        nodeId: rootNodeId,
+        driver: ProviderDriverKind.make("codex"),
+        occurredAt: at,
+        payload: {
+          id: parentRun,
+          threadId: PARENT,
+          ordinal: 1,
+          providerInstanceId: provider,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`message:${parentRun}`),
+          rootNodeId,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: at,
+          startedAt: at,
+          completedAt: at,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      },
+      ...Array.from({ length: ITEMS }, (_, index) => item(PARENT, parentRun, index + 1, at)),
+      ...["", "x"].map((prefix, index) => {
+        const event = item(PARENT, parentRun, 1_000 * ITEMS + index * 5, at) as Extract<
+          OrchestrationV2DomainEvent,
+          { type: "turn-item.updated" }
+        >;
+        return { ...event, payload: { ...event.payload, input: prefix + "𝄞".repeat(600_000) } };
+      }),
+      threadCreated(FORK, at, parentRun),
+      ...Array.from({ length: 40 }, (_, index) => item(FORK, null, index + 1, at)),
+    ];
+    for (const event of events) yield* projections.apply(event);
+  }),
+).pipe(
+  Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
 
 it.layer(TestLayer)("thread snapshot body", (it) => {
   it.effect("streams a long thread and its fork as the endpoint encodes them", () =>
@@ -247,13 +229,12 @@ it.layer(TestLayer)("thread snapshot body", (it) => {
           assert.strictEqual(snapshot.projection.turnItems.length, ITEMS + 2);
           assert.isTrue(
             snapshot.projection.turnItems.some(
-              (item) =>
-                item.type === "subagent" && "progress" in item && item.progress === undefined,
+              (entry) =>
+                entry.type === "subagent" && "progress" in entry && entry.progress === undefined,
             ),
           );
           assert.isAtMost(streamed.largestChunk, 1024 * 1024);
         } else {
-          // Inherited rows hold parent items that are not in this thread's turn items.
           assert.isTrue(
             snapshot.projection.visibleTurnItems.some((row) => row.visibility === "inherited"),
           );

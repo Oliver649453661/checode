@@ -37,43 +37,36 @@ const TAILSCALE_TARGETS = [
   { kind: "mdns", host: "sol.local" },
 ] as const;
 
+const resolveState = (overrides: Partial<Parameters<typeof resolveRemoteOpenState>[0]> = {}) =>
+  resolveRemoteOpenState({
+    target: primaryTarget("http://127.0.0.1:8000"),
+    routes: [],
+    isDesktopRenderer: false,
+    remoteOpenTargets: TAILSCALE_TARGETS,
+    hostEnvironmentId: null,
+    ...overrides,
+  });
+
 describe("resolveRemoteOpenState", () => {
   it("keeps exec behavior for a loopback primary target", () => {
-    expect(
-      resolveRemoteOpenState({
-        target: primaryTarget("http://127.0.0.1:8000"),
-        routes: [],
-        isDesktopRenderer: false,
-        remoteOpenTargets: TAILSCALE_TARGETS,
-        hostEnvironmentId: null,
-      }),
-    ).toEqual({ mode: "local-exec" });
+    expect(resolveState()).toEqual({ mode: "local-exec" });
   });
 
   it("uses deep links for a primary target reached over the network", () => {
-    expect(
-      resolveRemoteOpenState({
-        target: primaryTarget("https://sol.tail1234.ts.net"),
-        routes: [],
-        isDesktopRenderer: false,
-        remoteOpenTargets: TAILSCALE_TARGETS,
-        hostEnvironmentId: null,
-      }),
-    ).toEqual({
+    expect(resolveState({ target: primaryTarget("https://sol.tail1234.ts.net") })).toEqual({
       mode: "remote-links",
       host: { kind: "tailscale", host: "sol.tail1234.ts.net" },
     });
   });
 
   it("leaves a bare desktop SSH alias for the editor to resolve through SSH config", () => {
-    const state = resolveRemoteOpenState({
+    const state = resolveState({
       target: new SshConnectionTarget({ environmentId, label: "sol", connectionId: "ssh-1" }),
       routes: [sshRoute({ alias: "sol", username: null })],
       isDesktopRenderer: true,
       remoteOpenTargets: [
         { kind: "tailscale", host: "sol.tail1234.ts.net", username: "server-user" },
       ],
-      hostEnvironmentId: null,
     });
     expect(state).toEqual({ mode: "remote-links", host: { kind: "ssh-alias", host: "sol" } });
     if (state.mode !== "remote-links") throw new Error("Expected a remote link");
@@ -94,12 +87,10 @@ describe("resolveRemoteOpenState", () => {
     { alias: "server", username: "admin-user" },
     { alias: "admin-user@server", username: null },
   ])("keeps one login username in editor links for $alias (username: '$username')", (sshTarget) => {
-    const state = resolveRemoteOpenState({
+    const state = resolveState({
       target: new SshConnectionTarget({ environmentId, label: "server", connectionId: "ssh-1" }),
       routes: [sshRoute(sshTarget)],
       isDesktopRenderer: true,
-      remoteOpenTargets: TAILSCALE_TARGETS,
-      hostEnvironmentId: null,
     });
     expect(state.mode).toBe("remote-links");
     if (state.mode !== "remote-links") throw new Error("Expected a remote link");
@@ -117,16 +108,9 @@ describe("resolveRemoteOpenState", () => {
   });
 
   it("reports unavailable when a remote environment advertises no hosts", () => {
+    const target = new RelayConnectionTarget({ environmentId, label: "sol" });
     for (const remoteOpenTargets of [[], undefined] as const) {
-      expect(
-        resolveRemoteOpenState({
-          target: new RelayConnectionTarget({ environmentId, label: "sol" }),
-          routes: [],
-          isDesktopRenderer: false,
-          remoteOpenTargets,
-          hostEnvironmentId: null,
-        }),
-      ).toEqual({ mode: "remote-unavailable" });
+      expect(resolveState({ target, remoteOpenTargets })).toEqual({ mode: "remote-unavailable" });
     }
   });
 });

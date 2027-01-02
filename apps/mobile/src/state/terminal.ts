@@ -2,4 +2,7 @@ import { createTerminalEnvironmentAtoms } from "@cheche/client-runtime/state/ter
 
 import { connectionAtomRuntime } from "../connection/runtime";
 
-export const terminalEnvironment = createTerminalEnvironmentAtoms(connectionAtomRuntime);
+// Bound retained terminal buffers on mobile (up to ~10 sessions vs 64 on desktop) to cap Hermes heap.
+export const terminalEnvironment = createTerminalEnvironmentAtoms(connectionAtomRuntime, {
+  maxCachedBuffers: 10,
+});

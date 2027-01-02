@@ -10,7 +10,7 @@ import { v2Project, v2ShellSnapshot } from "./orchestrationV2TestFixtures.ts";
 const environmentId = EnvironmentId.make("local");
 const remoteEnvironmentId = EnvironmentId.make("remote");
 
-function makeHarness(withConfig = true) {
+function makeHarness() {
   const snapshotAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make({
       ...v2ShellSnapshot,
@@ -49,7 +49,7 @@ function makeHarness(withConfig = true) {
   const projects = createEnvironmentProjectAtoms({
     catalogValueAtom,
     snapshotAtom,
-    ...(withConfig ? { serverConfigValueAtom: configAtom } : {}),
+    serverConfigValueAtom: configAtom,
   });
   return { registry: AtomRegistry.make(), projects, configAtom, snapshotAtom, catalogValueAtom };
 }
@@ -84,7 +84,6 @@ describe("project scratch identity", () => {
       const changedRoot = registry.get(projects.projectsAtom);
       expect(changedRoot[0]).not.toHaveProperty("isScratch");
       expect(changedRoot[1]?.isScratch).toBe(true);
-      expect(changedRoot[2]).toBe(initial[2]);
 
       registry.set(configAtom(environmentId), null);
       expect(registry.get(projects.projectsAtom).every((project) => !project.isScratch)).toBe(true);

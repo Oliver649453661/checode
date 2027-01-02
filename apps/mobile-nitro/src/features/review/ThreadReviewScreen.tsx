@@ -15,7 +15,7 @@ import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
-import { useMessages } from "../../i18n/messages.ts";
+import { useLocale, useMessages } from "../../i18n/messages.ts";
 import {
   SplitInspector,
   type SplitInspectorConfig,
@@ -49,9 +49,8 @@ import {
 } from "./reviewCommentSelection.ts";
 import { type ReviewDiffHandle, ReviewDiffView } from "./ReviewDiffView.tsx";
 import {
-  applyReviewDiffMetadata,
-  buildReviewParsedDiff,
   buildReviewSectionItems,
+  createReviewSectionCache,
   getReadyReviewCheckpoints,
   getReviewSectionIdForCheckpoint,
   type ReviewGitSectionKind,
@@ -80,16 +79,15 @@ function useReviewData(
   m: ReturnType<typeof useMessages>,
 ) {
   const sectionId = section?.id;
-  const diffText = section?.diff;
+  const diff = section?.diff;
   const files = section?.files;
   const truncated = section?.truncated;
+  const diffHash = section?.source?.diffHash;
+  const getPreview = useMemo(() => createReviewSectionCache(m), [m]);
+  const locale = useLocale();
   const parsed = useMemo(
-    () =>
-      applyReviewDiffMetadata(buildReviewParsedDiff(diffText, sectionKey, m), {
-        ...(files === undefined ? {} : { files }),
-        ...(truncated === undefined ? {} : { truncated }),
-      }),
-    [diffText, files, truncated, sectionKey, m],
+    () => getPreview(sectionKey, { diff, files, truncated, diffHash }),
+    [getPreview, sectionKey, diff, files, truncated, diffHash],
   );
   const pending = useAtomValue(pendingReviewCommentsAtom(threadRef));
   const comments = useMemo(
@@ -103,8 +101,8 @@ function useReviewData(
     [pending, sectionId],
   );
   const data = useMemo(
-    () => getCachedNativeReviewDiffData({ parsedDiff: parsed, comments }),
-    [parsed, comments],
+    () => getCachedNativeReviewDiffData({ parsedDiff: parsed, comments, locale, resolve: m }),
+    [parsed, comments, locale, m],
   );
 
   return { data, commentCount: pending.length };
@@ -162,7 +160,13 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
       ),
     [thread],
   );
-  const [storedSectionId, setStoredSectionId] = useState<string | null>(null);
+  // A file link's Open diff names a turn and a file in it; the selection starts on that turn.
+  const target = inspector === undefined ? routeParams : null;
+  const [storedSectionId, setStoredSectionId] = useState<string | null>(() =>
+    target?.turnCount === undefined
+      ? null
+      : getReviewSectionIdForCheckpoint({ checkpointTurnCount: target.turnCount }),
+  );
   const baseSections = buildReviewSectionItems({
     checkpoints,
     gitSections,
@@ -471,6 +475,14 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
         <ReviewDiffView
           data={data}
           contentResetKey={sectionKey}
+          initialFileId={
+            target?.path !== undefined &&
+            target.turnCount !== undefined &&
+            section?.id ===
+              getReviewSectionIdForCheckpoint({ checkpointTurnCount: target.turnCount })
+              ? data.files.find((file) => file.path === target.path)?.id
+              : undefined
+          }
           collapsedFileIds={[...collapsed]}
           viewedFileIds={[...viewed]}
           selectedRowIds={selectedRowIds}

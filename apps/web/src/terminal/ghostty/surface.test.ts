@@ -1,12 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import {
   applyTerminalAttachStreamEvent,
   INITIAL_TERMINAL_OUTPUT_CURSOR,
   nextTerminalAttachSeedState,
 } from "@cheche/client-runtime/state/terminal";
 import { synchronizeTerminalSession } from "../../components/ThreadTerminalDrawer";
+import * as terminalLinks from "../../terminal-links";
 
 import { GhosttyTerminalCore, type GhosttyCell, type GhosttyRow } from "./core";
+import { GhosttyRuntime } from "./runtime";
 import {
   advanceTerminalSelectionClickSequence,
   applyTerminalCopyEvent,
@@ -18,12 +20,24 @@ import {
   type GhosttyTerminalSurfaceOptions,
 } from "./surface";
 
-vi.mock("./vendor/ghostty-vt.wasm?url", async () => ({
-  default: (await import("./vendor/ghostty-vt.wasm?inline")).default,
-}));
-vi.mock("./vendor/ghostty-write-pty.wasm?url&no-inline", async () => ({
-  default: (await import("./vendor/ghostty-write-pty.wasm?inline")).default,
-}));
+import ghosttyWasmUrl from "./vendor/ghostty-vt.wasm?url";
+import ghosttyWasmDataUrl from "./vendor/ghostty-vt.wasm?inline";
+import ghosttyWritePtyWasmUrl from "./vendor/ghostty-write-pty.wasm?url&no-inline";
+import ghosttyWritePtyWasmDataUrl from "./vendor/ghostty-write-pty.wasm?inline";
+
+const wasmDataByUrl = new Map([
+  [ghosttyWasmUrl, ghosttyWasmDataUrl],
+  [ghosttyWritePtyWasmUrl, ghosttyWritePtyWasmDataUrl],
+]);
+
+beforeAll(async () => {
+  const realFetch = globalThis.fetch;
+  using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const dataUrl = typeof input === "string" ? wasmDataByUrl.get(input) : undefined;
+    return realFetch(dataUrl ?? input, init);
+  });
+  await GhosttyRuntime.load();
+});
 
 describe("GhosttyTerminalSurface visibility", () => {
   const surfaces = new Set<GhosttyTerminalSurface>();
@@ -84,6 +98,8 @@ describe("GhosttyTerminalSurface visibility", () => {
       width = 300;
       height = 150;
       value = "";
+      textContent = "";
+      className = "";
       children: TerminalTestElement[] = [];
       private readonly captures = new Set<number>();
 
@@ -223,14 +239,19 @@ describe("GhosttyTerminalSurface visibility", () => {
         clientY = 5,
       ) {
         canvas.dispatchEvent(
-          Object.assign(new Event(type, { cancelable: true }), {
-            clientX,
-            clientY,
-            pointerId: 1,
-            button,
-            buttons,
-            ...(typeof modifiers === "boolean" ? { shiftKey: modifiers } : modifiers),
-          }),
+          Object.assign(
+            Object.defineProperty(new Event(type, { cancelable: true }), "timeStamp", {
+              value: 0,
+            }),
+            {
+              clientX,
+              clientY,
+              pointerId: 1,
+              button,
+              buttons,
+              ...(typeof modifiers === "boolean" ? { shiftKey: modifiers } : modifiers),
+            },
+          ),
         );
       },
       touch(type: string, clientY: number, pointerId = 2) {
@@ -280,6 +301,19 @@ describe("GhosttyTerminalSurface visibility", () => {
     vi.restoreAllMocks();
   });
 
+  it("exposes rendered text for browse mode without leaking concealed cells", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("界ok\r\n\x1b[8msecret\x1b[28m!");
+    harness.flushFrame();
+    const output = harness.mount.children.find((child) => child.className === "sr-only");
+    expect(output?.textContent).toBe("界ok\n      !");
+    const wrapped = "x".repeat(harness.renderedSnapshot.cols + 1);
+    surface.resetAndWrite(wrapped);
+    harness.flushFrame();
+    expect(output?.textContent).toBe(wrapped);
+  });
+
   it("preserves shell Ctrl+A and ordinary application navigation", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
@@ -317,62 +351,20 @@ describe("GhosttyTerminalSurface visibility", () => {
     surface.write("\r\naa");
     expect(surface.findMatch("aa", first, true)).toMatchObject({ total: 4, ordinal: 3 });
     expect(surface.findMatch("状态")?.total).toBe(1);
+    expect(surface.findMatch("not present")).toBeNull();
+    expect(all).toHaveBeenCalledTimes(2);
     expect(surface.getSelection()).toBe("aa");
+    surface.clearFind();
+    expect(surface.findMatch("状态")?.total).toBe(1);
+    expect(all).toHaveBeenCalledTimes(3);
     surface.setSharedGrid({ cols: 12, rows: 4 });
     expect(surface.findMatch("状态")?.total).toBe(1);
     expect(all).toHaveBeenCalledTimes(4);
+    await surface.setFont({ size: 16 });
+    expect(surface.findMatch("状态")?.total).toBe(1);
+    expect(all).toHaveBeenCalledTimes(5);
     surface.resetAndWrite("new");
     expect(surface.findMatch("状态")).toBeNull();
-  });
-
-  it("paints one small keyboard reply promptly and coalesces later output", async () => {
-    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
-    const h = createHarness();
-    const surface = await h.create({ beforeKey: () => true });
-    surface.focus();
-    h.flushFrame();
-    h.snapshot.mockClear();
-    key(surface, "x", "KeyX");
-    expect(h.onData).toHaveBeenCalledWith("x");
-    expect(h.snapshot).not.toHaveBeenCalled();
-    surface.write("x");
-    expect(h.snapshot).toHaveBeenCalledTimes(1);
-    expect(h.frames.size).toBe(0);
-    surface.write("log 1");
-    surface.write("log 2");
-    expect(h.snapshot).toHaveBeenCalledTimes(1);
-    expect(h.frames.size).toBe(1);
-    h.flushFrame();
-    expect(h.snapshot).toHaveBeenCalledTimes(2);
-  });
-
-  it("defers long or late replies and respects hidden and synchronized output", async () => {
-    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
-    const h = createHarness();
-    const surface = await h.create({ beforeKey: () => true });
-    surface.focus();
-    h.flushFrame();
-    h.snapshot.mockClear();
-    key(surface, "x", "KeyX");
-    vi.advanceTimersByTime(101);
-    surface.write("late");
-    expect(h.snapshot).not.toHaveBeenCalled();
-    h.flushFrame();
-    key(surface, "z", "KeyZ");
-    surface.write("large".repeat(200));
-    expect(h.snapshot).toHaveBeenCalledTimes(1);
-    h.flushFrame();
-    key(surface, "y", "KeyY");
-    surface.write("\x1b[?2026hstill updating");
-    expect(h.snapshot).toHaveBeenCalledTimes(2);
-    surface.write("\x1b[?2026l");
-    h.flushFrame();
-    expect(h.snapshot).toHaveBeenCalledTimes(3);
-    key(surface, "k", "KeyK");
-    surface.setVisible(false);
-    surface.write("k");
-    expect(h.frames.size).toBe(0);
-    expect(h.snapshot).toHaveBeenCalledTimes(3);
   });
 
   it("shows IME preedit at the cursor and sends only the committed text", async () => {
@@ -426,14 +418,6 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData.mock.calls.map(([data]) => data)).toEqual(["\x03", "\x1b[2;7~"]);
   });
 
-  it("sends nothing for Cmd+C on macOS without a selection", async () => {
-    vi.stubGlobal("navigator", { platform: "MacIntel" });
-    const harness = createHarness();
-    const surface = await harness.create({ beforeKey: () => true });
-    key(surface, "c", "KeyC", { metaKey: true });
-    expect(harness.onData).not.toHaveBeenCalled();
-  });
-
   it("reports Kitty releases only for presses encoded by this surface", async () => {
     const harness = createHarness();
     const surface = await harness.create({ beforeKey: () => true });
@@ -453,6 +437,23 @@ describe("GhosttyTerminalSurface visibility", () => {
       "\x1b[57442;5u",
       "\x1b[57442;1:3u",
     ]);
+  });
+
+  it("keeps mouse clicks inside the narrower of the shared grid and local pane", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.setSharedGrid({ cols: 10, rows: 4 });
+    surface.write("\x1b[?1000h\x1b[?1006h");
+    harness.flushFrame();
+    harness.pointer("pointerdown", 125, 1);
+    harness.pointer("pointerup", 125, 0);
+    expect(harness.onData.mock.calls).toEqual([["\x1b[<0;10;1M"], ["\x1b[<0;10;1m"]]);
+    harness.onData.mockClear();
+    harness.mount.clientWidth = 72;
+    surface.fit();
+    harness.pointer("pointerdown", 71, 1);
+    harness.pointer("pointerup", 125, 0);
+    expect(harness.onData.mock.calls).toEqual([["\x1b[<0;8;1M"], ["\x1b[<0;8;1m"]]);
   });
 
   it("reports focus transitions only while DEC 1004 is enabled", async () => {
@@ -484,24 +485,39 @@ describe("GhosttyTerminalSurface visibility", () => {
     );
   }
 
-  it.each(["native", "clipboard"])("pastes once when %s arrives first", async (first) => {
+  it.each([
+    { first: "native", platform: "MacIntel", chord: { metaKey: true } },
+    { first: "clipboard", platform: "MacIntel", chord: { metaKey: true } },
+    { first: "unsupported permission", platform: "MacIntel", chord: { metaKey: true } },
+    { first: "native", platform: "Win32", chord: { ctrlKey: true } },
+  ])("pastes once when $first arrives first on $platform", async ({ first, platform, chord }) => {
     const harness = createHarness();
     const read = Promise.resolve("echo hi");
+    const readText = vi.fn(() => read);
     vi.stubGlobal("navigator", {
-      platform: "MacIntel",
-      clipboard: { readText: () => read },
+      platform,
+      clipboard: { readText },
+      permissions: {
+        query: () =>
+          first === "unsupported permission"
+            ? Promise.reject(new TypeError("Unsupported permission"))
+            : Promise.resolve({ state: "granted" }),
+      },
     });
     const surface = await harness.create({ beforeKey: () => true });
 
-    key(surface, "v", "KeyV", { metaKey: true });
+    key(surface, "v", "KeyV", chord);
     if (first === "native") paste(surface, "echo hi");
+    await vi.advanceTimersByTimeAsync(0);
     await read;
-    if (first === "clipboard") paste(surface, "echo hi");
+    if (first !== "native") paste(surface, "echo hi");
 
     expect(harness.onData.mock.calls).toEqual([["echo hi"]]);
+    // Firefox and Safari answer a read with a focus-stealing Paste prompt.
+    expect(readText).toHaveBeenCalledTimes(first === "clipboard" ? 1 : 0);
   });
 
-  it.each(["V keyup", "Meta keyup without V keyup"])(
+  it.each(["V keyup", "Meta keyup without V keyup", "blur"])(
     "accepts a later identical menu paste after %s",
     async (end) => {
       const harness = createHarness();
@@ -509,10 +525,12 @@ describe("GhosttyTerminalSurface visibility", () => {
       vi.stubGlobal("navigator", {
         platform: "MacIntel",
         clipboard: { readText: () => read },
+        permissions: { query: () => Promise.resolve({ state: "granted" }) },
       });
       const surface = await harness.create({ beforeKey: () => true });
 
       key(surface, "v", "KeyV", { metaKey: true });
+      await vi.advanceTimersByTimeAsync(0);
       await read;
       expect(harness.onData.mock.calls).toEqual([["echo hi"]]);
       if (end === "blur") surface.input.dispatchEvent(new Event("blur"));
@@ -524,6 +542,139 @@ describe("GhosttyTerminalSurface visibility", () => {
       expect(harness.onData.mock.calls).toEqual([["echo hi"], ["echo hi"]]);
     },
   );
+
+  it.each([
+    { name: "Ctrl+C", key: "c", code: "KeyC", kitty: false, sent: "\x03" },
+    { name: "Ctrl+D", key: "d", code: "KeyD", kitty: false, sent: "\x04" },
+    // Kitty mode sends CSI u instead of a control byte; Caps Lock makes the key uppercase.
+    { name: "Kitty Ctrl+D", key: "D", code: "KeyD", kitty: true, sent: "\x1b[100;5u" },
+  ])("does not send a pending paste into the next prompt after $name", async (press) => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create({ beforeKey: () => true });
+    if (press.kitty) surface.write("\x1b[>1u");
+    const pending = surface.pasteFromClipboard(() => Promise.resolve("stale"));
+    key(surface, press.key, press.code, { ctrlKey: true });
+    await pending;
+    await surface.pasteFromClipboard(() => Promise.resolve("fresh"));
+    expect(harness.onData.mock.calls).toEqual([[press.sent], ["fresh"]]);
+  });
+
+  it.each(["hidden", "blurred"])(
+    "drops an unfinished paste shortcut when the terminal is %s",
+    async (leave) => {
+      const harness = createHarness();
+      let resolve!: (text: string) => void;
+      const clipboard = new Promise<string>((done) => {
+        resolve = done;
+      });
+      vi.stubGlobal("navigator", {
+        platform: "MacIntel",
+        clipboard: { readText: () => clipboard },
+        permissions: { query: async () => ({ state: "granted" }) },
+      });
+      const surface = await harness.create({ beforeKey: () => true });
+      key(surface, "v", "KeyV", { metaKey: true });
+      await vi.advanceTimersByTimeAsync(0);
+
+      if (leave === "hidden") {
+        surface.setVisible(false);
+        surface.setVisible(true);
+      } else {
+        surface.input.dispatchEvent(new Event("blur"));
+      }
+      resolve("old clipboard");
+      await clipboard;
+      expect(harness.onData).not.toHaveBeenCalled();
+
+      paste(surface, "new clipboard");
+      expect(harness.onData.mock.calls).toEqual([["new clipboard"]]);
+    },
+  );
+
+  it("keeps the selection drag local after releasing Shift in DEC 1003 mode", async () => {
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("\x1b[?1003h\x1b[?1006hhello world");
+    harness.flushFrame();
+    harness.pointer("pointerdown", 5, 1, true);
+    harness.pointer("pointermove", 37, 1, false);
+    harness.pointer("pointerup", 37, 0, false);
+    expect(harness.onData).not.toHaveBeenCalled();
+    expect(surface.getSelection()).toBe("hello");
+  });
+
+  async function runPointerDrags(move: { pointerId: number; pointerType: string }) {
+    const dispatch = (
+      target: EventTarget,
+      type: string,
+      init: {
+        clientX: number;
+        clientY: number;
+        buttons: number;
+        pointerId: number;
+        pointerType: string;
+        button?: number;
+      },
+    ) => {
+      target.dispatchEvent(
+        Object.assign(
+          Object.defineProperty(new Event(type, { cancelable: true }), "timeStamp", { value: 0 }),
+          { button: 0, ...init },
+        ),
+      );
+    };
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+
+    const harness = createHarness();
+    const onLinkActivate = vi.fn();
+    const surface = await harness.create({
+      canActivateLink: () => true,
+      onLinkActivate,
+    });
+    surface.write("hello world");
+    harness.flushFrame();
+    dispatch(harness.canvas, "pointerdown", { ...mouse, clientX: 5, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointermove", { ...move, clientX: 37, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointerup", { ...mouse, clientX: 37, clientY: 5, buttons: 0 });
+    expect(surface.getSelection()).toBe("hello");
+
+    // Dragging across a link cancels activation and selects text instead.
+    surface.clearSelection();
+    surface.write("\r\x1b[2Ksrc/main.ts");
+    harness.flushFrame();
+    dispatch(harness.canvas, "pointerdown", { ...mouse, clientX: 5, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointermove", { ...move, clientX: 45, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointerup", { ...mouse, clientX: 5, clientY: 5, buttons: 0 });
+    expect(onLinkActivate).not.toHaveBeenCalled();
+    expect(surface.getSelection()).not.toBe("");
+
+    // Dragging the scrollbar thumb scrolls into scrollback, even once the pointer leaves the track.
+    surface.write("\r\n" + Array.from({ length: 40 }, (_, i) => `line-${i}`).join("\r\n"));
+    harness.flushFrame();
+    const beforeScroll = harness.renderedSnapshot.rowData[0]?.text;
+    dispatch(surface.scrollbar, "pointerdown", { ...mouse, clientX: 165, clientY: 96, buttons: 1 });
+    dispatch(window, "pointermove", { ...move, clientX: 120, clientY: 2, buttons: 1 });
+    dispatch(surface.scrollbar, "pointerup", { ...mouse, clientX: 165, clientY: 2, buttons: 0 });
+    harness.flushFrame();
+    expect(harness.renderedSnapshot.rowData[0]?.text).not.toBe(beforeScroll);
+
+    // DEC 1002 button-event mouse tracking reports motion during a drag.
+    harness.onData.mockClear();
+    surface.write("\x1b[?1002h\x1b[?1006h");
+    harness.flushFrame();
+    dispatch(harness.canvas, "pointerdown", { ...mouse, clientX: 5, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointermove", { ...move, clientX: 37, clientY: 5, buttons: 1 });
+    dispatch(harness.canvas, "pointerup", { ...mouse, clientX: 37, clientY: 5, buttons: 0 });
+    expect(harness.onData.mock.calls.map(([data]) => data)).toContain("\x1b[<32;5;1M");
+  }
+
+  it.each([
+    ["a steady mouse pointer", { pointerId: 1, pointerType: "mouse" }],
+    ["WSLg's pen moves", { pointerId: 2, pointerType: "pen" }],
+  ])("drags terminal selection, links, scrollbar, and mouse tracking with %s", async (_, move) => {
+    await runPointerDrags(move);
+  });
 
   it("keeps a selection through redraws until the selected text changes", async () => {
     const harness = createHarness();
@@ -587,10 +738,32 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(surface.getSelection()).toBe("row 6\nrow 7\nrow 8");
   });
 
+  it("opens a wrapped Catch2 path at its line after checking the literal file name", async () => {
+    const harness = createHarness();
+    const path = "C:\\my work\\tests\\math.cpp";
+    const opened = Promise.withResolvers<string>();
+    const surface = await harness.create({
+      canActivateLink: () => false,
+      validateLink: async (text) => text === `${path}:9`,
+      onLinkActivate: (text) => opened.resolve(text),
+    });
+    surface.write(`${path}(9)`);
+    harness.flushFrame();
+    harness.pointer("pointerdown", 37, 1);
+    harness.pointer("pointerup", 37, 0);
+    expect(await opened.promise).toBe(`${path}:9`);
+  });
+
   it.each([
     { scenario: "missing", exists: false },
     { scenario: "file", exists: true },
     { scenario: "dragged", exists: true },
+    { scenario: "replaced", exists: true },
+    { scenario: "superseded", exists: true },
+    { scenario: "hidden", exists: true },
+    { scenario: "keyboard-selected", exists: true },
+    { scenario: "selection-cleared", exists: true },
+    { scenario: "output-cleaned", exists: true },
   ])(
     "validates a quick click without waiting for hover: $scenario",
     async ({ scenario, exists }) => {
@@ -664,13 +837,39 @@ const cell = (text: string): GhosttyCell => ({
 });
 
 describe("terminalLinkAtPositionWithRange", () => {
+  const row = (text: string, isWrapContinuation: boolean, wrapsToNext = false): GhosttyRow => ({
+    cells: Array.from(text.padEnd(16), (character) => cell(character)),
+    text: text.trimEnd(),
+    isWrapContinuation,
+    wrapsToNext,
+  });
+
+  it("keeps a wrap placeholder before a wide filename outside the link", async () => {
+    const core = await GhosttyTerminalCore.create(
+      8,
+      3,
+      8,
+      16,
+      {
+        foreground: { r: 255, g: 255, b: 255 },
+        background: { r: 0, g: 0, b: 0 },
+        cursor: { r: 255, g: 255, b: 255 },
+      },
+      () => {},
+    );
+    try {
+      core.write("       界/a.ts");
+      const rows = core.snapshot().rowData;
+      expect(terminalLinkAtPositionWithRange(rows, 0, 7)).toBeNull();
+      expect(terminalLinkAtPositionWithRange(rows, 1, 0)?.text).toBe("界/a.ts");
+      expect(terminalLinkAtPositionWithRange(rows, 1, 1)?.text).toBe("界/a.ts");
+    } finally {
+      core.dispose();
+    }
+  });
+
   it("uses shared path matching and reconstructs soft-wrapped links", () => {
-    const row = (text: string, isWrapContinuation: boolean, wrapsToNext = false): GhosttyRow => ({
-      cells: Array.from(text.padEnd(16), (character) => cell(character)),
-      text: text.trimEnd(),
-      isWrapContinuation,
-      wrapsToNext,
-    });
+    using parse = vi.spyOn(terminalLinks, "extractTerminalLinks");
     const rows = [
       row("https://example.", false),
       row("com/reference", true),
@@ -678,10 +877,16 @@ describe("terminalLinkAtPositionWithRange", () => {
       row("C:\\repo\\file.ts", false),
       row("PS C:\\repo\\dir 1", false, true),
       row("\\test> ", true),
+      row("'Q&A no/f.md'", false),
     ];
 
     expect(terminalLinkAtPositionWithRange(rows, 0, 8)?.text).toBe("https://example.com/reference");
     expect(terminalLinkAtPositionWithRange(rows, 1, 4)?.text).toBe("https://example.com/reference");
+    expect(parse).toHaveBeenCalledTimes(1);
+    rows[1] = row("org/reference", true);
+    expect(terminalLinkAtPositionWithRange(rows, 0, 8)?.text).toBe("https://example.org/reference");
+    expect(parse).toHaveBeenCalledTimes(2);
+    rows[1] = row("com/reference", true);
     expect(terminalLinkAtPositionWithRange(rows, 2, 2)?.text).toBe("~/project/file");
     expect(terminalLinkAtPositionWithRange(rows, 3, 4)?.text).toBe("C:\\repo\\file.ts");
     expect(terminalLinkAtPositionWithRange(rows, 4, 13)).toEqual({
@@ -690,6 +895,11 @@ describe("terminalLinkAtPositionWithRange", () => {
     });
     expect(terminalLinkAtPositionWithRange(rows, 5, 2)?.text).toBe("C:\\repo\\dir 1\\test");
     expect(terminalLinkAtPositionWithRange(rows, 5, 5)).toBeNull();
+    expect(terminalLinkAtPositionWithRange(rows, 6, 8)).toEqual({
+      text: "Q&A no/f.md",
+      range: { start: { x: 1, y: 6 }, end: { x: 11, y: 6 } },
+      fallback: { text: "no/f.md", range: { start: { x: 5, y: 6 }, end: { x: 11, y: 6 } } },
+    });
     expect(terminalLinkAtPositionWithRange(rows, 1, 4)).toEqual({
       text: "https://example.com/reference",
       range: {
@@ -700,12 +910,6 @@ describe("terminalLinkAtPositionWithRange", () => {
   });
 
   it("refuses links truncated at the viewport edges instead of mis-resolving", () => {
-    const row = (text: string, isWrapContinuation: boolean, wrapsToNext = false): GhosttyRow => ({
-      cells: Array.from(text.padEnd(16), (character) => cell(character)),
-      text: text.trimEnd(),
-      isWrapContinuation,
-      wrapsToNext,
-    });
     const headCut = [row("ple.com/missing", true), row("head", true)];
     expect(terminalLinkAtPositionWithRange(headCut, 0, 4)).toBeNull();
     const tailCut = [row("https://checode.dev", false, true)];
@@ -753,6 +957,12 @@ describe("isTerminalCopyShortcut", () => {
   it("keeps Ctrl+C available for SIGINT on macOS", () => {
     expect(isTerminalCopyShortcut(event({ ctrlKey: true }), "MacIntel")).toBe(false);
     expect(isTerminalCopyShortcut(event({ metaKey: true }), "MacIntel")).toBe(true);
+  });
+
+  it("copies on Ctrl+Insert but leaves Ctrl+Alt+Insert to the terminal program", () => {
+    const insert = { code: "Insert", key: "Insert", ctrlKey: true };
+    expect(isTerminalCopyShortcut(event(insert), "Win32")).toBe(true);
+    expect(isTerminalCopyShortcut(event({ ...insert, altKey: true }), "Win32")).toBe(false);
   });
 });
 

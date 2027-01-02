@@ -766,9 +766,18 @@ function toolGroupActionLabel(action: ToolGroupAction, count: number, resolve: M
 function joinClauses(items: ReadonlyArray<string>, resolve: M): string {
   if (items.length < 2) return items[0] ?? "";
   if (items.length === 2) {
-    return resolve(msg`${{ first: items[0]! }} and ${{ second: items[1]! }}`);
+    return resolve(
+      msg({
+        context: "two work log entries",
+      })`${{ first: items[0]! }} and ${{ second: items[1]! }}`,
+    );
   }
-  return resolve(msg`${{ items: items.slice(0, -1).join(", ") }}, and ${{ last: items.at(-1)! }}`);
+  const separator = resolve(msg({ context: "separator between work log entries" })`, `);
+  return resolve(
+    msg({
+      context: "three or more work log entries",
+    })`${{ items: items.slice(0, -1).join(separator) }}, and ${{ last: items.at(-1)! }}`,
+  );
 }
 
 function cheToolSummaryCall(entry: WorkLogPresentationEntry): CheToolSummaryCall {

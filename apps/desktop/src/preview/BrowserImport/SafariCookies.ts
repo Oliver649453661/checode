@@ -39,7 +39,7 @@ function readCString(buffer: Buffer, start: number): string {
   return buffer.toString("utf8", start, end === -1 ? buffer.length : end);
 }
 
-export function parseBinaryCookies(buffer: Buffer): ReadonlyArray<ImportedCookie> {
+function parseBinaryCookies(buffer: Buffer): ReadonlyArray<ImportedCookie> {
   if (buffer.length < 8 || buffer.toString("latin1", 0, 4) !== "cook") {
     throw new SafariCookieReadError({ reason: "readFailed" });
   }

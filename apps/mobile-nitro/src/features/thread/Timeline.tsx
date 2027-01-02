@@ -171,7 +171,7 @@ export function formatMessageTime(iso: string): string {
 
 // apps/mobile's workRowSymbolName.
 const ACTIVITY_SYMBOL: Record<ThreadFeedActivity["icon"], string> = {
-  agent: "robot",
+  agent: "person.2",
   alert: "exclamationmark.triangle",
   browser: "safari",
   check: "checkmark",
@@ -188,14 +188,14 @@ const ACTIVITY_SYMBOL: Record<ThreadFeedActivity["icon"], string> = {
   message: "bubble.left",
   warning: "xmark",
   wrench: "wrench",
-  zap: "bolt",
+  zap: "waveform",
 };
 
 const SUMMARY_TOOL_SYMBOL = {
   browser: "safari",
   device: "iphone",
   "pull-request": "arrow.triangle.pull",
-  "che-code": "sparkles",
+  "che-code": "text.bubble",
 } as const;
 
 // apps/mobile's toolGroupSummarySymbolName.
@@ -227,11 +227,11 @@ function summarySymbol(kind: ToolGroupSummaryKind): string {
     case "other":
       return "wrench";
     case "reasoning":
-      return "brain";
+      return "text.alignleft";
     case "agent-tool":
-      return "robot";
+      return "person.2";
     case "tone-tool":
-      return "bolt";
+      return "waveform";
     case "dynamic-tool":
     case "update":
     case "mixed":
@@ -390,7 +390,7 @@ export const CopyButton = memo(function CopyButton(props: {
       }}
       layout={layout}
     >
-      <Icon name={copied ? "checkmark" : "doc.on.doc"} size={13} color={theme.iconSubtle} />
+      <Icon name={copied ? "checkmark" : "doc.on.doc"} size={15} color={theme.iconSubtle} />
     </Pressable>
   );
 });
@@ -590,6 +590,8 @@ const UserMessage = memo(function UserMessage(props: {
 });
 
 const noStreamingText = Atom.make<string | null>(null);
+const noThread = Atom.make(null);
+const selectReadTitle = (thread: { readonly title: string } | null) => thread?.title.trim();
 
 const AssistantMessage = memo(function AssistantMessage(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
@@ -767,7 +769,7 @@ function ThinkingRow(props: { readonly entry: Extract<ThreadFeedEntry, { type: "
         paddingRight: 16,
       }}
     >
-      <Icon name="brain" size={14} color={theme.iconSubtle} />
+      <Icon name="text.alignleft" size={16} color={theme.iconSubtle} />
       <Text fontSize={14} color={theme.working} numberOfLines={1} iosRenderer="label">
         {label}
       </Text>
@@ -790,7 +792,7 @@ const WorkToggle = memo(function WorkToggle(props: {
       {entry.thought ? (
         <Pressable onPress={() => toggleGroup(entry.groupId)} layout={WORK_TOGGLE_THOUGHT}>
           <View layout={ICON_SLOT_TOP}>
-            <Icon name="brain" size={14} color={theme.iconSubtle} />
+            <Icon name="text.alignleft" size={16} color={theme.iconSubtle} />
           </View>
           <Text fontSize={14} color={theme.muted} numberOfLines={4} layout={FLEX_ONE}>
             {entry.thought}
@@ -801,7 +803,7 @@ const WorkToggle = memo(function WorkToggle(props: {
         <View layout={ICON_SLOT}>
           <Icon
             name={entry.summaryToolIcon ? SUMMARY_TOOL_SYMBOL[entry.summaryToolIcon] : icon}
-            size={14}
+            size={16}
             color={theme.iconSubtle}
           />
         </View>
@@ -814,7 +816,7 @@ const WorkToggle = memo(function WorkToggle(props: {
         >
           {entry.summary}
         </Text>
-        <Chevron expanded={entry.expanded} collapsed="down" size={11} />
+        <Chevron expanded={entry.expanded} collapsed="down" size={13} />
       </Pressable>
     </View>
   );
@@ -982,7 +984,7 @@ function ErrorRow(props: { readonly row: ThreadFeedActivity }) {
     >
       <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <View layout={{ width: 20 }}>
-          <Icon name="exclamationmark.circle" size={14} color={color} />
+          <Icon name="exclamationmark.circle" size={16} color={color} />
         </View>
         <Text fontSize={14} fontWeight="medium" color={color} layout={{ flex: 1 }}>
           {label}
@@ -1045,7 +1047,7 @@ function ThreadReadLink(props: { readonly target: ScopedThreadRef }) {
       onPress={() => openLink(hostedThreadLink(props.target))}
       layout={{ width: 28, height: 28, alignItems: "center", justifyContent: "center" }}
     >
-      <Icon name="arrow.up.right" size={12} color={theme.iconSubtle} />
+      <Icon name="arrow.up.right" size={14} color={theme.iconSubtle} />
     </Pressable>
   );
 }
@@ -1075,16 +1077,14 @@ const WorkRow = memo(function WorkRow(props: {
   const item = row.projectedItem.item;
   const mcpSignIn = useMcpSignIn(threadRef.environmentId, item);
   const openAgentThread = useOpenAgentThread();
+  const readTarget = threadReadTarget(item, threadRef.environmentId);
+  const readShellTitle = useAtomValue(
+    readTarget === null ? noThread : environmentThreadShells.quietThreadShellAtom(readTarget.ref),
+    selectReadTitle,
+  );
   if (item.type === "error" && item.status === "failed") return <ErrorRow row={row} />;
   const tool = resolveWorkEntryToolPresentation(row.workEntry);
-  // apps/mobile's thread-read row: named after the thread it read, with an arrow that opens it.
-  const readTarget = threadReadTarget(item, threadRef.environmentId);
-  const readTitle =
-    readTarget === null
-      ? null
-      : appAtomRegistry
-          .get(environmentThreadShells.threadShellAtom(readTarget.ref))
-          ?.title.trim() || readTarget.title;
+  const readTitle = readShellTitle || readTarget?.title;
   // A finished agent's notice opens that agent's thread instead of expanding.
   const notifiedThreadId =
     item.type === "notification" ? notificationChildThreadId(item.source) : undefined;
@@ -1098,7 +1098,8 @@ const WorkRow = memo(function WorkRow(props: {
     (row.icon === "alert" || row.icon === "warning");
   const failed = row.status === "failure";
   const toolIcon = tool?.icon;
-  const icon = item.type === "reasoning" ? "brain" : (toolIcon ?? ACTIVITY_SYMBOL[row.icon]);
+  const icon =
+    item.type === "reasoning" ? "text.alignleft" : (toolIcon ?? ACTIVITY_SYMBOL[row.icon]);
   const tone = usageLimit ? theme.warningForeground : destructive ? theme.danger : undefined;
   // A sign-in notice opens its sheet instead; signed in, it is an ordinary row again.
   const opensMcpSignIn = mcpSignIn !== null && !mcpSignIn.signedIn;
@@ -1150,7 +1151,7 @@ const WorkRow = memo(function WorkRow(props: {
       <View layout={ICON_SLOT}>
         <Icon
           name={icon}
-          size={14}
+          size={16}
           color={tone ?? (failed ? `${theme.danger}66` : theme.iconSubtle)}
         />
       </View>
@@ -1175,9 +1176,9 @@ const WorkRow = memo(function WorkRow(props: {
           {mcpSignIn.signedIn ? m(msg("Signed in")) : m(msg("Sign in"))}
         </Text>
       ) : null}
-      {failed ? <Icon name="xmark" size={11} color={`${theme.danger}66`} /> : null}
+      {failed ? <Icon name="xmark" size={13} color={`${theme.danger}66`} /> : null}
       <View layout={CHEVRON_SLOT}>
-        {canExpand ? <Chevron expanded={expanded} collapsed="down" size={11} /> : null}
+        {canExpand ? <Chevron expanded={expanded} collapsed="down" size={13} /> : null}
       </View>
     </Pressable>
   );

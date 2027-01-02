@@ -9,8 +9,12 @@ export interface ListRowContentProps {
   readonly icon?: AppSymbolName;
   /** Drawn in the icon column for marks a single symbol can't express. */
   readonly leading?: ReactNode;
+  /** Right before the label, such as a status dot. */
+  readonly mark?: ReactNode;
   readonly label: string;
   readonly description?: string;
+  /** Clips the description to one line where tapping the row reveals the full message. */
+  readonly oneLine?: boolean;
   readonly detail?: string;
   /** Rich secondary content under the description, such as scores with emphasized values. */
   readonly meta?: ReactNode;
@@ -20,8 +24,10 @@ export interface ListRowContentProps {
 export function ListRowLayout({
   icon,
   leading,
+  mark,
   label,
   description,
+  oneLine,
   detail,
   meta,
   disabled,
@@ -52,14 +58,24 @@ export function ListRowLayout({
         <View className="size-6 items-center justify-center">{leading}</View>
       ) : null}
       <View className="min-w-0 flex-1 gap-1">
-        <AppText
-          textRole="body"
-          className={tone === "danger" ? "text-danger-foreground" : "text-foreground"}
-        >
-          {label}
-        </AppText>
+        <View className="flex-row items-center gap-1.5">
+          {mark}
+          <AppText
+            textRole="body"
+            className={cn(
+              "shrink",
+              tone === "danger" ? "text-danger-foreground" : "text-foreground",
+            )}
+          >
+            {label}
+          </AppText>
+        </View>
         {description ? (
-          <AppText textRole="footnote" className="text-foreground-muted">
+          <AppText
+            textRole="footnote"
+            numberOfLines={oneLine ? 1 : undefined}
+            className="text-foreground-muted"
+          >
             {description}
           </AppText>
         ) : null}

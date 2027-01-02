@@ -4,7 +4,7 @@ import { type CxOptions, cx } from "class-variance-authority";
 import { randomUUID } from "./randomUUID";
 import { msg } from "gt-react";
 import { extendTailwindMerge } from "tailwind-merge";
-import { DraftId } from "../composerDraftStore";
+import { DraftId } from "../draftId";
 import { m, type MessageResolver } from "../i18n/messages";
 
 // Register extra font sizes and background images so tailwind-merge does not

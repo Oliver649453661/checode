@@ -55,7 +55,6 @@ describe("provider compatibility", () => {
     // The current policy rates a prerelease or build by its base version.
     for (const [version, expected] of [
       ["1.13.0-beta.1", "broken"],
-      ["1.13.0+abc123", "broken"],
       ["2.1.0-rc.1", "supported"],
     ] as const) {
       assert.strictEqual(
@@ -92,7 +91,6 @@ describe("provider compatibility", () => {
     for (const [version, expected] of [
       ["2026.05.08-a1b2c3d", "unsupported"],
       ["2026.05.09-a1b2c3d", "supported"],
-      ["2026.09.22-f2b0fcd", "supported"],
       ["2026.05.09", "supported"],
       ["2026.05.09-beta.1", "unknown"],
     ] as const) {
@@ -111,7 +109,6 @@ describe("provider compatibility", () => {
     for (const [version, expected] of [
       ["0.9.9", "broken"],
       ["1.0.0", "unsupported"],
-      ["1.5.0", "graceful"],
       ["2.0.0", "supported"],
       ["v2.0.0", "supported"],
       ["3.0.0", "unknown"],

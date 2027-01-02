@@ -1,5 +1,5 @@
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
-import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
+import { scopeThreadShell, type EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
 import {
   deriveThreadSubagentsOverview,
   hasAnyThreadSubagents,
@@ -27,6 +27,7 @@ import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppBar } from "../../components/ui/AppBar";
+import { Menu } from "../../components/ui/Menu";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { SheetPane } from "../../components/ui/SheetPane";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -35,6 +36,7 @@ import {
   environmentThreadShells,
   threadFamilies,
 } from "../../state/threads";
+import { useThreadListActions } from "../home/useThreadListActions";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -122,6 +124,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
   const insets = useSafeAreaInsets();
   const gt = useGT();
   const messages = useMessages();
+  const { confirmDeleteThread } = useThreadListActions();
 
   useMountThreadFamily(target, "sheet");
 
@@ -205,6 +208,7 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
         reach={reach}
         tickSeconds={hasLiveAgent}
         onOpen={openChildThread}
+        onDelete={(child) => confirmDeleteThread(scopeThreadShell(target.environmentId, child))}
       />
     </View>
   );
@@ -243,6 +247,9 @@ export function ThreadAgentsSheet(props: ThreadAgentsSheetProps) {
                     reach={reach}
                     tickSeconds={hasLiveAgent}
                     onOpen={openChildThread}
+                    onDelete={(child) =>
+                      confirmDeleteThread(scopeThreadShell(target.environmentId, child))
+                    }
                   />
                 </View>
               )}
@@ -281,9 +288,11 @@ function AgentRow(props: {
   readonly reach: ReturnType<typeof useLinkedThreadReach>;
   readonly tickSeconds: boolean;
   readonly onOpen: (child: SubagentThreadTarget, title: string | null) => void;
+  readonly onDelete: (child: OrchestrationV2ThreadShell) => void;
 }) {
   const { row, reach } = props;
   const gt = useGT();
+  const { childShell } = row;
   const displaySubagent =
     row.subagent ??
     (row.childShell !== null
@@ -322,6 +331,7 @@ function AgentRow(props: {
     </View>
   );
 
+  const deletableChild = childShell !== null && !row.active ? childShell : null;
   const content =
     target === null ? (
       <View
@@ -332,18 +342,53 @@ function AgentRow(props: {
         {rowView}
       </View>
     ) : (
-      <Pressable
-        accessibilityRole="link"
-        accessibilityHint={
-          target.linked === undefined
-            ? gt`Opens this agent's thread`
-            : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
-        }
-        onPress={() => props.onOpen(target, displaySubagent.title)}
-        className="min-w-0 flex-1 active:opacity-70"
-      >
-        {rowView}
-      </Pressable>
+      (() => {
+        const deleteLabel = gt({ context: "verb, thread action" })`Delete`;
+        const link = (
+          <Pressable
+            accessibilityRole="link"
+            accessibilityHint={
+              target.linked === undefined
+                ? gt`Opens this agent's thread`
+                : gt`Opens a read-only view of this agent's thread on ${{ label: target.linked.label }}`
+            }
+            accessibilityActions={
+              deletableChild ? [{ name: "delete", label: deleteLabel }] : undefined
+            }
+            onAccessibilityAction={(event) => {
+              if (event.nativeEvent.actionName === "delete" && deletableChild) {
+                props.onDelete(deletableChild);
+              }
+            }}
+            onPress={() => props.onOpen(target, displaySubagent.title)}
+            className="min-w-0 flex-1 active:opacity-70"
+          >
+            {rowView}
+          </Pressable>
+        );
+        return deletableChild ? (
+          <Menu
+            shouldOpenOnLongPress
+            title={displaySubagent.title ?? undefined}
+            actions={[
+              {
+                id: "delete",
+                title: deleteLabel,
+                image: "trash",
+                attributes: { destructive: true },
+              },
+            ]}
+            onPressAction={({ nativeEvent }) => {
+              if (nativeEvent.event === "delete") props.onDelete(deletableChild);
+            }}
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {link}
+          </Menu>
+        ) : (
+          link
+        );
+      })()
     );
 
   return (

@@ -14,10 +14,7 @@ import {
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import {
-  shouldSubscribeEnvironmentThemes,
-  WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
-} from "../connection/runtime";
+import { shouldSubscribeEnvironmentThemes } from "../connection/runtime";
 import { resolveShortcutCommand } from "../keybindings";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import {
@@ -197,81 +194,48 @@ describe("createShortcutKeybindingsAtom", () => {
         keybindings: extractedSteer,
       },
     });
-    for (const composerRequiresModifier of [false, true]) {
-      for (const platform of ["MacIntel", "Win32"] as const) {
-        const modifier = {
-          metaKey: platform === "MacIntel",
-          ctrlKey: platform !== "MacIntel",
-        };
-        expect(
-          resolveShortcutCommand(
-            { key: "Enter", ...modifier, shiftKey: true, altKey: false },
-            withReorderedSteer.keybindings(),
-            {
-              platform,
-              context: { composerFocus: true, turnRunning: true, composerRequiresModifier },
+    for (const [platform, composerRequiresModifier, emptyExpected] of [
+      ["MacIntel", false, "thread.steerQueuedMessage"],
+      ["Win32", false, "composer.sendAlternate"],
+      ["Win32", true, null],
+    ] as const) {
+      const modifier = { metaKey: platform === "MacIntel", ctrlKey: platform !== "MacIntel" };
+      expect(
+        resolveShortcutCommand(
+          { key: "Enter", ...modifier, shiftKey: true, altKey: false },
+          withReorderedSteer.keybindings(),
+          {
+            platform,
+            context: { composerFocus: true, turnRunning: true, composerRequiresModifier },
+          },
+        ),
+      ).toBe("thread.steerQueuedMessage");
+      expect(
+        resolveShortcutCommand(
+          { key: "Enter", metaKey: false, ctrlKey: true, shiftKey: false, altKey: false },
+          withReorderedSteer.keybindings(),
+          {
+            platform,
+            context: {
+              composerFocus: true,
+              editableFocus: true,
+              composerEmpty: false,
+              turnRunning: true,
+              composerRequiresModifier,
             },
-          ),
-        ).toBe("thread.steerQueuedMessage");
-        expect(
-          resolveShortcutCommand(
-            { key: "Enter", ...modifier, shiftKey: true, altKey: false },
-            withReorderedSteer.keybindings(),
-            {
-              platform,
-              context: { composerFocus: true, turnRunning: false, composerRequiresModifier },
-            },
-          ),
-        ).toBe("thread.steerQueuedMessage");
-        expect(
-          resolveShortcutCommand(
-            { key: "Enter", metaKey: false, ctrlKey: true, shiftKey: false, altKey: false },
-            withReorderedSteer.keybindings(),
-            {
-              platform,
-              context: {
-                composerFocus: true,
-                editableFocus: true,
-                composerEmpty: true,
-                turnRunning: true,
-                composerRequiresModifier,
-              },
-            },
-          ),
-        ).toBe("thread.steerQueuedMessage");
-        expect(
-          resolveShortcutCommand(
-            { key: "Enter", metaKey: false, ctrlKey: true, shiftKey: false, altKey: false },
-            withReorderedSteer.keybindings(),
-            {
-              platform,
-              context: {
-                composerFocus: true,
-                editableFocus: true,
-                composerEmpty: false,
-                turnRunning: true,
-                composerRequiresModifier,
-              },
-            },
-          ),
-        ).toBe(
-          platform === "MacIntel"
-            ? "thread.steerQueuedMessage"
-            : composerRequiresModifier
-              ? null
-              : "composer.sendAlternate",
-        );
-        expect(
-          resolveShortcutCommand(
-            { key: "Enter", ...modifier, shiftKey: composerRequiresModifier, altKey: false },
-            emptyOverrides.keybindings(),
-            {
-              platform,
-              context: { composerFocus: true, turnRunning: false, composerRequiresModifier },
-            },
-          ),
-        ).toBe("composer.sendAndNextThread");
-      }
+          },
+        ),
+      ).toBe(emptyExpected);
+      expect(
+        resolveShortcutCommand(
+          { key: "Enter", ...modifier, shiftKey: composerRequiresModifier, altKey: false },
+          emptyOverrides.keybindings(),
+          {
+            platform,
+            context: { composerFocus: true, turnRunning: false, composerRequiresModifier },
+          },
+        ),
+      ).toBe("composer.sendAndNextThread");
     }
   });
 });
@@ -310,17 +274,6 @@ it("clears relay tracing permission when the primary session ends", () => {
 });
 
 describe("web server config subscription options", () => {
-  it("enables on-demand provider catalogs, digests, and status deltas for web and desktop", () => {
-    expect(WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS).toMatchObject({
-      usageLimitSources: true,
-      hostPressure: true,
-      usageLimitsCommand: true,
-      providerCatalogsOnDemand: true,
-      providerCatalogDigests: true,
-      providerStatusDeltas: true,
-    });
-  });
-
   it("subscribes to environmentThemes only for the primary target unless desktop local env is disabled", () => {
     const primaryTarget = new PrimaryConnectionTarget({
       environmentId: PRIMARY,

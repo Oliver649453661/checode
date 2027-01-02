@@ -12,6 +12,7 @@ import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
+import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { applyLanguage, m, onLocaleChange } from "../i18n/messages.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
@@ -74,14 +75,26 @@ const trackLabel = (channel: DesktopUpdateChannel) =>
     ? m(msg({ context: "release track" })`Nightly`)
     : m(msg({ context: "release track" })`Stable`);
 
+const showOwnedMessageBox = Effect.fn("desktop.menu.showOwnedMessageBox")(function* (
+  options: Electron.MessageBoxOptions,
+) {
+  const electronDialog = yield* ElectronDialog.ElectronDialog;
+  const electronWindow = yield* Effect.serviceOption(ElectronWindow.ElectronWindow);
+  const owner = Option.isSome(electronWindow)
+    ? Option.getOrUndefined(yield* electronWindow.value.focusedMainOrFirst)
+    : undefined;
+  return owner === undefined
+    ? yield* electronDialog.showMessageBox(options)
+    : yield* electronDialog.showMessageBox(options, owner);
+});
+
 const checkForUpdatesFromMenu = Effect.gen(function* () {
   const updates = yield* DesktopUpdates.DesktopUpdates;
-  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const result = yield* updates.check("menu");
   const updateState = result.state;
 
   if (updateState.status === "up-to-date") {
-    yield* electronDialog.showMessageBox({
+    yield* showOwnedMessageBox({
       type: "info",
       title: m(msg("You're up to date!")),
       message: m(
@@ -90,7 +103,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
       buttons: [m(msg("OK"))],
     });
   } else if (updateState.status === "available") {
-    const { response } = yield* electronDialog.showMessageBox({
+    const { response } = yield* showOwnedMessageBox({
       type: "info",
       title: m(msg("Update available")),
       message:
@@ -104,7 +117,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
     if (response === 0) yield* updates.download;
   } else if (updateState.status === "downloading") {
-    yield* electronDialog.showMessageBox({
+    yield* showOwnedMessageBox({
       type: "info",
       title: m(msg("Update downloading")),
       message:
@@ -115,7 +128,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
   } else if (updateState.status === "downloaded") {
     const version = updateState.downloadedVersion ?? updateState.availableVersion;
-    const { response } = yield* electronDialog.showMessageBox({
+    const { response } = yield* showOwnedMessageBox({
       type: "info",
       title: m(msg("Update ready")),
       message:
@@ -129,7 +142,7 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
     });
     if (response === 0) yield* updates.install;
   } else if (updateState.status === "error") {
-    yield* electronDialog.showMessageBox({
+    yield* showOwnedMessageBox({
       type: "warning",
       title: m(msg("Update check failed")),
       message: m(msg("Could not check for updates.")),
@@ -146,13 +159,12 @@ const checkForUpdatesFromMenu = Effect.gen(function* () {
 
 const handleCheckForUpdatesMenuClick = Effect.gen(function* () {
   const updates = yield* DesktopUpdates.DesktopUpdates;
-  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const disabledReason = yield* updates.disabledReason;
   if (Option.isSome(disabledReason)) {
     yield* logUpdaterInfo("manual update check requested, but updates are disabled", {
       disabledReason: disabledReason.value,
     });
-    yield* electronDialog.showMessageBox({
+    yield* showOwnedMessageBox({
       type: "info",
       title: m(msg("Updates unavailable")),
       message: m(msg("Automatic updates are not available right now.")),
@@ -391,12 +403,12 @@ export const make = Effect.gen(function* () {
         label: m(msg({ context: "menu bar title" })`Window`),
         submenu: [
           { role: "minimize", label: m(msg({ context: "Window menu item" })`Minimize`) },
-          {
-            role: "zoom",
-            label: m(msg({ context: "Window menu item, resizes the window" })`Zoom`),
-          },
           ...(environment.platform === "darwin"
             ? [
+                {
+                  role: "zoom" as const,
+                  label: m(msg({ context: "Window menu item, resizes the window" })`Zoom`),
+                },
                 { type: "separator" as const },
                 { role: "front" as const, label: m(msg("Bring All to Front")) },
               ]
@@ -430,6 +442,14 @@ export const make = Effect.gen(function* () {
   });
 
   let rebuildsOnLocaleChange = false;
+  let unsubscribeLocale: (() => void) | undefined;
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      unsubscribeLocale?.();
+      unsubscribeLocale = undefined;
+      rebuildsOnLocaleChange = false;
+    }),
+  );
   return DesktopApplicationMenu.of({
     configure: applySavedLanguage.pipe(
       Effect.andThen(configure),
@@ -437,7 +457,7 @@ export const make = Effect.gen(function* () {
         Effect.sync(() => {
           if (rebuildsOnLocaleChange) return;
           rebuildsOnLocaleChange = true;
-          onLocaleChange(() => runFork(configure));
+          unsubscribeLocale = onLocaleChange(() => runFork(configure));
         }),
       ),
     ),

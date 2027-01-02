@@ -14,7 +14,7 @@ index 8a3462b185b078a260483635e6d774e2ece6e269..105778c145ab63a26444179215c643a7
                  await nsisUtil_1.UninstallerReader.exec(installerPath, uninstallerPath);
              }
 diff --git a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
-index 7d08e55f5ddf70e51ebd965803d001561bca6d71..d26a9ddd9e3496f60f44d466aab7385872aa65d2 100644
+index 7d08e55f5ddf70e51ebd965803d001561bca6d71..5b10d41a3e82378a7e92728a1caa6914c75f0465 100644
 --- a/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
 +++ b/templates/nsis/include/allowOnlyOneInstallerInstance.nsh
 @@ -2,6 +2,9 @@
@@ -27,7 +27,7 @@ index 7d08e55f5ddf70e51ebd965803d001561bca6d71..d26a9ddd9e3496f60f44d466aab73858
  !ifmacrondef customCheckAppRunning
    !include "getProcessInfo.nsh"
    Var pid
-@@ -34,6 +37,12 @@
+@@ -34,10 +37,22 @@
    Var /GLOBAL PowerShellPath
    StrCpy $CmdPath "$SYSDIR\cmd.exe"
    StrCpy $PowerShellPath "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
@@ -40,7 +40,17 @@ index 7d08e55f5ddf70e51ebd965803d001561bca6d71..d26a9ddd9e3496f60f44d466aab73858
    !ifmacrodef customCheckAppRunning
      !insertmacro customCheckAppRunning
    !else
-@@ -45,12 +54,12 @@
+     !insertmacro IS_POWERSHELL_AVAILABLE
++    # Pass the path as data, including any apostrophes in a user-selected folder.
++    System::Call 'kernel32::SetEnvironmentVariable(t "CHECODE_NSIS_INSTDIR", t "$INSTDIR") i.r0'
++    ${if} $0 == 0
++      StrCpy $IsPowerShellAvailable 1
++    ${endIf}
+     !insertmacro _CHECK_APP_RUNNING
++    System::Call 'kernel32::SetEnvironmentVariable(t "CHECODE_NSIS_INSTDIR", p 0)'
+   !endif
+ !macroend
+@@ -45,12 +60,12 @@
  !macro IS_POWERSHELL_AVAILABLE
    Var /GLOBAL IsPowerShellAvailable ; 0 = available, 1 = not available
    # Try running PowerShell with a simple command to check if it's available
@@ -55,12 +65,17 @@ index 7d08e55f5ddf70e51ebd965803d001561bca6d71..d26a9ddd9e3496f60f44d466aab73858
      Pop $0
    ${endIf}
  
-@@ -63,9 +72,13 @@
+@@ -61,11 +76,18 @@
+   StrCpy $IsPowerShellAvailable $0
+ !macroend
  
++!define CHECODE_INSTALLED_PROCESSES `$$root = $$env:CHECODE_NSIS_INSTDIR.TrimEnd([char[]]'\/') + '\'; Get-CimInstance -ClassName Win32_Process | Where-Object { $$_.ProcessId -ne $pid -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$root, [StringComparison]::OrdinalIgnoreCase) }`
++
  !macro FIND_PROCESS _FILE _RETURN
    ${if} $IsPowerShellAvailable == 0
 -    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
-+    nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')}).Count -gt 0) { exit 0 } else { exit 1 }"`
++    # @() makes a single match countable: Windows PowerShell 5.1 gives one CimInstance no usable .Count.
++    nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "if (@(${CHECODE_INSTALLED_PROCESSES}).Count -gt 0) { exit 0 } else { exit 1 }"`
      Pop ${_RETURN}
 -  ${else}
 +    ${if} ${_RETURN} == "timeout"
@@ -71,16 +86,39 @@ index 7d08e55f5ddf70e51ebd965803d001561bca6d71..d26a9ddd9e3496f60f44d466aab73858
      !ifdef INSTALL_MODE_PER_ALL_USERS
        # exact match via findstr anchored to the start of each CSV line
        nsExec::Exec `"$CmdPath" /C tasklist /FI "IMAGENAME eq ${_FILE}" /FO CSV /NH | "$SYSDIR\findstr.exe" /B /I /C:"\"${_FILE}\""`
-@@ -91,7 +104,7 @@
-   ${endIf}
+@@ -79,30 +101,24 @@
+ !macroend
  
-   ${if} $IsPowerShellAvailable == 0
+ !macro KILL_PROCESS _FILE _FORCE
+-  Push $0
+-  ${if} ${_FORCE} == 1
+-    ${if} $IsPowerShellAvailable == 0
++  # The tasklist fallback can prompt for manual closure but cannot verify the install path.
++  ${if} $IsPowerShellAvailable == 0
++    Push $0
++    ${if} ${_FORCE} == 1
+       StrCpy $0 "-Force"
+     ${else}
+-      StrCpy $0 "/F"
++      StrCpy $0 ""
+     ${endIf}
+-  ${else}
+-    StrCpy $0 ""
+-  ${endIf}
+-
+-  ${if} $IsPowerShellAvailable == 0
 -    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $$_.ProcessId $0 }"`
-+    nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and $$_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $$_.ProcessId $0 }"`
-   ${else}
-     !ifdef INSTALL_MODE_PER_ALL_USERS
-       nsExec::Exec `taskkill /IM "${_FILE}" /FI "PID ne $pid"`
-@@ -103,6 +116,9 @@
+-  ${else}
+-    !ifdef INSTALL_MODE_PER_ALL_USERS
+-      nsExec::Exec `taskkill /IM "${_FILE}" /FI "PID ne $pid"`
+-    !else
+-      nsExec::Exec `"$CmdPath" /C taskkill $0 /IM "${_FILE}" /FI "PID ne $pid" /FI "USERNAME eq %USERNAME%"`
+-    !endif
++    nsExec::Exec /TIMEOUT=${POWERSHELL_TIMEOUT_MS} `"$PowerShellPath" -NoProfile -NonInteractive -C "${CHECODE_INSTALLED_PROCESSES} | ForEach-Object { Stop-Process -Id $$_.ProcessId $0 }"`
++    Pop $0
++    Pop $0
+   ${endIf}
+-  Pop $0
  !macroend 
  
  !macro _CHECK_APP_RUNNING

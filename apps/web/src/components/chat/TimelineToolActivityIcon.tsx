@@ -20,21 +20,10 @@ export function ToolActivityIconView(props: {
   fallbackName: WorkEntryIconName;
   className: string;
   muted: boolean;
-  animated?: boolean;
-  observeVisibility?: boolean;
 }) {
   const fallbackClassName = cn(props.className, props.muted && "opacity-60");
-  const animated = props.animated === true;
-  const observeVisibility = props.observeVisibility ?? true;
   if (!props.icon) {
-    return (
-      <WorkActivityIcon
-        name={props.fallbackName}
-        className={fallbackClassName}
-        animated={animated}
-        observeVisibility={observeVisibility}
-      />
-    );
+    return <WorkActivityIcon name={props.fallbackName} className={fallbackClassName} />;
   }
   if (props.icon._tag === "website") {
     const { resolvedTheme } = use(TimelineRowCtx);
@@ -47,16 +36,9 @@ export function ToolActivityIconView(props: {
         fallbackName={props.fallbackName}
         className={props.className}
         muted={props.muted}
-        animated={animated}
-        observeVisibility={observeVisibility}
       />
     ) : (
-      <WorkActivityIcon
-        name={props.fallbackName}
-        className={fallbackClassName}
-        animated={animated}
-        observeVisibility={observeVisibility}
-      />
+      <WorkActivityIcon name={props.fallbackName} className={fallbackClassName} />
     );
   }
   if (props.icon._tag === "themed-logo") {
@@ -73,8 +55,6 @@ export function ToolActivityIconView(props: {
         fallbackName={props.fallbackName}
         className={props.className}
         muted={props.muted}
-        animated={animated}
-        observeVisibility={observeVisibility}
       />
     );
   }
@@ -84,8 +64,6 @@ export function ToolActivityIconView(props: {
       fallbackName={props.fallbackName}
       className={cn(props.className, "size-5")}
       muted={props.muted}
-      animated={animated}
-      observeVisibility={observeVisibility}
     />
   );
 }
@@ -95,8 +73,6 @@ function NativeAppToolActivityIcon(props: {
   fallbackName: WorkEntryIconName;
   className: string;
   muted: boolean;
-  animated: boolean;
-  observeVisibility: boolean;
 }) {
   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
   const asset = useAssetUrlState(activeThreadEnvironmentId, {
@@ -108,8 +84,6 @@ function NativeAppToolActivityIcon(props: {
       <WorkActivityIcon
         name={props.fallbackName}
         className={cn(props.className, props.muted && "opacity-60")}
-        animated={props.animated}
-        observeVisibility={props.observeVisibility}
       />
     );
   }
@@ -126,8 +100,6 @@ function NativeAppToolActivityIcon(props: {
       fallbackName={props.fallbackName}
       className={props.className}
       muted={props.muted}
-      animated={props.animated}
-      observeVisibility={props.observeVisibility}
     />
   );
 }
@@ -140,8 +112,6 @@ function ToolActivityImageIcon(props: {
   fallbackName: WorkEntryIconName;
   className: string;
   muted: boolean;
-  animated: boolean;
-  observeVisibility: boolean;
 }) {
   const [displayedSrc, setDisplayedSrc] = useState<string | null>(
     () => loadedToolActivityIconSrcs.get(props.cacheKey) ?? null,
@@ -159,8 +129,6 @@ function ToolActivityImageIcon(props: {
         <WorkActivityIcon
           name={props.fallbackName}
           className={cn(props.className, props.muted && "opacity-60")}
-          animated={props.animated}
-          observeVisibility={props.observeVisibility}
         />
       ) : null}
       {displayedSrc ? (

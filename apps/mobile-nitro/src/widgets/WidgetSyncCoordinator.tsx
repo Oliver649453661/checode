@@ -23,6 +23,7 @@ import { republishAppShortcuts } from "../features/shortcuts/appShortcutsRuntime
 import { republishAgentActivityWidget } from "./agentActivityWidget.ts";
 import {
   buildSubscriptionUsageSnapshot,
+  sameSubscriptionUsageSnapshot,
   subscriptionUsageDeadlines,
   WIDGET_REFRESH_INTERVAL,
 } from "./subscriptionUsageSnapshot.ts";
@@ -46,7 +47,7 @@ function makeSnapshotAtom(resolve: MessageResolver) {
       Platform.OS === "android" ? Infinity : 6,
       resolve,
     ),
-  ).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
+  ).pipe(Atom.withEquality(sameSubscriptionUsageSnapshot));
 }
 
 function snapshotAtom(locale: string, resolve: MessageResolver) {

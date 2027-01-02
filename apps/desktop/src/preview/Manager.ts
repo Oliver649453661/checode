@@ -240,21 +240,6 @@ const artifactSiteSlug = (rawUrl: string): string => {
   }
 };
 
-export const PreviewAutomationSelectorKind = Schema.Literals([
-  "focused-element",
-  "selector",
-  "locator",
-]);
-export type PreviewAutomationSelectorKind = typeof PreviewAutomationSelectorKind.Type;
-
-export const PreviewAutomationEvaluationDetailKind = Schema.Literals([
-  "exception-description",
-  "exception-text",
-  "unknown",
-]);
-export type PreviewAutomationEvaluationDetailKind =
-  typeof PreviewAutomationEvaluationDetailKind.Type;
-
 interface PreviewOperationContext {
   readonly operation: string;
   readonly tabId?: string;
@@ -1040,19 +1025,42 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     return wc;
   });
 
+  const isPathInsideDirectory = (directory: string, candidate: string) => {
+    const relativePath = path.relative(directory, candidate);
+    return (
+      relativePath.length > 0 &&
+      relativePath !== ".." &&
+      !relativePath.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativePath)
+    );
+  };
+
   const resolveArtifactPath = (artifactPath: string) =>
-    attempt({ operation: "resolveArtifactPath", artifactPath }, () => {
+    attemptPromise({ operation: "resolveArtifactPath", artifactPath }, async () => {
       const resolvedPath = path.resolve(artifactPath);
-      const relativePath = path.relative(resolvedArtifactDirectory, resolvedPath);
-      if (
-        relativePath.length === 0 ||
-        relativePath === ".." ||
-        relativePath.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativePath)
-      ) {
+      if (!isPathInsideDirectory(resolvedArtifactDirectory, resolvedPath)) {
         return null;
       }
-      return resolvedPath;
+      const linkStat = await NodeFSP.lstat(resolvedPath).catch((error: NodeJS.ErrnoException) =>
+        error.code === "ENOENT" || error.code === "ENOTDIR" ? null : Promise.reject(error),
+      );
+      if (linkStat === null || linkStat.isSymbolicLink() || !linkStat.isFile()) {
+        return null;
+      }
+      const resolved = await Promise.all([
+        NodeFSP.realpath(resolvedArtifactDirectory),
+        NodeFSP.realpath(resolvedPath),
+      ]).catch((error: NodeJS.ErrnoException) =>
+        error.code === "ENOENT" || error.code === "ENOTDIR" ? null : Promise.reject(error),
+      );
+      if (resolved === null) {
+        return null;
+      }
+      const [canonicalDirectory, canonicalPath] = resolved;
+      if (!isPathInsideDirectory(canonicalDirectory, canonicalPath)) {
+        return null;
+      }
+      return canonicalPath;
     }).pipe(
       Effect.filterOrFail(
         (resolvedPath) => resolvedPath !== null,
@@ -1610,15 +1618,22 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     // Every guest of a focused window reports focus; GuestInput handles guests without a focused frame.
     const holdsKeyboardFocus = (contents: Electron.WebContents) =>
       contents.isFocused() && contents.focusedFrame !== null;
+    const lastIgnoreMenuShortcuts = new WeakMap<Electron.WebContents, boolean>();
+    const setIgnoreMenuShortcuts = (contents: Electron.WebContents, ignore: boolean): void => {
+      if (lastIgnoreMenuShortcuts.get(contents) === ignore) return;
+      lastIgnoreMenuShortcuts.set(contents, ignore);
+      contents.setIgnoreMenuShortcuts(ignore);
+    };
     const syncMenuShortcuts = (contents: Electron.WebContents, input: Electron.Input): void => {
       if (input.type !== "keyDown") return;
-      contents.setIgnoreMenuShortcuts(
+      setIgnoreMenuShortcuts(
+        contents,
         !isPreviewEditingShortcut(input, hostPlatform) || !holdsKeyboardFocus(contents),
       );
     };
     // Popups inherit Electron's unrestricted window handler; block nested popups to bound the chain.
     const windowCreated = (window: Electron.BrowserWindow): void => {
-      window.webContents.setIgnoreMenuShortcuts(true);
+      setIgnoreMenuShortcuts(window.webContents, true);
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("before-input-event", (_event, input) => {
         syncMenuShortcuts(window.webContents, input);
@@ -1731,7 +1746,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
     const install = Effect.fn("PreviewManager.installWebContentsListeners")(function* () {
       yield* attempt({ operation: "attachListeners", tabId, webContentsId: wc.id }, () => {
-        wc.setIgnoreMenuShortcuts(true);
+        setIgnoreMenuShortcuts(wc, true);
         wc.on("did-start-navigation", navigationStarted);
         wc.on("did-navigate", syncNavigation);
         wc.on("did-navigate-in-page", syncInPageNavigation);
@@ -2306,7 +2321,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           error.cause.errno === -3,
         () => Effect.void,
       ),
-      Effect.ensuring(Effect.sync(() => wc.off("will-prevent-unload", onPreventUnload))),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!wc.isDestroyed()) wc.off("will-prevent-unload", onPreventUnload);
+        }),
+      ),
     );
   });
 
@@ -3354,7 +3373,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         yield* Scope.addFinalizer(
           initializationScope,
           Effect.sync(() => {
-            pipWebContents.off("did-finish-load", onDidFinishLoad);
+            if (!pipWebContents.isDestroyed()) {
+              pipWebContents.off("did-finish-load", onDidFinishLoad);
+            }
           }).pipe(Effect.ignore),
         );
         yield* SynchronizedRef.update(pictureInPictureSessionsRef, (sessions) =>
@@ -4022,10 +4043,6 @@ export class PreviewOperationError extends Schema.TaggedError<PreviewOperationEr
     cause: Schema.Defect(),
   },
 ) {
-  static toTimelineMessage(error: PreviewOperationError): string {
-    return error.cause instanceof Error ? error.cause.message : String(error.cause);
-  }
-
   override get message(): string {
     const context = [
       this.tabId === undefined ? undefined : `tab ${this.tabId}`,

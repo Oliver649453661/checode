@@ -1,3 +1,4 @@
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@cheche/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -17,22 +18,31 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import { windowsPowerShellPath } from "@cheche/shared/windowsSystem";
 import { forkParked } from "../serverActivation.ts";
 import * as Settings from "../serverSettings.ts";
+import {
+  holdWindowsSleepInhibitorNative,
+  windowsExecutionState,
+} from "../process/windowsKeepAwake.ts";
 
 // Bridges gaps between back-to-back runs, so a long-idle machine does not sleep mid-queue.
 const RELEASE_GRACE = Duration.seconds(60);
 
-// ES_CONTINUOUS | ES_SYSTEM_REQUIRED, held by the calling thread until the script ends.
-const WINDOWS_HOLD_SCRIPT = `$t = Add-Type -Name Power -Namespace Che -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'; [void]$t::SetThreadExecutionState([uint32]2147483649); [Console]::Out.WriteLine()`;
+const windowsHoldScript = (keepScreenOn: boolean) => {
+  const rejected = (display: boolean) =>
+    `!$t::SetThreadExecutionState([uint32]${windowsExecutionState(display)})`;
+  const failed = keepScreenOn ? `${rejected(true)} -and ${rejected(false)}` : rejected(false);
+  return `$t = Add-Type -Name Power -Namespace Che -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'; if (${failed}) { exit 1 }; [Console]::Out.WriteLine()`;
+};
 
 /**
  * Each command writes a line to stdout once it holds its inhibitor, holds it until it exits, and
  * exits on its own if the server dies.
  */
-function inhibitorCommand(
+export function inhibitorCommand(
   platform: NodeJS.Platform,
   serverPid: number,
   isWsl: boolean,
   env: NodeJS.ProcessEnv,
+  keepScreenOn = false,
 ):
   | {
       readonly command: string;
@@ -49,7 +59,7 @@ function inhibitorCommand(
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        `${WINDOWS_HOLD_SCRIPT}; [void][Console]::In.ReadToEnd()`,
+        `${windowsHoldScript(keepScreenOn)}; [void][Console]::In.ReadToEnd()`,
       ],
       stdin: "pipe",
     };
@@ -58,14 +68,18 @@ function inhibitorCommand(
     case "darwin":
       return {
         command: "sh",
-        args: ["-c", 'echo && exec caffeinate -i -w "$0"', String(serverPid)],
+        args: [
+          "-c",
+          `echo && exec caffeinate ${keepScreenOn ? "-di" : "-i"} -w "$0"`,
+          String(serverPid),
+        ],
         stdin: "ignore",
       };
     case "linux":
       return {
         command: "systemd-inhibit",
         args: [
-          "--what=sleep",
+          keepScreenOn ? "--what=sleep:idle" : "--what=sleep",
           "--who=CheCode",
           "--why=Agents are working",
           "--mode=block",
@@ -84,7 +98,7 @@ function inhibitorCommand(
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          `${WINDOWS_HOLD_SCRIPT}; Wait-Process -Id ${serverPid}`,
+          `${windowsHoldScript(keepScreenOn)}; Wait-Process -Id ${serverPid}`,
         ],
         stdin: "ignore",
       };
@@ -93,22 +107,27 @@ function inhibitorCommand(
   }
 }
 
-/**
- * Runs `hold` while `wanted` is true and for `grace` after it turns false; a true inside the
- * grace keeps the same hold. `hold` runs until interrupted.
- */
-export const holdWhileWanted = <E, R>(
-  wanted: Stream.Stream<boolean, E, R>,
-  hold: Effect.Effect<void>,
+type KeepAwakeSettings = Pick<ServerSettings, "keepAwakeWhileAgentsWork" | "keepScreenOn">;
+
+// Debounce idle gaps only. A settings change must release or replace an existing hold immediately.
+const holdWhileWanted = <E, R>(
+  active: Stream.Stream<boolean, E, R>,
+  settings: Stream.Stream<KeepAwakeSettings, E, R>,
+  hold: (keepScreenOn: boolean) => Effect.Effect<void>,
   grace: Duration.Input = RELEASE_GRACE,
 ) =>
-  wanted.pipe(
+  active.pipe(
     Stream.changes,
     Stream.switchMap((on) =>
       on ? Stream.succeed(true) : Stream.fromEffect(Effect.as(Effect.sleep(grace), false)),
     ),
+    Stream.zipLatestWith(settings, (busy, value) =>
+      busy && value.keepAwakeWhileAgentsWork ? value.keepScreenOn : undefined,
+    ),
     Stream.changes,
-    Stream.switchMap((on) => (on ? Stream.fromEffect(hold) : Stream.empty)),
+    Stream.switchMap((screen) =>
+      screen === undefined ? Stream.empty : Stream.fromEffect(hold(screen)),
+    ),
     Stream.runDrain,
   );
 
@@ -147,8 +166,8 @@ export const layer = Layer.effectDiscard(
         Effect.map((release) => release.toLowerCase().includes("microsoft")),
         Effect.orElseSucceed(() => false),
       ));
-    const command = inhibitorCommand(platform, process.pid, isWsl, yield* HostProcess.Environment);
-    if (command === undefined) return;
+    if (platform !== "win32" && platform !== "darwin" && platform !== "linux") return;
+    const environment = yield* HostProcess.Environment;
     const settings = yield* Settings.ServerSettingsService;
     const events = yield* OrchestrationEventStore.OrchestrationEventStore;
     const sql = yield* SqlClient.SqlClient;
@@ -190,21 +209,19 @@ export const layer = Layer.effectDiscard(
       ),
       Stream.retry(backoff),
     );
-    const enabled = Stream.unwrap(
+    const preferences = Stream.unwrap(
       Effect.gen(function* () {
         const changes = yield* settings.subscribeChanges;
         const current = yield* settings.getSettings.pipe(
-          Effect.map((value) => value.keepAwakeWhileAgentsWork),
-          Effect.orElseSucceed(() => true),
+          Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
         );
-        return Stream.concat(
-          Stream.succeed(current),
-          Stream.map(changes, (value) => value.keepAwakeWhileAgentsWork),
-        );
+        return Stream.concat(Stream.succeed(current), changes);
       }),
     );
 
-    const holdOnce = Effect.gen(function* () {
+    const holdSubprocess = Effect.fn("KeepAwake.holdSubprocess")(function* (
+      command: NonNullable<ReturnType<typeof inhibitorCommand>>,
+    ) {
       const child = yield* spawner.spawn(
         ChildProcess.make(command.command, command.args, {
           detached: false,
@@ -239,17 +256,25 @@ export const layer = Layer.effectDiscard(
         exitCode: Number(exitCode),
         stderr: (yield* Fiber.join(stderr)).trim(),
       });
-    }).pipe(Effect.scoped);
-    const hold = holdOnce.pipe(
-      retryWithBackoff("keep-awake sleep inhibitor stopped"),
-      Effect.ignore,
-    );
+    }, Effect.scoped);
+    const holdOnce = Effect.fn("KeepAwake.holdOnce")(function* (keepScreenOn: boolean) {
+      if (platform === "win32") {
+        // Holds until interrupted on success; returns false when FFI is unavailable or rejected.
+        yield* holdWindowsSleepInhibitorNative(keepScreenOn);
+      }
+      const command = inhibitorCommand(platform, process.pid, isWsl, environment, keepScreenOn);
+      if (command !== undefined) return yield* holdSubprocess(command);
+    });
+    const hold = (keepScreenOn: boolean) =>
+      holdOnce(keepScreenOn).pipe(
+        retryWithBackoff("keep-awake sleep inhibitor stopped"),
+        Effect.ignore,
+      );
 
     yield* forkParked(
-      holdWhileWanted(
-        Stream.zipLatestWith(enabled, active, (on, busy) => on && busy),
-        hold,
-      ).pipe(Effect.catchCause((cause) => Effect.logWarning("keep-awake stopped", { cause }))),
+      holdWhileWanted(active, preferences, hold).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("keep-awake stopped", { cause })),
+      ),
     );
   }),
 );

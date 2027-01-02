@@ -2,10 +2,9 @@ import * as MacPermissions from "./permissions/MacPermissions.ts";
 import { handleStdioError } from "./app/stdioErrors.ts";
 
 for (const stream of [process.stdout, process.stderr]) {
-  stream.on("error", handleStdioError);
+  stream.on("error", (error) => handleStdioError(error, stream.fd));
 }
 
-import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -15,12 +14,15 @@ import * as NodeOS from "node:os";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import * as Electron from "electron";
 
 import * as NetService from "@cheche/shared/Net";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { WindowsPathRegistry, makeWindowsPathReader } from "@cheche/shared/shell";
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
 import * as ElectronApp from "./electron/ElectronApp.ts";
@@ -122,7 +124,7 @@ const layerDesktopSshEnvironment = Layer.unwrap(
           environment.path.join(environment.stateDir, "ssh-launcher-id"),
         ).pipe(
           Effect.provide(
-            yield* Effect.context<FileSystem.FileSystem | SecureRandom.SecureRandom>(),
+            yield* Effect.context<FileSystem.FileSystem | Path.Path | SecureRandom.SecureRandom>(),
           ),
         ),
       ),
@@ -192,13 +194,31 @@ const layerDesktopAppActivation = DesktopAppActivation.layer.pipe(
   Layer.provide(layerDesktopWindow),
 );
 
+const layerDesktopShellEnvironment = DesktopShellEnvironment.layer.pipe(
+  Layer.provide(
+    Layer.succeed(
+      WindowsPathRegistry,
+      makeWindowsPathReader(() => import("koffi")),
+    ),
+  ),
+);
+
+const layerDesktopWslEnvironment = DesktopWslEnvironment.layer.pipe(
+  Layer.provide(
+    Layer.succeed(
+      DesktopWslEnvironment.WslServiceRegistry,
+      DesktopWslEnvironment.makeWslServiceRegistryReader(() => import("koffi")),
+    ),
+  ),
+);
+
 const layerDesktopBackend = DesktopBackendPool.layer.pipe(
   Layer.provideMerge(DesktopAppIdentity.layer),
   Layer.provideMerge(DesktopBackendConfiguration.layer),
-  Layer.provideMerge(DesktopWslEnvironment.layer),
+  Layer.provideMerge(layerDesktopWslEnvironment),
   Layer.provideMerge(DesktopWslServerTree.layer),
   Layer.provideMerge(DesktopTelemetryPublisher.layer),
-  Layer.provideMerge(DesktopShellEnvironment.layer),
+  Layer.provideMerge(layerDesktopShellEnvironment),
   Layer.provideMerge(layerDesktopWindow),
 );
 
@@ -216,7 +236,14 @@ const layerDesktopApplication = Layer.mergeAll(
   DesktopWebLinks.layer,
   DesktopApplicationMenu.layer,
   DesktopLinuxUrlHandler.layer,
-  DesktopCliCommand.layer,
+  DesktopCliCommand.layer.pipe(
+    Layer.provide(
+      Layer.succeed(
+        DesktopCliCommand.WindowsUserPathStore,
+        DesktopCliCommand.makeWindowsUserPathStore(() => import("koffi")),
+      ),
+    ),
+  ),
 ).pipe(
   Layer.provideMerge(layerDesktopSnapShot),
   Layer.provideMerge(
@@ -243,7 +270,7 @@ const layerDesktopClerk = DesktopClerk.layer.pipe(
 
 const layerDesktopApplicationRuntime = layerDesktopApplication.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-  Layer.provideMerge(NodeHttpClient.layerUndici),
+  Layer.provideMerge(FetchHttpClient.layer),
   Layer.provideMerge(NetService.layer),
   Layer.provideMerge(layerElectron),
 );

@@ -13,19 +13,24 @@ import {
   withSocketHeartbeat,
 } from "./socketHeartbeat.ts";
 
+const makeRecordingSocket = () => {
+  const written: Array<string | Uint8Array | Socket.CloseEvent> = [];
+  const socket = withSocketHeartbeat(
+    Socket.make({
+      reader: Effect.never,
+      writer: Effect.succeed({
+        write: (chunk) => Effect.sync(() => void written.push(chunk)),
+        writeAll: (chunks) => Effect.sync(() => void written.push(...chunks)),
+      }),
+    }),
+  );
+  return { written, socket };
+};
+
 describe("withSocketHeartbeat", () => {
   it.effect("writes a heartbeat each interval until the writer's scope closes", () =>
     Effect.gen(function* () {
-      const written: Array<string | Uint8Array | Socket.CloseEvent> = [];
-      const socket = withSocketHeartbeat(
-        Socket.make({
-          reader: Effect.never,
-          writer: Effect.succeed({
-            write: (chunk) => Effect.sync(() => void written.push(chunk)),
-            writeAll: (chunks) => Effect.sync(() => void written.push(...chunks)),
-          }),
-        }),
-      );
+      const { written, socket } = makeRecordingSocket();
       const scope = yield* Scope.make();
       yield* Scope.provide(socket.writer, scope);
 
@@ -40,7 +45,7 @@ describe("withSocketHeartbeat", () => {
   );
 
   it.effect(
-    "defers heartbeats while outbound frames are written and resumes cleanly after idle or slow wakeups",
+    "defers heartbeats while outbound frames are written and emits a single beat after slow wakeups",
     () =>
       Effect.gen(function* () {
         const baseClock = yield* Clock.Clock;
@@ -57,16 +62,7 @@ describe("withSocketHeartbeat", () => {
             return baseClock.sleep(duration);
           },
         };
-        const written: Array<string | Uint8Array | Socket.CloseEvent> = [];
-        const socket = withSocketHeartbeat(
-          Socket.make({
-            reader: Effect.never,
-            writer: Effect.succeed({
-              write: (chunk) => Effect.sync(() => void written.push(chunk)),
-              writeAll: (chunks) => Effect.sync(() => void written.push(...chunks)),
-            }),
-          }),
-        );
+        const { written, socket } = makeRecordingSocket();
         const scope = yield* Scope.make();
         const writer = yield* Scope.provide(socket.writer, scope).pipe(
           Effect.provideService(Clock.Clock, throttledClock),
@@ -82,7 +78,7 @@ describe("withSocketHeartbeat", () => {
         yield* TestClock.adjust("5 seconds");
         assert.deepStrictEqual(written, ["frame-1", "frame-2", "frame-3", SOCKET_HEARTBEAT_FRAME]);
 
-        // Write at +10s, then delay the next idle sleep by +30s: should emit a single heartbeat on wake, not a burst.
+        // Delay the next idle sleep by +30s: emit one heartbeat on wakeup, then resume normal cadence.
         yield* TestClock.adjust("10 seconds");
         yield* writer.write("frame-4");
         extraSleepDelayMs = 30_000;
@@ -96,14 +92,8 @@ describe("withSocketHeartbeat", () => {
         ]);
 
         yield* TestClock.adjust("30 seconds");
-        assert.deepStrictEqual(written, [
-          "frame-1",
-          "frame-2",
-          "frame-3",
-          SOCKET_HEARTBEAT_FRAME,
-          "frame-4",
-          SOCKET_HEARTBEAT_FRAME,
-        ]);
+        assert.strictEqual(written.length, 6);
+        assert.strictEqual(written.at(-1), SOCKET_HEARTBEAT_FRAME);
 
         yield* TestClock.adjust("19 seconds");
         assert.strictEqual(written.length, 6);

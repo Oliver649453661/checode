@@ -338,8 +338,11 @@ function markOpenCodeLegacy(
     readonly release: OpenCodeRelease;
   }>,
 ): Array<ServerProviderModel> {
-  const familyKey = ({ providerID, family }: OpenCodeRelease) =>
-    family ? `${providerID}/${family}` : undefined;
+  const familyKey = ({ providerID, id, family }: OpenCodeRelease) => {
+    // OpenRouter dates a rotating alias by its creation, even when its target changes.
+    if (providerID === "openrouter" && id.startsWith("~")) return undefined;
+    return family ? `${providerID}/${family}` : undefined;
+  };
   const active = new Map<
     string,
     Array<{ readonly released: number; readonly line: string; readonly price: string | undefined }>
@@ -718,8 +721,11 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
           ? { server, machine: undefined, directories: new Map<string, WatchedCatalog>() }
           : following!;
         following = watching;
+        let shouldRequestRead = false;
         if (directory === undefined) {
+          const hadMachine = watching.machine !== undefined;
           watching.machine = { read, previous: watching.machine?.previous };
+          shouldRequestRead = !started && !hadMachine;
         } else {
           const { cwd, settled } = directory;
           const previous = settled?.length
@@ -731,8 +737,11 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
             if (watching.directories.size <= WATCHED_DIRECTORIES) break;
             watching.directories.delete(oldest);
           }
+          shouldRequestRead = !settled?.length;
         }
-        const requested = Queue.offer(reads, undefined).pipe(Effect.asVoid);
+        const requested = shouldRequestRead
+          ? Queue.offer(reads, undefined).pipe(Effect.asVoid)
+          : Effect.void;
         if (!started) return requested;
         const rereadAll = Effect.suspend(() =>
           Effect.forEach(

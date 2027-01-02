@@ -216,8 +216,9 @@ function buildDiffReviewLines(
 
 function getDiffReviewSelectionPoint(
   line: DiffExcerptLine,
+  preferredSide?: SelectionSide,
 ): { lineNumber: number; side: SelectionSide } | null {
-  if (line.change === "delete" && line.oldLineNumber !== null) {
+  if ((line.change === "delete" || preferredSide === "deletions") && line.oldLineNumber !== null) {
     return { lineNumber: line.oldLineNumber, side: "deletions" };
   }
   if (line.newLineNumber !== null) {
@@ -229,11 +230,94 @@ function getDiffReviewSelectionPoint(
   return null;
 }
 
+/** A path and line number can survive a completely different patch. Match the signed rows too. */
+export function matchDiffReviewExcerpt(
+  fileDiff: FileDiffMetadata,
+  range: SelectedLineRange,
+  excerpt: string,
+): { range: SelectedLineRange; rangeLabel: string } | null {
+  const start = findDiffReviewLineIndex(fileDiff, range.start, range.side);
+  const end = findDiffReviewLineIndex(fileDiff, range.end, range.endSide ?? range.side);
+  if (start >= 0 && end >= start) {
+    const selected = buildDiffReviewLines(fileDiff, !fileDiff.isPartial, {
+      startIndex: start,
+      endIndex: end,
+    });
+    if (formatDiffExcerpt(selected) === excerpt) {
+      return { range, rangeLabel: formatDiffReviewRangeLabel(selected) };
+    }
+  }
+
+  // Ignore hunk coordinates when relocating, but require one exact whole-line match.
+  const expected = excerpt.split("\n").filter((line) => !line.startsWith("@@"));
+  if (!expected[0]) return null;
+  const rows = buildDiffReviewLines(fileDiff, !fileDiff.isPartial);
+  const body =
+    "\n" + rows.map((row) => diffChangeMarker(row.change) + row.content).join("\n") + "\n";
+  const needle = "\n" + expected.join("\n") + "\n";
+  const offset = body.indexOf(needle);
+  if (offset < 0 || body.lastIndexOf(needle) !== offset) return null;
+  let index = 0;
+  for (let i = 0; i < offset; i++) if (body[i] === "\n") index++;
+  const selected = rows.slice(index, index + expected.length);
+  const first = getDiffReviewSelectionPoint(selected[0]!, range.side);
+  const last = getDiffReviewSelectionPoint(selected.at(-1)!, range.endSide ?? range.side);
+  if (!first || !last) return null;
+  return {
+    range: { start: first.lineNumber, side: first.side, end: last.lineNumber, endSide: last.side },
+    rangeLabel: formatDiffReviewRangeLabel(selected),
+  };
+}
+
+interface RelocationRecord {
+  readonly additionLines: FileDiffMetadata["additionLines"];
+  readonly deletionLines: FileDiffMetadata["deletionLines"];
+  readonly isPartial: FileDiffMetadata["isPartial"];
+  readonly result: SelectedLineRange | null;
+}
+
+// Keyed by the hunks array because diff views rewrap the same parsed file on every fold. Pierre's
+// in-place hydration can keep the hunks while swapping the line arrays and `isPartial`.
+const relocationCache = new WeakMap<
+  FileDiffMetadata["hunks"],
+  WeakMap<ReviewCommentContext, RelocationRecord>
+>();
+
 export function restoreDiffReviewCommentRange(
   fileDiff: FileDiffMetadata,
   comment: ReviewCommentContext,
 ): SelectedLineRange | null {
-  if (comment.selection) return comment.selection;
+  let byComment = relocationCache.get(fileDiff.hunks);
+  const cached = byComment?.get(comment);
+  if (
+    cached &&
+    cached.additionLines === fileDiff.additionLines &&
+    cached.deletionLines === fileDiff.deletionLines &&
+    cached.isPartial === fileDiff.isPartial
+  ) {
+    return cached.result;
+  }
+  const result = restoreDiffReviewCommentRangeUncached(fileDiff, comment);
+  if (!byComment) {
+    byComment = new WeakMap();
+    relocationCache.set(fileDiff.hunks, byComment);
+  }
+  byComment.set(comment, {
+    additionLines: fileDiff.additionLines,
+    deletionLines: fileDiff.deletionLines,
+    isPartial: fileDiff.isPartial,
+    result,
+  });
+  return result;
+}
+
+function restoreDiffReviewCommentRangeUncached(
+  fileDiff: FileDiffMetadata,
+  comment: ReviewCommentContext,
+): SelectedLineRange | null {
+  if (comment.selection) {
+    return matchDiffReviewExcerpt(fileDiff, comment.selection, comment.diff)?.range ?? null;
+  }
 
   const includeExpandedContext = !fileDiff.isPartial;
   const startLine = buildDiffReviewLines(fileDiff, includeExpandedContext, {

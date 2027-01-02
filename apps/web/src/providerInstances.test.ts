@@ -244,23 +244,20 @@ describe("getDefaultProviderInstanceModel", () => {
 
 describe("resolveDefaultProviderModelSelection", () => {
   // regression: #4117 users without Codex got a broken default provider
-  it.each([["codex", "codex", "gpt-5.6"]])(
-    "uses the only available %s instance",
-    (driver, instanceId, modelSlug) => {
-      const providers = [
-        provider({
-          provider: ProviderDriverKind.make(driver),
-          instanceId,
-          models: [model(modelSlug, false, true)],
-        }),
-      ];
+  it("uses the only available codex instance", () => {
+    const providers = [
+      provider({
+        provider: ProviderDriverKind.make("codex"),
+        instanceId: "codex",
+        models: [model("gpt-5.6", false, true)],
+      }),
+    ];
 
-      expect(resolveDefaultProviderModelSelection(providers, null)).toEqual({
-        instanceId,
-        model: modelSlug,
-      });
-    },
-  );
+    expect(resolveDefaultProviderModelSelection(providers, null)).toEqual({
+      instanceId: "codex",
+      model: "gpt-5.6",
+    });
+  });
 
   it("preserves a valid stored selection including its options", () => {
     const providers = [
@@ -303,42 +300,19 @@ describe("resolveDefaultProviderModelSelection", () => {
   });
 
   it("returns no selection for empty, disabled, unavailable, or error-only profiles", () => {
+    const codex = ProviderDriverKind.make("codex");
     expect(resolveDefaultProviderModelSelection([], null)).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            enabled: false,
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            availability: "unavailable",
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
-    expect(
-      resolveDefaultProviderModelSelection(
-        [
-          provider({
-            provider: ProviderDriverKind.make("codex"),
-            instanceId: "codex",
-            status: "error",
-          }),
-        ],
-        null,
-      ),
-    ).toBeNull();
+    for (const overrides of [
+      { enabled: false },
+      { availability: "unavailable" as const },
+      { status: "error" as const },
+    ]) {
+      expect(
+        resolveDefaultProviderModelSelection(
+          [provider({ provider: codex, instanceId: "codex", ...overrides })],
+          null,
+        ),
+      ).toBeNull();
+    }
   });
 });

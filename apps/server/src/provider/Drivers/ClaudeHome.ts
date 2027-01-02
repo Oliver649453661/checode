@@ -9,14 +9,19 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
+  mergeEnvironmentVariables,
   mergeProviderInstanceEnvironment,
+  omitEnvironmentKeys,
+  readEnvironmentValue,
   withVendorCliInstallPath,
 } from "@cheche/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import { withInAppProviderEnvironment } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 import { parseGitfileTarget } from "../../project/worktreeContainer.ts";
 import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
+import { claudeProfile, claudeProfileEnvironment } from "./ClaudeProfile.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -32,7 +37,10 @@ export const resolveAutoIsolatedClaudeHomePath = Effect.fn("resolveAutoIsolatedC
       stateDir &&
       instanceId !== "claudeAgent" &&
       config.homePath.trim().length === 0 &&
-      !environment?.CLAUDE_CONFIG_DIR?.trim()
+      !claudeProfileEnvironment(
+        environment ?? {},
+        yield* HostProcess.Platform,
+      ).CLAUDE_CONFIG_DIR?.trim()
     ) {
       return path.join(stateDir, "accounts", "claude", instanceId);
     }
@@ -46,13 +54,13 @@ export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function
   baseDir?: string,
 ): Effect.fn.Return<string, never, Path.Path> {
   const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
+  const { home, env } = yield* claudeProfile(environment);
   const homePath = config.homePath.trim();
   if (homePath.length > 0) {
     return path.resolve(expandHomePath(homePath, home, baseDir));
   }
   // Inherited env vars are not shell-expanded, so a literal `~` stays literal.
-  const inherited = environment?.CLAUDE_CONFIG_DIR?.trim() ?? "";
+  const inherited = env.CLAUDE_CONFIG_DIR?.trim() ?? "";
   if (inherited.length > 0) {
     return path.resolve(inherited);
   }
@@ -63,10 +71,13 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath">,
   baseEnv?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const resolvedBaseEnv = baseEnv ?? process.env;
+  const resolvedBaseEnv = claudeProfileEnvironment(
+    baseEnv ?? process.env,
+    yield* HostProcess.Platform,
+  );
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;
-  const resolvedHomePath = yield* resolveClaudeHomePath(config);
+  const resolvedHomePath = yield* resolveClaudeHomePath(config, resolvedBaseEnv);
   return {
     ...resolvedBaseEnv,
     // Changing HOME hides macOS Keychain credentials; use CLAUDE_CONFIG_DIR to keep login access.
@@ -95,6 +106,11 @@ const CLAUDE_HOST_SESSION_VARIABLES = [
  * Base env for the Claude processes CheCode runs, before `makeClaudeEnvironment`.
  * Claude Code reads its entrypoint from the process env, not its settings `env`, so CheCode applies that override itself.
  */
+const CLAUDE_STRIPPED_HOST_VARIABLES = new Set<string>([
+  ...CLAUDE_HOST_SESSION_VARIABLES,
+  "ELECTRON_RUN_AS_NODE",
+]);
+
 export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnvironment")(function* (
   config: Pick<ClaudeSettings, "homePath" | "enabled">,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
@@ -102,18 +118,41 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   options?: {
     readonly instanceId?: ProviderInstanceId;
     readonly stateDir?: string;
+    readonly baseDir?: string;
   },
 ) {
-  const baseEnvironment: NodeJS.ProcessEnv = {
-    ...hostEnvironment,
-    CLAUDE_CODE_ENTRYPOINT: "che-code",
-  };
-  for (const name of CLAUDE_HOST_SESSION_VARIABLES) delete baseEnvironment[name];
+  const platform = yield* HostProcess.Platform;
+  const hostWithInApp = options?.baseDir
+    ? withInAppProviderEnvironment(options.baseDir, hostEnvironment)
+    : hostEnvironment;
   // The desktop runs the server as Node through Electron. Commands Claude runs inherit its env, so
   // an Electron app they start (CheCode itself, VS Code) would run as Node and exit.
-  delete baseEnvironment.ELECTRON_RUN_AS_NODE;
+  const baseEnvironment: NodeJS.ProcessEnv = mergeEnvironmentVariables(
+    omitEnvironmentKeys(
+      claudeProfileEnvironment(hostWithInApp, platform),
+      CLAUDE_STRIPPED_HOST_VARIABLES,
+      platform,
+    ),
+    { CLAUDE_CODE_ENTRYPOINT: "che-code" },
+    platform,
+  );
+  const configuredDirectory = instanceEnvironment?.findLast(
+    ({ name }) => (platform === "win32" ? name.toUpperCase() : name) === "CLAUDE_CONFIG_DIR",
+  );
+  const usesIsolatedHome =
+    options?.stateDir &&
+    options.instanceId &&
+    options.instanceId !== "claudeAgent" &&
+    (configuredDirectory !== undefined || !baseEnvironment.CLAUDE_CONFIG_DIR?.trim());
+  // An inherited OAuth token overrides a saved login. Explicit instance values still win.
+  const sanitizedBase =
+    config.homePath.trim() ||
+    (typeof configuredDirectory?.value === "string" && configuredDirectory.value.trim()) ||
+    usesIsolatedHome
+      ? omitEnvironmentKeys(baseEnvironment, new Set(["CLAUDE_CODE_OAUTH_TOKEN"]), platform)
+      : baseEnvironment;
   const environment = yield* withVendorCliInstallPath(
-    yield* mergeProviderInstanceEnvironment(instanceEnvironment, baseEnvironment),
+    yield* mergeProviderInstanceEnvironment(instanceEnvironment, sanitizedBase),
   );
   // A turned-off Claude never runs, so its settings stay unread.
   if (!config.enabled) return environment;
@@ -132,7 +171,11 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
     environment,
   )).CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
-    ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }
+    ? mergeEnvironmentVariables(
+        environment,
+        { CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint },
+        platform,
+      )
     : environment;
 });
 
@@ -140,11 +183,17 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
 export const hasClaudeManagedMcpConfig = Effect.fn("hasClaudeManagedMcpConfig")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const programFiles =
+    platform === "win32"
+      ? readEnvironmentValue(hostEnvironment, "ProgramFiles", platform)?.trim() ||
+        "C:\\Program Files"
+      : undefined;
   const managedMcpConfigPath =
     platform === "darwin"
       ? "/Library/Application Support/ClaudeCode/managed-mcp.json"
       : platform === "win32"
-        ? "C:\\Program Files\\ClaudeCode\\managed-mcp.json"
+        ? `${programFiles}\\ClaudeCode\\managed-mcp.json`
         : "/etc/claude-code/managed-mcp.json";
   return yield* fileSystem.exists(managedMcpConfigPath).pipe(Effect.orElseSucceed(() => false));
 });

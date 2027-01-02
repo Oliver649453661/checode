@@ -37,21 +37,19 @@ afterEach(() => {
 });
 
 describe("clientPersistenceStorage", () => {
-  it.each(['{"wordWrap":"invalid"}'])(
-    "does not treat invalid saved settings as absent: %s",
-    async (value) => {
-      const testWindow = getTestWindow();
-      testWindow.localStorage.setItem("checode:client-settings:v1", value);
-      const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
+  it("does not treat invalid saved settings as absent", async () => {
+    const value = '{"wordWrap":"invalid"}';
+    const testWindow = getTestWindow();
+    testWindow.localStorage.setItem("checode:client-settings:v1", value);
+    const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
 
-      expect(() => readBrowserClientSettings()).toThrow(
-        expect.objectContaining({
-          _tag: "LocalStorageOperationError",
-          operation: "decode",
-          storageKey: "checode:client-settings:v1",
-        }),
-      );
-      expect(testWindow.localStorage.getItem("checode:client-settings:v1")).toBe(value);
-    },
-  );
+    expect(() => readBrowserClientSettings()).toThrow(
+      expect.objectContaining({
+        _tag: "LocalStorageOperationError",
+        operation: "decode",
+        storageKey: "checode:client-settings:v1",
+      }),
+    );
+    expect(testWindow.localStorage.getItem("checode:client-settings:v1")).toBe(value);
+  });
 });

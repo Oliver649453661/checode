@@ -1,10 +1,11 @@
-import type {
-  AssetCreateUrlResult,
-  AssetResource,
-  EnvironmentId,
-  PreviewOpenInput,
-  PreviewSessionSnapshot,
-  ScopedThreadRef,
+import {
+  INCOGNITO_BROWSER_PROFILE_ID,
+  type AssetCreateUrlResult,
+  type AssetResource,
+  type EnvironmentId,
+  type PreviewOpenInput,
+  type PreviewSessionSnapshot,
+  type ScopedThreadRef,
 } from "@cheche/contracts";
 import { mediaFileReference } from "@cheche/client-runtime/media-reference";
 import { type AtomCommandResult, mapAtomCommandResult } from "@cheche/client-runtime/state/runtime";
@@ -60,6 +61,7 @@ export async function openUrlInPreview<E>(input: {
   readonly openPreview: OpenPreviewMutation<E>;
   readonly profileId?: PreviewOpenInput["profileId"];
   readonly background?: boolean;
+  readonly recordVisit?: (ref: ScopedThreadRef, url: string) => void;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
   // Read before any await: a side chat pane that unmounts meanwhile drops its host mapping.
   const threadRef = rightPanelHostRef(input.threadRef);
@@ -83,6 +85,7 @@ export async function openUrlInPreview<E>(input: {
       url: input.url,
       viewport: defaults.viewport,
       profileId: input.profileId ?? defaults.profileId,
+      ...(runtime === "server" && input.profileId === undefined ? { preferHostDefault: true } : {}),
       ...(runtime === undefined
         ? {}
         : { runtime, zoomFactor: defaults.zoomFactor, colorScheme: defaults.appearance }),
@@ -100,10 +103,13 @@ export async function openUrlInPreview<E>(input: {
       ) {
         setActivePreviewTab(threadRef, previousActiveTabId);
       }
-      return;
+    } else {
+      applyPreviewServerSnapshot(threadRef, snapshot);
+      useRightPanelStore.getState().openBrowser(threadRef, snapshot.tabId);
     }
-    applyPreviewServerSnapshot(threadRef, snapshot);
-    useRightPanelStore.getState().openBrowser(threadRef, snapshot.tabId);
+    if (snapshot.profileId !== INCOGNITO_BROWSER_PROFILE_ID) {
+      input.recordVisit?.(input.threadRef, input.url);
+    }
   });
 }
 

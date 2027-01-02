@@ -20,6 +20,7 @@ import {
   type PreviewAutomationUploadInput,
   type PreviewAutomationWaitForInput,
 } from "@cheche/contracts";
+import * as Context from "effect/Context";
 import { constVoid } from "effect/Function";
 import * as Schema from "effect/Schema";
 import type { CDPSession, ConsoleMessage, Frame, Locator, Page } from "playwright-core";
@@ -48,6 +49,104 @@ export class ServerBrowserOperationError extends Schema.TaggedError<ServerBrowse
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+export interface BrowserAccessPolicy {
+  readonly cookieImport?: boolean;
+  readonly passwordImport?: boolean;
+  readonly agentCookieAccess?: boolean;
+}
+
+export const ServerBrowserPolicy = Context.Reference<() => BrowserAccessPolicy>(
+  "che/preview/ServerBrowserPolicy",
+  { defaultValue: () => () => ({}) },
+);
+
+const importMethods = new Set([
+  "browser.profileImportFromBrowser",
+  "browser.profileImportSitesFromBrowser",
+  "browser.profileListSourceSites",
+  "browser.profileCookieRefreshSource",
+  "browser.profileRefreshCookies",
+]);
+
+export function assertBrowserAccess(
+  policy: BrowserAccessPolicy,
+  method: string,
+  caller: "agent" | "user",
+) {
+  const denied = (message: string): never => {
+    throw new ServerBrowserOperationError({ tag: "PreviewAutomationExecutionError", message });
+  };
+  if (policy.cookieImport === false && importMethods.has(method)) {
+    denied("Cookie import is disabled by the host policy.");
+  }
+  if (policy.passwordImport === false && method === "browser.profileImportPasswords") {
+    denied("Password import is disabled by the host policy.");
+  }
+  // Arbitrary scripts can read and modify document.cookie. Source-text matching cannot enforce this policy.
+  if (
+    caller === "agent" &&
+    policy.agentCookieAccess === false &&
+    (method === "evaluate" || method.startsWith("browser.cookie."))
+  ) {
+    denied("Agent cookie access and page scripts are disabled by the host policy.");
+  }
+}
+
+export type BrowserAuthNoticeKind = "http-auth-error" | "sign-in-page" | "not-found-sign-in-prompt";
+
+export async function browserAuthNotice(
+  page: Pick<Page, "locator">,
+  url: string,
+  httpStatus: number | undefined,
+): Promise<BrowserAuthNoticeKind | undefined> {
+  const parsed = URL.parse(url);
+  if (parsed?.protocol !== "https:" && parsed?.protocol !== "http:") return undefined;
+  if (httpStatus === 401 || httpStatus === 403) return "http-auth-error";
+  if (httpStatus !== 404 && httpStatus !== undefined && httpStatus >= 400) return undefined;
+  const segments = parsed.pathname
+    .toLowerCase()
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => segment.replace(/\.(php|html?|aspx?|jsp|do)$/u, ""));
+  const excluded =
+    /^(?:docs?|documentation|help|blog|api|articles?|support|guides?|reference|wiki)$/;
+  if (
+    excluded.test(segments[0] ?? "") ||
+    segments.some((segment) =>
+      /^(?:callback|logout|signout|sign-out|success|reset-password|register|signup|sign-up)$/.test(
+        segment,
+      ),
+    )
+  )
+    return undefined;
+  const [first, second] = segments;
+  const signIn = /^(?:login|log-in|signin|sign-in|sign_in|log_in)$/;
+  if (
+    httpStatus !== 404 &&
+    (signIn.test(first ?? "") || (first === "sessions" && second === "new"))
+  )
+    return "sign-in-page";
+  const ambiguous =
+    signIn.test(second ?? "") || /^(?:auth|session|sso|oauth|oauth2|accounts?)$/.test(first ?? "");
+  if (httpStatus !== 404 && !ambiguous) return undefined;
+  // Ask only whether sign-in controls are visible. Never read field values, cookies or tokens.
+  const fields = [
+    'input[type="password"]:not([autocomplete~="new-password"]):not([readonly]):not([disabled])',
+    'input[autocomplete~="current-password"]',
+    'input[autocomplete~="username"]',
+    'input[autocomplete~="webauthn"]',
+    ...(httpStatus === 404
+      ? ['a[href="/login"]', 'a[href="/signin"]', 'form[action="/login"]', 'form[action="/signin"]']
+      : []),
+  ];
+  const visible = await page
+    .locator(fields.map((field) => field + ":visible").join(", "))
+    .first()
+    .isVisible();
+  if (!visible) return undefined;
+  return httpStatus === 404 ? "not-found-sign-in-prompt" : "sign-in-page";
+}
 
 const isServerBrowserOperationError = Schema.is(ServerBrowserOperationError);
 
@@ -1413,7 +1512,7 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
     async frame(base64, cssWidth) {
       if (tooLarge) return false;
       // A per-character atob copy costs ~30 ms on a 3200x1800 frame and throttles recordings.
-      const bytes = Uint8Array.fromBase64(base64);
+      const bytes = typeof Uint8Array.fromBase64 === "function" ? Uint8Array.fromBase64(base64) : typeof Buffer === "function" ? Buffer.from(base64, "base64") : Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
       const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
       if (tooLarge) { bitmap.close(); return false; }
       if (!recorder) {

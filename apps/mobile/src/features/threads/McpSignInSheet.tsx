@@ -15,18 +15,21 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 
-export interface McpSignInTarget {
-  readonly threadId: ThreadId;
-  readonly providerThreadId: ProviderThreadId;
-  readonly server: string;
-}
+export type McpSignInTarget =
+  | {
+      readonly threadId: ThreadId;
+      readonly providerThreadId: ProviderThreadId;
+      readonly server: string;
+    }
+  | { readonly gateway: true; readonly server: string };
 
 /**
- * Signs an agent's MCP server in from the notice that says it needs one. The
- * agent keeps the credential; the user approves in a browser, then pastes back
+ * Signs an agent's MCP server in from the notice that says it needs one, or one of the
+ * environment's servers from Settings → Tools. The user approves in a browser, then pastes back
  * the address it lands on, which is often a localhost page on another machine.
  */
 export function McpSignInSheet(props: {
@@ -48,6 +51,19 @@ export function McpSignInSheet(props: {
     reportFailure: false,
     reportDefect: false,
   });
+  const startGateway = useAtomCommand(serverEnvironment.mcpGatewaySignInStart, {
+    label: "start MCP sign-in",
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const completeGateway = useAtomCommand(serverEnvironment.mcpGatewaySignInComplete, {
+    label: "finish MCP sign-in",
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const target = props.target;
+  const gateway = "gateway" in target;
+  const gatewayInput = { server };
   const [url, setUrl] = useState<string | null>(null);
   const [callbackUrl, setCallbackUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -76,7 +92,9 @@ export function McpSignInSheet(props: {
     setError(null);
     let page = url;
     if (page === null) {
-      const result = await start({ environmentId: props.environmentId, input: props.target });
+      const result = gateway
+        ? await startGateway({ environmentId: props.environmentId, input: gatewayInput })
+        : await start({ environmentId: props.environmentId, input: target });
       if (closed.current) return;
       if (result._tag === "Failure") {
         setBusy(false);
@@ -101,10 +119,15 @@ export function McpSignInSheet(props: {
     if (pasted.length === 0) return;
     setBusy(true);
     setError(null);
-    const result = await complete({
-      environmentId: props.environmentId,
-      input: { ...props.target, callbackUrl: pasted },
-    });
+    const result = gateway
+      ? await completeGateway({
+          environmentId: props.environmentId,
+          input: { ...gatewayInput, callbackUrl: pasted },
+        })
+      : await complete({
+          environmentId: props.environmentId,
+          input: { ...target, callbackUrl: pasted },
+        });
     if (closed.current) return;
     setBusy(false);
     if (result._tag === "Success") signedIn();

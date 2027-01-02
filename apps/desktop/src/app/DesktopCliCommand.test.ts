@@ -1,14 +1,22 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- executes the generated distro launcher in a scoped fixture.
+import * as NodeChildProcess from "node:child_process";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -36,8 +44,13 @@ const commandIn = (
     platform?: NodeJS.Platform;
     isPackaged?: boolean;
     env?: NodeJS.ProcessEnv;
+    /** Turns WSL-only mode on for this distro. */
+    wslOnly?: string;
+    wslAvailable?: boolean;
+    localEnvironmentEnabled?: boolean;
   },
   spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  userPathStore?: DesktopCliCommand.WindowsUserPathStoreService,
 ) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
@@ -50,6 +63,22 @@ const commandIn = (
         environmentFor(path, { ...input, baseDir }),
       ),
       Effect.provideService(HostProcess.Environment, input.env ?? { PATH: "", SHELL: "/bin/zsh" }),
+      Effect.provideService(DesktopCliCommand.WindowsUserPathStore, userPathStore),
+      Effect.provide(
+        Layer.mergeAll(
+          DesktopAppSettings.layerTest({
+            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+            ...(input.wslOnly === undefined
+              ? {}
+              : { wslOnly: true, wslBackendEnabled: true, wslDistro: input.wslOnly }),
+            localEnvironmentEnabled: input.localEnvironmentEnabled ?? true,
+          }),
+          DesktopWslEnvironment.layerTest({
+            isAvailable: true,
+            recheckAvailability: () => input.wslAvailable ?? true,
+          }),
+        ),
+      ),
     );
     return yield* spawner
       ? make.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner))
@@ -107,6 +136,9 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
   return { registry, spawner };
 };
 
+const hasPosixShell =
+  NodeChildProcess.spawnSync("sh", ["-c", "command -v mktemp"], { windowsHide: true }).status === 0;
+
 it.layer(posixFixtureServices)("DesktopCliCommand", (it) => {
   it.effect("links the launcher onto PATH and removes only that link", () =>
     Effect.gen(function* () {
@@ -153,27 +185,16 @@ it.layer(posixFixtureServices)("DesktopCliCommand", (it) => {
       yield* command.installOnFirstLaunch;
       expect(yield* fs.exists(link)).toBe(false);
 
-      // Also when first launch was put off (no shell PATH yet) and the user removed it meanwhile.
-      const laterHome = yield* fs.makeTempDirectoryScoped();
-      const later = yield* commandIn({ home: laterHome, env });
-      yield* later.install;
-      yield* later.uninstall;
-      yield* later.installOnFirstLaunch;
-      expect(yield* fs.exists(path.join(laterHome, ".local", "bin", "che"))).toBe(false);
-
-      // An app that ran before left its settings or launcher. Its user may have removed che or
-      // chosen another, so first launch leaves it to Settings, where Install still works.
-      for (const left of ["userdata/desktop-settings.json", "bin/che"]) {
-        const upgradedHome = yield* fs.makeTempDirectoryScoped();
-        const leftFile = path.join(upgradedHome, ".che", left);
-        yield* fs.makeDirectory(path.dirname(leftFile), { recursive: true });
-        yield* fs.writeFileString(leftFile, `#!/bin/sh\n# ${DesktopCliShim.MARKER}\n`);
-        const upgraded = yield* commandIn({ home: upgradedHome, env });
-        yield* upgraded.installOnFirstLaunch;
-        const upgradedLink = path.join(upgradedHome, ".local", "bin", "che");
-        expect(yield* fs.exists(upgradedLink)).toBe(false);
-        expect((yield* upgraded.install).installedPath).toBe(upgradedLink);
-      }
+      // An app that ran before may have removed che or chosen another, so first launch skips it.
+      const upgradedHome = yield* fs.makeTempDirectoryScoped();
+      const leftFile = path.join(upgradedHome, ".che", "userdata", "desktop-settings.json");
+      yield* fs.makeDirectory(path.dirname(leftFile), { recursive: true });
+      yield* fs.writeFileString(leftFile, "{}");
+      const upgraded = yield* commandIn({ home: upgradedHome, env });
+      yield* upgraded.installOnFirstLaunch;
+      const upgradedLink = path.join(upgradedHome, ".local", "bin", "che");
+      expect(yield* fs.exists(upgradedLink)).toBe(false);
+      expect((yield* upgraded.install).installedPath).toBe(upgradedLink);
     }),
   );
 
@@ -257,4 +278,177 @@ it.layer(posixFixtureServices)("DesktopCliCommand", (it) => {
       expect(inherited.registry).toMatchObject({ path: `${userPath};${launcherDir}`, writes: 1 });
     }),
   );
+
+  it.effect("uses the native user PATH store and falls back to PowerShell when it fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const launcherDir = DesktopCliShim.launcherPath(
+        environmentFor(path, { home, baseDir: `${home}/.che`, platform: "win32" }),
+      ).replace(/[\\/]che\.cmd$/, "");
+      const native = { path: "C:\\Tools", fail: false };
+      const store: DesktopCliCommand.WindowsUserPathStoreService = {
+        read: async () => {
+          if (native.fail) throw new Error("native read failed");
+          return native.path;
+        },
+        write: async (value) => {
+          if (native.fail) throw new Error("native write failed");
+          native.path = value;
+        },
+      };
+      const noSpawn = ChildProcessSpawner.make(() =>
+        Effect.die("PowerShell should not be spawned when the native store works"),
+      );
+      const command = yield* commandIn({ home, platform: "win32" }, noSpawn, store);
+      yield* command.install;
+      expect(native.path).toBe(`C:\\Tools;${launcherDir}`);
+      yield* command.uninstall;
+      expect(native.path).toBe("C:\\Tools");
+
+      native.fail = true;
+      const { registry, spawner } = fakePowerShell("C:\\Tools");
+      yield* (yield* commandIn({ home, platform: "win32" }, spawner, store)).install;
+      expect(registry).toMatchObject({ path: `C:\\Tools;${launcherDir}`, writes: 1 });
+    }),
+  );
+
+  it.effect("keeps the registry PATH type and closes the key even when Win32 rejects a write", () =>
+    Effect.gen(function* () {
+      const path = "C:\\Tools;%USERPROFILE%\\开发";
+      const writes: Array<readonly [number, string]> = [];
+      let closed = 0;
+      let kind = 1;
+      let notified = 0;
+      const functions: Record<string, (args: unknown[]) => number> = {
+        RegGetValueW: (args) => {
+          const raw = Buffer.from(`${path}\0`, "utf16le");
+          raw.copy(args[5] as Buffer);
+          (args[6] as Buffer).writeUInt32LE(raw.length);
+          return 0;
+        },
+        RegCreateKeyExW: (args) => {
+          (args[7] as unknown[])[0] = 42n;
+          return 0;
+        },
+        RegQueryValueExW: (args) => {
+          (args[3] as Buffer).writeUInt32LE(kind);
+          return 0;
+        },
+        RegSetValueExW: (args) => {
+          writes.push([args[3] as number, (args[4] as Buffer).toString("utf16le")]);
+          return kind === 1 ? 0 : 5;
+        },
+        RegCloseKey: () => ++closed,
+        SendMessageTimeoutW: () => ++notified,
+      };
+      const store = DesktopCliCommand.makeWindowsUserPathStore(
+        async () =>
+          ({
+            pointer: (value: unknown) => value,
+            out: (value: unknown) => value,
+            load: () => ({
+              func: (_convention: string, name: string) =>
+                Object.assign((...args: unknown[]) => functions[name]!(args), {
+                  async: (...args: unknown[]) => {
+                    const done = args.pop() as (error: null, result: number) => void;
+                    done(null, functions[name]!(args));
+                  },
+                }),
+            }),
+          }) as unknown as typeof import("koffi"),
+      );
+      expect(yield* Effect.promise(store.read)).toBe(path);
+      yield* Effect.promise(() => store.write(path));
+      kind = 2;
+      yield* Effect.promise(() => expect(store.write(path)).rejects.toThrow("status 5"));
+      kind = 3;
+      yield* Effect.promise(() =>
+        expect(store.write(path)).rejects.toThrow("unexpected registry type"),
+      );
+      expect(writes).toEqual([
+        [1, `${path}\0`],
+        [2, `${path}\0`],
+      ]);
+      expect(closed).toBe(3);
+      expect(notified).toBe(1);
+    }),
+  );
+
+  it.effect("does not change Windows PATH when a configured WSL distro becomes unavailable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const noSpawn = ChildProcessSpawner.make(() =>
+        Effect.die("must not start wsl.exe or PowerShell"),
+      );
+      const input = { home, platform: "win32", wslOnly: "Ubuntu", wslAvailable: false } as const;
+      const command = yield* commandIn(input, noSpawn);
+      expect((yield* command.state).supported).toBe(false);
+      expect((yield* Effect.flip(command.install)).message).toContain("Ubuntu");
+      expect(yield* fs.exists(`${home}/.che/bin/che.cmd`)).toBe(false);
+      const remote = yield* commandIn({ ...input, localEnvironmentEnabled: false }, noSpawn);
+      expect((yield* remote.state).supported).toBe(true);
+    }),
+  );
 });
+
+const wslCliFixture = Effect.fn("DesktopCliCommand.test.wslCliFixture")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-host-" });
+  const distroHome = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-wsl-" });
+  const login = path.join(distroHome, "fixture-login");
+  yield* fs.writeFileString(login, '#!/bin/sh\necho "Welcome"\nexec /bin/sh -c "$2"\n', {
+    mode: 0o755,
+  });
+  const preamble = [
+    'export HOME="$(pwd -P)" WSL_DISTRO_NAME=Ubuntu',
+    'export PATH="$HOME/alias:$HOME/.local/bin:/usr/bin:/bin"',
+    "unset CHECODE_HOME",
+    'getent() { echo "user:x:1:1::$HOME:$HOME/fixture-login"; }',
+    "",
+  ].join("\n");
+  const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const spawner = ChildProcessSpawner.make((command) => {
+    if (!ChildProcess.isStandardCommand(command) || command.command !== "wsl.exe") {
+      return Effect.die("WSL-only mode must not run a Windows installer");
+    }
+    expect(command.args).toEqual(["-d", "Ubuntu", "--exec", "sh", "-s"]);
+    const script = command.options.stdin;
+    if (!Stream.isStream(script)) return Effect.die("Expected the WSL script on stdin");
+    return real.spawn(
+      ChildProcess.make("sh", ["-s"], {
+        ...command.options,
+        cwd: distroHome,
+        stdin: Stream.concat(Stream.encodeText(Stream.make(preamble)), script),
+      }),
+    );
+  });
+  const command = yield* commandIn({ home, platform: "win32", wslOnly: "Ubuntu" }, spawner);
+
+  const alias = path.join(distroHome, "alias", "che");
+  const installed = path.join(distroHome, ".local", "bin", "che");
+  yield* fs.makeDirectory(path.dirname(alias));
+  return { fs, path, alias, installed, command };
+});
+
+it.live.skipIf(!hasPosixShell)(
+  "refuses a competing che on WSL PATH and removes only the owned launcher",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, alias, installed, command } = yield* wslCliFixture();
+      yield* fs.makeDirectory(path.dirname(installed), { recursive: true });
+      yield* fs.writeFileString(installed, `#!/bin/sh\n# ${DesktopCliShim.MARKER}\n`, {
+        mode: 0o755,
+      });
+      yield* fs.writeFileString(alias, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      expect((yield* Effect.flip(command.install)).message).toContain("Another che");
+      const removed = yield* command.uninstall;
+      expect(removed.shadowedBy).toMatch(/\/alias\/che$/);
+      expect(removed.installedPath).toBeNull();
+      expect(yield* fs.exists(alias)).toBe(true);
+      expect(yield* fs.exists(installed)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

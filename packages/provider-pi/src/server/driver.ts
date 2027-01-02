@@ -15,6 +15,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import { PiMaintenanceResolver } from "./maintenance.ts";
 import { piUsageReader } from "./usage.ts";
 import { makePiTextGeneration } from "./textGeneration.ts";
 import { PiAdapterV2Driver, type PiAdapterV2DriverEnv } from "./adapter.ts";
@@ -25,18 +26,20 @@ import {
   discoverPiCommandsForCwd,
   enrichPiSnapshot,
 } from "./status.ts";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import type { ServerProviderDraft } from "@cheche/provider-core/server/snapshotProbe";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import { resolveInAppProviderEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
   makeManualOnlyProviderMaintenanceCapabilities,
-  makePackageManagedProviderMaintenanceResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@cheche/provider-core/server/maintenanceResolver";
 import {
@@ -52,12 +55,6 @@ import {
 const decodePiSettings = Schema.decodeSync(PiSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("pi");
-const UPDATE = makePackageManagedProviderMaintenanceResolver({
-  provider: DRIVER_KIND,
-  npmPackageName: "@earendil-works/pi-coding-agent",
-  mise: { tool: "pi" },
-  nativeUpdate: { args: ["update", "--self"] },
-});
 
 export type PiDriverEnv =
   | PiAdapterV2DriverEnv
@@ -109,7 +106,12 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
     const host = yield* ProviderHost.ProviderHost;
     // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const processEnv = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
+      environment,
+      hostEnvironment,
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -151,7 +153,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
     } satisfies PiSettings;
     const externalMaintenance = yield* makeCachedProviderMaintenanceResolution(
       Effect.suspend(() =>
-        resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+        resolveProviderMaintenanceCapabilitiesEffect(PiMaintenanceResolver, {
           binaryPath: effectiveConfig.binaryPath,
           env: processEnv,
           npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
@@ -218,6 +220,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       initialSnapshot: (settings) =>
         buildInitialPiProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
+      refreshOnInterval: shouldRefreshProviderOnInterval,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

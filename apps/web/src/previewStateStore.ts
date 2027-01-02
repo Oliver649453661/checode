@@ -215,8 +215,9 @@ export function applyPreviewServerEvent(ref: ScopedThreadRef, event: PreviewEven
         case "failed": {
           const existing = current.sessions[event.tabId];
           if (!existing) return current;
+          const { httpStatus: _status, authNotice: _notice, ...previous } = existing;
           const failedSnapshot = {
-            ...existing,
+            ...previous,
             navStatus: {
               _tag: "LoadFailed" as const,
               url: event.url,

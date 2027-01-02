@@ -75,6 +75,7 @@ export interface SettingsSearchItem {
   readonly managedTunnelOnly?: boolean;
   readonly peerLinksOnly?: boolean;
   readonly fastWorktreeCheckoutOnly?: boolean;
+  readonly deleteOldToolCallsOnly?: boolean;
   readonly agentFeedbackOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
@@ -92,6 +93,7 @@ export interface SettingsSearchAvailability {
   readonly managedTunnelActive?: boolean;
   readonly hasPeerLinkHost?: boolean;
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
+  readonly hasDeleteOldToolCallsEnvironment?: boolean;
   readonly hasAgentFeedbackEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
@@ -251,11 +253,18 @@ function sourceControlHostSearchItems(
           ? msg`${{ label: definition.label }} accounts and token`
           : msg`${{ label: definition.label }} credentials`,
         to: "/settings/source-control" as const,
-        searchTerms: [
-          credentials
-            ? `${names} ${credentials.cliName} account login user host switch multiple accounts disable sign in token personal access token pat api key credential`
-            : `${names} ${Object.keys(definition.settings.fields).join(" ")} token credentials sign in`,
-        ],
+        searchTerms: credentials
+          ? [
+              names,
+              credentials.cliName,
+              msg(
+                "account login user host switch multiple accounts disable sign in token personal access token pat api key credential",
+              ),
+              ...(credentials.accountRules
+                ? [msg("owner organization org work company per repository")]
+                : []),
+            ]
+          : [names, ...Object.keys(definition.settings.fields), msg("token credentials sign in")],
         environmentOnly: true,
         scope: "environment-defaults" as const,
       },
@@ -503,6 +512,12 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/appearance",
   },
   {
+    id: "shared-panel-width",
+    title: msg("Share right panel width across threads"),
+    to: "/settings/appearance",
+    searchTerms: [msg("right side panel diff changes browser resize size every all threads")],
+  },
+  {
     id: "project-grouping",
     title: msg("Project grouping"),
     to: "/settings/general",
@@ -578,6 +593,16 @@ const SETTINGS_SEARCH_ITEMS = [
     // Shown inside the boring sidebar row only while it is on, so search lands on the parent.
     targetId: "boring-sidebar",
     searchTerms: [msg("beta boring sidebar folder rows multiline branch pull request details")],
+  },
+  {
+    id: "broadcast-mode",
+    title: msg("Mask sensitive details during screen sharing"),
+    to: "/settings/labs",
+    searchTerms: [
+      msg(
+        "broadcast mode streaming screen sharing privacy secrets mask emails IP addresses API keys",
+      ),
+    ],
   },
   {
     id: "thread-popout-windows",
@@ -677,6 +702,14 @@ const SETTINGS_SEARCH_ITEMS = [
     scope: "environment",
     fastWorktreeCheckoutOnly: true,
     searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
+  },
+  {
+    id: "delete-old-tool-calls",
+    title: msg("Delete old tool calls"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    deleteOldToolCallsOnly: true,
+    searchTerms: [msg("beta database size disk storage cleanup retention tool output reasoning")],
   },
   {
     id: "voice-transcription-destination",
@@ -812,6 +845,15 @@ const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "background-compaction",
+    title: msg("Background compaction"),
+    to: "/settings/providers",
+    scope: "environment-defaults",
+    searchTerms: [
+      msg("pre-generate context summaries provider usage tokens Codex Claude OpenCode Pi"),
+    ],
+  },
+  {
     id: "compact-idle-threads",
     title: msg("Compact idle threads"),
     to: "/settings/providers",
@@ -849,6 +891,12 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Thread notifications"),
     to: "/settings/general",
     searchTerms: [msg("notification sound alert completion input approval desktop")],
+  },
+  {
+    id: "notifications-only-when-needed",
+    title: msg("Only when a thread needs you"),
+    to: "/settings/general",
+    searchTerms: [msg("notification sound quiet completion finished approval input failure")],
   },
   {
     id: "in-app-notifications",
@@ -950,6 +998,12 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "file-link-open-target",
+    title: msg("Open file links in"),
+    to: "/settings/chat",
+    searchTerms: [msg("click file path chip preview dialog popup modal right panel side panel")],
+  },
+  {
     id: "provider-update-checks",
     title: msg("Provider update checks"),
     to: "/settings/maintenance",
@@ -982,10 +1036,17 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "keep-awake-while-agents-work",
-    title: msg("Keep awake while agents work"),
+    title: msg("Keep computer awake while agents work"),
     to: "/settings/maintenance",
     scope: "environment-defaults",
     searchTerms: [msg("caffeinate sleep prevent stay awake power laptop lid inhibit")],
+  },
+  {
+    id: "keep-screen-on",
+    title: msg("Keep the screen on"),
+    to: "/settings/maintenance",
+    scope: "environment-defaults",
+    searchTerms: [msg("prevent display sleep while agents work monitor power")],
   },
   {
     id: "background-activity",
@@ -1316,6 +1377,13 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Default browser profile"),
     to: "/settings/browser",
     targetId: "browser-profiles",
+  },
+  {
+    id: "browser-host-default-profile",
+    title: msg("Host default browser profile"),
+    to: "/settings/browser",
+    scope: "environment-defaults",
+    searchTerms: [msg("server browser new tabs environment agent profile reset")],
   },
   {
     id: "browser-default-viewport",
@@ -1708,35 +1776,11 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/archived": "project-defaults",
 };
 
-const RENAMED_SETTINGS_PATHS: ReadonlyMap<string, SettingsPath> = new Map([
-  ["/settings/integrations", "/settings/browser"],
-  ["/settings/storage", "/settings/maintenance"],
-  ["/settings/beta", "/settings/labs"],
-]);
-const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
-  "/settings/general",
-  "/settings/appearance",
-  "/settings/source-control",
-  "/settings/connections",
-  ...RENAMED_SETTINGS_PATHS.keys(),
-]);
-// Section anchors that moved but are not search results themselves.
-const MOVED_SECTION_ANCHORS: ReadonlyMap<string, SettingsPath> = new Map([
-  ["authorized-clients", "/settings/access"],
-  ["text-generation", "/settings/threads"],
-  ["about", "/settings/about"],
-]);
-
-/** Where an old settings link now lives. Its anchor finds the page its row moved to. */
-export function movedSettingsPath(pathname: string, hash: string): SettingsPath | null {
-  if (!SPLIT_SETTINGS_PATHS.has(pathname)) return null;
+export function findSettingsSearchPathByAnchor(hash: string): SettingsPath | null {
   const items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS;
-  const anchored = hash
-    ? (items.find((item) => item.id === hash) ?? items.find((item) => item.targetId === hash))
-    : undefined;
-  const to =
-    anchored?.to ?? MOVED_SECTION_ANCHORS.get(hash) ?? RENAMED_SETTINGS_PATHS.get(pathname) ?? null;
-  return to === pathname ? null : to;
+  const anchored =
+    items.find((item) => item.id === hash) ?? items.find((item) => item.targetId === hash);
+  return anchored?.to ?? null;
 }
 
 export function getSettingsSearchTargetScope(targetId: string) {
@@ -1842,6 +1886,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
+      (!item.deleteOldToolCallsOnly || availability.hasDeleteOldToolCallsEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true) &&
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&

@@ -1,3 +1,5 @@
+import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/models";
+import { threadCanChangeProject } from "@cheche/client-runtime/state/peerLinks";
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import type { EnvironmentId, ScopedThreadRef, ThreadWorkspaceDestination } from "@cheche/contracts";
 import { Atom } from "effect/reactivity";
@@ -68,6 +70,11 @@ export function closeThreadWorkspaceDialog(request: ThreadWorkspaceDialogRequest
   }
 }
 
-export function readCanMoveThreadWorkspace(environmentId: EnvironmentId) {
-  return appAtomRegistry.get(canMoveThreadWorkspaceAtom(environmentId));
+export function canMoveThreadWorkspace(
+  thread: Pick<EnvironmentThreadShell, "environmentId" | "lineage" | "handoff">,
+) {
+  return (
+    threadCanChangeProject(thread) &&
+    appAtomRegistry.get(canMoveThreadWorkspaceAtom(thread.environmentId))
+  );
 }

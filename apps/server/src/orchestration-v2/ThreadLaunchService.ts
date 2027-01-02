@@ -1,4 +1,5 @@
 import { recordFanoutBases } from "./FanoutGroups.ts";
+import type { ResolvedTarget } from "../pullRequest/pullRequestTarget.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -42,6 +43,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -109,6 +111,7 @@ export interface ThreadLaunchInput {
   readonly reuseExistingThread?: boolean;
   readonly projectId: ProjectId;
   readonly title: string;
+  readonly reviewPullRequest?: ResolvedTarget;
   readonly generateTitle?: boolean;
   /** The caller chose `title`, so a first message keeps it. */
   readonly titleRenamed?: boolean;
@@ -1458,18 +1461,24 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threads.getThreadEventSequence(threadId);
       const projection = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
       if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      // Only the first status after "preparing" counts: a Stop after the run is released ends
+      // the turn, not the background setup script its worktree still needs.
       const interruption = threads
         .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
         .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === runId &&
-              (stored.event.payload.status === "interrupted" ||
-                stored.event.payload.status === "cancelled"),
+          Stream.filterMap((stored) =>
+            stored.event.type === "run.updated" &&
+            stored.event.payload.id === runId &&
+            stored.event.payload.status !== "preparing"
+              ? Result.succeed(stored.event.payload.status)
+              : Result.failVoid,
           ),
           Stream.runHead,
-          Effect.flatMap((event) => (Option.isSome(event) ? Effect.interrupt : Effect.never)),
+          Effect.flatMap((status) =>
+            Option.contains(status, "interrupted") || Option.contains(status, "cancelled")
+              ? Effect.interrupt
+              : Effect.never,
+          ),
         );
       yield* Effect.raceFirst(prepare, interruption);
     });
@@ -1628,6 +1637,9 @@ const make = Effect.gen(function* () {
                 interactionMode: input.interactionMode,
                 branch: initialBranch,
                 worktreePath: initialWorktreePath,
+                ...(input.reviewPullRequest === undefined
+                  ? {}
+                  : { reviewPullRequest: input.reviewPullRequest }),
                 ...worktreeIntent,
                 ...(input.toolOverrides === undefined
                   ? {}

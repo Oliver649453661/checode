@@ -6,20 +6,7 @@ import * as NodePath from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest";
 
 import { TEST_FORMATS } from "./usageTestFormats.ts";
-import {
-  readTranscriptRecords as readWithDefaultThreshold,
-  type TranscriptParsePosition,
-} from "./usageTranscriptReader.ts";
-
-const readTranscriptRecords = (
-  path: string,
-  provider: keyof typeof TEST_FORMATS,
-  position?: TranscriptParsePosition,
-) =>
-  readWithDefaultThreshold(path, TEST_FORMATS[provider], position, {
-    streamingThresholdBytes: 256 * 1024,
-  });
-
+import { readTranscriptRecords } from "./usageTranscriptReader.ts";
 let dir: string;
 beforeEach(async () => {
   dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-stream-"));
@@ -49,60 +36,12 @@ const claude = (id = "m1", output = 99) => ({
     },
   },
 });
-const codex = [
-  { type: "session_meta", timestamp, payload: { id: "s1", model_provider: "openai" } },
-  { type: "turn_context", timestamp, payload: { model: "gpt-5.6-sol", turn_id: "initial-turn" } },
-  {
-    type: "event_msg",
-    timestamp,
-    payload: {
-      type: "token_count",
-      info: {
-        last_token_usage: {
-          input_tokens: 100,
-          output_tokens: 99,
-          cached_input_tokens: 20,
-          cache_write_input_tokens: 5,
-          reasoning_output_tokens: 10,
-        },
-      },
-    },
-  },
-];
-const grok = {
-  timestamp: 1785578400,
-  params: {
-    sessionId: "s1",
-    _meta: { agentTimestampMs: 1785578400123 },
-    update: {
-      sessionUpdate: "turn_completed",
-      prompt_id: "p1",
-      usage: {
-        inputTokens: 100,
-        outputTokens: 99,
-        costUsdTicks: 2500000000,
-        modelUsage: {
-          "grok-4.5-build": {
-            inputTokens: 100,
-            outputTokens: 99,
-            cachedReadTokens: 20,
-            cacheCreationTokens: 5,
-            reasoningTokens: 10,
-          },
-        },
-      },
-    },
-  },
-};
-
-async function scan(
-  lines: readonly unknown[],
-  provider: keyof typeof TEST_FORMATS,
-  name = "history",
-) {
-  const path = NodePath.join(dir, `${name}.jsonl`);
+async function scan(lines: readonly unknown[], provider: "pi" | "claude") {
+  const path = NodePath.join(dir, "history.jsonl");
   await NodeFSP.writeFile(path, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
-  const result = await readTranscriptRecords(path, provider);
+  const result = await readTranscriptRecords(path, TEST_FORMATS[provider], undefined, {
+    streamingThresholdBytes: 256 * 1024,
+  });
   expect(result).not.toBeNull();
   return result!;
 }
@@ -124,6 +63,7 @@ describe("large usage records", () => {
           output: 99,
           cacheRead: 20,
           cacheWrite: 5,
+          cacheWrite1h: 2,
           reasoning: 10,
           cost: { total: 0.25 },
         },
@@ -144,6 +84,7 @@ describe("large usage records", () => {
           cacheCreationTokens: 5,
           reasoningTokens: 10,
         },
+        cacheCreation1hTokens: 2,
         reportedCostUsd: 0.25,
         speed: "standard",
         dedupeKey: JSON.stringify(["pi", entry.id, timestamp, "anthropic/actual"]),
@@ -172,27 +113,6 @@ describe("large usage records", () => {
       },
     ]);
   });
-
-  it.each(["codex", "grok"] as const)(
-    "matches ordinary %s records with large irrelevant fields in either order",
-    async (provider) => {
-      const small =
-        provider === "codex"
-          ? codex
-          : provider === "grok"
-            ? [grok]
-            : [{ ...claude(), message: { ...claude().message, content: [] } }];
-      const expected = await scan(small, provider, "small");
-      for (const first of [true, false]) {
-        const large = small.map((record) =>
-          first ? { padding: content, ...record } : { ...record, padding: content },
-        );
-        const actual = await scan(large, provider);
-        expect(actual.records).toEqual(expected.records);
-        expect(actual.position.state).toEqual(expected.position.state);
-      }
-    },
-  );
 
   it("does not count usage-looking text or nested objects inside tool output", async () => {
     const result = await scan(

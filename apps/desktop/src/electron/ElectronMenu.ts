@@ -127,6 +127,9 @@ function menuIconImage(dataUrl: string): Option.Option<Electron.NativeImage> {
   }
 }
 
+const isMenuWindowDestroyed = (window: Electron.BrowserWindow): boolean =>
+  window.isDestroyed() || window.webContents?.isDestroyed?.() === true;
+
 /** @public */
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -160,26 +163,26 @@ export const make = Effect.gen(function* () {
   ): Electron.MenuItemConstructorOptions[] => {
     const template: Electron.MenuItemConstructorOptions[] = [];
     let hasInsertedDestructiveSeparator = false;
-    let sectionStartedByExplicitSeparator = false;
+    let previousItemHadExplicitSeparator = false;
     const appendSeparator = () => {
       if (template.length === 0 || template.at(-1)?.type === "separator") return;
       template.push({ type: "separator" });
     };
 
     for (const item of entries) {
-      if (item.separatorBefore) {
+      const hasExplicitSeparator = item.separatorBefore === true;
+      if (hasExplicitSeparator) {
         appendSeparator();
-        sectionStartedByExplicitSeparator = true;
       }
-      if (
-        item.destructive &&
-        !hasInsertedDestructiveSeparator &&
-        !sectionStartedByExplicitSeparator &&
-        template.length > 0
-      ) {
-        appendSeparator();
+      if (item.destructive && !hasInsertedDestructiveSeparator && template.length > 0) {
+        if (!hasExplicitSeparator && !previousItemHadExplicitSeparator) {
+          appendSeparator();
+        }
         hasInsertedDestructiveSeparator = true;
       }
+      // Keep an explicit separator active only for the immediately following item
+      // (e.g. Archive -> Delete) so earlier sections do not suppress later separators.
+      previousItemHadExplicitSeparator = hasExplicitSeparator;
 
       const itemOption: Electron.MenuItemConstructorOptions = {
         // Electron reads a single & as a mnemonic marker and drops it.
@@ -236,34 +239,38 @@ export const make = Effect.gen(function* () {
       }).pipe(Effect.orDie);
     }),
     popupTemplate: Effect.fn("ElectronMenu.popupTemplate")(function (input) {
-      return input.template.length === 0
-        ? Effect.void
-        : Effect.try({
-            try: () =>
-              Electron.Menu.buildFromTemplate([...input.template]).popup({
-                window: input.window,
-                ...(input.frame ? { frame: input.frame } : {}),
-                ...(Option.isSome(input.source) ? { sourceType: input.source.value } : {}),
-              }),
-            catch: (cause) =>
-              new ElectronMenuOperationError({
-                operation: "popup-template",
-                platform,
-                windowId: input.window.id,
-                itemCount: input.template.length,
-                cause,
-              }),
-          }).pipe(Effect.orDie);
+      if (input.template.length === 0 || isMenuWindowDestroyed(input.window)) {
+        return Effect.void;
+      }
+      const windowId = input.window.isDestroyed() ? null : input.window.id;
+      return Effect.try({
+        try: () =>
+          Electron.Menu.buildFromTemplate([...input.template]).popup({
+            window: input.window,
+            ...(input.frame ? { frame: input.frame } : {}),
+            ...(Option.isSome(input.source) ? { sourceType: input.source.value } : {}),
+          }),
+        catch: (cause) =>
+          new ElectronMenuOperationError({
+            operation: "popup-template",
+            platform,
+            windowId,
+            itemCount: input.template.length,
+            cause,
+          }),
+      }).pipe(Effect.orDie);
     }),
     showContextMenu: Effect.fn("ElectronMenu.showContextMenu")(function (input) {
       return Effect.callback<Option.Option<string>>((resume) => {
         const normalizedItems = normalizeContextMenuItems(input.items);
-        if (normalizedItems.length === 0) {
+        if (normalizedItems.length === 0 || isMenuWindowDestroyed(input.window)) {
           resume(Effect.succeedNone);
           return;
         }
 
+        const windowId = input.window.isDestroyed() ? null : input.window.id;
         let completed = false;
+        let menu: Electron.Menu | undefined;
         const complete = (selectedItemId: Option.Option<string>) => {
           if (completed) {
             return;
@@ -273,7 +280,7 @@ export const make = Effect.gen(function* () {
         };
 
         try {
-          const menu = Electron.Menu.buildFromTemplate(buildTemplate(normalizedItems, complete));
+          menu = Electron.Menu.buildFromTemplate(buildTemplate(normalizedItems, complete));
           const popupPosition = normalizePosition(
             input.position,
             input.window.webContents.getZoomFactor(),
@@ -305,13 +312,28 @@ export const make = Effect.gen(function* () {
               new ElectronMenuOperationError({
                 operation: "show-context-menu",
                 platform,
-                windowId: input.window.id,
+                windowId,
                 itemCount: normalizedItems.length,
                 cause,
               }),
             ),
           );
+          return;
         }
+
+        return Effect.sync(() => {
+          if (completed) {
+            return;
+          }
+          completed = true;
+          if (!input.window.isDestroyed()) {
+            try {
+              menu?.closePopup(input.window);
+            } catch {
+              // Window may have been destroyed before popup teardown completed.
+            }
+          }
+        });
       });
     }),
   });

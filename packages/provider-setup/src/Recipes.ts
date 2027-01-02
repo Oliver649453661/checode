@@ -690,6 +690,15 @@ export function supportsManagedRecipe(
   );
 }
 
+function readEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper && env[key] !== undefined) return env[key];
+  }
+  return undefined;
+}
+
 export function resolveRegistryMirrorOverride(
   recipeId: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -703,10 +712,12 @@ export function resolveRegistryMirrorOverride(
           : recipeId === "muse"
             ? "CHECODE_MUSE_RELEASE_BASE"
             : "CHECODE_FX_RELEASE_BASE";
-    const base = env[envVar]?.trim();
+    const base = readEnvValue(env, envVar)?.trim();
     return base ? (base.endsWith("/") ? base : `${base}/`) : undefined;
   }
-  const npmMirror = (env["CHECODE_NPM_REGISTRY"] ?? env["NPM_CONFIG_REGISTRY"])?.trim();
+  const npmMirror = (
+    readEnvValue(env, "CHECODE_NPM_REGISTRY") ?? readEnvValue(env, "NPM_CONFIG_REGISTRY")
+  )?.trim();
   return npmMirror ? (npmMirror.endsWith("/") ? npmMirror : `${npmMirror}/`) : undefined;
 }
 

@@ -5,6 +5,7 @@ import {
   type PendingSubagentRequest,
   presentThreadShell,
 } from "@cheche/client-runtime/state/models";
+import { resolveThreadAlertKinds } from "@cheche/client-runtime/state/thread-alert-kinds";
 import { isShownUnderParent } from "@cheche/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@cheche/client-runtime/state/entities";
@@ -42,7 +43,12 @@ import {
   type ThreadNotificationKind,
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
-import { isThreadPoppedOut, isThreadPopoutFocused, revealThreadPopout } from "../threadPopoutStore";
+import {
+  isThreadPoppedOut,
+  isThreadPopoutFocused,
+  readDesktopWindowVisibility,
+  revealThreadPopout,
+} from "../threadPopoutStore";
 import { toastManager } from "./ui/toast";
 
 interface NotificationState extends ThreadNotificationObservation {
@@ -59,6 +65,19 @@ interface WatchedEnvironment {
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
+}
+
+function isMainWindowVisibleAndFocused(): boolean {
+  if (document.visibilityState !== "visible" || !document.hasFocus()) {
+    return false;
+  }
+  // On Windows a minimized or hidden Electron window can keep reporting focus; only a shown,
+  // non-minimized window should show in-app toasts or suppress desktop notifications.
+  const visibility = readDesktopWindowVisibility();
+  if (visibility !== null) {
+    return visibility.visible && !visibility.minimized && visibility.focused;
+  }
+  return true;
 }
 
 /**
@@ -196,7 +215,14 @@ export function startThreadNotifications(
         .has(threadKey({ environmentId, threadId: thread.id }))
     )
       return;
-    const { notificationMode: mode, inAppNotificationsEnabled } = getClientSettings();
+    const { notificationMode, inAppNotificationsEnabled, notificationsOnlyWhenNeeded } =
+      getClientSettings();
+    // Only when needed quiets sounds and system notifications for finished turns; toasts are their own setting.
+    const mode =
+      kind === "completion" &&
+      !resolveThreadAlertKinds(notificationsOnlyWhenNeeded).notifyOnCompletion
+        ? "off"
+        : notificationMode;
     const active = activeThread();
     const tone: NotificationBadgeTone =
       kind === "completion" ? "completion" : status === "failed" ? "failed" : "attention";
@@ -222,10 +248,10 @@ export function startThreadNotifications(
     const threadRef = { environmentId, threadId: thread.id };
     // A thread watched in its own focused window needs no toast or OS notification.
     if (isThreadPopoutFocused(threadRef)) return;
+    const mainWindowVisibleAndFocused = isMainWindowVisibleAndFocused();
     if (
       inAppNotificationsEnabled &&
-      document.visibilityState === "visible" &&
-      document.hasFocus() &&
+      mainWindowVisibleAndFocused &&
       // The main window has only a placeholder for a popped-out thread.
       (active.environmentId !== environmentId ||
         active.threadId !== thread.id ||
@@ -258,7 +284,7 @@ export function startThreadNotifications(
     }
     if (
       !hasDesktopNotifications(mode) ||
-      (document.visibilityState === "visible" && document.hasFocus()) ||
+      mainWindowVisibleAndFocused ||
       typeof Notification === "undefined" ||
       Notification.permission !== "granted"
     )
@@ -477,7 +503,11 @@ export function startThreadNotifications(
     const stops: Array<() => void> = [];
     if (hasDesktopNotifications(nextMode)) {
       const onNativeBadgeClear = () => clearPending(false);
-      const onWindowFocus = () => clearPending();
+      const onWindowFocus = () => {
+        const visibility = readDesktopWindowVisibility();
+        if (visibility !== null && (!visibility.visible || visibility.minimized)) return;
+        clearPending();
+      };
       const unsubscribeBadgeClear =
         window.desktopBridge?.onNotificationBadgeClear(onNativeBadgeClear);
       window.addEventListener("focus", onWindowFocus);

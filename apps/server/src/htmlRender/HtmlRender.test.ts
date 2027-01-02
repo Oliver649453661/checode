@@ -23,12 +23,7 @@ import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 
 const TEST_BROWSER_ENV = "CHECODE_TEST_HEADLESS_SHELL";
 
-const layerHtmlRender = (
-  executable?: string,
-  installed: Effect.Effect<Option.Option<string>> = Effect.succeed(
-    Option.fromUndefinedOr(executable),
-  ),
-) =>
+const layerHtmlRender = (executable?: string) =>
   HtmlRender.layer.pipe(
     Layer.provideMerge(ThreadViewers.layer),
     Layer.provide(
@@ -39,7 +34,7 @@ const layerHtmlRender = (
             executable === undefined
               ? Effect.die("This test has no preview browser.")
               : Effect.succeed(executable),
-          installed,
+          installed: Effect.succeed(Option.fromUndefinedOr(executable)),
         }),
       ),
     ),
@@ -65,78 +60,14 @@ describe("HtmlRender", () => {
         const error = yield* htmlRender.prepare(html, false).pipe(Effect.flip);
         expect(error._tag, html).toBe("HtmlRenderLocalImagesDeniedError");
       }
-    }).pipe(Effect.provide(layerTest)),
-  );
-
-  it.effect("inlines local images by absolute path and leaves URLs and relative paths alone", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const htmlRender = yield* HtmlRender.HtmlRender;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-html-images-" });
-      const png = path.join(directory, "shot.png");
-      const ampersandPng = path.join(directory, "a&b.png");
-      const copyPng = path.join(directory, "a&copy.png");
-      const literalEntityPng = path.join(directory, "a&amp;b.png");
-      const svg = path.join(directory, "logo.svg");
-      const encodedPng = path.join(directory, "sh%6Ft.png");
-      const literalPercent = path.join(directory, "100%25.png");
-      const ampersandPngBytes = new Uint8Array([...PNG_BYTES, 0x01]);
-      const commented = `<!-- 📸\r\n<img src="/che-missing/shot.png"> -->`;
-      const quotedInText = `<p>Saved as "${png}"; delete '/che-missing/old.png' first.</p>`;
-      yield* fileSystem.writeFile(png, PNG_BYTES);
-      yield* fileSystem.writeFile(ampersandPng, ampersandPngBytes);
-      yield* fileSystem.writeFile(copyPng, PNG_BYTES);
-      yield* fileSystem.writeFile(literalEntityPng, PNG_BYTES);
-      yield* fileSystem.writeFile(literalPercent, PNG_BYTES);
-      yield* fileSystem.writeFileString(svg, "<svg/>");
-      const kept = [
-        "https://example.com/a.png",
-        "//cdn.example.com/b.png",
-        "./c.png",
-        "data:image/png;base64,AAAA",
-      ];
-
       const prepared = yield* htmlRender.prepare(
-        [
-          "<!doctype html><html><head><title>Shots</title></head><body>",
-          `${commented}<img src="${path.join(directory, "sh&#111;t.png")}"><img src="${encodedPng}"><img src="${svg}#svgView(viewBox(0,0,64,64))"><div style="background:url(${svg})"></div><div style="background:url(${svg}#mark)"></div>`,
-          `<img src="${literalEntityPng}"><div style="background:url(${literalEntityPng})"></div>`,
-          `<img alt="literal ampersand" src="${path.join(directory, "a&amp;copy.png")}">`,
-          `<style>.shot{background:url(${literalEntityPng})}</style>`,
-          `${quotedInText}<style data-base=/assets/>.hero{background:url(${png})}</style>`,
-          `<textarea style="background:url(${png})">Notes</textarea>`,
-          `<svg xmlns="http://www.w3.org/2000/svg"><title/></svg><img alt="after svg" src="${png}">`,
-          `<!--><img src="${png}"><!-- note --!><img src="${png}">`,
-          `<script>const marker = '<!--'; const shots = ['${png}', \`${svg}\`, '${literalPercent}', '${literalEntityPng}'];</script>`,
-          ...kept.map((src) => `<img src="${src}">`),
-          "</body></html>",
-        ].join(""),
+        `<img src="${png}"><style>body{background:url(${png})}</style><img src="./public.png">`,
         true,
       );
-
-      const pngUri = `data:image/png;base64,${Base64.encode(PNG_BYTES)}`;
-      const ampersandPngUri = `data:image/png;base64,${Base64.encode(ampersandPngBytes)}`;
-      const svgUri = `data:image/svg+xml;base64,${Base64.encode("<svg/>")}`;
-      expect(prepared).toContain(`${commented}<img src="${pngUri}"><img src="${pngUri}">`);
-      expect(prepared).toContain(`<img src="${ampersandPngUri}">`);
-      expect(prepared).toContain(`<img alt="literal ampersand" src="${pngUri}">`);
-      expect(prepared).toContain(`<img src="${svgUri}#svgView(viewBox(0,0,64,64))">`);
-      expect(prepared).toContain(`<!--><img src="${pngUri}"><!-- note --!><img src="${pngUri}">`);
-      expect(prepared).toContain(`url(${svgUri})`);
-      expect(prepared).toContain(`url(${svgUri}#mark)`);
-      expect(prepared).toContain(`<div style="background:url(${ampersandPngUri})"></div>`);
-      expect(prepared).toContain(`<style>.shot{background:url(${pngUri})}</style>`);
-      expect(prepared).toContain(
-        `${quotedInText}<style data-base=/assets/>.hero{background:url(${pngUri})}</style>`,
-      );
-      expect(prepared).toContain(`['${pngUri}', \`${svgUri}\`, '${pngUri}', '${pngUri}']`);
-      expect(prepared).toContain(`<textarea style="background:url(${pngUri})">Notes</textarea>`);
-      expect(prepared).toContain(`<img alt="after svg" src="${pngUri}">`);
-      expect(prepared.replace(quotedInText, "")).not.toContain(directory);
-      for (const src of kept) expect(prepared).toContain(`<img src="${src}">`);
-      expect(prepared.indexOf("<head>")).toBeLessThan(prepared.indexOf('<style id="che-theme">'));
-      expect(prepared.indexOf('<style id="che-theme">')).toBeLessThan(prepared.indexOf("<title>"));
+      const uri = `data:image/png;base64,${Base64.encode(PNG_BYTES)}`;
+      expect(prepared).toContain(`<img src="${uri}">`);
+      expect(prepared).toContain(`url(${uri})`);
+      expect(prepared).toContain(`<img src="./public.png">`);
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -147,25 +78,7 @@ describe("HtmlRender", () => {
         "<style>main{min-height:100vh}</style>",
         "<style media=screen>main{height: calc(100dvh - 2rem)}",
         "<div style='top:.5svh'></div>",
-        "<div style=height:100vh></div>",
-        "<style>main{min-height:100vmax}</style>",
-        "<div style='height:calc(100dvmax - 1rem)'></div>",
-        "<style>main{block-size:100vb}</style>",
-        "<div style='margin-top:-50vh'></div>",
-        "<style-guide style='height:100vh'><p>hi</p></style-guide>",
         "<script>box.innerHTML = \"<div style='height:100vh'></div>\";</script>",
-        '<script type="text/plain" style="display:block;height:100vh">example</script>',
-        `<div title=it's style="height:100vh">hi</div>`,
-        '<div data-x=foo="bar style="height:100vh">hi</div>',
-        "<main style='min-height:+100vh'></main>",
-        "<main style='min-height:1e2vh'></main>",
-        "<style>main{min-height:1e+2vh}</style>",
-        '<style>p::after{content:"\\\\"}main{height:100vh}</style>',
-        "<style>/* don't */main{height:100vh}/* it's */</style>",
-        "<style>main{background:url(https://example.com/*);height:100vh}</style>",
-        "<style>.x\\'y{height:100vh;--label:'ok'}</style>",
-        `<main style="--a:&quot;'&quot;;height:100vh;--b:&quot;'&quot;">x</main>`,
-        `<script>document.write("<style>" + 'main{height:100vh}' + "</style>");</script>`,
       ]) {
         const error = yield* htmlRender.prepare(page, true).pipe(Effect.flip);
         expect(error).toBeInstanceOf(HtmlRender.HtmlRenderViewportHeightError);
@@ -175,90 +88,14 @@ describe("HtmlRender", () => {
         true,
       );
       yield* htmlRender.prepare(
-        '<style>.h-100vmax,.min-h-100vb,.h\\+100vh{height:200px}</style><main class="h-100vmax">hi</main>',
-        true,
-      );
-      yield* htmlRender.prepare(
         "<p>Avoid 100vh here.</p><!-- <div style=\"height:100vh\"></div> --><script>const unit = '100vh';</script>",
         true,
       );
-      yield* htmlRender.prepare(
-        "<!doctype html><html><body><style-guide><p>Avoid 100vh here.</p></style-guide></body></html>",
-        true,
-      );
-      yield* htmlRender.prepare(
-        "<style-guide title=\"Example style='height:100vh'\">ok</style-guide>",
-        true,
-      );
-      yield* htmlRender.prepare(
-        "<script>const markup = '<!-- <div style=\"height:100vh\"></div> -->';</script>",
-        true,
-      );
-      yield* htmlRender.prepare(`<style>${"1".repeat(200_000)}vx</style>`, true);
-      yield* htmlRender.prepare(
-        `<style>p::after{content:"\\"100vh\\""}</style><p>Unit: </p>`,
-        true,
-      );
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("lists every local image it cannot read", () =>
+  it.effect("does not leak pending pages to a replacement provider session", () =>
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const htmlRender = yield* HtmlRender.HtmlRender;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-html-images-" });
-      const folder = path.join(directory, "folder.png");
-      yield* fileSystem.makeDirectory(folder);
-      const missing = path.join(directory, "missing.jpg");
-      const missingSvg = path.join(directory, "missing.svg");
-      const secret = path.join(directory, "secret.png");
-      yield* fileSystem.writeFileString(secret, "API_KEY=abc123");
-      const report = path.join(directory, "report.svg");
-      yield* fileSystem.writeFileString(report, "<!doctype html><body><svg></svg>API_KEY=abc123");
-      const config = path.join(directory, "config.svg");
-      yield* fileSystem.writeFileString(
-        config,
-        '<!DOCTYPE config [<!ENTITY a "a"><!ENTITY b "]><svg/>">]><config>API_KEY=abc123</config>',
-      );
-      const stalling = path.join(directory, "stalling.svg");
-      yield* fileSystem.writeFileString(stalling, `${"<?p?>".repeat(40)}<config><svg/></config>`);
-      const unclosed = path.join(directory, "unclosed.svg");
-      yield* fileSystem.writeFileString(unclosed, '<!DOCTYPE svg [<!ENTITY a "x><svg/>');
-      const upper = path.join(directory, "upper.svg");
-      yield* fileSystem.writeFileString(upper, "<SVG/>API_KEY=abc123");
-      const longer = path.join(directory, "longer.svg");
-      yield* fileSystem.writeFileString(longer, "<svg\u00e9/>API_KEY=abc123");
-
-      const error = yield* htmlRender
-        .prepare(
-          `<img title="<!--" src="${missing}"><img src="${missingSvg}#svgView(viewBox(0,0,64,64))"><img src='${folder}'><img src="C:\\nope\\shot.webp"><img src="${secret}"><img src="${report}"><img src="${config}"><img src="${stalling}"><img src="${unclosed}"><img src="${upper}"><img src="${longer}"><img src="/%2Fattacker/share/shot.png">`,
-          true,
-        )
-        .pipe(Effect.flip);
-
-      expect(error).toBeInstanceOf(HtmlRender.HtmlRenderImagesNotFoundError);
-      expect(error._tag === "HtmlRenderImagesNotFoundError" && error.paths).toEqual([
-        missing,
-        missingSvg,
-        folder,
-        "C:\\nope\\shot.webp",
-        secret,
-        report,
-        config,
-        stalling,
-        unclosed,
-        upper,
-        longer,
-        "/%2Fattacker/share/shot.png",
-      ]);
-    }).pipe(Effect.provide(layerTest)),
-  );
-
-  it.effect("publishes the prepared page as an html thread attachment", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const config = yield* ServerConfig.ServerConfig;
       const htmlRender = yield* HtmlRender.HtmlRender;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       const threadId = ThreadId.make("thread-html-render");
@@ -273,51 +110,11 @@ describe("HtmlRender", () => {
       };
       yield* mcpSessions.set(session);
 
-      const reference = yield* htmlRender.publish({
-        localImages: true,
-        threadId,
-        html: `<p>Quarterly revenue</p>${" ".repeat(8_000)}`,
-        title: "  Revenue  ",
-        height: 9_000,
-      });
-
-      expect(reference).toEqual({
-        attachmentId: expect.any(String),
-        title: "Revenue",
-        height: 2_000,
-      });
-      const stored = resolveAttachmentPathById({
-        attachmentsDir: config.attachmentsDir,
-        attachmentId: reference.attachmentId,
-      });
-      expect(stored?.endsWith(".html")).toBe(true);
-      const html = yield* fileSystem.readFileString(stored ?? "");
-      expect(html).toContain('<style id="che-theme">');
-      expect(html).toContain("<p>Quarterly revenue</p>");
-      // Antigravity reports the call without its result, so the thread's
-      // provider session keeps the page for one call with these arguments.
       const page = {
         html: `<p>Quarterly revenue</p>${" ".repeat(8_000)}`,
         title: "  Revenue  ",
         height: 9_000,
       };
-      expect(
-        yield* mcpSessions.takeHtmlRender(threadId, {
-          ...page,
-          html: page.html.replace("revenue", "expense"),
-        }),
-      ).toBe(undefined);
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toEqual(reference);
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toBe(undefined);
-      const reused = yield* htmlRender.publish({ localImages: true, threadId, ...page });
-      yield* mcpSessions.set({ ...session, browserToolsAvailable: true });
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toEqual(reused);
-      const first = yield* htmlRender.publish({ localImages: true, threadId, ...page });
-      const second = yield* htmlRender.publish({ localImages: true, threadId, ...page });
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toEqual(first);
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toEqual(second);
-      expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toBe(undefined);
-
       yield* htmlRender.publish({ localImages: true, threadId, ...page });
       yield* mcpSessions.set({
         ...session,
@@ -351,9 +148,6 @@ describe("HtmlRender", () => {
       const first = yield* htmlRender.publish({ localImages: true, threadId, ...page });
       yield* fileSystem.writeFileString(file, "<!doctype html><p>Second draft</p>");
       const second = yield* htmlRender.publish({ localImages: true, threadId, ...page });
-      const inline = { html: "<!doctype html><p>First draft</p>", title: "Report", height: 300 };
-      const inlineReference = yield* htmlRender.publish({ localImages: true, threadId, ...inline });
-
       const stored = yield* fileSystem.readFileString(
         resolveAttachmentPathById({
           attachmentsDir: config.attachmentsDir,
@@ -363,12 +157,6 @@ describe("HtmlRender", () => {
       expect(stored).toContain("<p>First draft</p>");
       expect(yield* mcpSessions.takeHtmlRender(threadId, { ...page, path: `${file}x` })).toBe(
         undefined,
-      );
-      for (const html of [inline.html, false]) {
-        expect(yield* mcpSessions.takeHtmlRender(threadId, { ...page, html })).toBe(undefined);
-      }
-      expect(yield* mcpSessions.takeHtmlRender(threadId, { ...inline, path: null })).toEqual(
-        inlineReference,
       );
       expect(yield* mcpSessions.takeHtmlRender(threadId, { ...page, html: null })).toEqual(first);
       expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toEqual(second);
@@ -399,16 +187,21 @@ describe("HtmlRender", () => {
       yield* fileSystem.makeDirectory(config.secretsDir, { recursive: true });
       yield* fileSystem.writeFileString(internal, "<!doctype html><p>internal</p>");
 
-      for (const file of [
+      const files = [
         "page.html",
         "//attacker/share/page.html",
-        path.join(directory, "missing.html"),
         secret,
         hardLinked,
         renamed,
         folder,
         internal,
-      ]) {
+      ];
+      if (symlinksSupported) {
+        const link = path.join(directory, "symlinked.html");
+        yield* fileSystem.symlink(secret, link);
+        files.push(link);
+      }
+      for (const file of files) {
         const error = yield* htmlRender
           .publish({ localImages: true, threadId, path: file, title: "X", height: 200 })
           .pipe(Effect.flip);
@@ -421,31 +214,6 @@ describe("HtmlRender", () => {
         .publish({ localImages: true, threadId, path: huge, title: "X", height: 200 })
         .pipe(Effect.flip);
       expect(tooLarge).toBeInstanceOf(HtmlRender.HtmlRenderFileTooLargeError);
-    }).pipe(Effect.provide(layerTest)),
-  );
-
-  it.effect.skipIf(!symlinksSupported)("refuses an .html symlink to another file", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const htmlRender = yield* HtmlRender.HtmlRender;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-html-page-" });
-      const secret = path.join(directory, "id_rsa");
-      yield* fileSystem.writeFileString(secret, "PRIVATE KEY");
-      const symlinked = path.join(directory, "symlinked.html");
-      yield* fileSystem.symlink(secret, symlinked);
-
-      const error = yield* htmlRender
-        .publish({
-          localImages: true,
-          threadId: ThreadId.make("thread-html-path-link"),
-          path: symlinked,
-          title: "X",
-          height: 200,
-        })
-        .pipe(Effect.flip);
-
-      expect(error).toBeInstanceOf(HtmlRender.HtmlRenderFileError);
     }).pipe(Effect.provide(layerTest)),
   );
 

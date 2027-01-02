@@ -4,15 +4,19 @@ import {
   OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UserInputQuestion,
   ThreadId,
   TurnItemId,
 } from "@cheche/contracts";
-import { searchableMessageSegments, searchablePlanSegments } from "@cheche/shared/threadFindText";
+import { claudeResumeCompactionAge } from "@cheche/shared/claudeCompaction";
+import { composerContextProviderTextForDisplay } from "@cheche/shared/composerContextReferences";
 import { countThreadSearchOccurrences } from "@cheche/shared/threadSearch";
 import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@cheche/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as MutableHashMap from "effect/MutableHashMap";
+import * as Option from "effect/Option";
 import * as RcRef from "effect/RcRef";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -24,6 +28,23 @@ import {
   ProjectionStoreThreadNotFoundError,
   type ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
+
+// Match the option labels and context references that the answered card displays.
+function answerText(value: unknown, question?: OrchestrationV2UserInputQuestion): string {
+  if (typeof value === "string") {
+    const option = question?.options.find((candidate) => candidate.value === value);
+    return option?.label ?? composerContextProviderTextForDisplay(value);
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => answerText(entry, question))
+      .filter(Boolean)
+      .join(", ");
+  }
+  return value && typeof value === "object" && "answers" in value
+    ? answerText(value.answers, question)
+    : "";
+}
 
 interface FindRow {
   readonly position: number;
@@ -43,16 +64,17 @@ interface FindDocument extends FindRow {
   readonly runId: OrchestrationV2TurnItem["runId"];
   readonly count: number;
 }
-interface RenderedDocument extends Omit<FindDocument, "count"> {
-  readonly segments: readonly string[];
+interface ScanDocument extends Omit<FindDocument, "count"> {
+  /** Unlikely messages keep their source until a later query needs the rendered segments. */
+  readonly content: readonly string[] | TextKey;
   readonly sourceLength: number;
 }
 type CompletedScans = Map<
   string,
   {
     sequence: number;
+    itemCount: number;
     documents: readonly FindDocument[];
-    sourceThreadIds: readonly ThreadId[];
   }
 >;
 // Segments may retain slices of their source text, so the budget includes both.
@@ -61,8 +83,8 @@ interface RenderedSnapshot {
     | {
         key: string;
         sequence: number;
-        documents: readonly RenderedDocument[];
-        sourceThreadIds: readonly ThreadId[];
+        itemCount: number;
+        documents: readonly ScanDocument[];
       }
     | undefined;
 }
@@ -99,10 +121,15 @@ function textKey(
   });
 }
 
-function parseText(key: TextKey): readonly string[] {
+type ThreadFindTextModule = typeof import("@cheche/shared/threadFindText");
+
+// The Markdown pipeline is a large import graph that most boots never search.
+const loadThreadFindText = Effect.promise(() => import("@cheche/shared/threadFindText"));
+
+function parseText(threadFindText: ThreadFindTextModule, key: TextKey): readonly string[] {
   return key.role === "plan"
-    ? searchablePlanSegments(key.text, key.cwd, key.theme)
-    : (searchableMessageSegments(
+    ? threadFindText.searchablePlanSegments(key.text, key.cwd, key.theme)
+    : (threadFindText.searchableMessageSegments(
         {
           role: key.role,
           text: key.text,
@@ -129,6 +156,10 @@ function documentFor(row: OrchestrationV2ProjectedTurnItem, count: number): Find
     count,
   };
 }
+
+const LARGE_TEXT_CAPACITY = 32;
+const LARGE_TEXT_THRESHOLD = 32_768;
+const RENDERED_SCAN_BATCH_LENGTH = 65_536;
 
 function countSegments(segments: readonly string[], query: string) {
   return segments.reduce((sum, text) => sum + countThreadSearchOccurrences(text, query), 0);
@@ -216,7 +247,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       }),
     ),
   );
-  const encodeThreadIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(ThreadId)));
   const encodeSources = Schema.encodeEffect(
     Schema.fromJsonString(Schema.Array(Schema.Struct({ threadId: ThreadId, id: TurnItemId }))),
   );
@@ -271,8 +301,12 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           });
     });
   });
-  const makeTextCache = (capacity: number) =>
-    Cache.make({ capacity, lookup: (key: TextKey) => Effect.sync(() => parseText(key)) });
+  const parse = (key: TextKey) =>
+    loadThreadFindText.pipe(
+      Effect.map((threadFindText) => parseText(threadFindText, key)),
+      Effect.tap(() => Effect.yieldNow),
+    );
+  const makeTextCache = (capacity: number) => Cache.make({ capacity, lookup: parse });
   // Text keys are message content, so entries never go stale. Cache TTL only expires on access
   // and would keep the last searched threads forever. Each search borrows this for its whole
   // stream, and all of it is dropped once Find is idle.
@@ -281,33 +315,11 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       // Scans visit every message; a cache smaller than the thread churns without hits.
       text: makeTextCache(8192),
       // Bounded separately because each entry can hold a large body; typing reuses the parse.
-      largeText: makeTextCache(32),
+      largeText: makeTextCache(LARGE_TEXT_CAPACITY),
       scans: Effect.sync((): CompletedScans => new Map()),
       rendered: Effect.sync((): RenderedSnapshot => ({ current: undefined })),
     }),
     idleTimeToLive: "1 minute",
-  });
-  const readRevision = Effect.fn("ThreadFind.readRevision")(function* (
-    threadIds: readonly ThreadId[],
-  ) {
-    const sources = yield* encodeThreadIds(threadIds);
-    const revision = yield* sql<{ sequence: number }>`
-      WITH RECURSIVE source_threads(thread_id) AS (
-        SELECT value FROM json_each(${sources})
-        UNION
-        SELECT json_extract(t.payload_json, '$.forkedFrom.threadId')
-        FROM orchestration_v2_projection_threads t
-        JOIN source_threads s ON s.thread_id = t.thread_id
-        WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
-      )
-      SELECT COALESCE(MAX(sequence), 0) AS sequence FROM orchestration_events
-      -- The planner otherwise walks every V2 event backwards from the newest,
-      -- which takes seconds for a thread that has been idle a long time.
-      INDEXED BY idx_orch_events_stream_sequence
-      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-        AND stream_id IN (SELECT thread_id FROM source_threads)
-    `;
-    return revision[0]?.sequence ?? 0;
   });
   const snapshot = Effect.fn("ThreadFind.snapshot")(
     function* (
@@ -316,12 +328,36 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       renderedSnapshot: RenderedSnapshot,
     ) {
       const { threadId, theme } = input;
-      const active = yield* sql<{ cwd: string | null }>`
-      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd
+      // The newest event and retained item total of the thread and its fork sources identify the
+      // snapshot, so step retention prunes invalidate cached hits without a new event sequence.
+      const active = yield* sql<{ cwd: string | null; sequence: number; item_count: number }>`
+      WITH RECURSIVE source_threads(thread_id) AS (
+        SELECT ${threadId}
+        UNION
+        SELECT CASE WHEN json_valid(source.payload_json)
+          THEN json_extract(source.payload_json, '$.forkedFrom.threadId') END
+        FROM orchestration_v2_projection_threads source
+        JOIN source_threads s ON s.thread_id = source.thread_id
+        WHERE (CASE WHEN json_valid(source.payload_json)
+          THEN json_extract(source.payload_json, '$.forkedFrom.type') END) = 'run'
+      )
+      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd, (
+        SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+        -- The planner otherwise walks every V2 event backwards from the newest,
+        -- which takes seconds for a thread that has been idle a long time.
+        INDEXED BY idx_orchestration_events_agent_stream_sequence
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+          AND stream_id IN (SELECT thread_id FROM source_threads)
+      ) AS sequence,
+      COALESCE((
+        SELECT SUM(item_count) FROM orchestration_v2_projection_thread_item_counts
+        WHERE thread_id IN (SELECT thread_id FROM source_threads)
+      ), 0) AS item_count
       FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
       WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
     `;
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+      const { sequence, item_count: itemCount } = active[0];
       const cwd = active[0].cwd ?? undefined;
       const cacheKey = yield* encodeCacheKey({
         threadId,
@@ -331,7 +367,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         ...(theme === undefined ? {} : { theme }),
       });
       const cached = scans.get(cacheKey);
-      if (cached && cached.sequence === (yield* readRevision(cached.sourceThreadIds))) {
+      if (cached?.sequence === sequence && cached.itemCount === itemCount) {
         const selected = selectMatch(cached.documents, input);
         scans.delete(cacheKey);
         scans.set(cacheKey, cached);
@@ -346,20 +382,11 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const rendered = renderedSnapshot.current;
       if (
         rendered?.key === documentKey &&
-        rendered.sequence === (yield* readRevision(rendered.sourceThreadIds))
-      ) {
-        return {
-          rendered: rendered.documents,
-          cwd,
-          sequence: rendered.sequence,
-          cacheKey,
-          documentKey,
-          sourceThreadIds: rendered.sourceThreadIds,
-        };
-      }
+        rendered.sequence === sequence &&
+        rendered.itemCount === itemCount
+      )
+        return { rendered: rendered.documents, cwd, sequence, itemCount, cacheKey, documentKey };
       const index = yield* readIndex(threadId);
-      const sourceThreadIds = [...new Set([threadId, ...index.map((row) => row.sourceThreadId)])];
-      const sequence = yield* readRevision(sourceThreadIds);
       const candidates = index
         .map((row, position) => ({ ...row, position }))
         .filter((row) =>
@@ -393,7 +420,21 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               emptyReplyRunIds.has(row.item.runId),
           ),
       );
-      return { payloads, toolPayloads, cwd, sequence, cacheKey, documentKey, sourceThreadIds };
+      const compactedRunIds = new Set(
+        index.flatMap((row) =>
+          row.item.type === "compaction" && row.item.runId !== null ? [row.item.runId] : [],
+        ),
+      );
+      return {
+        payloads,
+        toolPayloads,
+        compactedRunIds,
+        cwd,
+        sequence,
+        itemCount,
+        cacheKey,
+        documentKey,
+      };
     },
     (effect) => sql.withTransaction(effect).pipe(NodeSqliteClient.readOnly),
     (effect, input) =>
@@ -412,7 +453,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         // Release SQLite before decoding and parsing. Both frames describe one snapshot.
         const data = yield* snapshot(input, scans, renderedSnapshot);
         if (data.result) return Stream.succeed(data.result);
-        const { cwd, sequence, cacheKey, documentKey, sourceThreadIds } = data;
+        const { cwd, sequence, itemCount, cacheKey, documentKey } = data;
         const payloads = data.payloads ?? [];
         const toolPayloads = data.toolPayloads ?? [];
         const decode = (row: FindPayload) =>
@@ -422,13 +463,41 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               (cause) => new ProjectionStoreReadError({ threadId: input.threadId, cause }),
             ),
           );
-        // Answers rendered inside question cards must not appear as separate matches.
+        // An answered question card shows its questions and answers, including an answer sent
+        // during the same run, which must not match again as its own message.
         const foldedAnswerRunIds = new Map<string, OrchestrationV2TurnItem["runId"]>();
+        const answeredCards = new Map<number, ScanDocument>();
         for (const payload of payloads) {
           if (payload.type !== "user_input_request") continue;
-          const { item } = yield* decode(payload);
-          if (item.type === "user_input_request" && item.questionAnswer)
-            foldedAnswerRunIds.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
+          const decoded = yield* decode(payload);
+          const { item } = decoded;
+          if (item.type !== "user_input_request" || !item.questionAnswer) continue;
+          foldedAnswerRunIds.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
+          // The timeline replaces an answered Claude resume prompt with its run's compaction.
+          if (
+            item.runId !== null &&
+            data.compactedRunIds?.has(item.runId) &&
+            claudeResumeCompactionAge(item.questionAnswer) !== null
+          )
+            continue;
+          const answer = item.questionAnswer;
+          const ids = new Set([
+            ...Object.keys(answer.questionTextById ?? {}),
+            ...Object.keys(answer.answers),
+            ...Object.keys(answer.attachmentsByQuestionId),
+          ]);
+          const segments = [...ids].flatMap((id) => {
+            const question = item.questions.find((candidate) => candidate.id === id);
+            return [
+              answer.questionTextById?.[id] || question?.question,
+              answerText(answer.answers[id], question),
+            ].filter((text): text is string => Boolean(text));
+          });
+          answeredCards.set(payload.position, {
+            ...documentFor(decoded, 0),
+            content: segments,
+            sourceLength: segments.reduce((sum, text) => sum + text.length, 0),
+          });
         }
         // The timeline hides an empty reply's fallback when its run shows an HTML render or MCP app.
         const embeddedResultRunIds = new Set<OrchestrationV2TurnItem["runId"]>();
@@ -445,36 +514,86 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           data.rendered ??
           payloads.filter(
             (row) =>
-              row.type !== "user_input_request" &&
+              (row.type !== "user_input_request" || answeredCards.has(row.position)) &&
               !(row.type === "user_message" && foldedAnswerRunIds.get(row.entryId) === row.runId),
           );
-        const documents = new Map<number, FindDocument & RenderedDocument>();
-        const count = Effect.fnUntraced(function* (row: FindPayload | RenderedDocument) {
+        const documents = new Map<number, FindDocument & ScanDocument>();
+        // Large bodies this scan resolved; the first LARGE_TEXT_CAPACITY stay in the LRU so
+        // additional large messages do not evict earlier ones and cause thrashing on every keystroke.
+        const largeSeen = MutableHashMap.empty<TextKey, readonly string[]>();
+        const largeSegments = Effect.fnUntraced(function* (key: TextKey) {
+          const seen = MutableHashMap.get(largeSeen, key);
+          if (Option.isSome(seen)) return seen.value;
+          const held = yield* Cache.getOption(textCache.largeText, key);
+          const segments = Option.isSome(held)
+            ? held.value
+            : MutableHashMap.size(largeSeen) >= LARGE_TEXT_CAPACITY
+              ? yield* parse(key)
+              : yield* Cache.get(textCache.largeText, key);
+          MutableHashMap.set(largeSeen, key, segments);
+          return segments;
+        });
+        let selectSource: ReturnType<ThreadFindTextModule["threadFindSourceSelector"]> | undefined;
+        let scannedLength = 0;
+        const count = Effect.fnUntraced(function* (row: FindPayload | ScanDocument) {
           const cached = documents.get(row.position);
           if (cached) return cached;
-          let rendered: RenderedDocument;
-          if ("segments" in row) {
-            rendered = row;
+          let source: ScanDocument;
+          if ("content" in row) {
+            source = row;
+          } else if (row.type === "user_input_request") {
+            source = answeredCards.get(row.position)!;
           } else {
             const decoded = yield* decode(row);
             const key = textKey(decoded.item, cwd, input.skills ?? [], input.theme);
-            const segments =
+            const hidden =
               decoded.item.type === "assistant_message" &&
               row.emptyText &&
-              embeddedResultRunIds.has(decoded.item.runId)
-                ? []
-                : yield* Cache.get(
-                    key.text.length <= 32_768 ? textCache.text : textCache.largeText,
-                    key,
+              embeddedResultRunIds.has(decoded.item.runId);
+            source = {
+              ...documentFor(decoded, 0),
+              content: hidden ? [] : key,
+              sourceLength: key.text.length,
+            };
+          }
+          const { content } = source;
+          let segments: readonly string[] = [];
+          if (content instanceof TextKey) {
+            selectSource ??= (yield* loadThreadFindText).threadFindSourceSelector(
+              input.query,
+              cwd,
+              content.skills.length > 0,
+            );
+            const text =
+              content.role === "plan"
+                ? content.text
+                : selectSource(
+                    content.text,
+                    content.role === "assistant" && content.text.length <= LARGE_TEXT_THRESHOLD,
                   );
-            rendered = { ...documentFor(decoded, 0), segments, sourceLength: key.text.length };
+            if (text !== undefined) {
+              const key = text === content.text ? content : new TextKey({ ...content, text });
+              segments =
+                text.length <= LARGE_TEXT_THRESHOLD
+                  ? yield* Cache.get(textCache.text, key)
+                  : yield* largeSegments(key);
+              // A section answers this query only. Keep the original source for later words.
+              if (key === content) source = { ...source, content: segments };
+            }
+          } else {
+            segments = content;
           }
           const document = {
-            ...rendered,
-            count: countSegments(rendered.segments, input.query),
+            ...source,
+            count: countSegments(segments, input.query),
           };
           documents.set(row.position, document);
-          yield* Effect.yieldNow;
+          // Cache misses yield in parse. Bound scans of both tiny and large skipped rows.
+          scannedLength += document.sourceLength;
+          if (scannedLength >= RENDERED_SCAN_BATCH_LENGTH || documents.size % 128 === 0) {
+            scannedLength = 0;
+            yield* Effect.yieldNow;
+          }
           return document;
         });
         const finish = Effect.gen(function* () {
@@ -484,18 +603,22 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             ordered.length <= 8192 &&
             ordered.reduce(
               (size, doc) =>
-                size + doc.sourceLength + doc.segments.reduce((sum, text) => sum + text.length, 0),
+                size +
+                doc.sourceLength +
+                (doc.content instanceof TextKey
+                  ? 0
+                  : doc.content.reduce((sum, text) => sum + text.length, 0)),
               0,
             ) <= 2_097_152
-              ? { key: documentKey, sequence, documents: ordered, sourceThreadIds }
+              ? { key: documentKey, sequence, itemCount, documents: ordered }
               : undefined;
           scans.delete(cacheKey);
           scans.set(cacheKey, {
             sequence,
+            itemCount,
             documents: ordered.map(
-              ({ segments: _segments, sourceLength: _sourceLength, ...document }) => document,
+              ({ content: _content, sourceLength: _sourceLength, ...document }) => document,
             ),
-            sourceThreadIds,
           });
           if (scans.size > 8) {
             const oldest = scans.keys().next().value;

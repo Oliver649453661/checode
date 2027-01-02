@@ -25,10 +25,13 @@ import {
   type ThreadId,
 } from "@cheche/contracts";
 import type { MuseSettings } from "../settings.ts";
+import { TERMINAL_OUTPUT_TAIL_CHARS } from "@cheche/shared/terminalOutput";
 import { imageMimeTypeFromBytes } from "@cheche/shared/image";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@cheche/shared/model";
 import { formatDuration } from "@cheche/shared/orchestrationTiming";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -102,7 +105,7 @@ import {
   subagentThreadTitle,
 } from "@cheche/provider-core/server/subagentProjection";
 import { turnScopedSelectionTransition } from "@cheche/provider-core/server/selectionTransition";
-import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
+import { isMuseCommand, museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
 const MUSE_PROVIDER = ProviderDriverKind.make("muse");
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
@@ -218,6 +221,9 @@ export interface MuseAdapterV2Options {
   };
 }
 
+const liveCommandTail = (output: string | undefined) =>
+  (output ?? "").slice(-4 * TERMINAL_OUTPUT_TAIL_CHARS);
+
 interface ActiveTurn {
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   providerTurn: OrchestrationV2ProviderTurn;
@@ -226,7 +232,10 @@ interface ActiveTurn {
   readonly items: Map<string, MuseItem>;
   readonly ordinals: Map<string, number>;
   readonly started: Map<string, DateTime.Utc>;
+  readonly publishedNodeStatuses: Map<string, OrchestrationV2TurnItemStatus>;
   readonly dirty: Set<string>;
+  /** Commands whose viewers hold the output so far. */
+  readonly streamedCommands: Set<string>;
   readonly settledRequests: Set<string>;
   readonly retries: Array<MuseRetryRow>;
   readonly done: Deferred.Deferred<void>;
@@ -289,6 +298,19 @@ const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "wo
 // Reminder children and other runtime items can start while the model is still retrying.
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
+
+type CachedMuseDecoder = (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
+const museDecoderCache = new WeakMap<object, CachedMuseDecoder>();
+const getMuseDecoder = <A, I>(
+  schema: Schema.Codec<A, I>,
+): ((input: unknown) => Effect.Effect<A, Schema.SchemaError>) => {
+  let cached = museDecoderCache.get(schema);
+  if (cached === undefined) {
+    cached = Schema.decodeUnknownEffect(schema) as CachedMuseDecoder;
+    museDecoderCache.set(schema, cached);
+  }
+  return cached as (input: unknown) => Effect.Effect<A, Schema.SchemaError>;
+};
 
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   options: MuseAdapterV2Options,
@@ -379,7 +401,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
         Queue.offer(events, event).pipe(Effect.asVoid);
       const decode = <A, I>(schema: Schema.Codec<A, I>, data: unknown) =>
-        Schema.decodeUnknownEffect(schema)(data).pipe(
+        getMuseDecoder(schema)(data).pipe(
           Effect.mapError((cause) => protocolError("Invalid Muse protocol response", cause)),
         );
       const request = (
@@ -835,6 +857,37 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           return;
         }
         const text = item.text ?? item.summary?.join("\n") ?? item.fallbackText ?? "";
+        const previousNodeStatus = turn.publishedNodeStatuses.get(item.itemId);
+        // Emit node.updated before message/turn_item only on initial publication or status change.
+        if (!streaming || previousNodeStatus !== status) {
+          turn.publishedNodeStatuses.set(item.itemId, status);
+          yield* emit({
+            type: "node.updated",
+            driver: MUSE_PROVIDER,
+            node: {
+              id: base.nodeId,
+              threadId: base.threadId,
+              runId: base.runId,
+              parentNodeId: turn.input.rootNodeId,
+              rootNodeId: turn.input.rootNodeId,
+              kind:
+                item.kind === "agentMessage"
+                  ? "assistant_message"
+                  : item.kind === "reasoning"
+                    ? "reasoning"
+                    : "tool_call",
+              status,
+              countsForRun: false,
+              providerThreadId: base.providerThreadId,
+              providerTurnId: base.providerTurnId,
+              nativeItemRef: base.nativeItemRef,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: base.startedAt,
+              completedAt: base.completedAt,
+            },
+          });
+        }
         let turnItem: OrchestrationV2TurnItem;
         if (item.kind === "agentMessage") {
           const messageId = idAllocator.derive.messageFromProviderItem({
@@ -869,33 +922,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         } else {
           turnItem = { ...base, ...museToolPresentation(item, status) };
         }
-        yield* emit({
-          type: "node.updated",
-          driver: MUSE_PROVIDER,
-          node: {
-            id: base.nodeId,
-            threadId: base.threadId,
-            runId: base.runId,
-            parentNodeId: turn.input.rootNodeId,
-            rootNodeId: turn.input.rootNodeId,
-            kind:
-              item.kind === "agentMessage"
-                ? "assistant_message"
-                : item.kind === "reasoning"
-                  ? "reasoning"
-                  : "tool_call",
-            status,
-            countsForRun: false,
-            providerThreadId: base.providerThreadId,
-            providerTurnId: base.providerTurnId,
-            nativeItemRef: base.nativeItemRef,
-            runtimeRequestId: null,
-            checkpointScopeId: null,
-            startedAt: base.startedAt,
-            completedAt: base.completedAt,
-          },
-        });
         yield* emit({ type: "turn_item.updated", driver: MUSE_PROVIDER, turnItem });
+        if (
+          streaming &&
+          turnItem.type === "command_execution" &&
+          turn.streamedCommands.has(item.itemId)
+        ) {
+          yield* emit({
+            type: "command_output.delta",
+            driver: MUSE_PROVIDER,
+            threadId: turnItem.threadId,
+            itemId: turnItem.id,
+            chunk: liveCommandTail(turnItem.output),
+            replace: true,
+          });
+        }
         if (item.kind === "workflow") yield* publishWorkflowAgents(turn, item, base, status);
       });
       const publishWorkflowAgents = Effect.fnUntraced(function* (
@@ -1545,6 +1586,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             }
             if (item === previous) return;
             turn.items.set(item.itemId, item);
+            if (item.visibleOutput !== previous.visibleOutput && isMuseCommand(item)) {
+              // A stored update repeats the whole output; viewers of the row get only the chunk.
+              const streamed = turn.streamedCommands.has(item.itemId);
+              turn.streamedCommands.add(item.itemId);
+              yield* emit({
+                type: "command_output.delta",
+                driver: MUSE_PROVIDER,
+                threadId: turn.input.threadId,
+                itemId: baseItem(turn, item.itemId, yield* DateTime.now).id,
+                ...(streamed
+                  ? { chunk: delta.delta, snapshot: () => liveCommandTail(item.visibleOutput) }
+                  : { chunk: liveCommandTail(item.visibleOutput), replace: true }),
+              });
+              return;
+            }
             turn.dirty.add(item.itemId);
             if (!turn.flushScheduled) {
               turn.flushScheduled = true;
@@ -1794,12 +1850,17 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const launchHost = Effect.fnUntraced(function* () {
         const epoch = ++hostEpoch;
         const mcpSession = yield* mcpSessions.read(input.threadId);
+        const platform = yield* HostProcess.Platform;
         const environment = McpProviderSession.withAgentDeviceEnvironment(
-          {
-            ...options.environment,
-            // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            CHECODE_THREAD_ID: input.threadId,
-          },
+          mergeEnvironmentVariables(
+            options.environment,
+            {
+              ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
+              // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
+              CHECODE_THREAD_ID: input.threadId,
+            },
+            platform,
+          ),
           mcpSession,
         );
         const launch = yield* agentScope.wrap({
@@ -2155,7 +2216,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           items: new Map(),
           ordinals: new Map(),
           started: new Map(),
+          publishedNodeStatuses: new Map(),
           dirty: new Set(),
+          streamedCommands: new Set(),
           settledRequests: new Set(),
           retries: [],
           done: yield* Deferred.make<void>(),

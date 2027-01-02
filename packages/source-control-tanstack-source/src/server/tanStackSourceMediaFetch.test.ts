@@ -1,7 +1,8 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as Credentials from "./TanStackSourceCredentials.ts";
@@ -9,7 +10,7 @@ import * as TanStackSourceMediaFetch from "./tanStackSourceMediaFetch.ts";
 
 const ASSET = "https://source.tanstack.com/acme/app.private/assets/shots/home.png";
 
-const harness = (signedIn: boolean, respond: (url: string) => Response) => {
+const harness = (respond: (url: string) => Response) => {
   const requests: Array<{
     url: string;
     authorization?: string;
@@ -17,14 +18,13 @@ const harness = (signedIn: boolean, respond: (url: string) => Response) => {
     ifNoneMatch?: string;
     ifModifiedSince?: string;
   }> = [];
+  const credentialsLayer = Credentials.layer.pipe(
+    Layer.provide(TestSourceControlHost.layer()),
+    Layer.provide(Layer.succeed(HostProcess.Environment, { SRC_TOKEN: "reader" })),
+    Layer.provide(Layer.succeed(HostProcess.WorkingDirectory, "/server")),
+  );
   const layer = Layer.merge(
-    Layer.mock(Credentials.TanStackSourceCredentials)({
-      get: (host) =>
-        signedIn
-          ? Effect.succeed({ host, token: Redacted.make("reader"), source: "src" as const })
-          : Effect.fail(new Credentials.TanStackSourceNotSignedInError({ host })),
-      invalidate: () => Effect.void,
-    }),
+    credentialsLayer,
     Layer.succeed(
       HttpClient.HttpClient,
       HttpClient.make((request) =>
@@ -61,7 +61,7 @@ const fetchOnce = (
 
 describe("TanStackSourceMediaFetch", () => {
   it.effect("reads a private repository's asset with the reader's Source token", () => {
-    const { layer, requests } = harness(true, () => new Response(null, { status: 206 }));
+    const { layer, requests } = harness(() => new Response(null, { status: 206 }));
     return Effect.gen(function* () {
       expect(yield* fetchOnce(ASSET)).toBe(206);
       expect(requests).toEqual([
@@ -72,7 +72,7 @@ describe("TanStackSourceMediaFetch", () => {
 
   it.effect("keeps the token off any host a redirect leads to", () => {
     const storage = "https://storage.example.test/object?sig=1";
-    const { layer, requests } = harness(true, (url) =>
+    const { layer, requests } = harness((url) =>
       url === ASSET
         ? new Response(null, { status: 302, headers: { location: storage } })
         : new Response(null, { status: 200 }),
@@ -89,10 +89,9 @@ describe("TanStackSourceMediaFetch", () => {
   it.effect("returns upstream 304 Not Modified directly and after redirects", () => {
     const storage = "https://storage.example.test/object?sig=1";
     const direct = harness(
-      true,
       () => new Response(null, { status: 304, headers: { etag: '"src-v1"' } }),
     );
-    const redirected = harness(true, (url) =>
+    const redirected = harness((url) =>
       url === ASSET
         ? new Response(null, { status: 302, headers: { location: storage } })
         : new Response(null, { status: 304, headers: { etag: '"src-v2"' } }),

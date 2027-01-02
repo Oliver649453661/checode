@@ -6,6 +6,7 @@ import * as NodeSqlite from "node:sqlite";
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -232,6 +233,11 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
     Effect.sync(() => db.close()),
   );
 });
+
+export class ServerOwnership extends Context.Service<
+  ServerOwnership,
+  Effect.Success<ReturnType<typeof acquireServerOwnership>>
+>()("che/serverOwnership") {}
 
 /** Hold an exclusive lock on the state directory until the scope closes. */
 export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(function* (

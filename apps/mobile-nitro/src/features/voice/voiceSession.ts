@@ -218,6 +218,7 @@ class GlobalVoiceSession {
       }
     });
     this.controller = new VoiceInputController({
+      retryFailedRecording: true,
       resolve: mNow,
       recorder: this.recorder,
       getTranscriber: () => {

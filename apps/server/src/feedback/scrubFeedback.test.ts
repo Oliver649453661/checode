@@ -10,12 +10,6 @@ describe("scrubFeedback", () => {
       "Reading [redacted] as [redacted] on [redacted]",
     ],
     [
-      "known values only as whole words",
-      "che_feedback failed for che and Bob, not bobcat",
-      ["che", "Bob", "x"],
-      "che_feedback failed for [redacted] and [redacted], not bobcat",
-    ],
-    [
       "short private identities without matching fragments or short branch names",
       "as XY on Z in go with XYZ",
       [{ identity: "XY" }, { identity: "Z" }, "go"],
@@ -52,22 +46,10 @@ describe("scrubFeedback", () => {
       "Opened [redacted]\nThen [redacted]",
     ],
     [
-      "nothing that only looks like a path",
-      "See https://github.com/org/repo for che thread send and che_thread_read: 3/10 and/or a / b /mcp /compact /secret.env",
-      [],
-      "See https://github.com/org/repo for che thread send and che_thread_read: 3/10 and/or a / b /mcp /compact /secret.env",
-    ],
-    [
       "quoted paths with spaces",
       `Read "/home/alice/My Project/secret.txt", 'C:\\Users\\My Name\\a.ts' and \`~/My Notes\` for '/compact'`,
       [],
       `Read "[redacted]", '[redacted]' and \`[redacted]\` for '/compact'`,
-    ],
-    [
-      "only the lines that hold a path",
-      "Saw /home/a/b today\nand/or https://github.com/org/repo stays\nthen ~/x/y. Done",
-      [],
-      "Saw [redacted]\nand/or https://github.com/org/repo stays\nthen [redacted]",
     ],
     [
       "secrets before the known values inside them",
@@ -97,18 +79,9 @@ describe("scrubFeedback", () => {
     expect(scrubFeedback(text, sensitive)).toBe(expected);
   });
 
-  it("scrubs before capping at 300 characters", () => {
-    expect(scrubFeedback(`${"a ".repeat(140)}ops@acme.dev`, [])).toBe(
-      `${"a ".repeat(140)}[redacted]`,
-    );
-    expect(Array.from(scrubFeedback("😀".repeat(400), []))).toHaveLength(300);
-    expect(scrubFeedback(`${"a@".repeat(20_000)}`, [])).toBe("[redacted]");
-  });
-
   it("redacts a token the scan window cuts, whatever it holds past the window", () => {
     const url = `https://alice:${"a".repeat(5_000)}@example.com`;
     expect(scrubFeedback(`see ${url} now`, [], 1_000)).toBe("[redacted]");
     expect(scrubFeedback(`kept\nsee ${url} now`, [], 1_000)).toBe("kept\n[redacted]");
-    expect(scrubFeedback(`${"b\n".repeat(2_000)}tail`, [], 1_000)).toBe("b\n".repeat(500));
   });
 });

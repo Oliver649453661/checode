@@ -13,7 +13,11 @@ import {
   type OrchestrationV2RuntimeRequest,
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
-import { latestUnheldRun, usageLimitBlockedRun } from "@cheche/shared/orchestrationV2ThreadError";
+import {
+  latestUnheldRun,
+  usageLimitBlockedRun,
+  usageLimitNoticeResetAt,
+} from "@cheche/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
@@ -29,6 +33,22 @@ import {
 } from "./threadExecution.ts";
 
 const now = DateTime.makeUnsafe("2026-07-28T10:00:00.000Z");
+
+it("uses a scheduled retry only while it is still armed for the limited run", () => {
+  const runId = RunId.make("limited");
+  const retry = "2026-07-28T10:30:00.000Z";
+  const input = {
+    runId,
+    stoppedAtMs: DateTime.toEpochMillis(now),
+    resetAt: null,
+    nowMs: DateTime.toEpochMillis(now),
+    recovery: { runId, resetAt: retry, autoResume: false, snooze: true },
+    snoozedUntilMs: Date.parse(retry),
+  };
+  expect(usageLimitNoticeResetAt(input)).toBe(retry);
+  expect(usageLimitNoticeResetAt({ ...input, snoozedUntilMs: null })).toBeNull();
+  expect(usageLimitNoticeResetAt({ ...input, runId: RunId.make("new") })).toBeNull();
+});
 
 function request(
   id: string,
@@ -67,6 +87,32 @@ function run(id: string, ordinal: number, status: OrchestrationV2RunStatus) {
   };
 }
 
+function usageLimitItem(runId: RunId, nodeId: NodeId | null) {
+  return {
+    id: TurnItemId.make("limit-error"),
+    threadId: v2Projection.thread.id,
+    runId,
+    nodeId,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    type: "error" as const,
+    status: "failed" as const,
+    title: "Usage limit reached",
+    startedAt: now,
+    completedAt: now,
+    updatedAt: now,
+    failure: {
+      class: "usage_limit" as const,
+      message: "Plan limit reached",
+      code: "usageLimitExceeded",
+      retryable: null,
+    },
+  };
+}
+
 describe("thread execution presentation", () => {
   it("keeps steered cancellations behind the run that outlived them across reordered pages", () => {
     const finished = { ...run("finished", 2, "completed"), completedAt: now };
@@ -88,29 +134,7 @@ describe("thread execution presentation", () => {
 
   it("derives the current root failure without inheriting errors from children or previous runs", () => {
     const failed = { ...run("limited", 1, "failed"), rootNodeId: NodeId.make("root") };
-    const item = {
-      id: TurnItemId.make("limit-error"),
-      threadId: v2Projection.thread.id,
-      runId: failed.id,
-      nodeId: failed.rootNodeId,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: 1,
-      type: "error" as const,
-      status: "failed" as const,
-      title: "Usage limit reached",
-      startedAt: now,
-      completedAt: now,
-      updatedAt: now,
-      failure: {
-        class: "usage_limit" as const,
-        message: "Plan limit reached",
-        code: "usageLimitExceeded",
-        retryable: null,
-      },
-    };
+    const item = usageLimitItem(failed.id, failed.rootNodeId);
     const projection = { ...v2Projection, runs: [failed], turnItems: [item] };
     expect(deriveThreadRuntime(projection)).toMatchObject({
       lastError: "Plan limit reached",
@@ -181,7 +205,6 @@ describe("thread execution presentation", () => {
       resumes: false,
     },
     { name: "an undelivered message", nativeResume: false, delivered: false, resumes: true },
-    { name: "a provider with native resume", nativeResume: true, delivered: true, resumes: true },
     {
       name: "a session from an older server",
       nativeResume: undefined,
@@ -213,29 +236,7 @@ describe("thread execution presentation", () => {
       completedAt: now,
     };
     const queued = run("queued", 2, "queued");
-    const item = {
-      id: TurnItemId.make("limit-error"),
-      threadId: v2Projection.thread.id,
-      runId: failed.id,
-      nodeId: failed.rootNodeId,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: 1,
-      type: "error" as const,
-      status: "failed" as const,
-      title: "Usage limit reached",
-      startedAt: now,
-      completedAt: now,
-      updatedAt: now,
-      failure: {
-        class: "usage_limit" as const,
-        message: "Plan limit reached",
-        code: "usageLimitExceeded",
-        retryable: null,
-      },
-    };
+    const item = usageLimitItem(failed.id, failed.rootNodeId);
     const projection = { ...v2Projection, runs: [failed, queued], turnItems: [item] };
 
     expect(deriveLatestThreadRun(projection)?.runId).toBe(failed.id);

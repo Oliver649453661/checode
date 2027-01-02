@@ -1,16 +1,24 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- tests free-space calculations against the host filesystem.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
+import { symlinksSupported } from "@cheche/shared/testing/symlinks";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
+import { BUILD_MIGRATION_HEAD } from "./Migrations.ts";
 import * as Sqlite from "./Sqlite.ts";
 
 it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
@@ -110,13 +118,80 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
       }),
     );
 
+    it.effect("refuses startup and offline repair without checkpointing an incompatible WAL", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "che-incompatible-" });
+        const dbPath = path.join(directory, "statev2.sqlite");
+        const paths = {
+          dbPath,
+          serverRuntimeStatePath: path.join(directory, "server-runtime.json"),
+        };
+        yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
+        const target = yield* maintenance.inspect(dbPath);
+
+        // Restore a crash snapshot with the new migration committed only in the WAL.
+        const main = yield* fs.readFile(dbPath);
+        const wal = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO effect_sql_migrations (migration_id, name)
+            VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureLayout')`;
+          return yield* fs.readFile(`${dbPath}-wal`);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+        yield* fs.writeFile(dbPath, main);
+        yield* fs.writeFile(`${dbPath}-wal`, wal);
+
+        yield* fs.writeFileString(path.join(directory, "reclaim-requested"), "0");
+        const startup = yield* DatabaseMaintenance.withReclaimOnExit(
+          paths,
+          Layer.launch(Sqlite.layerFromPath(dbPath)),
+        ).pipe(Effect.flip);
+        assert.equal(startup._tag, "MigrationError");
+        assert.isFalse(yield* fs.exists(DatabaseMaintenance.reclaimFailurePath(path, dbPath)));
+
+        const refused = yield* maintenance.compact(dbPath, target).pipe(Effect.flip);
+        assert.equal(refused._tag, "MigrationError");
+        assert.include(refused.message, "FutureLayout");
+        assert.deepEqual(yield* fs.readFile(dbPath), main);
+        assert.deepEqual(yield* fs.readFile(`${dbPath}-wal`), wal);
+      }),
+    );
+
     it.effect("runs a repair requested from Settings once and keeps its failure for Settings", () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-requested-reclaim-" });
         const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
-        const files = DatabaseMaintenance.reclaimFiles(path, dbPath);
+        const failure = DatabaseMaintenance.reclaimFailurePath(path, dbPath);
+        const paths = {
+          dbPath,
+          serverRuntimeStatePath: path.join(path.dirname(dbPath), "server-runtime.json"),
+        };
+        const clock = yield* Clock.Clock;
+        const restarted = yield* Deferred.make<void>();
+        const restart = Deferred.succeed(restarted, undefined).pipe(Effect.asVoid);
+        const shutdown = (
+          file: FileSystem.File.Info,
+          requestedAt: number,
+          expectedAutoVacuum = 0,
+        ) =>
+          DatabaseMaintenance.withReclaimOnExit(
+            paths,
+            Effect.gen(function* () {
+              const pending = yield* DatabaseMaintenance.ReclaimOnExit;
+              if (!pending) return yield* Effect.die("Missing restart handler");
+              yield* Deferred.succeed(pending, {
+                file,
+                autoVacuum: expectedAutoVacuum,
+                requestedAt,
+                restart,
+              });
+              return yield* Effect.never;
+            }),
+          ).pipe(Effect.provideService(Clock.Clock, { ...clock, sleep: () => Effect.void }));
         yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(dbPath)));
         const autoVacuum = Effect.flatMap(
           SqlClient.SqlClient,
@@ -133,35 +208,65 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           yield* sql`INSERT INTO retained_data VALUES ('keep')`;
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
 
-        // Every server exit runs this; without a request it must leave the database alone.
-        yield* DatabaseMaintenance.runRequestedReclaim(dbPath);
+        const requestedAt = yield* Clock.currentTimeMillis;
+        const weekAgo = requestedAt - Duration.toMillis(Duration.days(7));
+        const original = yield* fs.stat(dbPath);
+        // The launcher can stop this process while the final disk check is in flight.
+        const directory = yield* fs.realPath(path.dirname(dbPath));
+        const checking = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const interrupted = yield* shutdown(original, requestedAt).pipe(
+          Effect.provideService(Layer.CurrentMemoMap, yield* Layer.makeMemoMap),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            stat: (target) =>
+              target === directory
+                ? Deferred.succeed(checking, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.andThen(fs.stat(target)),
+                  )
+                : fs.stat(target),
+          }),
+          Effect.forkChild,
+        );
+        yield* Effect.raceFirst(Deferred.await(checking), Fiber.join(interrupted));
+        yield* Effect.sync(() => interrupted.interruptUnsafe());
+        yield* Deferred.succeed(resume, undefined);
+        yield* Fiber.await(interrupted);
+        assert.isFalse(yield* Deferred.isDone(restarted));
         assert.equal(yield* autoVacuum, 0);
 
-        yield* fs.writeFileString(files.request, "");
-        yield* fs.writeFileString(files.failure, "an earlier failure");
-        yield* DatabaseMaintenance.runRequestedReclaim(dbPath);
-        assert.isFalse(yield* fs.exists(files.request));
-        assert.isFalse(yield* fs.exists(files.failure));
+        yield* shutdown(original, weekAgo);
+        assert.equal(yield* autoVacuum, 0);
+        assert.equal(
+          yield* fs.readFileString(failure),
+          "The repair request expired. Request a new repair in Settings.",
+        );
+
+        const changed = "The database changed. Check storage and try again.";
+        yield* fs.rename(dbPath, `${dbPath}.old`);
+        yield* fs.copyFile(`${dbPath}.old`, dbPath);
+        yield* shutdown(original, requestedAt);
+        assert.equal(yield* autoVacuum, 0, "a request cannot transfer to a replacement file");
+        assert.equal(yield* fs.readFileString(failure), changed);
+
+        const file = yield* fs.stat(dbPath);
+        yield* shutdown(file, requestedAt);
+        assert.isFalse(yield* fs.exists(failure));
         assert.equal(yield* autoVacuum, 2);
         yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           assert.deepEqual(yield* sql`SELECT value FROM retained_data`, [{ value: "keep" }]);
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
 
-        const brokenPath = path.join(baseDir, "broken", "statev2.sqlite");
-        const broken = DatabaseMaintenance.reclaimFiles(path, brokenPath);
-        yield* fs.makeDirectory(path.dirname(brokenPath));
-        yield* fs.writeFileString(brokenPath, "not a database");
-        yield* fs.writeFileString(broken.request, "");
-        yield* DatabaseMaintenance.runRequestedReclaim(brokenPath);
-        assert.isFalse(
-          yield* fs.exists(broken.request),
-          "a failed repair must not rerun on every exit",
-        );
-        assert.equal(
-          yield* fs.readFileString(broken.failure),
-          new DatabaseMaintenance.DatabaseCompactError({ path: brokenPath, cause: null }).message,
-        );
+        // Same file, but someone already enabled incremental vacuum before shutdown.
+        yield* shutdown(file, requestedAt);
+        assert.equal(yield* fs.readFileString(failure), changed);
+
+        // A request made for a database that already shrinks on its own still repairs it.
+        yield* shutdown(file, requestedAt, 2);
+        assert.isFalse(yield* fs.exists(failure));
+        assert.equal(yield* autoVacuum, 2);
       }),
     );
 
@@ -209,10 +314,11 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
 
         const sizeBefore = (yield* fs.stat(dbPath)).size;
+        const target = yield* maintenance.inspect(dbPath);
         const refused = yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           yield* sql`SELECT value FROM retained_data`;
-          return yield* maintenance.compact(dbPath).pipe(Effect.flip);
+          return yield* maintenance.compact(dbPath, target).pipe(Effect.flip);
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
         assert.equal(refused._tag, "DatabaseInUseError");
         assert.equal((yield* fs.stat(dbPath)).size, sizeBefore);
@@ -222,7 +328,7 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         let activeNanos = 0n;
         const steps: string[] = [];
         const result = yield* maintenance
-          .compact(dbPath, (step) => Effect.sync(() => steps.push(step)))
+          .compact(dbPath, target, (step) => Effect.sync(() => steps.push(step)))
           .pipe(
             Effect.provideService(Clock.Clock, {
               ...clock,
@@ -267,10 +373,310 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         const linked = path.join(home, "statev2.sqlite");
         yield* fs.symlink(path.join(data, "statev2.sqlite"), linked);
 
-        const shortfall = yield* DatabaseMaintenance.reclaimSpaceShortfall(linked, 2 ** 52);
-        assert.isNotNull(shortfall);
-        assert.equal(shortfall?.directory, yield* fs.realPath(data));
+        const shortfall = yield* DatabaseMaintenance.checkReclaimSpace(linked, 2 ** 52).pipe(
+          Effect.flip,
+        );
+        assert.strictEqual(shortfall._tag, "DatabaseInsufficientSpaceError");
+        assert.include(shortfall.message, yield* fs.realPath(data));
       }),
+    );
+
+    it.effect(
+      "rejects Windows symlinked database inspect and compact when both WALs are non-empty",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const linkDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-win-wal-link-" });
+          const targetDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-win-wal-target-" });
+          const targetDb = path.join(targetDir, "statev2.sqlite");
+          const linkDb = path.join(linkDir, "statev2.sqlite");
+          yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(targetDb)));
+          yield* fs.writeFileString(`${linkDb}-wal`, "link-side wal frames");
+          yield* fs.writeFileString(`${targetDb}-wal`, "target-side wal frames");
+
+          const targetStat = yield* fs.stat(targetDb);
+          const simulatedLinkFs = FileSystem.FileSystem.of({
+            ...fs,
+            exists: (target) => (target === linkDb ? Effect.succeed(true) : fs.exists(target)),
+            realPath: (target) =>
+              target === linkDb ? Effect.succeed(targetDb) : fs.realPath(target),
+            lstat: (target) =>
+              target === linkDb
+                ? Effect.succeed({ ...targetStat, type: "SymbolicLink" as const })
+                : fs.lstat(target),
+          });
+
+          const provideWin32Link = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            effect.pipe(
+              Effect.provide(Layer.fresh(DatabaseMaintenance.layer)),
+              Effect.provideService(HostProcess.Platform, "win32"),
+              Effect.provideService(FileSystem.FileSystem, simulatedLinkFs),
+            );
+
+          const inspectError = yield* provideWin32Link(
+            Effect.flatMap(DatabaseMaintenance.DatabaseMaintenance, (service) =>
+              service.inspect(linkDb),
+            ),
+          ).pipe(Effect.flip);
+          assert.strictEqual(inspectError._tag, "DatabaseInspectError");
+          assert.include(String(inspectError.cause), "Both database paths have a WAL");
+
+          const compactError = yield* provideWin32Link(
+            Effect.flatMap(DatabaseMaintenance.DatabaseMaintenance, (service) =>
+              service.compact(linkDb),
+            ),
+          ).pipe(Effect.flip);
+          assert.strictEqual(compactError._tag, "DatabaseCompactError");
+          assert.include(String(compactError.cause), "Both database paths have a WAL");
+
+          const legacy = path.join(linkDir, "state.sqlite");
+          yield* fs.writeFileString(legacy, "legacy-placeholder");
+          const removeError = yield* provideWin32Link(
+            Effect.flatMap(DatabaseMaintenance.DatabaseMaintenance, (service) =>
+              service.removeLegacyDatabase(linkDb),
+            ),
+          ).pipe(Effect.flip);
+          assert.strictEqual(removeError._tag, "LegacyDatabaseRemoveError");
+          assert.include(String(removeError.cause), "Both database paths have a WAL");
+          assert.isTrue(yield* fs.exists(legacy));
+        }),
+    );
+
+    it.effect(
+      "honors target-side WAL when removeLegacyDatabase inspects a Windows symlinked database",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const linkDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-win-legacy-link-" });
+          const targetDir = yield* fs.makeTempDirectoryScoped({
+            prefix: "che-win-legacy-target-",
+          });
+          const targetDb = path.join(targetDir, "statev2.sqlite");
+          const linkDb = path.join(linkDir, "statev2.sqlite");
+          const legacy = path.join(linkDir, "state.sqlite");
+
+          yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(targetDb)));
+          const emptyMain = yield* fs.readFile(targetDb);
+          const migratedWal = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL`;
+            yield* sql`INSERT INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES ('legacy-project', 'Legacy', '/tmp/legacy', '[]', '2026-01-01', '2026-01-01')`;
+            yield* sql`INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              created_at, updated_at, payload_json
+            ) VALUES (
+              'legacy-thread', 'legacy-project', 'Legacy', 'codex', 'full-access', 'default',
+              '2026-01-01', '2026-01-01', '{}'
+            )`;
+            return yield* fs.readFile(`${targetDb}-wal`);
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: targetDb })));
+
+          // Keep a future-schema WAL snapshot at the target to verify checkBeforeMaintenance uses openPath.
+          yield* fs.writeFile(targetDb, emptyMain);
+          yield* fs.remove(`${targetDb}-wal`, { force: true });
+          yield* fs.remove(`${targetDb}-shm`, { force: true });
+          const futureWal = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL`;
+            yield* sql`INSERT INTO effect_sql_migrations (migration_id, name)
+              VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureInTargetWal')`;
+            return yield* fs.readFile(`${targetDb}-wal`);
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: targetDb })));
+
+          // Put the un-WALed base snapshot at linkDb so opening linkDb directly would miss targetDb-wal.
+          yield* fs.writeFile(linkDb, emptyMain);
+          yield* fs.writeFile(targetDb, emptyMain);
+          yield* fs.remove(`${targetDb}-shm`, { force: true });
+          yield* fs.writeFile(`${targetDb}-wal`, futureWal);
+
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, deleted_at TEXT)`;
+            yield* sql`CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT)`;
+            yield* sql`INSERT INTO projection_projects VALUES ('legacy-project', NULL)`;
+            yield* sql`INSERT INTO projection_threads VALUES ('legacy-thread', NULL)`;
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: legacy })));
+
+          const targetStat = yield* fs.stat(targetDb);
+          const simulatedLinkFs = FileSystem.FileSystem.of({
+            ...fs,
+            realPath: (target) =>
+              target === linkDb ? Effect.succeed(targetDb) : fs.realPath(target),
+            lstat: (target) =>
+              target === linkDb
+                ? Effect.succeed({ ...targetStat, type: "SymbolicLink" as const })
+                : fs.lstat(target),
+          });
+          const provideWin32Link = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            effect.pipe(
+              Effect.provide(Layer.fresh(DatabaseMaintenance.layer)),
+              Effect.provideService(HostProcess.Platform, "win32"),
+              Effect.provideService(FileSystem.FileSystem, simulatedLinkFs),
+            );
+
+          const futureError = yield* provideWin32Link(
+            Effect.flatMap(DatabaseMaintenance.DatabaseMaintenance, (service) =>
+              service.removeLegacyDatabase(linkDb),
+            ),
+          ).pipe(Effect.flip);
+          assert.strictEqual(futureError._tag, "MigrationError");
+          assert.include(futureError.message, "FutureInTargetWal");
+          assert.isTrue(yield* fs.exists(legacy));
+
+          // With migrated records committed only in targetDb-wal, removeLegacyDatabase sees them and succeeds.
+          yield* fs.writeFile(`${targetDb}-wal`, migratedWal);
+          yield* provideWin32Link(
+            Effect.flatMap(DatabaseMaintenance.DatabaseMaintenance, (service) =>
+              service.removeLegacyDatabase(linkDb),
+            ),
+          );
+          assert.isFalse(yield* fs.exists(legacy));
+        }),
+    );
+
+    it.effect(
+      "accounts for link-side and target-side WAL volumes in reclaim space checks on Windows symlinks",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const linkDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-win-space-link-" });
+          const targetDir = yield* fs.makeTempDirectoryScoped({
+            prefix: "che-win-space-target-",
+          });
+          const targetDb = path.join(targetDir, "statev2.sqlite");
+          const linkDb = path.join(linkDir, "statev2.sqlite");
+          yield* fs.writeFileString(targetDb, "");
+
+          const tempDir = NodeOS.tmpdir();
+          const tempStat = yield* fs.stat(tempDir);
+          const linkDirStat = yield* fs.stat(linkDir);
+          const targetDirStat = yield* fs.stat(targetDir);
+          const targetStat = yield* fs.stat(targetDb);
+          const linkStatFs = yield* Effect.promise(() => NodeFSP.statfs(linkDir));
+          const freeBytes = linkStatFs.bavail * linkStatFs.bsize;
+          const liveBytes = Math.floor((freeBytes * 0.7) / 1.1);
+          const copyBytes = Math.ceil(liveBytes * 1.1);
+
+          // Put linkDir on tempDir's volume and targetDir on a distinct volume.
+          const simulatedLinkFs = FileSystem.FileSystem.of({
+            ...fs,
+            realPath: (target) =>
+              target === linkDb ? Effect.succeed(targetDb) : fs.realPath(target),
+            lstat: (target) =>
+              target === linkDb
+                ? Effect.succeed({ ...targetStat, type: "SymbolicLink" as const })
+                : fs.lstat(target),
+            stat: (target) => {
+              if (target === linkDir) return Effect.succeed({ ...linkDirStat, dev: tempStat.dev });
+              if (target === targetDir) {
+                return Effect.succeed({ ...targetDirStat, dev: tempStat.dev + 1n });
+              }
+              return fs.stat(target);
+            },
+          });
+          const provideWin32 = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            effect.pipe(
+              Effect.provideService(HostProcess.Platform, "win32"),
+              Effect.provideService(FileSystem.FileSystem, simulatedLinkFs),
+            );
+
+          // Without a target-side WAL, Windows opens linkDb so temp + WAL share tempDir's volume (2 * copyBytes).
+          const linkError = yield* provideWin32(
+            DatabaseMaintenance.checkReclaimSpace(linkDb, liveBytes),
+          ).pipe(Effect.flip);
+          assert.strictEqual(linkError._tag, "DatabaseInsufficientSpaceError");
+          if (linkError._tag === "DatabaseInsufficientSpaceError") {
+            assert.strictEqual(linkError.directory, linkDir);
+            assert.strictEqual(linkError.neededBytes, 2 * copyBytes);
+          }
+          const linkShortfall = yield* provideWin32(
+            DatabaseMaintenance.reclaimSpaceShortfall(linkDb, liveBytes),
+          );
+          assert.deepInclude(linkShortfall, {
+            directory: linkDir,
+            neededBytes: 2 * copyBytes,
+          });
+
+          // With a non-empty target-side WAL, openPath switches to targetDb (distinct volume from tempDir).
+          yield* fs.writeFileString(`${targetDb}-wal`, "target-side wal frames");
+          yield* provideWin32(DatabaseMaintenance.checkReclaimSpace(linkDb, liveBytes));
+          assert.isNull(
+            yield* provideWin32(DatabaseMaintenance.reclaimSpaceShortfall(linkDb, liveBytes)),
+          );
+          const targetError = yield* provideWin32(
+            DatabaseMaintenance.checkReclaimSpace(linkDb, 2 ** 52),
+          ).pipe(Effect.flip);
+          assert.strictEqual(targetError._tag, "DatabaseInsufficientSpaceError");
+          if (targetError._tag === "DatabaseInsufficientSpaceError") {
+            assert.strictEqual(targetError.directory, targetDir);
+          }
+
+          // Dual non-empty WALs fail space checks rather than guessing a WAL volume.
+          yield* fs.writeFileString(`${linkDb}-wal`, "link-side wal frames");
+          const dualError = yield* provideWin32(
+            DatabaseMaintenance.checkReclaimSpace(linkDb, 1024),
+          ).pipe(Effect.flip);
+          assert.strictEqual(dualError._tag, "DualDatabaseWalError");
+        }),
+    );
+
+    it.effect.runIf(HostProcess.Platform.defaultValue() === "win32" && symlinksSupported)(
+      "preserves link-side WAL commits when inspecting and compacting a Windows symlinked database",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+          const linkDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-win-symlink-link-" });
+          const targetDir = yield* fs.makeTempDirectoryScoped({
+            prefix: "che-win-symlink-target-",
+          });
+          const targetDb = path.join(targetDir, "statev2.sqlite");
+          const linkDb = path.join(linkDir, "statev2.sqlite");
+
+          yield* Effect.void.pipe(Effect.provide(Sqlite.layerFromPath(targetDb)));
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA auto_vacuum = NONE`;
+            yield* sql`VACUUM`;
+            yield* sql`CREATE TABLE retained_data (value TEXT)`;
+            yield* sql`INSERT INTO retained_data VALUES ('base')`;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: targetDb })));
+
+          yield* fs.symlink(targetDb, linkDb);
+
+          // Leave a committed row only in the link-side WAL (and none beside the symlink target).
+          const mainSnapshot = yield* fs.readFile(targetDb);
+          const linkWal = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA journal_mode = WAL`;
+            yield* sql`INSERT INTO retained_data VALUES ('from-link-wal')`;
+            return yield* fs.readFile(`${linkDb}-wal`);
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: linkDb })));
+          yield* fs.writeFile(targetDb, mainSnapshot);
+          yield* fs.remove(`${targetDb}-wal`, { force: true });
+          yield* fs.remove(`${targetDb}-shm`, { force: true });
+          yield* fs.writeFile(`${linkDb}-wal`, linkWal);
+
+          const inspected = yield* maintenance.inspect(linkDb);
+          assert.isFalse(inspected.incrementalVacuumEnabled);
+          yield* maintenance.compact(linkDb, inspected);
+
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            assert.deepEqual(yield* sql`SELECT value FROM retained_data ORDER BY value`, [
+              { value: "base" },
+              { value: "from-link-wal" },
+            ]);
+            assert.deepEqual(yield* sql`PRAGMA auto_vacuum`, [{ auto_vacuum: 2 }]);
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: linkDb, readonly: true })));
+        }),
     );
   },
 );

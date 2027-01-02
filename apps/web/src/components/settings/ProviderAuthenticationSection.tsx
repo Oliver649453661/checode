@@ -13,11 +13,9 @@ import type {
   ProviderInstanceId,
   ServerProvider,
 } from "@cheche/contracts";
-import { msg, T, useGT, useMessages, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import { lazy, Suspense, useRef, useState } from "react";
-import { CopyIcon } from "lucide-react";
 
-import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { isWebUrl } from "../../browser/webUrl";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
@@ -29,8 +27,8 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { SettingsRow } from "./settingsLayout";
 import { supportsProviderAuthQuery } from "./ProviderSettingsPanel.logic";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
-import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { readProviderAuthCallbackMode } from "./providerSignInRouting";
+import { antigravityVerification, readProviderAuthCallbackMode } from "./providerSignInRouting";
+import { ProviderSignInMenu } from "./ProviderSignInMenu";
 
 const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
@@ -109,15 +107,29 @@ export function ProviderAuthenticationSection({
             ? gt`Connect on ${{ environment: environmentLabel }} to load models.`
             : gt`Sign in on ${{ environment: environmentLabel }}.`;
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
+  const googleSignIn = provider.driver === "antigravity" && !usesCredentials;
+  const verification =
+    googleSignIn && !active
+      ? (antigravityVerification(error) ??
+        antigravityVerification(statusMessage) ??
+        antigravityVerification(query.error) ??
+        antigravityVerification(provider.status === "ready" ? undefined : provider.message))
+      : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
   const url =
-    interaction?.type === "browser" ||
-    interaction?.type === "deviceCode" ||
-    interaction?.type === "terminal"
-      ? interaction.url
-      : auth?.authorizationUrl;
+    auth?.phase !== "waiting"
+      ? null
+      : interaction?.type === "browser" ||
+          interaction?.type === "deviceCode" ||
+          interaction?.type === "terminal"
+        ? interaction.url
+        : auth?.authorizationUrl;
+
+  const acceptsCallback = Boolean(
+    url && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction),
+  );
 
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
@@ -153,6 +165,26 @@ export function ProviderAuthenticationSection({
       }),
     );
   }
+
+  const startSignIn = (callbackMode: "client" | "server") =>
+    start({
+      environmentId,
+      input: {
+        instanceId,
+        callbackMode,
+        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
+          ? { methodId }
+          : {}),
+      },
+    });
+  const restartWithCode = () => {
+    const flowId = auth?.flowId;
+    if (!flowId || disabled) return;
+    void run(async () => {
+      const stopped = await cancel({ environmentId, input: { instanceId, flowId } });
+      return stopped._tag === "Success" ? startSignIn("client") : stopped;
+    });
+  };
 
   async function openBrowser() {
     if (!url || readOnly) return;
@@ -205,7 +237,33 @@ export function ProviderAuthenticationSection({
         )
       }
       status={
-        statusMessage ? (
+        verification ? (
+          <div role="status" className="grid gap-2">
+            <p>
+              <T>
+                Google requires account verification. Complete the check in your browser, then sign
+                in again.
+              </T>
+            </p>
+            {verification.url ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="w-fit"
+                render={<a href={verification.url} target="_blank" rel="noreferrer noopener" />}
+              >
+                <T>Verify Google account</T>
+              </Button>
+            ) : (
+              <p>
+                <T>
+                  Open the verification link from Google. If the CLI did not provide a link, update
+                  Antigravity and retry sign-in.
+                </T>
+              </p>
+            )}
+          </div>
+        ) : statusMessage ? (
           <p role="status" className="[overflow-wrap:anywhere]">
             {statusMessage}
           </p>
@@ -247,39 +305,21 @@ export function ProviderAuthenticationSection({
               >
                 <T>Open browser</T>
               </Button>
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    aria-label={gt`Copy sign-in link`}
-                    size="icon-sm"
-                    variant="ghost-muted"
-                    disabled={disabled}
-                    onClick={() => {
-                      // Copy during the click to retain clipboard activation; consent must still be
-                      // recorded before use.
-                      const copied = writeTextToClipboard(url, {
-                        target: "Provider sign-in link",
-                        unavailableMessage: msg(
-                          "Clipboard API is unavailable while copying Provider sign-in link.",
-                        ),
-                        failureMessage: msg(
-                          "Failed to copy Provider sign-in link to the clipboard.",
-                        ),
-                      });
-                      void (async () => {
-                        await copied;
-                        if (interaction?.type === "browser" && interaction.requiresConsent)
-                          await send({ type: "browser", action: "accept" });
-                      })().catch(() => setError(gt`Could not copy the sign-in link.`));
-                    }}
-                  >
-                    <CopyIcon />
-                  </Button>
+              <ProviderSignInMenu
+                url={url}
+                disabled={disabled}
+                onCopied={
+                  interaction?.type === "browser" && interaction.requiresConsent
+                    ? () => send({ type: "browser", action: "accept" })
+                    : undefined
                 }
-                label={
-                  <>
-                    <T>Copy sign-in link</T>
-                  </>
+                onUseCode={
+                  provider.driver === "claudeAgent" &&
+                  interaction?.type === "browser" &&
+                  interaction.acceptsCallback === false &&
+                  auth?.flowId
+                    ? restartWithCode
+                    : undefined
                 }
               />
             </>
@@ -315,18 +355,7 @@ export function ProviderAuthenticationSection({
                 variant="outline"
                 disabled={disabled || !provider.enabled || !provider.installed || !auth}
                 onClick={() =>
-                  void run(() =>
-                    start({
-                      environmentId,
-                      input: {
-                        instanceId,
-                        callbackMode: readProviderAuthCallbackMode(environmentId),
-                        ...(methodId && auth?.methods?.some((method) => method.id === methodId)
-                          ? { methodId }
-                          : {}),
-                      },
-                    }),
-                  )
+                  void run(() => startSignIn(readProviderAuthCallbackMode(environmentId)))
                 }
               >
                 {signedIn
@@ -365,15 +394,24 @@ export function ProviderAuthenticationSection({
       {interaction?.type === "terminal" ||
       interaction?.type === "credentials" ||
       interaction?.type === "deviceCode" ||
-      (url && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction)) ||
+      acceptsCallback ||
+      (googleSignIn && url) ||
       error ||
       query.error ? (
         <>
+          {googleSignIn && url ? (
+            <p className="py-2 text-sm text-muted-foreground">
+              <T>
+                If Google asks you to verify your account, complete that step in the browser before
+                returning here.
+              </T>
+            </p>
+          ) : null}
           {interaction?.type === "deviceCode" ? (
             <p className="py-2 text-sm text-muted-foreground">
               <T>
                 Enter code{" "}
-                <code className="select-all font-mono text-foreground">
+                <code data-broadcast-private className="select-all font-mono text-foreground">
                   <Var>{interaction.userCode}</Var>
                 </code>{" "}
                 in your browser.
@@ -444,16 +482,20 @@ export function ProviderAuthenticationSection({
               onSubmit={(credentials) => send({ type: "credentials", values: credentials })}
             />
           ) : null}
-          {url && (interaction?.type === "browser" ? interaction.acceptsCallback : !interaction) ? (
+          {acceptsCallback ? (
             <form
               className="grid gap-2 py-2 text-sm leading-normal"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (!auth?.flowId || !values.callback?.trim()) return;
+                if (disabled || !auth?.flowId || !values.callback?.trim()) return;
                 void run(() =>
                   complete({
                     environmentId,
-                    input: { instanceId, flowId: auth.flowId!, callbackUrl: values.callback! },
+                    input: {
+                      instanceId,
+                      flowId: auth.flowId!,
+                      callbackUrl: values.callback!.trim(),
+                    },
                   }),
                 ).then((sent) => {
                   if (sent) setDraft({ id: "", values: {} });
@@ -463,12 +505,13 @@ export function ProviderAuthenticationSection({
               <label className="grid gap-1">
                 {/* Claude Code's remote sign-in ends on claude.ai's code page, not a localhost URL. */}
                 {provider.driver === "claudeAgent" ? (
-                  gt`Paste the code`
+                  gt`Paste the authorization code from Claude Code`
                 ) : (
                   <T>If the final localhost page does not load, paste its full URL here.</T>
                 )}
                 <Input
                   size="sm"
+                  data-broadcast-field
                   id={`provider-callback-${instanceId}`}
                   type={provider.driver === "claudeAgent" ? "password" : "url"}
                   autoComplete="off"
@@ -489,7 +532,7 @@ export function ProviderAuthenticationSection({
               </Button>
             </form>
           ) : null}
-          {error || query.error ? (
+          {!verification && (error || query.error) ? (
             <p role="alert" className="py-2 text-xs text-destructive">
               {error ?? query.error}
             </p>
@@ -535,6 +578,7 @@ export function ProviderAuthCredentialsForm({
           {field.label}
           <Input
             size="sm"
+            data-broadcast-field
             type={field.secret ? "password" : "text"}
             autoComplete="off"
             value={values[field.name] ?? ""}

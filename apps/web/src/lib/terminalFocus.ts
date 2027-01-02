@@ -37,8 +37,22 @@ interface TerminalFocusTarget {
   readonly focus: () => boolean;
 }
 
+const MAX_TRACKED_THREAD_FOCUS = 500;
 const focusTargets = new Set<TerminalFocusTarget>();
 const lastThreadFocus = new Map<string, "composer" | { terminalId: string }>();
+
+function rememberLastThreadFocus(
+  threadKey: string,
+  target: "composer" | { terminalId: string },
+): void {
+  if (lastThreadFocus.has(threadKey)) lastThreadFocus.delete(threadKey);
+  lastThreadFocus.set(threadKey, target);
+  while (lastThreadFocus.size > MAX_TRACKED_THREAD_FOCUS) {
+    const oldest = lastThreadFocus.keys().next().value;
+    if (oldest === undefined) break;
+    lastThreadFocus.delete(oldest);
+  }
+}
 // One request at a time: the newest terminal the user asked for wins, so an
 // older request never fires later and steals focus.
 let pendingFocus: { readonly threadKey: string; readonly terminalId: string } | null = null;
@@ -151,12 +165,12 @@ export function restoreFocusOnThreadEnter(
     const terminal = Array.from(focusTargets).find((target) => target.element?.contains(element));
     if (terminal) {
       if (scopedThreadKey(terminal.threadRef) === threadKey)
-        lastThreadFocus.set(threadKey, { terminalId: terminal.terminalId });
+        rememberLastThreadFocus(threadKey, { terminalId: terminal.terminalId });
     } else if (
       content.root.contains(element) &&
       element.closest('[data-workspace-area="composer"]')
     ) {
-      lastThreadFocus.set(threadKey, "composer");
+      rememberLastThreadFocus(threadKey, "composer");
     }
   };
   const onFocusIn = () => {
@@ -213,8 +227,6 @@ export function restoreFocusOnThreadEnter(
           panelTerminal.terminalIds.includes(previous.terminalId)))
     ) {
       focusTerminal(threadRef, previous.terminalId);
-    } else if (drawer.terminalOpen && drawer.activeTerminalId) {
-      focusTerminal(threadRef, drawer.activeTerminalId);
     } else content.focusComposer();
   }
   if (requestedByHandler) remember();

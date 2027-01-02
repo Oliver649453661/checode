@@ -98,7 +98,7 @@ export function ThreadDetailsTasks({
             <span
               aria-hidden
               className={cn(
-                "flex h-4 shrink-0 items-center [&>svg]:size-3.5",
+                "flex h-4 shrink-0 items-center [&>svg]:size-4",
                 step.status === "completed"
                   ? "text-primary/75"
                   : step.status === "running"

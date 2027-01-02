@@ -31,18 +31,15 @@ describe("mergeServers", () => {
     });
   });
 
-  it.each(["127.0.0.1"])(
-    "matches configured loopback alias %s to a live localhost server",
-    (host) => {
-      const result = mergeServers({
-        scanner: [
-          scannerServer({ requestedUrl: `http://localhost:5173/dashboard?mode=test#results` }),
-        ],
-        configuredUrls: [`http://${host}:5173/dashboard?mode=test#results`],
-      });
-      expect(result).toHaveLength(1);
-      expect(result[0]?.source).toBe("configured");
-      expect(result[0]?.requestedUrl).toBe("http://localhost:5173/dashboard?mode=test#results");
-    },
-  );
+  it("matches configured loopback alias 127.0.0.1 to a live localhost server", () => {
+    const result = mergeServers({
+      scanner: [
+        scannerServer({ requestedUrl: "http://localhost:5173/dashboard?mode=test#results" }),
+      ],
+      configuredUrls: ["http://127.0.0.1:5173/dashboard?mode=test#results"],
+    });
+    expect(result).toHaveLength(1);
+    expect(result[0]?.source).toBe("configured");
+    expect(result[0]?.requestedUrl).toBe("http://localhost:5173/dashboard?mode=test#results");
+  });
 });

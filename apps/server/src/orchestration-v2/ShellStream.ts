@@ -601,6 +601,31 @@ export function isSubagentTranscriptEvent(event: OrchestrationV2StoredEvent["eve
   }
 }
 
+/**
+ * Mid-stream content deltas that cannot change any field of `OrchestrationV2ThreadShell`.
+ * Initial turn-item creation (`updatedAt <= startedAt`) and terminal updates (`streaming === false`)
+ * still publish so `itemCount`, `visibleItemCount`, and `updatedAt` stay authoritative.
+ */
+export function isPureStreamingShellDelta(event: OrchestrationV2StoredEvent["event"]): boolean {
+  if (event.type === "message.updated") {
+    return event.payload.role === "assistant" && event.payload.streaming === true;
+  }
+  if (event.type === "turn-item.updated") {
+    const item = event.payload;
+    return (
+      (item.type === "assistant_message" ||
+        item.type === "reasoning" ||
+        item.type === "proposed_plan") &&
+      item.streaming === true &&
+      item.status === "running" &&
+      DateTime.isDateTime(item.startedAt) &&
+      DateTime.isDateTime(item.updatedAt) &&
+      DateTime.toEpochMillis(item.updatedAt) > DateTime.toEpochMillis(item.startedAt)
+    );
+  }
+  return false;
+}
+
 /** Focused subagents receive these updates through their thread subscription. */
 export function shouldPublishShellApplicationEvent(
   stored: ApplicationStoredEvent,
@@ -618,6 +643,7 @@ export function shouldPublishShellApplicationEvent(
     // Replay and the live tail overlap; keep known IDs so late events stay filtered.
     return true;
   }
+  if (isPureStreamingShellDelta(event)) return false;
   return !(subagentThreadIds.has(event.threadId) && isSubagentTranscriptEvent(event));
 }
 

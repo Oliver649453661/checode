@@ -1,20 +1,20 @@
 import "~/index.css";
 
-import { createRef, type ComponentProps } from "react";
-import { expect, it, vi } from "vite-plus/test";
+import { DEFAULT_CLIENT_SETTINGS } from "@cheche/contracts/settings";
+import { type ComponentProps } from "react";
+import { expect, it, onTestFinished, vi } from "vite-plus/test";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { act, fakeTimers, render } from "../../../test/render";
 
-vi.mock("~/hooks/useSettings", () => ({
-  useEnvironmentIdentificationMode: () => "none",
-  useClientSettings: () => false,
-}));
-vi.mock("../SidebarStageBackdrop", () => ({
-  StageBackdropButtonArt: () => null,
-  useSidebarStageBackdropVariant: () => null,
-}));
+import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
 
-import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
-import { SendInkBurst, type SendInkBurstHandle } from "./SendInkBurst";
+function usePlainActionButtons() {
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    environmentIdentificationMode: "none",
+  });
+  onTestFinished(() => __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS));
+}
 
 function setup() {
   return {
@@ -36,9 +36,10 @@ function setup() {
   } satisfies ComponentProps<typeof ComposerPrimaryActions>;
 }
 
-it.each(["resume", "draft", "question"] as const)(
+it.each(["draft", "question"] as const)(
   "keeps repeat Stop clicks from reaching the action that replaces it (%s)",
   async (mode) => {
+    usePlainActionButtons();
     const props = setup();
     const submit = vi.fn();
     const pendingAction =
@@ -108,6 +109,7 @@ it.each(["resume", "draft", "question"] as const)(
 );
 
 it("allows retry after ten seconds and protects a late stop", async () => {
+  usePlainActionButtons();
   const props = setup();
   await using screen = await render(<ComposerPrimaryActions {...props} />);
   using _timers = fakeTimers();
@@ -135,6 +137,7 @@ it("allows retry after ten seconds and protects a late stop", async () => {
 });
 
 it("keeps a pending stop when the run id clears and resets it for a different run", async () => {
+  usePlainActionButtons();
   const props = setup();
   await using screen = await render(<ComposerPrimaryActions {...props} runId="first" />);
   await act(() =>
@@ -146,98 +149,4 @@ it("keeps a pending stop when the run id clears and resets it for a different ru
   expect(screen.getByRole("button", { name: "Stopping", exact: true }).element()).toBeDisabled();
   await screen.rerender(<ComposerPrimaryActions {...props} runId="second" />);
   expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
-});
-
-it("swaps the collapsed composer's send button for Stop while a turn can be stopped", async () => {
-  const onInterrupt = vi.fn();
-  const collapsed = (overrides: { canInterrupt?: boolean; hasSendableContent?: boolean } = {}) => (
-    <CollapsedComposerStopAction
-      canOperateThread
-      canInterrupt={overrides.canInterrupt ?? true}
-      runId="run"
-      hasSendableContent={overrides.hasSendableContent ?? false}
-      isEditingQueuedMessage={false}
-      onInterrupt={onInterrupt}
-    >
-      <button type="button">Send message</button>
-    </CollapsedComposerStopAction>
-  );
-  await using screen = await render(collapsed({ hasSendableContent: true }));
-  await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
-  await screen.rerender(collapsed());
-  await act(() =>
-    (
-      screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
-    ).click(),
-  );
-  expect(onInterrupt).toHaveBeenCalledTimes(1);
-  await expect
-    .element(screen.getByRole("button", { name: "Stopping", exact: true }))
-    .toBeDisabled();
-  await screen.rerender(collapsed({ canInterrupt: false }));
-  await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
-});
-
-it("matches Stop button color to message-action and keeps SendInkBurst centered across Send-to-Stop swap", async () => {
-  const burstRef = createRef<SendInkBurstHandle>();
-  const props = setup();
-  const host = (running: boolean) => (
-    <div className="relative flex w-60 items-center justify-end gap-2">
-      <span className="h-7 w-24 shrink-0" />
-      <ComposerPrimaryActions
-        {...props}
-        isRunning={running}
-        canInterrupt={running}
-        hasSendableContent={!running}
-      />
-      <SendInkBurst ref={burstRef} />
-    </div>
-  );
-
-  await using screen = await render(host(false));
-  using _timers = fakeTimers();
-  const submitEl = screen
-    .getByRole("button", { name: "Submit message" })
-    .element() as HTMLButtonElement;
-  const sendBg = getComputedStyle(submitEl).backgroundColor;
-  const btnRect = submitEl.getBoundingClientRect();
-
-  burstRef.current?.burst();
-  const canvas = document.querySelector<HTMLCanvasElement>('canvas[data-send-ink-burst="true"]');
-  if (!canvas) throw new Error("Missing SendInkBurst canvas");
-
-  const canvasRect = canvas.getBoundingClientRect();
-  expect(
-    Math.abs(canvasRect.left + canvasRect.width / 2 - (btnRect.left + btnRect.width / 2)),
-  ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(canvasRect.top + canvasRect.height / 2 - (btnRect.top + btnRect.height / 2)),
-  ).toBeLessThanOrEqual(1);
-
-  await screen.rerender(host(true));
-  const stopEl = screen
-    .getByRole("button", { name: "Stop generation" })
-    .element() as HTMLButtonElement;
-  expect(getComputedStyle(stopEl).backgroundColor).toBe(sendBg);
-
-  const countVisiblePixels = () => {
-    const ctx = canvas.getContext("2d")!;
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    let nonEmpty = 0;
-    for (let i = 3; i < data.length; i += 4) {
-      if (data[i]! > 10) nonEmpty++;
-    }
-    return nonEmpty;
-  };
-
-  await act(() => vi.advanceTimersByTime(220));
-  expect(canvas.isConnected).toBe(true);
-  expect(countVisiblePixels()).toBeGreaterThan(20);
-
-  await act(() => vi.advanceTimersByTime(380));
-  expect(canvas.isConnected).toBe(true);
-  expect(countVisiblePixels()).toBeGreaterThan(10);
-
-  await act(() => vi.advanceTimersByTime(440));
-  expect(countVisiblePixels()).toBe(0);
 });

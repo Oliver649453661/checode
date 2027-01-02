@@ -61,4 +61,21 @@ it("meters microphone-only capture like transcription without emitting PCM", asy
   );
   microphone.port.onmessage?.({ data: "stop" });
   expect(microphone.port.postMessage).toHaveBeenLastCalledWith("stopped");
+
+  // Opposite stereo channels cancel. Only the resampled frames, not spare scratch space, reach the port.
+  setGlobal("sampleRate", 44_100);
+  const stereo = new Processor();
+  stereo.port.onmessage?.({ data: "start" });
+  const left = new Float32Array(128).fill(0.5);
+  const right = new Float32Array(128).fill(-0.5);
+  for (let i = 0; i < 44_100; i += 128) {
+    const end = Math.min(128, 44_100 - i);
+    stereo.process([[left.subarray(0, end), right.subarray(0, end)]]);
+  }
+  stereo.port.onmessage?.({ data: "stop" });
+  const chunks = stereo.port.postMessage.mock.calls
+    .map(([data]) => data)
+    .filter((data) => data instanceof Float32Array);
+  expect(chunks.map((chunk) => chunk.length)).toEqual([8_000, 8_000, 22]);
+  expect(chunks.every((chunk) => chunk.every((sample) => sample === 0))).toBe(true);
 });

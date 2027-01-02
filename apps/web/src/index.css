@@ -9,6 +9,29 @@
   initial-value: 0px;
 }
 
+/* Base UI writes these on every scroll step. It stops their inheritance in other engines, but in
+   WebKit each step restyled all content. Only the viewport itself reads them. */
+@property --scroll-area-overflow-x-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-x-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-y-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-area-overflow-y-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
 /* Window Controls Overlay: active when Electron exposes native titlebar control geometry. */
@@ -652,32 +675,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   }
 }
 
-@keyframes live-tool-shine {
-  from {
-    background-position:
-      -4.5rem 0,
-      0 0;
-  }
-  to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
-  }
-}
+/* Electron 44.13.2+ crashes the window when a size container inside a content-visibility:auto row has
+   its style update postponed to a layout that never reaches it (electron/electron#56405). Chromium
+   does not postpone containers that set scroll-marker-group. The marker group itself stays hidden:
+   it would take up a flex gap next to a clipped container. */
+@utility container-unskipped {
+  scroll-marker-group: after;
 
-@utility live-tool-shine {
-  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    color: transparent;
-    background-image:
-      linear-gradient(to right, transparent, var(--contrast-foreground), transparent),
-      linear-gradient(var(--contrast-secondary-label), var(--contrast-secondary-label));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    background-clip: text;
-    animation: live-tool-shine 2.2s steps(30) infinite;
-    animation-play-state: var(--visible-animation-state, paused);
+  &::scroll-marker-group {
+    display: none;
   }
 }
 
@@ -687,7 +693,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   will-change: var(--visible-animation-will-change, auto);
 }
 
-/* Compositor-only transform & opacity animations for active timeline & task icons.
+/* Only a running task uses the rotating progress arc.
  * Paused off-screen, on hidden tabs, and under prefers-reduced-motion via --visible-animation-state. */
 @keyframes che-icon-spin {
   to {
@@ -695,72 +701,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
   }
 }
 
-@keyframes che-icon-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes che-icon-blink {
-  0%,
-  48% {
-    opacity: 1;
-  }
-  52%,
-  100% {
-    opacity: 0.18;
-  }
-}
-
-@keyframes che-icon-spark {
-  0%,
-  100% {
-    transform: scale(0.92);
-    opacity: 0.72;
-  }
-  50% {
-    transform: scale(1.04);
-    opacity: 1;
-  }
-}
-
 @utility che-icon-anim-spin {
   transform-origin: 8px 8px;
   animation: che-icon-spin 1.05s linear infinite;
-  animation-play-state: var(--visible-animation-state, paused);
-  will-change: var(--visible-animation-will-change, auto);
-
-  @media (prefers-reduced-motion: reduce) {
-    animation: none;
-    will-change: auto;
-  }
-}
-
-@utility che-icon-anim-pulse {
-  animation: che-icon-pulse 1.4s ease-in-out infinite;
-  animation-play-state: var(--visible-animation-state, paused);
-
-  @media (prefers-reduced-motion: reduce) {
-    animation: none;
-  }
-}
-
-@utility che-icon-anim-blink {
-  animation: che-icon-blink 1s steps(2) infinite;
-  animation-play-state: var(--visible-animation-state, paused);
-
-  @media (prefers-reduced-motion: reduce) {
-    animation: none;
-  }
-}
-
-@utility che-icon-anim-spark {
-  transform-origin: 7px 7.5px;
-  animation: che-icon-spark 1.6s ease-in-out infinite;
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -844,6 +787,31 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(che-mobi
 @utility live-activity-focus-aligned {
   width: calc(100% - var(--live-activity-focus-width) - var(--live-activity-focus-width));
   margin-inline-start: var(--live-activity-focus-width);
+}
+
+@utility live-tool-shine {
+  & > .live-activity-focus {
+    width: calc(100% + var(--live-activity-focus-width));
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent,
+      black 2.25rem,
+      transparent var(--live-activity-focus-width)
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      black 2.25rem,
+      transparent var(--live-activity-focus-width)
+    );
+  }
+
+  .live-activity-focus-aligned {
+    /* The overlay only overhangs on the left, so a right-to-left label needs the physical margin. */
+    width: calc(100% - var(--live-activity-focus-width));
+    margin-inline: 0;
+    margin-left: var(--live-activity-focus-width);
+  }
 }
 
 @property --assistant-citation-highlight-opacity {
@@ -2891,6 +2859,12 @@ code {
     padding-inline-end: calc(
       0.75rem + var(--chat-lane-inset-end, 0px) - var(--chat-timeline-gutter, 0px)
     );
+  }
+  /* Stop inheritance here, or every resize step restyles each message. */
+  .messages-timeline-scroll > :not([data-timeline-minimap-portal]) {
+    --chat-lane-inset-start: initial;
+    --chat-lane-inset-end: initial;
+    --chat-timeline-gutter: initial;
   }
   .chat-scroll-to-bottom,
   .chat-banner-lane {

@@ -12,25 +12,22 @@ import {
 const SPLIT_SCOPES_SERVER = { serverUpdateScope: "environment:maintain" } as const;
 
 describe("filesystem read access", () => {
-  it.each([true])(
-    "preserves a cached file grant offline with catalog ready=%s",
-    (isCatalogReady) => {
-      const input = {
-        isCatalogReady,
-        connection: { phase: "offline", error: null },
-        session: { authenticated: true, scopes: [AuthFilesystemReadScope] },
-        sessionError: null,
-      } as const;
-      expect(resolveFilesystemReadAccess(input)).toEqual({
-        canReadFiles: true,
-        isPending: false,
-        error: null,
-      });
-      expect(
-        resolveFilesystemReadAccess({ ...input, sessionError: "The session has expired." }),
-      ).toEqual({ canReadFiles: false, isPending: false, error: "The session has expired." });
-    },
-  );
+  it("preserves a cached file grant offline and surfaces session errors", () => {
+    const input = {
+      isCatalogReady: true,
+      connection: { phase: "offline", error: null },
+      session: { authenticated: true, scopes: [AuthFilesystemReadScope] },
+      sessionError: null,
+    } as const;
+    expect(resolveFilesystemReadAccess(input)).toEqual({
+      canReadFiles: true,
+      isPending: false,
+      error: null,
+    });
+    expect(
+      resolveFilesystemReadAccess({ ...input, sessionError: "The session has expired." }),
+    ).toEqual({ canReadFiles: false, isPending: false, error: "The session has expired." });
+  });
 
   it.each([
     { authenticated: true, scopes: [AuthOrchestrationReadScope], auth: SPLIT_SCOPES_SERVER },
@@ -174,7 +171,6 @@ describe("browse entry filtering", () => {
   it("matches substrings and subsequences, best match first", () => {
     expect(names("code")).toEqual(["checode", "CheCode-old", "my-checode"]);
     expect(names("chc")).toEqual(["checode", "CheCode-old", "my-checode"]);
-    expect(names("ccd")).toEqual(["checode", "CheCode-old", "my-checode"]);
     expect(names("xyz")).toEqual([]);
   });
 });

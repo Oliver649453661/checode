@@ -38,9 +38,9 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 const ROOT_CHECKPOINT_SCOPE_NAME = "root";
 // The provider turn waits on the baseline, so a workspace too slow for this starts without one.
 // It bounds a copy and the snapshot each; waiting on the lock lets a capture finish the same ref.
-const BASELINE_CAPTURE_BUDGET = "5 seconds";
+const BASELINE_CAPTURE_BUDGET = "10 seconds";
 // Git processes are already capped server-wide; this keeps one thread from taking every slot.
-const REPOSITORY_SCOPE_CONCURRENCY = 6;
+const REPOSITORY_SCOPE_CONCURRENCY = 12;
 
 export class CheckpointRootScopePrepareError extends Schema.TaggedError<CheckpointRootScopePrepareError>()(
   "CheckpointRootScopePrepareError",

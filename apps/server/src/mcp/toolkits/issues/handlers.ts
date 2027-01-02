@@ -1,5 +1,6 @@
 import {
   IssueOperationError,
+  issueLinkMetadata,
   threadIssueKeysEqual,
   type IssueDetail,
   type IssueRef,
@@ -50,6 +51,7 @@ function listThreadIssues(
       key: link.key,
       url: link.url,
       source: link.source,
+      ...issueLinkMetadata(link),
       displayKey: link.displayKey,
       title: link.title,
     })),
@@ -184,6 +186,8 @@ const make = Effect.gen(function* () {
             state: entry.state,
             author: entry.author?.login ?? null,
             assignees: entry.assignees.map((actor) => actor.login),
+            ...issueLinkMetadata(entry),
+            labelDetails: entry.labels,
             labels: entry.labels.map((label) => label.name),
             updatedAt: entry.updatedAt,
             commentCount: entry.commentCount,
@@ -211,6 +215,8 @@ const make = Effect.gen(function* () {
           states: detail.states,
           author: detail.author?.login ?? null,
           assignees: detail.assignees.map((actor) => actor.login),
+          ...issueLinkMetadata(detail),
+          labelDetails: detail.labels,
           labels: detail.labels.map((label) => label.name),
           createdAt: detail.createdAt,
           updatedAt: detail.updatedAt,
@@ -291,6 +297,7 @@ const make = Effect.gen(function* () {
             url,
             displayKey: issue.displayKey,
             title: issue.title,
+            ...issueLinkMetadata(issue),
             source: "agent",
           })
           .pipe(Effect.catchCause(linkFailure));

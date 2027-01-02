@@ -3,6 +3,8 @@ import {
   compactProviderModelCapabilities,
   diffServerSettingsWire,
   encodeSparseServerSettings,
+  expandSnapshotUnchangedConfig,
+  serverConfigSnapshotDigest,
   type ServerConfig,
   type ServerConfigStreamEvent,
 } from "@cheche/contracts";
@@ -13,11 +15,7 @@ import {
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  applyServerConfigProjection,
-  expandServerConfigStreamEvent,
-  reuseUnchanged,
-} from "./serverConfigProjection.ts";
+import { applyServerConfigProjection, reuseUnchanged } from "./serverConfigProjection.ts";
 
 describe("reuseUnchanged", () => {
   const provider = (checkedAt: string, skills: ReadonlyArray<string>) => ({
@@ -91,53 +89,6 @@ describe("applyServerConfigProjection provider catalogs", () => {
     });
     expect(legacy.slashCommands).toBe(slashCommands);
     expect(legacy.loadedCatalogDigest).toBeUndefined();
-  });
-});
-
-describe("expandServerConfigStreamEvent", () => {
-  it("puts profiled option descriptors back on a compact snapshot and a provider delta", () => {
-    const effort = [{ id: "effort", label: "Effort", type: "boolean" }];
-    const providers = [
-      {
-        instanceId: "claude",
-        models: ["opus", "sonnet"].map((slug) => ({
-          slug,
-          capabilities: { optionProfileId: "p0" },
-        })),
-      },
-    ];
-    const modelCapabilityProfiles = { p0: effort };
-    const expected = [
-      {
-        instanceId: "claude",
-        models: ["opus", "sonnet"].map((slug) => ({
-          slug,
-          capabilities: { optionDescriptors: effort },
-        })),
-      },
-    ];
-
-    const snapshot = expandServerConfigStreamEvent({
-      version: 1,
-      type: "compactSnapshot",
-      config: { providers, modelCapabilityProfiles, settings: DEFAULT_SERVER_SETTINGS },
-    } as unknown as ServerConfigStreamEvent);
-    expect(snapshot).toEqual({
-      version: 1,
-      type: "snapshot",
-      config: { providers: expected, settings: DEFAULT_SERVER_SETTINGS },
-    });
-
-    const delta = expandServerConfigStreamEvent({
-      version: 1,
-      type: "providerStatusDeltas",
-      payload: { providers, modelCapabilityProfiles },
-    } as unknown as ServerConfigStreamEvent);
-    expect(delta).toEqual({
-      version: 1,
-      type: "providerStatusDeltas",
-      payload: { providers: expected },
-    });
   });
 });
 
@@ -486,5 +437,57 @@ describe("applyServerConfigProjection checkStampsUpdated", () => {
       },
     });
     expect(Option.getOrThrow(unchanged).config).toBe(config);
+  });
+});
+
+describe("unchanged reconnect snapshots", () => {
+  it("reuses the catalog and settings while refreshing stamps and dropping machine-only state", () => {
+    const checkedAt = "2026-12-18T00:00:00Z";
+    const cached = {
+      environment: { environmentId: "machine", capabilities: {} },
+      providers: [
+        {
+          instanceId: "codex",
+          checkedAt,
+          catalogDigest: "v1",
+          loadedCatalogDigest: "v1",
+          slashCommands: [{ name: "compact" }],
+          skills: [],
+          models: [],
+        },
+      ],
+      settings: DEFAULT_SERVER_SETTINGS,
+      serverTime: checkedAt,
+      environmentThemes: [],
+      usageLimitSources: [],
+      hostPressure: {},
+      lastEventLoopStall: {},
+    } as unknown as ServerConfig;
+    const provider = cached.providers[0]!;
+    const fresh = expandSnapshotUnchangedConfig(cached, {
+      version: 1,
+      type: "snapshotUnchanged",
+      serverTime: "2026-12-19T00:00:00Z",
+      providerCheckStamps: [{ instanceId: provider.instanceId, checkedAt: "2026-12-19T00:00:00Z" }],
+    });
+    expect(fresh.settings).toBe(cached.settings);
+    expect(fresh.providers[0]!.slashCommands).toBe(provider.slashCommands);
+    expect(fresh.providers[0]!.checkedAt).toBe("2026-12-19T00:00:00Z");
+    expect(fresh.lastEventLoopStall).toBeUndefined();
+    expect(fresh.hostPressure).toBeUndefined();
+    expect(fresh.usageLimitSources).toBeUndefined();
+    expect(fresh.environmentThemes).toBeUndefined();
+    expect(serverConfigSnapshotDigest(fresh)).toBe(serverConfigSnapshotDigest(cached));
+    expect(serverConfigSnapshotDigest({ ...fresh, cwd: "/other" })).not.toBe(
+      serverConfigSnapshotDigest(fresh),
+    );
+    const live = applyServerConfigProjection(Option.none(), {
+      version: 1,
+      type: "snapshot",
+      config: fresh,
+    });
+    expect(
+      applyServerConfigProjection(live, { version: 1, type: "snapshot", config: { ...fresh } }),
+    ).toBe(live);
   });
 });

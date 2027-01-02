@@ -3,16 +3,18 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
+import * as HostPowerMonitor from "../../background/HostPowerMonitor.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
@@ -20,29 +22,32 @@ import * as ModelManifest from "../ModelManifest.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import { AntigravityDriver } from "./AntigravityDriver.ts";
 
-const dependencies = ServerConfig.layerTest(process.cwd(), {
+const backgroundPolicyLayer = BackgroundPolicy.layer.pipe(
+  Layer.provide(Layer.effect(HostPowerMonitor.HostPowerMonitor, HostPowerMonitor.make())),
+);
+const baseServices = ServerConfig.layerTest(process.cwd(), {
   prefix: "che-antigravity-runtime-health-",
 }).pipe(
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
-  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(
-    Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-      shouldRunScopeWork: () => Effect.succeed(false),
-    }),
-  ),
-  Layer.provideMerge(
-    Layer.succeed(
-      ProviderEventLoggers.ProviderEventLoggers,
-      ProviderEventLoggers.NoOpProviderEventLoggers,
+    Layer.mergeAll(
+      NodeServices.layer,
+      NodeCrypto.layer,
+      FetchHttpClient.layer,
+      ServerSettings.layerTest(),
+      ModelManifest.layerTest,
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      Layer.succeed(
+        ProviderEventLoggers.ProviderEventLoggers,
+        ProviderEventLoggers.NoOpProviderEventLoggers,
+      ),
     ),
   ),
-  Layer.provideMerge(ModelManifest.layerTest),
-  Layer.provideMerge(IdAllocator.layer),
-  Layer.provideMerge(McpProviderSessions.layer),
 );
-const layerTest = ProviderHostLive.layer.pipe(
+const dependencies = ProviderHostLive.layer.pipe(
   Layer.provideMerge(ServerSecretStore.layer),
-  Layer.provideMerge(dependencies),
+  Layer.provideMerge(backgroundPolicyLayer),
+  Layer.provideMerge(baseServices),
 );
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
@@ -50,7 +55,6 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(function* (
   source: "path" | "override",
   symlink: boolean,
-  threadLauncher = false,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -73,11 +77,6 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
             ? [
                 `if [ "$1" = "--version" ]; then printf '%s\\n' ${version === "variable" ? `"$(cat ${shellQuote(versionFile)})"` : shellQuote(version)}; exit 0; fi`,
                 'if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then exit 0; fi',
-              ]
-            : []),
-          ...(threadLauncher
-            ? [
-                `if [ -n "$CHECODE_THREAD_ID" ]; then export Che_ACP_AGENT_VERSION=1.5.12; exec ${shellQuote(node)} ${shellQuote(agent)} "$@"; fi`,
               ]
             : []),
           `export Che_ACP_AGENT_VERSION=${version === "variable" ? `$(cat ${shellQuote(versionFile)})` : shellQuote(version)}`,
@@ -109,7 +108,9 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
       { name: "Che_ACP_ANTIGRAVITY", value: "1", sensitive: false },
     ],
   }).pipe(Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation));
-  if (!instance.refreshModels) return yield* Effect.die("Antigravity model refresh is missing");
+  if (!instance.refreshModels) {
+    return yield* Effect.die(new Error("Antigravity model refresh is missing"));
+  }
   return {
     fs,
     executable,
@@ -118,12 +119,10 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
     writeRuntime,
     refresh: instance.refreshModels,
     check: instance.snapshot.refresh,
-    instance,
-    root,
   };
 });
 
-it.layer(layerTest)("external Antigravity runtime health", (it) => {
+it.layer(dependencies)("external Antigravity runtime health", (it) => {
   for (const upgrade of [
     "in-place upgrade",
     "symlink retarget",

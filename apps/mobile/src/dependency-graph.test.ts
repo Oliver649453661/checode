@@ -85,21 +85,10 @@ function parseImports(source: string): ParsedImport[] {
   return parsed;
 }
 
-type Layer = "state" | "lib" | "components" | "native" | "features" | "other";
-
-function layerOf(relativePath: string): Layer {
-  const top = relativePath.split(NodePath.sep)[0]!;
-  if (top === "features") return "features";
-  return top === "state" || top === "lib" || top === "components" || top === "native"
-    ? (top as Layer)
-    : "other";
-}
-
 interface PlatformGraph {
   readonly platform: Platform;
   readonly files: ReadonlyArray<string>;
   readonly staticEdges: ReadonlyMap<string, ReadonlyArray<string>>;
-  readonly crossLayerEdges: ReadonlySet<string>;
 }
 
 function buildPlatformGraph(platform: Platform): PlatformGraph {
@@ -108,7 +97,6 @@ function buildPlatformGraph(platform: Platform): PlatformGraph {
     .filter((file) => isRelevantForPlatform(file, platform))
     .sort();
   const staticEdges = new Map<string, string[]>();
-  const crossLayerEdges = new Set<string>();
   for (const file of files) {
     const targets = new Set<string>();
     for (const { specifier, isDynamic } of parseImports(NodeFS.readFileSync(file, "utf8"))) {
@@ -116,26 +104,13 @@ function buildPlatformGraph(platform: Platform): PlatformGraph {
       if (resolved === null || resolved === file) {
         continue;
       }
-      const from = NodePath.relative(SOURCE_ROOT, file);
-      const to = NodePath.relative(SOURCE_ROOT, resolved);
-      const fromLayer = layerOf(from);
-      const toLayer = layerOf(to);
-      const upward =
-        (fromLayer === "state" ||
-          fromLayer === "lib" ||
-          fromLayer === "components" ||
-          fromLayer === "native") &&
-        (toLayer === "features" || (fromLayer === "lib" && toLayer === "state"));
-      if (upward) {
-        crossLayerEdges.add(`${from} -> ${to}`);
-      }
       if (!isDynamic) {
         targets.add(resolved);
       }
     }
     staticEdges.set(file, [...targets]);
   }
-  return { platform, files, staticEdges, crossLayerEdges };
+  return { platform, files, staticEdges };
 }
 
 function findCycles(graph: PlatformGraph): ReadonlyArray<ReadonlyArray<string>> {

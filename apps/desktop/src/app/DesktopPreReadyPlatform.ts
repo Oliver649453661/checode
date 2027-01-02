@@ -39,6 +39,18 @@ function readCommandLineSwitchValue(
   return value.length > 0 ? value : null;
 }
 
+// Chromium aborts this process, and the server with it, once the GPU process keeps crashing in the last
+// fallback mode. The switch also stops the fallback to software rendering, so it must wait for that mode.
+function keepAliveAfterLastGpuFallback(_event: Electron.Event, details: Electron.Details): void {
+  if (details.type !== "GPU") return;
+  // Rejects only in the last mode, where Chromium blocks GPU access. Feature statuses can't tell: they
+  // read as disabled in software GL too until its GPU process has started.
+  Electron.app.getGPUInfo("basic").catch(() => {
+    Electron.app.off("child-process-gone", keepAliveAfterLastGpuFallback);
+    Electron.app.commandLine.appendSwitch("disable-gpu-process-crash-limit");
+  });
+}
+
 export const resolveEarlyLinuxElectronOptionsFromProcess = (
   homeDirectory: string,
 ): DesktopEarlyElectronStartup.EarlyLinuxElectronOptions =>
@@ -71,6 +83,7 @@ export const make = Effect.gen(function* () {
   const homeDirectory = yield* HostProcess.HomeDirectory;
   const linuxDesktopEntryConfig = yield* LinuxDesktopEntryConfig;
   return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
+    Electron.app.on("child-process-gone", keepAliveAfterLastGpuFallback);
     const linuxPasswordStoreCommandLine =
       platform === "linux"
         ? readCommandLineSwitchValue(Electron.app.commandLine, "password-store")
@@ -183,23 +196,25 @@ export const make = Effect.gen(function* () {
       if (linux.passwordStore !== null && linuxPasswordStoreCommandLine === null) {
         Electron.app.commandLine.appendSwitch("password-store", linux.passwordStore);
       }
-      // Chromium keeps only the last --disable-features value, so pass the merged list.
-      const disableFeatures = DesktopEarlyElectronStartup.resolveLinuxDisableFeaturesSwitch({
-        env: process.env,
-        ozonePlatform: readCommandLineSwitchValue(Electron.app.commandLine, "ozone-platform"),
-        enableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "enable-features"),
-        disableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "disable-features"),
-        readHyprctlVersionJson: () =>
-          NodeChildProcess.execFileSync("hyprctl", ["version", "-j"], {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "ignore"],
-            timeout: 1000,
-            maxBuffer: 64 * 1024,
-          }),
-      });
-      if (disableFeatures !== null) {
-        Electron.app.commandLine.appendSwitch("disable-features", disableFeatures);
-      }
+    }
+
+    // Chromium keeps only the last --disable-features value, so pass the merged list.
+    const disableFeatures = DesktopEarlyElectronStartup.resolveDisableFeaturesSwitch({
+      platform,
+      env: process.env,
+      ozonePlatform: readCommandLineSwitchValue(Electron.app.commandLine, "ozone-platform"),
+      enableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "enable-features"),
+      disableFeatures: readCommandLineSwitchValue(Electron.app.commandLine, "disable-features"),
+      readHyprctlVersionJson: () =>
+        NodeChildProcess.execFileSync("hyprctl", ["version", "-j"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: 1000,
+          maxBuffer: 64 * 1024,
+        }),
+    });
+    if (disableFeatures !== null) {
+      Electron.app.commandLine.appendSwitch("disable-features", disableFeatures);
     }
 
     return { linux, linuxPasswordStoreCommandLine };

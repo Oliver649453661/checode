@@ -1,29 +1,20 @@
-import {
-  type DesktopBridge,
-  EnvironmentId,
-  type RelayClientInstallProgressEvent,
-  WS_METHODS,
-} from "@cheche/contracts";
-import { RelayWebClientId } from "@cheche/contracts/relay";
+import { type DesktopBridge, EnvironmentId } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { HttpClient } from "effect/http";
-import { afterEach, beforeEach, vi } from "vite-plus/test";
+import { afterEach, vi } from "vite-plus/test";
 import {
   AVAILABLE_CONNECTION_STATE,
-  type PreparedConnection,
   BearerConnectionTarget,
-  PrimaryConnectionTarget,
+  EnvironmentRegistry,
   EnvironmentSupervisor,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
 } from "@cheche/client-runtime/connection";
-import { type RpcSession } from "@cheche/client-runtime/rpc";
-import { EnvironmentRegistry } from "@cheche/client-runtime/connection";
-import { ManagedRelay } from "@cheche/client-runtime/relay";
-import { layerRemoteHttpClient } from "@cheche/client-runtime/rpc";
+import { layerRemoteHttpClient, type RpcSession } from "@cheche/client-runtime/rpc";
 import { __resetDesktopPrimaryAuthForTests } from "../environments/primary/desktopAuth";
 
 import { readCloudLinkState } from "./linkEnvironment";
@@ -42,51 +33,11 @@ const SAVED_SERVICE_TARGET = {
   wsBaseUrl: "ws://127.0.0.1:3773",
 };
 
-const relayClientInstallDialog = vi.hoisted(() => ({
-  requestConfirmation: vi.fn(),
-  reportProgress: vi.fn(),
-  finish: vi.fn(),
-}));
-
-vi.mock("./relayClientInstallDialog", () => ({
-  requestRelayClientInstallConfirmation: relayClientInstallDialog.requestConfirmation,
-  reportRelayClientInstallProgress: relayClientInstallDialog.reportProgress,
-  finishRelayClientInstall: relayClientInstallDialog.finish,
-}));
-
-const createProof = vi.fn(() => Effect.succeed("dpop-proof"));
-const layerDpopSigner = Layer.succeed(
-  ManagedRelay.ManagedRelayDpopSigner,
-  ManagedRelay.ManagedRelayDpopSigner.of({
-    thumbprint: Effect.succeed("thumbprint"),
-    createProof,
-  }),
-);
-
-function layerRelay() {
-  const layerHttp = layerRemoteHttpClient(globalThis.fetch);
-  return Layer.mergeAll(
-    layerHttp,
-    ManagedRelay.layer({
-      relayUrl: "https://relay.example.test",
-      clientId: RelayWebClientId,
-    }).pipe(Layer.provideMerge(layerDpopSigner), Layer.provide(layerHttp)),
-  );
-}
-
-function layerRegistry(options?: {
-  readonly status?: { readonly status: "available"; readonly version: string };
-  readonly installEvents?: ReadonlyArray<RelayClientInstallProgressEvent>;
-}) {
+function layerRegistry() {
   return Layer.effect(
     EnvironmentRegistry.EnvironmentRegistry,
     Effect.gen(function* () {
-      const client = {
-        [WS_METHODS.cloudGetRelayClientStatus]: () =>
-          Effect.succeed(options?.status ?? { status: "available", version: "2026.6.0" }),
-        [WS_METHODS.cloudInstallRelayClient]: () =>
-          Stream.fromIterable(options?.installEvents ?? []),
-      } as unknown as RpcSession["client"];
+      const client = {} as RpcSession["client"];
       const session: RpcSession = {
         client,
         initialConfig: Effect.never,
@@ -151,7 +102,7 @@ function layerRegistry(options?: {
         ],
       ]);
       const supervisorFor = (environmentId: EnvironmentId) => supervisors.get(environmentId)!;
-      const registry = {
+      return EnvironmentRegistry.EnvironmentRegistry.of({
         run: <A, E, R>(environmentId: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
           Effect.provideService(
             effect,
@@ -164,39 +115,14 @@ function layerRegistry(options?: {
             EnvironmentSupervisor.EnvironmentSupervisor,
             supervisorFor(environmentId),
           ),
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"];
-      return EnvironmentRegistry.EnvironmentRegistry.of(registry);
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
     }),
   );
 }
 
-function layerServices(options?: Parameters<typeof layerRegistry>[0]) {
-  return Layer.mergeAll(layerRelay(), layerRegistry(options));
-}
-
-function withServices<A, E>(
-  effect: Effect.Effect<
-    A,
-    E,
-    | HttpClient.HttpClient
-    | ManagedRelay.ManagedRelayClient
-    | EnvironmentRegistry.EnvironmentRegistry
-  >,
-  options?: Parameters<typeof layerRegistry>[0],
-) {
-  return effect.pipe(Effect.provide(layerServices(options)));
-}
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  vi.stubEnv("VITE_CHECODE_RELAY_URL", "https://relay.example.test");
-  relayClientInstallDialog.requestConfirmation.mockResolvedValue(true);
-});
-
 afterEach(() => {
   __resetDesktopPrimaryAuthForTests();
   vi.unstubAllGlobals();
-  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -221,16 +147,15 @@ describe("web cloud link environment client", () => {
         } as unknown as DesktopBridge,
       });
 
+      const services = Layer.mergeAll(layerRemoteHttpClient(globalThis.fetch), layerRegistry());
       for (const [target, token] of [
         [TARGET, "desktop-bearer-token"],
         [SAVED_SERVICE_TARGET, "saved-service-token"],
       ] as const) {
         fetchMock.mockClear();
-        yield* withServices(
-          readCloudLinkState({
-            target: { environmentId: EnvironmentId.make(target.environmentId) },
-          }),
-        );
+        yield* readCloudLinkState({
+          target: { environmentId: EnvironmentId.make(target.environmentId) },
+        }).pipe(Effect.provide(services));
 
         const [input, init] = fetchMock.mock.calls[0]!;
         const request = new Request(input, init);

@@ -171,7 +171,12 @@ function ProjectOverview(props: { readonly group: ProjectGroup<EnvironmentProjec
         input: { projectId: member.id, force: true },
       }),
     ).then((removed) => {
-      if (removed && targets.length === members.length) navigation.goBack();
+      if (!removed || targets.length !== members.length) return;
+      // goBack() closes whichever page is on top, and the user may have left this one.
+      const top = navigation.getState().routes.at(-1);
+      if (top?.name !== "Project") return;
+      const { groupKey } = top.params as SettingsRoutes["Project"];
+      if (groupKey === props.group.key) navigation.goBack();
     });
   const plan = (targets: ReadonlyArray<EnvironmentProject>) =>
     planProjectRemoval(

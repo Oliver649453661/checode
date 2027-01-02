@@ -54,18 +54,17 @@ export const cloudAccountAtom = Atom.make<CloudAccount | null>(null).pipe(
 export const relayEnvironmentDiscovery =
   createRelayEnvironmentDiscoveryAtoms(connectionAtomRuntime);
 
-/** Environments on the account that this device has not added yet. */
-export const availableRelayEnvironmentsAtom = Atom.make((get) => {
-  const discovery = get(relayEnvironmentDiscovery.stateValueAtom);
-  const catalog = get(environmentCatalog.catalogValueAtom);
-  const registered = new Set<string>();
-  for (const [environmentId, entry] of catalog.entries) {
-    if (hasRelayRoute(entry)) registered.add(environmentId);
-  }
-  return [...discovery.environments.values()].filter(
-    (entry) => !registered.has(entry.environment.environmentId),
-  );
-}).pipe(Atom.withLabel("nitro:available-relay-environments"));
+/** Host lists show each environment once. Add can still attach a relay route to a direct host. */
+export const availableRelayEnvironmentsAtom = Atom.family((addRelayRoute: boolean) =>
+  Atom.make((get) => {
+    const discovery = get(relayEnvironmentDiscovery.stateValueAtom);
+    const catalog = get(environmentCatalog.catalogValueAtom);
+    return [...discovery.environments.values()].filter(({ environment }) => {
+      const entry = catalog.entries.get(environment.environmentId);
+      return !entry || (addRelayRoute && !hasRelayRoute(entry));
+    });
+  }).pipe(Atom.withLabel("nitro:available-relay-environments")),
+);
 
 /** False until Clerk has loaded the stored client, like Clerk's `isLoaded`. */
 export const cloudAccountLoadedAtom = Atom.make(false).pipe(

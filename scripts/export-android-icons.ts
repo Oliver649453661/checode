@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-// Android masks a 72dp safe area inside 108dp; full-bleed backgrounds and a separate wordmark avoid double silhouettes/cropping.
+// Android masks the center 72dp of 108dp. Keep the desktop mark separate from its tile.
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import sharp from "sharp";
+import sharp, { type OverlayOptions, type Sharp } from "sharp";
 
 type IconVariant = "dev" | "nightly" | "prod";
 
@@ -19,6 +19,7 @@ const WORDMARK_FRACTION = 0.48;
 const COMPOSER_CANVAS_PT = 1024;
 const SVG_DENSITY = 300;
 const OUTPUT_DIRECTORY = "apps/mobile/assets";
+const NITRO = "apps/mobile-nitro/android/app/src/main/res/drawable-nodpi";
 
 export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRenderError>()(
   "AndroidIconRenderError",
@@ -39,26 +40,15 @@ const canvasSvg = (size: number, inner: string) =>
 const fullBleed = (svg: string) =>
   svg.replace(/<rect width="128" height="128" rx="10"\/>/, '<rect width="128" height="128"/>');
 
+const renderPng = (layer: string, image: () => Sharp) =>
+  Effect.tryPromise({
+    try: () => image().png().toBuffer(),
+    catch: (cause) => new AndroidIconRenderError({ layer, cause }),
+  });
 const rasterize = (layer: string, svg: string, width: number, height = width) =>
-  Effect.tryPromise({
-    try: () =>
-      sharp(Buffer.from(svg), { density: SVG_DENSITY }).resize(width, height).png().toBuffer(),
-    catch: (cause) => new AndroidIconRenderError({ layer, cause }),
-  });
-
-const composite = (
-  layer: string,
-  base: Buffer,
-  overlays: ReadonlyArray<{ input: Buffer; left?: number; top?: number }>,
-) =>
-  Effect.tryPromise({
-    try: () =>
-      sharp(base)
-        .composite([...overlays])
-        .png()
-        .toBuffer(),
-    catch: (cause) => new AndroidIconRenderError({ layer, cause }),
-  });
+  renderPng(layer, () => sharp(Buffer.from(svg), { density: SVG_DENSITY }).resize(width, height));
+const composite = (layer: string, base: Buffer, overlays: OverlayOptions[]) =>
+  renderPng(layer, () => sharp(base).composite(overlays));
 
 const readLayerSource = Effect.fn("androidIcons.readLayerSource")(function* (
   repositoryRoot: string,
@@ -72,17 +62,35 @@ const readLayerSource = Effect.fn("androidIcons.readLayerSource")(function* (
   );
 });
 
-const renderForeground = Effect.fn("androidIcons.renderForeground")(function* (
-  repositoryRoot: string,
-  size: number,
-) {
-  const text = yield* readLayerSource(repositoryRoot, "prod", "text.svg");
-  const paths = text.match(/<path[^>]*\/>/g) ?? [];
-  return yield* rasterize(
-    "foreground",
-    canvasSvg(size, `<g transform="${wordmarkTransform(size)}">${paths.join("")}</g>`),
-    size,
+const productionLayers = Effect.fn("androidIcons.productionLayers")(function* (root: string) {
+  const source = yield* readLayerSource(root, "prod", "checode.svg");
+  // The two outline rectangles belong to the desktop tile. Android supplies its own edge.
+  const parts = source.match(
+    /(<defs>[\s\S]*?<\/defs>)\s*<g clip-path="url\(#sq\)">([\s\S]*?)<\/g>([\s\S]+<\/g>)\s*<rect[^>]+stroke=/,
   );
+  if (!parts?.[2] || !parts[3]?.includes("url(#gc)")) {
+    return yield* new AndroidIconRenderError({
+      layer: "checode.svg",
+      cause: "Expected the CheCode tile and C layers",
+    });
+  }
+  const [, defs, tile, mark] = parts;
+  const render = (name: string, body: string, width: number) =>
+    rasterize(
+      name,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${width}" viewBox="0 0 100 100" fill="none">${defs}${body}</svg>`,
+      width,
+    );
+  // Keep the mark and its shadow within the 66dp safe circle on the 108dp canvas.
+  const inset = (body: string) => `<g transform="translate(11 11) scale(.78)">${body}</g>`;
+  const foreground = inset(mark);
+  const mask = inset('<rect width="100" height="100" fill="white" clip-path="url(#gc)"/>');
+  return {
+    foreground: yield* render("foreground", foreground, ADAPTIVE_CANVAS),
+    background: yield* render("background", tile, ADAPTIVE_CANVAS),
+    nitro: yield* render("nitro", foreground, 1024),
+    monochrome: yield* render("monochrome", mask, ADAPTIVE_CANVAS),
+  };
 });
 
 const renderDevelopmentBackground = Effect.fn("androidIcons.renderDevelopmentBackground")(
@@ -105,7 +113,7 @@ const renderNightlyBackground = Effect.fn("androidIcons.renderNightlyBackground"
   repositoryRoot: string,
   size: number,
 ) {
-  // Match assets/nightly/app-icon.icon/icon.json; omit blur, which Icon Composer ignores and rasterization smears.
+  // Keep the preview sky and both cloud placements independent of the production tile.
   const clouds = [
     { file: "cloud-lower-left.svg", scale: 25, translation: [-309.6375, 268.66077693836917] },
     {
@@ -132,14 +140,9 @@ const renderNightlyBackground = Effect.fn("androidIcons.renderNightlyBackground"
       const y0 = Math.max(0, top);
       const x1 = Math.min(size, left + width);
       const y1 = Math.min(size, top + height);
-      const clipped = yield* Effect.tryPromise({
-        try: () =>
-          sharp(png)
-            .extract({ left: x0 - left, top: y0 - top, width: x1 - x0, height: y1 - y0 })
-            .png()
-            .toBuffer(),
-        catch: (cause) => new AndroidIconRenderError({ layer: cloud.file, cause }),
-      });
+      const clipped = yield* renderPng(cloud.file, () =>
+        sharp(png).extract({ left: x0 - left, top: y0 - top, width: x1 - x0, height: y1 - y0 }),
+      );
       return { input: clipped, left: x0, top: y0 };
     }),
   );
@@ -152,22 +155,40 @@ const exportAndroidIcons = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
-  const wordmark = yield* renderForeground(repositoryRoot, ADAPTIVE_CANVAS);
+  const { foreground, background, nitro, monochrome } = yield* productionLayers(repositoryRoot);
+  const text = yield* readLayerSource(repositoryRoot, "prod", "text.svg");
+  const paths = (text.match(/<path[^>]*\/>/g) ?? []).join("");
+  const white = canvasSvg(
+    ADAPTIVE_CANVAS,
+    `<g transform="${wordmarkTransform(ADAPTIVE_CANVAS)}">${paths}</g>`,
+  );
   const outputs = [
-    ["android-icon-foreground.png", wordmark],
-    ["android-icon-mark.png", wordmark],
     [
+      OUTPUT_DIRECTORY,
+      "android-icon-foreground.png",
+      yield* rasterize("white", white, ADAPTIVE_CANVAS),
+    ],
+    [OUTPUT_DIRECTORY, "android-icon-mark.png", monochrome],
+    [OUTPUT_DIRECTORY, "android-icon-foreground-prod.png", foreground],
+    [OUTPUT_DIRECTORY, "android-icon-background.png", background],
+    [
+      OUTPUT_DIRECTORY,
       "android-icon-background-dev.png",
       yield* renderDevelopmentBackground(repositoryRoot, ADAPTIVE_CANVAS),
     ],
     [
+      OUTPUT_DIRECTORY,
       "android-icon-background-nightly.png",
       yield* renderNightlyBackground(repositoryRoot, ADAPTIVE_CANVAS),
     ],
+    [NITRO, "ic_launcher_foreground.png", foreground],
+    [NITRO, "ic_launcher_background.png", background],
+    [NITRO, "ic_launcher_monochrome.png", monochrome],
+    ["apps/mobile-nitro/ios/ReactNitro/AppIcon.icon/Assets", "checode.png", nitro],
   ] as const;
-  for (const [name, contents] of outputs) {
-    yield* fs.writeFile(path.join(repositoryRoot, OUTPUT_DIRECTORY, name), contents);
-    yield* Console.log(`wrote ${OUTPUT_DIRECTORY}/${name}`);
+  for (const [folder, name, contents] of outputs) {
+    yield* fs.writeFile(path.join(repositoryRoot, folder, name), contents);
+    yield* Console.log(`wrote ${folder}/${name}`);
   }
 });
 

@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import { summarizeCheToolCalls, type CheToolSummaryCall } from "./cheToolSummary.ts";
+import {
+  cheToolResultIndicatesFailure,
+  summarizeCheToolCalls,
+  type CheToolSummaryCall,
+} from "./cheToolSummary.ts";
 
 function completed(input: unknown, output?: unknown): CheToolSummaryCall {
   return { input, output, outcome: "completed" };
@@ -51,5 +55,30 @@ describe("summarizeCheToolCalls", () => {
       label: "Waited on 1 thread",
       failedCount: 0,
     });
+  });
+
+  it("fast-rejects plain text and oversized strings without invoking JSON.parse", () => {
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      expect(cheToolResultIndicatesFailure("Plain text tool output")).toBe(false);
+      expect(cheToolResultIndicatesFailure("   \n\tnot json")).toBe(false);
+      expect(cheToolResultIndicatesFailure("")).toBe(false);
+      expect(cheToolResultIndicatesFailure(`{"padding":"${"a".repeat(20_000)}"}`)).toBe(false);
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      expect(cheToolResultIndicatesFailure(' \n {"isError":true}')).toBe(true);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      const largeThreadRead = JSON.stringify({
+        thread: { threadId: "thread-big" },
+        messages: ["x".repeat(20_000)],
+      });
+      expect(summarizeCheToolCalls("thread-read", [completed({}, largeThreadRead)])).toEqual({
+        label: "Read 1 thread",
+        failedCount: 0,
+      });
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

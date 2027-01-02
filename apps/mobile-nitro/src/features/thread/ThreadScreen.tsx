@@ -1,10 +1,13 @@
+import { createDeferredListUpdate } from "../../ui/deferredListUpdate.ts";
+import { threadSupportsProviderHandoff } from "@cheche/client-runtime/state/thread-workflows";
+import { environmentPresentations } from "../../state/environments.ts";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
   resolveThreadWorkingStartedAt,
   threadRuntimeCanArchive,
 } from "@cheche/client-runtime/state/models";
 import {
-  threadCanStartHandoff,
+  threadCanChangeProject,
   threadHandoffClosesComposer,
 } from "@cheche/client-runtime/state/peerLinks";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
@@ -41,6 +44,7 @@ import {
 } from "@cheche/client-runtime/work-log/thread-feed";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   isProviderNativeSubagentThread,
   type RunId,
   type ScopedThreadRef,
@@ -127,6 +131,7 @@ import { GitOverviewScreen } from "./git/GitOverviewScreen.tsx";
 import { useThreadGitMenu } from "./git/useThreadGitMenu.ts";
 import { LinkedThreadScreen } from "./LinkedThreadScreen.tsx";
 import { ProviderSubagentBar } from "./ProviderSubagentBar.tsx";
+import { exportThreadMarkdown } from "./exportThreadMarkdown.ts";
 import { PendingApprovalCard, PendingUserInputCard } from "./RequestCards.tsx";
 import {
   ThreadAgentsScreen,
@@ -417,6 +422,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       },
     }),
   );
+  const [deferRows] = useState(() =>
+    createDeferredListUpdate(waitForScrollIdle, (items: Array<ListItem<Rows>>) =>
+      rows.replaceData(items),
+    ),
+  );
 
   // This screen shows one thread of one environment for its lifetime, so the run names the target.
   const confirmedStopRunIds = useRef(new Set<RunId>());
@@ -501,8 +511,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     useCanMoveThreadWorkspace(environmentId) &&
     shell !== null &&
     shell.archivedAt === null &&
-    shell.lineage.relationshipToParent !== "subagent" &&
-    threadCanStartHandoff(shell.handoff);
+    threadCanChangeProject(shell);
   const hostPressure = useThreadHostPressureNote(environmentId, threadId);
   const guestShare = useThreadGuestShare(threadRef);
   const pendingGuestMessages = useMemo(
@@ -611,6 +620,29 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       : {}),
   });
   const canShareWithGuest = useCanShareWithGuest(environmentId);
+  const canExport = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const exportRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const cancel = () => {
+      exportRef.current?.abort();
+      exportRef.current = null;
+    };
+    const unsubscribe = navigation.addListener("blur", cancel);
+    return () => {
+      unsubscribe();
+      cancel();
+    };
+  }, [navigation]);
+  const shareMarkdown = () => {
+    if (exportRef.current) return;
+    const controller = new AbortController();
+    exportRef.current = controller;
+    void exportThreadMarkdown(threadRef, shell?.title ?? params.title, controller.signal).finally(
+      () => {
+        if (exportRef.current === controller) exportRef.current = null;
+      },
+    );
+  };
   const { totalCount: linkedPullRequests, hasOverflow: hasLinkedPullRequestOverflow } =
     gitMenu.linkedPullRequests;
   const hasSubagents = useThreadHasSubagents(inspectorPreview === undefined ? threadRef : null);
@@ -694,6 +726,16 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
               msg`${plural({ count: linkedPullRequests }, { other: part`${{ count: linkedPullRequests }} linked` })}`,
             ),
             onPress: () => navigation.push("ThreadPullRequests", threadRef),
+          },
+        ]
+      : []),
+    ...(canExport && shell
+      ? [
+          {
+            id: "thread-export-markdown",
+            title: m(msg("Export Markdown")),
+            icon: "square.and.arrow.up",
+            onPress: shareMarkdown,
           },
         ]
       : []),
@@ -1299,15 +1341,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         return !sameEntryRow(previous, item);
       })
     ) {
-      if (rows.itemCount > 0 && isListScrolling()) {
-        let cancelled = false;
-        void waitForScrollIdle().then(() => {
-          if (!cancelled) rows.replaceData(listed);
-        });
-        return () => {
-          cancelled = true;
-        };
-      }
+      if (rows.itemCount > 0 && isListScrolling()) return deferRows(listed);
       rows.replaceData(listed);
     }
     // Pre-parse and warm-layout nearby assistant messages (newest first) off the scroll critical path.
@@ -1350,6 +1384,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     pendingGuestMessages,
     preparingWorktree,
     projection,
+    deferRows,
     rows,
     runlessWorkStartedAt,
     setupTurnStarted,
@@ -1432,11 +1467,12 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
     [rows, contentSides.left, contentSides.right],
   );
 
-  const providerSubagentProvider =
-    isProviderSubagent && shell
-      ? (providers.find((candidate) => candidate.instanceId === shell.modelSelection.instanceId) ??
-        null)
-      : null;
+  const activeProvider = shell
+    ? providers.find((candidate) => candidate.instanceId === shell.modelSelection.instanceId)
+    : undefined;
+  const connected =
+    useAtomValue(environmentPresentations.connectionPhaseAtom(environmentId)) === "connected";
+  const providerSubagentProvider = isProviderSubagent ? (activeProvider ?? null) : null;
   const providerSubagentModel =
     providerSubagentProvider && shell
       ? (providerSubagentProvider.models.find(
@@ -1611,6 +1647,26 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
                   {shell ? <ThreadHandoffCard thread={shell} /> : null}
                   {shell ? (
                     <UsageLimitRecoveryCard
+                      canOperate={canOperate}
+                      onSwitchAccount={
+                        canOperate &&
+                        connected &&
+                        !requests?.userInputs.length &&
+                        !requests?.approvals.length &&
+                        (activeProvider?.driver === "codex" ||
+                          activeProvider?.driver === "claudeAgent") &&
+                        threadSupportsProviderHandoff(projection)
+                          ? () => {
+                              const runId = shell.latestRun?.runId;
+                              if (runId)
+                                navigation.push("ThreadUsageAccounts", {
+                                  environmentId,
+                                  threadId,
+                                  runId,
+                                });
+                            }
+                          : undefined
+                      }
                       key={shell.latestRun?.runId}
                       thread={shell}
                       environmentId={environmentId}
@@ -1648,6 +1704,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
                       key={userInput.requestId}
                       threadRef={threadRef}
                       request={userInput}
+                      pendingInputCount={requests?.userInputs.length ?? 1}
                       canOperate={canOperate}
                       onStop={runControls.interruptibleRunId === null ? null : stop}
                     />

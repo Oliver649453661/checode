@@ -323,12 +323,11 @@ describe("wordsHast", () => {
     ).not.toContain("/etc/passwd");
   });
 
-  it.each([["# Title\n[a]: https://x.dev", ["[a]: <https://x.dev>"]]])(
-    "finds the reference definitions in %j as Words reads them",
-    (markdown, definitions) => {
-      expect(markdownReferenceDefinitions(markdown)).toEqual(definitions);
-    },
-  );
+  it("finds the reference definitions as Words reads them", () => {
+    expect(markdownReferenceDefinitions("# Title\n[a]: https://x.dev")).toEqual([
+      "[a]: <https://x.dev>",
+    ]);
+  });
 
   it("keeps only math's own SVG elements and attributes", () => {
     const html = toHtml(

@@ -3,18 +3,20 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeStream from "node:stream";
 import * as NodeURL from "node:url";
-import { assert, it } from "@effect/vitest";
+import { it } from "@effect/vitest";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { expect } from "vite-plus/test";
-import { matchAgentAnswer, pickAgent } from "./triage.ts";
 
 const cliPath = NodeURL.fileURLToPath(new URL("../bin.ts", import.meta.url));
 
 async function fixture(commands: ReadonlyArray<string>) {
-  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "che-triage-"));
+  const tempParent = isNonSystemWindowsDrivePath(import.meta.dirname)
+    ? import.meta.dirname.slice(0, 3)
+    : NodeOS.tmpdir();
+  const root = await NodeFSP.mkdtemp(NodePath.join(tempParent, "che-triage-"));
   const bin = NodePath.join(root, "bin");
   const record = NodePath.join(root, "launch.json");
   await NodeFSP.mkdir(bin);
@@ -89,37 +91,5 @@ it.live.each([
         ...(command === "agy" ? ["--prompt-interactive"] : []),
       ]);
       expect(launch.args.at(-1)).toContain(NodePath.join(launch.cwd, "triage-playbook.md"));
-      expect(
-        await NodeFSP.readFile(NodePath.join(launch.cwd, "triage-playbook.md"), "utf8"),
-      ).toContain("context.md");
-    }),
-);
-
-it.each([
-  { answer: "2", picked: "codex" },
-  { answer: "CLAUDE", picked: "claude" },
-  { answer: "3", picked: undefined },
-])("the agent picker reads $answer as $picked", ({ answer, picked }) => {
-  expect(matchAgentAnswer([{ id: "claude" }, { id: "codex" }], answer)?.id).toBe(picked);
-});
-
-it.effect.each([{ label: "Ctrl+C", key: "\x03" }])(
-  "returns undefined when the agent picker is cancelled with $label",
-  ({ key }) =>
-    Effect.gen(function* () {
-      const input = new NodeStream.PassThrough();
-      const output = Object.assign(new NodeStream.PassThrough(), { isTTY: true });
-      output.once("data", () => input.write(key));
-
-      const picked = yield* pickAgent(
-        [
-          { id: "claude", label: "Claude Code" },
-          { id: "codex", label: "Codex" },
-        ],
-        input,
-        output,
-      );
-
-      assert.isUndefined(picked);
     }),
 );

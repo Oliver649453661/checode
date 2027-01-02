@@ -290,6 +290,8 @@ export const AcpRegistryProbeModel = Schema.Struct({
 });
 export type AcpRegistryProbeModel = typeof AcpRegistryProbeModel.Type;
 
+export const ACP_REGISTRY_MAX_PROBE_MODELS = 4_096;
+
 export const AcpRegistryProbeResult = Schema.Struct({
   instanceId: ProviderInstanceId,
   // `ready` requires a disposable ACP session/new probe, not passive auth detection.
@@ -297,7 +299,9 @@ export const AcpRegistryProbeResult = Schema.Struct({
   icon: Schema.NullOr(AcpRegistryUrl),
   agentVersion: Schema.optionalKey(AcpRegistryProbeText),
   authMethods: Schema.Array(AcpRegistryProbeAuthMethod).check(Schema.isMaxLength(32)),
-  models: Schema.Array(AcpRegistryProbeModel).check(Schema.isMaxLength(256)),
+  models: Schema.Array(AcpRegistryProbeModel).check(
+    Schema.isMaxLength(ACP_REGISTRY_MAX_PROBE_MODELS),
+  ),
   currentModelId: Schema.NullOr(AcpRegistryProbeText),
   configOptions: Schema.Array(ProviderOptionDescriptor).check(Schema.isMaxLength(16)),
   // configOptions ids that describe only the current model (ACP thought_level / model_config).

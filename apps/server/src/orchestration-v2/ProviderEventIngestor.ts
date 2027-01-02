@@ -1,4 +1,5 @@
 import {
+  isOrchestrationV2WorkActive,
   NodeId,
   CommandId,
   OrchestrationV2DomainEvent,
@@ -41,6 +42,7 @@ import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@cheche/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { capToolItemForStorage } from "./toolItemStorage.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -211,6 +213,8 @@ export interface ProviderEventIngestorV2Shape {
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent>, ProviderEventIngestorV2Error>;
   readonly ingestNormalized: (
     input: ProviderEventIngestInput & {
+      /** The event may be stale: drop it if it would reopen work that ended after its snapshot. */
+      readonly keepLaterEnd?: boolean;
       readonly writeIfRunCurrent?: {
         readonly runId: RunId;
         readonly activeAttemptId: RunAttemptId;
@@ -296,53 +300,94 @@ export const layer: Layer.Layer<
         );
       });
 
-    const dismissNativeUserInputs = Effect.fn("ProviderEventIngestor.dismissNativeUserInputs")(
+    /** Stop and session release end stored work directly, without passing through the event stream. */
+    const endedAfterSnapshot = Effect.fn("ProviderEventIngestor.endedAfterSnapshot")(function* (
+      input: ProviderEventIngestInput,
+    ) {
+      const { event } = input;
+      const snapshot =
+        event.type === "subagent.updated"
+          ? event.subagent
+          : event.type === "node.updated"
+            ? event.node
+            : event.type === "turn_item.updated"
+              ? event.turnItem
+              : event.type === "provider_turn.updated"
+                ? event.providerTurn
+                : undefined;
+      if (snapshot === undefined || !isOrchestrationV2WorkActive(snapshot.status)) return false;
+      const takenAt = "updatedAt" in snapshot ? snapshot.updatedAt : snapshot.startedAt;
+      if (takenAt === null) return false;
+      const stored =
+        event.type === "subagent.updated"
+          ? (yield* projections.getThreadRecords(event.subagent.threadId, ["subagents"], {
+              subagentIds: [event.subagent.id],
+            })).subagents[0]
+          : event.type === "node.updated"
+            ? (yield* projections.getThreadRecords(event.node.threadId, ["nodes"], {
+                nodeIds: [event.node.id],
+              })).nodes[0]
+            : event.type === "turn_item.updated"
+              ? yield* projections.getTurnItem({
+                  threadId: event.turnItem.threadId,
+                  itemId: event.turnItem.id,
+                })
+              : event.type === "provider_turn.updated"
+                ? (yield* projections.getThreadRecords(
+                    event.threadId ?? input.threadId,
+                    ["providerTurns"],
+                    { providerTurnIds: [event.providerTurn.id] },
+                  )).providerTurns[0]
+                : undefined;
+      return (
+        stored != null &&
+        !isOrchestrationV2WorkActive(stored.status) &&
+        stored.completedAt !== null &&
+        DateTime.isGreaterThan(stored.completedAt, takenAt)
+      );
+    });
+
+    const dismissNativeRequests = Effect.fn("ProviderEventIngestor.dismissNativeRequests")(
       function* (
         input: ProviderEventIngestInput,
         providerTurnId: ProviderTurnId,
         threadId = input.threadId,
         retained: ReadonlyArray<RuntimeRequestId> = [],
       ) {
-        const pending = yield* projections.getPendingNativeUserInputs(threadId, providerTurnId);
+        const pending = yield* projections.getPendingNativeRequests(
+          threadId,
+          providerTurnId,
+          retained,
+        );
+        if (pending.runtimeRequests.length === 0) return [];
         const now = yield* DateTime.now;
-        const events: Array<OrchestrationV2DomainEvent> = [];
-        const kept = new Set(retained);
-        for (const request of pending.runtimeRequests) {
-          if (kept.has(request.id)) continue;
-          events.push(
-            yield* makeDomainEvent(input, {
-              type: "runtime-request.updated",
-              threadId,
-              nodeId: request.nodeId,
-              payload: { ...request, status: "cancelled", resolvedAt: now },
-            }),
-          );
-        }
-        for (const node of pending.nodes) {
-          if (node.runtimeRequestId !== null && kept.has(node.runtimeRequestId)) continue;
-          events.push(
-            yield* makeDomainEvent(input, {
-              type: "node.updated",
-              threadId,
-              nodeId: node.id,
-              runId: node.runId,
-              payload: { ...node, status: "cancelled", completedAt: now },
-            }),
-          );
-        }
-        for (const item of pending.turnItems) {
-          if (item.type === "user_input_request" && kept.has(item.requestId)) continue;
-          events.push(
-            yield* makeDomainEvent(input, {
-              type: "turn-item.updated",
-              threadId,
-              nodeId: item.nodeId,
-              runId: item.runId,
-              payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
-            }),
-          );
-        }
-        return events;
+        const requests = yield* Effect.forEach(pending.runtimeRequests, (request) =>
+          makeDomainEvent(input, {
+            type: "runtime-request.updated",
+            threadId,
+            nodeId: request.nodeId,
+            payload: { ...request, status: "cancelled", resolvedAt: now },
+          }),
+        );
+        const nodes = yield* Effect.forEach(pending.nodes, (node) =>
+          makeDomainEvent(input, {
+            type: "node.updated",
+            threadId,
+            nodeId: node.id,
+            runId: node.runId,
+            payload: { ...node, status: "cancelled", completedAt: now },
+          }),
+        );
+        const items = yield* Effect.forEach(pending.turnItems, (item) =>
+          makeDomainEvent(input, {
+            type: "turn-item.updated",
+            threadId,
+            nodeId: item.nodeId,
+            runId: item.runId,
+            payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+          }),
+        );
+        return [...requests, ...nodes, ...items];
       },
     );
 
@@ -558,7 +603,7 @@ export const layer: Layer.Layer<
                 ...(["completed", "interrupted", "failed", "cancelled"].includes(
                   input.event.providerTurn.status,
                 )
-                  ? yield* dismissNativeUserInputs(
+                  ? yield* dismissNativeRequests(
                       input,
                       input.event.providerTurn.id,
                       input.event.threadId,
@@ -610,8 +655,10 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
-                  payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
+                  payload: capToolItemForStorage(
+                    boundFileChangeForStorage(
+                      stripUnservedToolOutputImageBytes(input.event.turnItem),
+                    ),
                   ),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,
@@ -657,10 +704,16 @@ export const layer: Layer.Layer<
                 threadId: input.event.threadId,
                 itemId: idAllocator.derive.userTurnItem({ messageId: input.event.messageId }),
               });
+              const confirmRead =
+                input.event.status === "completed" &&
+                input.event.atPromptStart === true &&
+                input.event.inferred !== true;
               if (
                 item?.type !== "user_message" ||
                 item.runId !== input.event.runId ||
-                item.status === input.event.status ||
+                (item.steerReadConfirmed === true && input.event.status === "pending") ||
+                (item.status === input.event.status &&
+                  (!confirmRead || item.steerReadConfirmed === true)) ||
                 (item.status !== "pending" && item.status !== "completed")
               ) {
                 return [];
@@ -673,6 +726,7 @@ export const layer: Layer.Layer<
                   payload: {
                     ...item,
                     status: input.event.status,
+                    ...(confirmRead ? { steerReadConfirmed: true as const } : {}),
                     completedAt: input.event.status === "pending" ? null : occurredAt,
                     updatedAt: occurredAt,
                   },
@@ -690,7 +744,7 @@ export const layer: Layer.Layer<
               // The session manager handles these before ingestion.
               return [];
             case "turn.terminal":
-              const dismissed = yield* dismissNativeUserInputs(
+              const dismissed = yield* dismissNativeRequests(
                 input,
                 input.event.providerTurnId,
                 undefined,
@@ -783,6 +837,11 @@ export const layer: Layer.Layer<
             if (events.length === 0) {
               return [];
             }
+            const guardPendingRequestCancellations =
+              input.event.type === "turn.terminal" ||
+              input.event.type === "provider_turn.updated" ||
+              (input.event.type === "runtime_request.updated" &&
+                input.event.runtimeRequest.status === "cancelled");
             const mapWriteError = (cause: unknown) =>
               new ProviderEventPublishError({
                 providerSessionId: input.providerSessionId,
@@ -792,7 +851,7 @@ export const layer: Layer.Layer<
             if (input.writeIfProviderThreadOwner !== undefined) {
               const ownerResult = yield* eventSink
                 .writeIfProviderThreadOwner({
-                  guardPendingUserInputCancellations: true,
+                  guardPendingRequestCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...input.writeIfProviderThreadOwner,
                   events,
@@ -804,7 +863,13 @@ export const layer: Layer.Layer<
               const update = events[0];
               return yield* eventSink
                 .write({
-                  guardPendingUserInputCancellations: true,
+                  ...(input.keepLaterEnd === true && {
+                    onlyIf: endedAfterSnapshot(input).pipe(
+                      Effect.map((ended) => !ended),
+                      Effect.orDie,
+                    ),
+                  }),
+                  guardPendingRequestCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...(input.event.type === "steer.updated" &&
                   input.event.status === "completed" &&
@@ -818,7 +883,7 @@ export const layer: Layer.Layer<
             }
             const result = yield* eventSink
               .writeIfRunCurrent({
-                guardPendingUserInputCancellations: true,
+                guardPendingRequestCancellations,
                 ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                 threadId: input.threadId,
                 ...input.writeIfRunCurrent,

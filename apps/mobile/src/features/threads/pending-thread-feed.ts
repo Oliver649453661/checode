@@ -75,6 +75,18 @@ export type GroupedThreadFeedRow = ThreadFeedRow & {
   readonly userMessageGrouping: ReturnType<typeof resolveUserMessageGrouping>;
 };
 
+export function terminalAssistantIds(feed: ReadonlyArray<ThreadFeedRow>) {
+  const terminal = new Map<string, string>();
+  for (const entry of feed) {
+    if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.message.runId)
+      continue;
+    const item = entry.message.projectedItem?.item;
+    if (item?.type === "assistant_message" && item.delivery === "async") continue;
+    terminal.set(entry.message.runId, entry.message.id);
+  }
+  return new Set(terminal.values());
+}
+
 export function createThreadFeedGrouping() {
   const rows = new WeakMap<ThreadFeedRow, GroupedThreadFeedRow>();
   const ungrouped = resolveUserMessageGrouping(undefined, undefined, undefined);

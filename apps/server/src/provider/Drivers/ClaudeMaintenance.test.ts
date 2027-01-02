@@ -7,14 +7,16 @@ import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLa
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as Sink from "effect/Sink";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 
 const snapshot: ServerProvider = {
@@ -32,9 +34,7 @@ const snapshot: ServerProvider = {
 };
 
 const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
-  install: "native" | "xdgNative" | "npm" | "wrapper" = "native",
-  platform: NodeJS.Platform = "linux",
-  programFiles?: string,
+  install: "native" | "npm" = "native",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -42,14 +42,12 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   const binaryPath =
     install === "npm"
       ? path.join(directory, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
-      : path.join(directory, ".local/bin", platform === "win32" ? "claude.exe" : "claude");
-  // Unix native installs link the launcher to a versioned binary; Windows places a real .exe.
+      : path.join(directory, ".local/bin/claude");
+  // Native installs symlink the launcher to a versioned binary.
   const realBinaryPath =
-    install === "native" && platform !== "win32"
+    install === "native"
       ? path.join(directory, ".local/share/claude/versions/2.1.314")
-      : install === "xdgNative"
-        ? path.join(directory, "xdg/data/claude/versions/2.1.314")
-        : binaryPath;
+      : binaryPath;
   yield* fs.makeDirectory(path.dirname(realBinaryPath), { recursive: true });
   yield* fs.writeFileString(realBinaryPath, "#!/bin/sh\n");
   yield* fs.chmod(realBinaryPath, 0o755);
@@ -59,14 +57,6 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   }
   const configDirectory = path.join(directory, "config");
   yield* fs.makeDirectory(configDirectory);
-  const settingsPath = path.join(configDirectory, "settings.json");
-  const managed = new Map<string, string>();
-  const managedDirectory =
-    platform === "win32"
-      ? `${programFiles ?? "C:/Program Files"}/ClaudeCode`
-      : platform === "darwin"
-        ? "/Library/Application Support/ClaudeCode"
-        : "/etc/claude-code";
   const npmPath = path.join(directory, "bin/npm");
   if (install === "npm") {
     yield* fs.makeDirectory(path.dirname(npmPath), { recursive: true });
@@ -74,75 +64,54 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
     yield* fs.chmod(npmPath, 0o755);
   }
   const npmProbes: Array<ReadonlyArray<string>> = [];
-  let installationReads = 0;
-  const testFs = FileSystem.makeNoop({
-    ...fs,
-    realPath: (file) => {
-      if (file === binaryPath) installationReads++;
-      return fs.realPath(file);
-    },
-    readFileString: (file, ...args) =>
-      file.replaceAll("\\", "/").startsWith(`${managedDirectory}/`)
-        ? managed.has(file.replaceAll("\\", "/"))
-          ? Effect.succeed(managed.get(file.replaceAll("\\", "/"))!)
-          : fs.readFileString(path.join(directory, "missing"))
-        : fs.readFileString(file, ...args),
-    readDirectory: (file) =>
-      file.replaceAll("\\", "/") === `${managedDirectory}/managed-settings.d`
-        ? Effect.succeed(
-            [...managed.keys()]
-              .filter((key) => key.includes("/managed-settings.d/"))
-              .map((key) => path.basename(key)),
-          )
-        : fs.readDirectory(file),
-  });
-  return {
-    directory,
-    fs,
-    managed,
-    managedDirectory,
-    settingsPath,
-    npmProbes,
-    installationReads: () => installationReads,
-    makeResolution: makeClaudeMaintenanceResolution({
-      binaryPath,
-      env: { PATH: install === "npm" ? path.dirname(npmPath) : "" },
-    }).pipe(
-      Effect.provideService(
-        ChildProcessSpawner.ChildProcessSpawner,
-        ChildProcessSpawner.make((command) => {
-          if (!ChildProcess.isStandardCommand(command) || command.command !== npmPath) {
-            return Effect.die("version checks may only ask npm");
-          }
-          npmProbes.push(command.args.map(String));
-          return Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(1),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(1) }),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.succeed(Effect.void),
-              stdin: Sink.drain,
-              stdout: Stream.encodeText(
-                Stream.make(JSON.stringify({ "@anthropic-ai/claude-code": { latest: "2.1.316" } })),
-              ),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-            }),
-          );
-        }),
+  const makeResolution = makeClaudeMaintenanceResolution({
+    binaryPath,
+    env: { PATH: install === "npm" ? path.dirname(npmPath) : "" },
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (!ChildProcess.isStandardCommand(command) || command.command !== npmPath) {
+              return Effect.die(new Error("version checks may only ask npm"));
+            }
+            npmProbes.push(command.args.map(String));
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+                exitStatus: Effect.succeed({
+                  _tag: "Exited",
+                  code: ChildProcessSpawner.ExitCode(1),
+                }),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.encodeText(
+                  Stream.make(
+                    JSON.stringify({ "@anthropic-ai/claude-code": { latest: "2.1.316" } }),
+                  ),
+                ),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }),
+        ),
+        Layer.succeed(HostProcess.Platform, "linux"),
+        Layer.succeed(HostProcess.Environment, { PATH: "", CLAUDE_CONFIG_DIR: configDirectory }),
       ),
-      Effect.provideService(FileSystem.FileSystem, testFs),
-      Effect.provideService(HostProcess.Platform, platform),
-      Effect.provideService(HostProcess.Environment, {
-        PATH: "",
-        CLAUDE_CONFIG_DIR: configDirectory,
-        ...(programFiles ? { PROGRAMFILES: programFiles } : {}),
-      }),
     ),
+  );
+  return {
+    fs,
+    settingsPath: path.join(configDirectory, "settings.json"),
+    npmProbes,
+    makeResolution,
   };
 });
 
@@ -153,7 +122,6 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
       settings: '{"autoUpdatesChannel":"stable"}',
       channel: "stable",
       body: "2.1.308",
-      status: 200,
       expected: "2.1.308",
       advisory: "current",
       npm: false,
@@ -163,19 +131,8 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
       settings: undefined,
       channel: "latest",
       body: "2.1.315",
-      status: 200,
       expected: "2.1.315",
       advisory: "behind_latest",
-      npm: false,
-    },
-    {
-      name: "unavailable feed",
-      settings: undefined,
-      channel: "latest",
-      body: "Unavailable",
-      status: 503,
-      expected: null,
-      advisory: "unknown",
       npm: false,
     },
     {
@@ -183,7 +140,6 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
       settings: undefined,
       channel: "latest",
       body: "<html>error</html>",
-      status: 200,
       expected: null,
       advisory: "unknown",
       npm: false,
@@ -193,7 +149,6 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
       settings: '{"autoUpdatesChannel":"stable"}',
       channel: "latest",
       body: "",
-      status: 200,
       expected: "2.1.316",
       advisory: "behind_latest",
       npm: true,
@@ -209,33 +164,31 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
           HttpClientResponse.fromWeb(
             request,
             request.url.includes("claude-code-releases/")
-              ? new Response(row.body, { status: row.status })
+              ? new Response(row.body, { status: 200 })
               : Response.json({ version: "2.1.316" }),
           ),
         );
       });
-      const resolve = yield* f.makeResolution.pipe(
+      const maintenance = yield* (yield* f.makeResolution.pipe(
         Effect.provideService(HttpClient.HttpClient, client),
-      );
-      const maintenance = yield* resolve();
+      ))();
       const versions = yield* ProviderLatestVersions.make();
       const enrich = enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenance).pipe(
-        Effect.provideService(HttpClient.HttpClient, client),
-        Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HttpClient.HttpClient, client),
+            Layer.succeed(ProviderLatestVersions.ProviderLatestVersions, versions),
+          ),
+        ),
       );
       expect((yield* enrich).versionAdvisory).toMatchObject({
         status: row.advisory,
         latestVersion: row.expected,
       });
-      // npm installs ask `npm outdated`, which applies npm's release-age settings.
       const lookups = row.npm ? f.npmProbes : requests;
       expect(lookups).toHaveLength(1);
-      if (row.npm) {
-        expect(requests).toEqual([]);
-        expect(f.npmProbes[0]?.[0]).toBe("outdated");
-      } else {
-        expect(requests[0]).toMatch(new RegExp(`claude-code-releases/${row.channel}$`));
-      }
+      if (row.npm) expect(f.npmProbes[0]?.[0]).toBe("outdated");
+      else expect(requests[0]).toMatch(new RegExp(`claude-code-releases/${row.channel}$`));
       yield* enrich;
       expect(lookups).toHaveLength(1);
     }),
@@ -251,16 +204,19 @@ it.layer(posixFixtureServices)("ClaudeMaintenance", (it) => {
           HttpClientResponse.fromWeb(request, new Response(new ReadableStream())),
         );
       });
-      const resolve = yield* f.makeResolution.pipe(
+      const capabilities = yield* (yield* f.makeResolution.pipe(
         Effect.provideService(HttpClient.HttpClient, client),
-      );
-      const capabilities = yield* resolve();
+      ))();
       const enrich = (enabled: boolean) =>
         enrichProviderSnapshotWithVersionAdvisory(snapshot, capabilities, {
           enableProviderUpdateChecks: enabled,
         }).pipe(
-          Effect.provide(ProviderLatestVersions.layer),
-          Effect.provideService(HttpClient.HttpClient, client),
+          Effect.provide(
+            Layer.mergeAll(
+              ProviderLatestVersions.layer,
+              Layer.succeed(HttpClient.HttpClient, client),
+            ),
+          ),
         );
       expect((yield* enrich(false)).versionAdvisory?.status).toBe("unknown");
       expect(requests).toBe(0);

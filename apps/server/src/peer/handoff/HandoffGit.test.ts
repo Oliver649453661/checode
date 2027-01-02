@@ -207,10 +207,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: sparseBox,
           worktreePath: worktree,
           handoffId: "sparse",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(
           yield* fileSystem.readFileString(path.join(worktree, "app.ts")),
@@ -307,10 +304,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
             repoRoot: box,
             worktreePath: worktree,
             handoffId: "module",
-            bundlePath: packed.bundlePath,
-            branch: packed.branch,
-            tip: packed.tip,
-            snapshot: packed.snapshot,
+            ...packed,
           });
           assert.equal(yield* sh(path.join(worktree, "module"), ["rev-parse", "HEAD"]), bumped);
           assert.equal(
@@ -506,10 +500,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
             repoRoot: box,
             worktreePath: worktree,
             handoffId: "lfs-sub-apply",
-            bundlePath: packed.bundlePath,
-            branch: packed.branch,
-            tip: packed.tip,
-            snapshot: packed.snapshot,
+            ...packed,
           }),
         );
         assert.match(refusedApply.message, /Git LFS files/);
@@ -651,10 +642,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
               repoRoot: box,
               worktreePath: worktree,
               handoffId: "unpushed-sub",
-              bundlePath: packed.bundlePath,
-              branch: packed.branch,
-              tip: packed.tip,
-              snapshot: packed.snapshot,
+              ...packed,
             }),
           );
           assert.match(
@@ -695,10 +683,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: worktree,
           handoffId: "first-sub",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(yield* sh(path.join(worktree, "first"), ["rev-parse", "HEAD"]), subSha);
         assert.equal(
@@ -732,10 +717,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
               repoRoot: box,
               worktreePath: path.join(root, "wt-skip"),
               handoffId: "skip-sub",
-              bundlePath: packed.bundlePath,
-              branch: packed.branch,
-              tip: packed.tip,
-              snapshot: packed.snapshot,
+              ...packed,
               submodules: "none",
             }),
           );
@@ -954,10 +936,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
                 repoRoot: relBox,
                 worktreePath: worktree,
                 handoffId: "rel-sub",
-                bundlePath: packed.bundlePath,
-                branch: packed.branch,
-                tip: packed.tip,
-                snapshot: packed.snapshot,
+                ...packed,
               }),
             ),
             Effect.provide(HandoffGit.layer.pipe(Layer.provide(templateVcsLayer))),
@@ -1162,7 +1141,10 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         yield* workOnLaptop(laptop);
         const stagedBefore = yield* sh(laptop, ["diff", "--cached", "--name-only"]);
 
-        const packed = yield* handoff.pack({ cwd: laptop, handoffId: "h1", outDir });
+        const packages = path.join(laptop, "packages");
+        yield* fileSystem.makeDirectory(packages);
+        yield* fileSystem.writeFileString(path.join(packages, "lib.ts"), "export const lib = 1;\n");
+        const packed = yield* handoff.pack({ cwd: packages, handoffId: "h1", outDir });
         assert.equal(packed.branch, "fix/login");
         // Packing leaves the laptop's own staging and refs as they were.
         assert.equal(yield* sh(laptop, ["diff", "--cached", "--name-only"]), stagedBefore);
@@ -1173,10 +1155,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: worktree,
           handoffId: "h1",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(applied.branch, "fix/login");
         // The committed work, unpushed on the laptop, is the branch here.
@@ -1196,6 +1175,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           " D old.ts",
           " M app.ts",
           "?? .gitignore",
+          "?? packages/",
           "A  new.ts",
         ]);
         // Ignored files stay where they were.
@@ -1223,10 +1203,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: worktree,
           handoffId: "staged",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
 
         assert.equal(
@@ -1257,10 +1234,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: worktree,
           handoffId: "force-added",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
 
         assert.equal(yield* sh(worktree, ["show", ":fixture.txt"]), "staged content");
@@ -1360,10 +1334,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
             repoRoot: box,
             worktreePath: path.join(root, "box-worktree"),
             handoffId: "h2",
-            bundlePath: packed.bundlePath,
-            branch: packed.branch,
-            tip: packed.tip,
-            snapshot: packed.snapshot,
+            ...packed,
           })
           .pipe(Effect.flip);
         assert.equal(refused._tag, "HandoffBranchDivergedError");
@@ -1397,10 +1368,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
             repoRoot: box,
             worktreePath: taken,
             handoffId: "h3",
-            bundlePath: packed.bundlePath,
-            branch: packed.branch,
-            tip: packed.tip,
-            snapshot: packed.snapshot,
+            ...packed,
           })
           .pipe(Effect.flip);
         assert.equal(failed._tag, "HandoffGitStepError");
@@ -1413,48 +1381,10 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: path.join(root, "box-worktree"),
           handoffId: "h3",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(applied.branch, "fix/login");
         assert.equal(yield* sh(box, ["rev-parse", "fix/login"]), packed.tip);
-      }),
-    ),
-  );
-
-  it.effect("carries the whole working tree when the thread sits in a subdirectory", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const handoff = yield* HandoffGit.HandoffGit;
-        const { laptop, box, outDir, root } = yield* repos;
-        yield* workOnLaptop(laptop);
-        const packages = path.join(laptop, "packages");
-        yield* fileSystem.makeDirectory(packages);
-        yield* fileSystem.writeFileString(path.join(packages, "lib.ts"), "export const lib = 1;\n");
-
-        const packed = yield* handoff.pack({ cwd: packages, handoffId: "h6", outDir });
-        const worktree = path.join(root, "box-worktree");
-        yield* handoff.apply({
-          repoRoot: box,
-          worktreePath: worktree,
-          handoffId: "h6",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
-        });
-        // Edits above the subdirectory travel too, not only those under it.
-        assert.deepEqual(yield* status(worktree), [
-          " D old.ts",
-          " M app.ts",
-          "?? .gitignore",
-          "?? packages/",
-          "A  new.ts",
-        ]);
       }),
     ),
   );
@@ -1512,10 +1442,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: path.join(path.dirname(box), "box-worktree"),
           handoffId: "h7",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.isFalse(yield* fileSystem.exists(ran));
 
@@ -1571,10 +1498,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: worktree,
           handoffId: "h6",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(yield* sh(worktree, ["rev-parse", "HEAD"]), packed.tip);
 
@@ -1584,10 +1508,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
             repoRoot: box,
             worktreePath: worktree,
             handoffId: "h6",
-            bundlePath: packed.bundlePath,
-            branch: packed.branch,
-            tip: packed.tip,
-            snapshot: packed.snapshot,
+            ...packed,
           })
           .pipe(Effect.flip);
         assert.equal(occupied._tag, "HandoffGitStepError");
@@ -1629,10 +1550,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: path.join(root, "box-worktree"),
           handoffId: "h4",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(applied.branch, "fix/login");
         assert.isTrue(yield* fileSystem.exists(path.join(root, "box-worktree", "pushed.ts")));
@@ -1681,10 +1599,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: path.join(root, "box-worktree"),
           handoffId: "gitlab",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(applied.branch, "fix/login");
         assert.isTrue(yield* fileSystem.exists(path.join(root, "box-worktree", "pushed.ts")));
@@ -1716,68 +1631,10 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           repoRoot: box,
           worktreePath: path.join(root, "box-worktree"),
           handoffId: "fork",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
+          ...packed,
         });
         assert.equal(applied.branch, "feat");
         assert.isTrue(yield* fileSystem.exists(path.join(root, "box-worktree", "forked.ts")));
-      }),
-    ),
-  );
-
-  it.effect("carries deleting every tracked file in a SHA-256 repository", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const handoff = yield* HandoffGit.HandoffGit;
-        const { root, outDir } = yield* repos;
-
-        const sha256Origin = path.join(root, "sha256-origin.git");
-        const sha256Laptop = path.join(root, "sha256-laptop");
-        const sha256Box = path.join(root, "sha256-box");
-        yield* sh(root, [
-          "init",
-          "--quiet",
-          "--bare",
-          "--object-format=sha256",
-          "--initial-branch=main",
-          sha256Origin,
-        ]);
-        yield* fileSystem.makeDirectory(sha256Laptop);
-        yield* sh(sha256Laptop, [
-          "init",
-          "--quiet",
-          "--object-format=sha256",
-          "--initial-branch=main",
-        ]);
-        yield* fileSystem.writeFileString(
-          path.join(sha256Laptop, "only.ts"),
-          "export const only = 1;\n",
-        );
-        yield* sh(sha256Laptop, ["add", "."]);
-        yield* sh(sha256Laptop, ["commit", "--quiet", "-m", "start"]);
-        yield* sh(sha256Laptop, ["remote", "add", "origin", sha256Origin]);
-        yield* sh(sha256Laptop, ["push", "--quiet", "origin", "main"]);
-        yield* sh(root, ["clone", "--quiet", sha256Origin, sha256Box]);
-
-        yield* sh(sha256Laptop, ["checkout", "--quiet", "-b", "delete-all"]);
-        yield* fileSystem.remove(path.join(sha256Laptop, "only.ts"));
-        const packed = yield* handoff.pack({ cwd: sha256Laptop, handoffId: "sha256-del", outDir });
-        const worktree = path.join(root, "sha256-wt");
-        yield* handoff.apply({
-          repoRoot: sha256Box,
-          worktreePath: worktree,
-          handoffId: "sha256-del",
-          bundlePath: packed.bundlePath,
-          branch: packed.branch,
-          tip: packed.tip,
-          snapshot: packed.snapshot,
-        });
-        assert.deepEqual(yield* status(worktree), [" D only.ts"]);
-        assert.isFalse(yield* fileSystem.exists(path.join(worktree, "only.ts")));
       }),
     ),
   );

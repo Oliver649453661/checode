@@ -33,7 +33,7 @@ import {
   voiceGrantAtom,
   hasEnvironmentVoiceCapture,
 } from "../voice-input/voiceDestination";
-import { LocalModelChoice } from "./VoiceModelSection";
+import { ModelMemorySection, LocalModelChoice } from "./VoiceModelSection";
 import { CloudVoiceChoice } from "./CloudVoiceSection";
 import type { VoiceGrant } from "../voice-input/voiceGrantStorage";
 import type { EnvironmentId } from "@cheche/contracts";
@@ -197,23 +197,26 @@ function EnvironmentMethodSection({
     environment.serverConfig?.environment.capabilities.cloudVoiceTranscription === true ||
     destination?.kind === "cloud";
   return (
-    <SettingsSection title={gt`Method on ${{ environment: environment.label }}`}>
-      <LocalModelChoice
-        environmentId={id}
-        label={environment.label}
-        selected={destination?.kind === "environment"}
-        // The user already agreed to send audio to this environment.
-        onSelect={() => saveDestination(id)}
-      />
-      {cloudCapable ? (
-        <CloudVoiceChoice
-          environment={environment}
-          active={destination?.kind === "cloud" ? destination : null}
-          open={cloudOpen}
-          onOpenChange={onCloudOpenChange}
+    <>
+      <SettingsSection title={gt`Method on ${{ environment: environment.label }}`}>
+        <LocalModelChoice
+          environmentId={id}
+          label={environment.label}
+          selected={destination?.kind === "environment"}
+          // The user already agreed to send audio to this environment.
+          onSelect={() => saveDestination(id)}
         />
-      ) : null}
-    </SettingsSection>
+        {cloudCapable ? (
+          <CloudVoiceChoice
+            environment={environment}
+            active={destination?.kind === "cloud" ? destination : null}
+            open={cloudOpen}
+            onOpenChange={onCloudOpenChange}
+          />
+        ) : null}
+      </SettingsSection>
+      <ModelMemorySection environmentId={id} label={environment.label} />
+    </>
   );
 }
 

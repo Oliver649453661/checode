@@ -6,6 +6,7 @@ import {
   DesktopEnvironmentBootstrapSchema,
   DesktopMediaReadSchema,
   DesktopThemeSchema,
+  DesktopWindowVisibilitySchema,
   EDITORS,
   EditorId,
   PickedThemeFileSchema,
@@ -20,6 +21,8 @@ import { PROJECT_FAVICON_EXTENSIONS } from "@cheche/shared/projectFavicon";
 import { resolveEditorCommand } from "@cheche/shared/editor";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { isRelayTracingEnabled } from "@cheche/shared/otelEnvironment";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
@@ -34,6 +37,7 @@ import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
 import * as DesktopLocalEnvironmentAuth from "../../backend/DesktopLocalEnvironmentAuth.ts";
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import * as DesktopLegacyLocalStorage from "../../app/DesktopLegacyLocalStorage.ts";
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopPrimaryPaste from "../../app/DesktopPrimaryPaste.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
@@ -111,20 +115,39 @@ export const installRelayTelemetryEnabled = Effect.fn("desktop.ipc.window.instal
       Effect.orElseSucceed(() => false),
     );
     const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
+    const readRelayTelemetryEnabled = shellEnvironment.discoveryFinished.pipe(
+      Effect.map((known) =>
+        !policyAllows || !isRelayTracingEnabled(env) ? false : known ? true : null,
+      ),
+    );
     yield* ipc.handleSync(
       DesktopIpc.makeSyncIpcMethod({
         channel: IpcChannels.GET_RELAY_TELEMETRY_ENABLED_CHANNEL,
         result: Schema.NullOr(Schema.Boolean),
-        handler: () =>
-          shellEnvironment.discoveryFinished.pipe(
-            Effect.map((known) =>
-              !policyAllows || !isRelayTracingEnabled(env) ? false : known ? true : null,
-            ),
-          ),
+        handler: () => readRelayTelemetryEnabled,
       }),
     );
+    return readRelayTelemetryEnabled;
   },
 );
+
+export const watchRelayTelemetryEnabled = Effect.fnUntraced(function* (
+  readRelayTelemetryEnabled: Effect.Effect<boolean | null>,
+) {
+  const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
+  const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const publishIfKnown = Effect.gen(function* () {
+    const enabled = yield* readRelayTelemetryEnabled;
+    if (enabled === null) return false;
+    yield* electronWindow.sendAll(IpcChannels.RELAY_TELEMETRY_ENABLED_CHANGED_CHANNEL, enabled);
+    return true;
+  });
+  if (yield* publishIfKnown) return;
+  yield* shellEnvironment.awaitDiscovery.pipe(Effect.ignore);
+  if (yield* publishIfKnown) return;
+  yield* shellEnvironment.awaitDiscoveryFinished;
+  yield* publishIfKnown;
+});
 
 export const getSystemLocale = DesktopIpc.makeSyncIpcMethod({
   channel: IpcChannels.GET_SYSTEM_LOCALE_CHANNEL,
@@ -160,6 +183,25 @@ export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
     const electronWindow = yield* ElectronWindow.ElectronWindow;
     const window = yield* electronWindow.currentMainOrFirst;
     return Option.isSome(window) && window.value.isFullScreen();
+  }),
+});
+
+export const getWindowVisibility = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.GET_WINDOW_VISIBILITY_CHANNEL,
+  result: DesktopWindowVisibilitySchema,
+  handler: Effect.fn("desktop.ipc.window.getWindowVisibility")(function* () {
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
+    const window = yield* electronWindow.currentMainOrFirst;
+    const main = Option.isSome(window) && !window.value.isDestroyed() ? window.value : null;
+    return {
+      visible: main !== null && main.isVisible(),
+      minimized: main !== null && main.isMinimized(),
+      focused: main !== null && main.isFocused(),
+      visibleThreadPopoutNames: Option.isSome(desktopWindow)
+        ? [...(desktopWindow.value.visibleThreadPopoutNames?.() ?? [])]
+        : [],
+    };
   }),
 });
 
@@ -273,6 +315,57 @@ export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
   result: Schema.Array(DesktopEnvironmentBootstrapSchema),
   handler: readLocalEnvironmentBootstraps,
 });
+
+const DesktopBootstrapSnapshotSchema = Schema.Struct({
+  legacyLocalStorage: Schema.NullOr(Schema.Record(Schema.String, Schema.String)),
+  appBranding: Schema.NullOr(DesktopAppBrandingSchema),
+  relayTelemetryEnabled: Schema.NullOr(Schema.Boolean),
+  systemLocale: Schema.String,
+  preferredSystemLanguages: Schema.Array(Schema.String),
+  primaryPasteEnabled: Schema.Boolean,
+  windowFullscreenState: Schema.Boolean,
+  windowVisibility: DesktopWindowVisibilitySchema,
+  localEnvironmentEnabled: Schema.Boolean,
+  localEnvironmentBootstraps: Schema.Array(DesktopEnvironmentBootstrapSchema),
+});
+
+export const makeGetDesktopBootstrapSnapshot = (
+  readRelayTelemetryEnabled: Effect.Effect<boolean | null>,
+) =>
+  DesktopIpc.makeSyncIpcMethod({
+    channel: IpcChannels.GET_DESKTOP_BOOTSTRAP_SNAPSHOT_CHANNEL,
+    result: DesktopBootstrapSnapshotSchema,
+    handler: Effect.fn("desktop.ipc.window.getBootstrapSnapshot")(function* () {
+      const legacy = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
+      const environment = yield* DesktopEnvironment.DesktopEnvironment;
+      const electronApp = yield* ElectronApp.ElectronApp;
+      const primaryPaste = yield* DesktopPrimaryPaste.DesktopPrimaryPaste;
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
+      const desktopWindow = yield* Effect.serviceOption(DesktopWindow.DesktopWindow);
+      const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+      const window = yield* electronWindow.currentMainOrFirst;
+      const main = Option.isSome(window) && !window.value.isDestroyed() ? window.value : null;
+      return {
+        legacyLocalStorage: Option.getOrNull(yield* legacy.take),
+        appBranding: environment.branding,
+        relayTelemetryEnabled: yield* readRelayTelemetryEnabled,
+        systemLocale: yield* electronApp.systemLocale,
+        preferredSystemLanguages: yield* electronApp.preferredSystemLanguages,
+        primaryPasteEnabled: primaryPaste.enabled,
+        windowFullscreenState: main !== null && main.isFullScreen(),
+        windowVisibility: {
+          visible: main !== null && main.isVisible(),
+          minimized: main !== null && main.isMinimized(),
+          focused: main !== null && main.isFocused(),
+          visibleThreadPopoutNames: Option.isSome(desktopWindow)
+            ? [...(desktopWindow.value.visibleThreadPopoutNames?.() ?? [])]
+            : [],
+        },
+        localEnvironmentEnabled: (yield* appSettings.get).localEnvironmentEnabled,
+        localEnvironmentBootstraps: yield* readLocalEnvironmentBootstraps(),
+      };
+    }),
+  });
 
 function extractWslDistroFromEnvironmentId(envId: string): string | null {
   if (!envId.startsWith(DesktopWslBackend.WSL_INSTANCE_ID_PREFIX)) {
@@ -553,6 +646,28 @@ export const openSystemSettings = DesktopIpc.makeIpcMethod({
 });
 
 const REMOTE_EDITOR_PROBE_CONCURRENCY = 8;
+const REMOTE_EDITOR_PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_REMOTE_EDITOR_PROBE_CACHE_ENTRIES = 16;
+
+interface RemoteEditorProbeCacheEntry {
+  readonly editors: ReadonlyArray<EditorId>;
+  readonly expiresAtMs: number;
+}
+
+const remoteEditorProbeCache = new Map<string, RemoteEditorProbeCacheEntry>();
+const remoteEditorProbeInFlight = new Map<string, Deferred.Deferred<ReadonlyArray<EditorId>>>();
+
+function remoteEditorProbeCacheKey(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  return [
+    platform,
+    pathValue,
+    env.HOME ?? "",
+    env.LOCALAPPDATA ?? "",
+    env.ProgramFiles ?? "",
+    env["ProgramFiles(x86)"] ?? "",
+  ].join("\0");
+}
 
 export const probeRemoteEditors = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PROBE_REMOTE_EDITORS_CHANNEL,
@@ -560,17 +675,58 @@ export const probeRemoteEditors = DesktopIpc.makeIpcMethod({
   result: Schema.Array(EditorId),
   handler: Effect.fn("desktop.ipc.window.probeRemoteEditors")(function* () {
     const env = yield* HostProcess.Environment;
-    const resolved = yield* Effect.forEach(
-      REMOTE_CAPABLE_EDITOR_IDS,
-      (editorId) => {
-        const editor = EDITORS.find((editor) => editor.id === editorId);
-        return editor
-          ? resolveEditorCommand(editor, env).pipe(Effect.map(Option.isSome))
-          : Effect.succeed(false);
-      },
-      { concurrency: REMOTE_EDITOR_PROBE_CONCURRENCY },
+    const platform = yield* HostProcess.Platform;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const cacheKey = remoteEditorProbeCacheKey(platform, env);
+    const cached = remoteEditorProbeCache.get(cacheKey);
+    if (cached !== undefined && cached.expiresAtMs > nowMs) {
+      return [...cached.editors];
+    }
+    const existingInFlight = remoteEditorProbeInFlight.get(cacheKey);
+    if (existingInFlight !== undefined) {
+      return [...(yield* Deferred.await(existingInFlight))];
+    }
+    const inFlight = yield* Deferred.make<ReadonlyArray<EditorId>>();
+    remoteEditorProbeInFlight.set(cacheKey, inFlight);
+    return yield* Effect.uninterruptibleMask((restore) =>
+      restore(
+        Effect.forEach(
+          REMOTE_CAPABLE_EDITOR_IDS,
+          (editorId) => {
+            const editor = EDITORS.find((candidate) => candidate.id === editorId);
+            return editor
+              ? resolveEditorCommand(editor, env).pipe(Effect.map(Option.isSome))
+              : Effect.succeed(false);
+          },
+          { concurrency: REMOTE_EDITOR_PROBE_CONCURRENCY },
+        ),
+      ).pipe(
+        Effect.flatMap((resolved) =>
+          Effect.gen(function* () {
+            const editors = REMOTE_CAPABLE_EDITOR_IDS.filter((_, index) => resolved[index]);
+            const completedAtMs = yield* Clock.currentTimeMillis;
+            if (remoteEditorProbeCache.size >= MAX_REMOTE_EDITOR_PROBE_CACHE_ENTRIES) {
+              const oldestKey = remoteEditorProbeCache.keys().next().value;
+              if (oldestKey !== undefined) remoteEditorProbeCache.delete(oldestKey);
+            }
+            remoteEditorProbeCache.set(cacheKey, {
+              editors,
+              expiresAtMs: completedAtMs + REMOTE_EDITOR_PROBE_CACHE_TTL_MS,
+            });
+            yield* Deferred.succeed(inFlight, editors);
+            return [...editors];
+          }),
+        ),
+        Effect.onExit((exit) =>
+          Effect.suspend(() => {
+            if (remoteEditorProbeInFlight.get(cacheKey) === inFlight) {
+              remoteEditorProbeInFlight.delete(cacheKey);
+            }
+            return Deferred.done(inFlight, exit).pipe(Effect.ignore);
+          }),
+        ),
+      ),
     );
-    return REMOTE_CAPABLE_EDITOR_IDS.filter((_, index) => resolved[index]);
   }),
 });
 

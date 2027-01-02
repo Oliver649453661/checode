@@ -1,115 +1,23 @@
 import {
+  DEFAULT_CLIENT_SETTINGS,
   DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER,
   EnvironmentId,
   ThreadId,
   type DesktopPreviewBridge,
 } from "@cheche/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-
-const {
-  captureScreenshot,
-  clientSettings,
-  events,
-  getDisplayMedia,
-  registrySet,
-  requestDisplayMediaCapture,
-  save,
-  startScreencast,
-  stopScreencast,
-} = vi.hoisted(() => {
-  const events: string[] = [];
-  return {
-    captureScreenshot: vi.fn<DesktopPreviewBridge["captureScreenshot"]>(),
-    clientSettings: { browserRecordingFrameRate: 30 as 30 | 60 },
-    events,
-    getDisplayMedia: vi.fn(),
-    requestDisplayMediaCapture: vi.fn((_tabId: string) => undefined),
-    registrySet: vi.fn((_atom: unknown, value: { readonly tabIds: ReadonlySet<string> }) => {
-      events.push(
-        value.tabIds.size === 0 ? "clear" : `publish:${Array.from(value.tabIds).join(",")}`,
-      );
-    }),
-    save: vi.fn(async (tabId: string) => ({
-      id: "recording-test",
-      tabId,
-      path: "/tmp/recording-test.webm",
-      mimeType: "video/webm" as const,
-      sizeBytes: 0,
-      createdAt: "2026-06-26T00:00:00.000Z",
-    })),
-    startScreencast: vi.fn<DesktopPreviewBridge["recording"]["startScreencast"]>(async (_tabId) => {
-      events.push("start-screencast");
-    }),
-    stopScreencast: vi.fn(async () => undefined),
-  };
-});
-
-vi.mock(import("~/components/preview/previewBridge"), async (original) => {
-  vi.stubGlobal("window", {
-    desktopBridge: {
-      preview: {
-        captureScreenshot,
-        recording: {
-          onFrame: vi.fn(),
-          save,
-          startScreencast: async (tabId: string) => {
-            const result = await startScreencast(tabId);
-            if (result === undefined) requestDisplayMediaCapture(tabId);
-            return result;
-          },
-          stopScreencast,
-        },
-      },
-    },
-  });
-  try {
-    return await original();
-  } finally {
-    vi.unstubAllGlobals();
-  }
-});
-
-vi.mock("./recordingCompositor", () => ({
-  createRecordingCompositor: async (stream: MediaStream) => ({ stream, dispose: () => {} }),
-}));
-
-vi.mock("~/rpc/atomRegistry", () => ({
-  appAtomRegistry: { set: registrySet },
-}));
-
-vi.mock("~/hooks/useSettings", () => ({
-  ensureClientSettingsHydrated: vi.fn(async () => undefined),
-  getClientSettings: () => clientSettings,
-}));
-
-import {
-  readActiveBrowserRecordingTabIds,
-  startBrowserRecording,
-  stopBrowserRecording,
-} from "./browserRecording";
-import { useBrowserSurfaceStore } from "./browserSurfaceStore";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 class FakeMediaRecorder {
-  static readonly instances: FakeMediaRecorder[] = [];
-  static supportedTypes = new Set(["video/webm;codecs=vp9"]);
-  static outputMimeType: string | undefined;
-  static stopError: unknown;
   static isTypeSupported(type: string): boolean {
-    return this.supportedTypes.has(type);
+    return type === "video/webm;codecs=vp9";
   }
 
   state: RecordingState = "inactive";
   readonly mimeType: string;
-  readonly stream: MediaStream;
-  readonly options: MediaRecorderOptions | undefined;
   private readonly listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
 
-  constructor(stream: MediaStream, options?: MediaRecorderOptions) {
-    this.stream = stream;
-    this.options = options;
-    this.mimeType =
-      FakeMediaRecorder.outputMimeType ?? options?.mimeType ?? "video/browser-default";
-    FakeMediaRecorder.instances.push(this);
+  constructor(_stream: MediaStream, options?: MediaRecorderOptions) {
+    this.mimeType = options?.mimeType ?? "video/browser-default";
   }
 
   addEventListener(type: string, listener: EventListenerOrEventListenerObject): void {
@@ -123,7 +31,6 @@ class FakeMediaRecorder {
   }
 
   stop(): void {
-    if (FakeMediaRecorder.stopError !== undefined) throw FakeMediaRecorder.stopError;
     this.state = "inactive";
     for (const listener of this.listeners.get("stop") ?? []) {
       if (typeof listener === "function") listener(new Event("stop"));
@@ -132,46 +39,95 @@ class FakeMediaRecorder {
   }
 }
 
+const events: string[] = [];
+const save = vi.fn(async (tabId: string) => ({
+  id: "recording-test",
+  tabId,
+  path: "/tmp/recording-test.webm",
+  mimeType: "video/webm" as const,
+  sizeBytes: 0,
+  createdAt: "2026-06-26T00:00:00.000Z",
+}));
+const startScreencast = vi.fn<DesktopPreviewBridge["recording"]["startScreencast"]>(
+  async (tabId) => {
+    events.push("start-screencast");
+    const trigger = Reflect.get(globalThis, DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER);
+    if (typeof trigger !== "function" || trigger(tabId) !== true) {
+      throw new Error(`No pending display-media capture for ${tabId}.`);
+    }
+  },
+);
+const getDisplayMedia = vi.fn(async () => ({
+  getVideoTracks: () => [],
+  getTracks: () => [{ stop: vi.fn() }],
+}));
+
+let frameId = 0;
+vi.stubGlobal("window", {
+  setTimeout,
+  clearTimeout,
+  requestAnimationFrame: (callback: FrameRequestCallback) => {
+    frameId += 1;
+    callback(frameId);
+    return frameId;
+  },
+  cancelAnimationFrame: vi.fn(),
+  desktopBridge: {
+    getAppBranding: () => null,
+    getLocalEnvironmentEnabled: () => true,
+    getRelayTelemetryEnabled: () => false,
+    preview: {
+      recording: {
+        onFrame: vi.fn(),
+        onInput: () => () => {},
+        save,
+        startScreencast,
+        stopScreencast: vi.fn(async () => undefined),
+      },
+    },
+  },
+});
+vi.stubGlobal("MediaRecorder", FakeMediaRecorder as unknown as typeof MediaRecorder);
+vi.stubGlobal("navigator", {
+  platform: "",
+  userAgent: "",
+  mediaDevices: { getDisplayMedia },
+});
+
+// The recording module captures the bridge and installs its trigger during import.
+vi.stubGlobal(DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER, undefined);
+const [
+  { readActiveBrowserRecordingTabIds, startBrowserRecording, stopBrowserRecording },
+  { useBrowserSurfaceStore },
+  { __setClientSettingsForTests },
+  { appAtomRegistry },
+  recordingCompositor,
+] = await Promise.all([
+  import("./browserRecording"),
+  import("./browserSurfaceStore"),
+  import("~/hooks/useSettings"),
+  import("~/rpc/atomRegistry"),
+  import("./recordingCompositor"),
+]);
+
 describe("browser recording", () => {
-  let animationFrameCount = 0;
-
-  beforeEach(() => {
-    events.length = 0;
-    vi.clearAllMocks();
-    FakeMediaRecorder.instances.length = 0;
-    FakeMediaRecorder.supportedTypes = new Set(["video/webm;codecs=vp9"]);
-    FakeMediaRecorder.outputMimeType = undefined;
-    FakeMediaRecorder.stopError = undefined;
-    clientSettings.browserRecordingFrameRate = 30;
-    animationFrameCount = 0;
-    vi.stubGlobal("window", globalThis);
-    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-      animationFrameCount += 1;
-      callback(animationFrameCount);
-      return animationFrameCount;
-    });
-    vi.stubGlobal("cancelAnimationFrame", vi.fn());
-    vi.stubGlobal("MediaRecorder", FakeMediaRecorder as unknown as typeof MediaRecorder);
-    getDisplayMedia.mockResolvedValue({
-      getVideoTracks: () => [],
-      getTracks: () => [{ stop: vi.fn() }],
-    });
-    requestDisplayMediaCapture.mockImplementation((tabId: string) => {
-      const trigger = Reflect.get(globalThis, DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER);
-      if (typeof trigger !== "function" || trigger(tabId) !== true) {
-        throw new Error(`No pending display-media capture for ${tabId}.`);
-      }
-    });
-    vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia } });
-    useBrowserSurfaceStore.setState({ activityByTabId: {}, byTabId: {} });
-  });
-
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it("records separate tabs concurrently", async () => {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    useBrowserSurfaceStore.setState({ activityByTabId: {}, byTabId: {} });
+    vi.spyOn(recordingCompositor, "createRecordingCompositor").mockImplementation(
+      async (stream) => ({ stream, dispose: () => {} }),
+    );
+    vi.spyOn(appAtomRegistry, "set").mockImplementation((_atom, value) => {
+      const tabIds = (value as { readonly tabIds: ReadonlySet<string> }).tabIds;
+      events.push(tabIds.size === 0 ? "clear" : `publish:${Array.from(tabIds).join(",")}`);
+    });
+
     const firstThreadRef = {
       environmentId: EnvironmentId.make("environment-recording"),
       threadId: ThreadId.make("thread-recording-first"),

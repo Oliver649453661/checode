@@ -4,7 +4,6 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   resolveEffectiveProviderBinary,
   resolveManagedProviderExecutable,
-  withInAppProviderEnvironment,
 } from "@cheche/shared/DataHome";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -25,7 +24,10 @@ import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@cheche/provider-core/server/ProviderContinuationRequests";
 import { checkMuseProviderStatus, makePendingMuseProvider } from "./status.ts";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import type { ProviderUsageLimitsReport } from "@cheche/provider-core/server/snapshot";
 import { makeUsageLimits } from "@cheche/provider-core/server/usageLimits";
 import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
@@ -37,7 +39,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import { resolveInAppProviderEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
   makeManualOnlyProviderMaintenanceCapabilities,
@@ -99,11 +101,11 @@ export const MuseDriver: ProviderDriver<
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
     // Drop an inherited META_API_KEY so Muse uses its login; an instance value still wins.
-    const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
+    const processEnvironment = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
       environment,
       makeMuseEnvironment(hostEnvironment),
     );
-    const processEnvironment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnvironment);
     const effectiveConfig = {
       ...config,
       enabled,
@@ -239,6 +241,7 @@ export const MuseDriver: ProviderDriver<
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
+      refreshOnInterval: shouldRefreshProviderOnInterval,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

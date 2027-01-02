@@ -43,6 +43,16 @@ class LiveVoiceRecorderTest {
     override fun release() = Unit
   }
 
+  @Test fun registeringTheVoiceModuleExposesTheRecorderAtStartup() = runTest {
+    withAppContext { _, appContext ->
+      val module = CheVoiceTranscriptionModule()
+      appContext.registry.register(module, null)
+      val definition = requireNotNull(appContext.registry.getModuleHolder(module)).definition
+      val recorder = definition.classData.single { it.name == "LiveVoiceRecorder" }
+      assertTrue("getAvailableInputs" in recorder.objectDefinition.syncFunctions)
+    }
+  }
+
   @Test fun preparingAgainReleasesTheUnusedMicrophone() = runTest {
     withAppContext { context, appContext ->
       val recorder = LiveVoiceRecorder(context, appContext, this) {}

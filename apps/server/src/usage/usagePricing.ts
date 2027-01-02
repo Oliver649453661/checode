@@ -159,9 +159,12 @@ const FIRST_PARTY_PROVIDERS = new Set([
   "deepseek",
   "gemini",
   "meta",
+  "minimax",
   "mistral",
+  "moonshot",
   "openai",
   "xai",
+  "zai",
 ]);
 
 const LITELLM_PRICING_KEY_PREFIXES = [
@@ -182,6 +185,8 @@ export function compactLiteLlmRateDocument(document: unknown): Record<string, un
       finiteNumber(entry["input_cost_per_token"]) === null ||
       finiteNumber(entry["output_cost_per_token"]) === null
     ) {
+      const target = entry["alias_of"];
+      if (typeof target === "string") compacted[name] = { alias_of: target };
       continue;
     }
     const slim: Record<string, unknown> = {};
@@ -208,20 +213,47 @@ export function parseRateTable(document: unknown): RateTable {
   const table = new Map<string, ModelRate>();
   if (typeof document !== "object" || document === null) return table;
 
+  const aliasTargets = new Map<string, string>();
   for (const [name, raw] of Object.entries(document as Record<string, unknown>)) {
     if (typeof raw !== "object" || raw === null) continue;
     const entry = raw as LiteLlmEntry;
-    const standard = readTokenRates(entry, "");
-    if (standard === null) continue;
-
     const key = normalizeRateKey(name);
     if (key.length === 0) continue;
+    const standard = readTokenRates(entry, "");
+    if (standard === null) {
+      const target = entry["alias_of"];
+      if (typeof target === "string") aliasTargets.set(key, normalizeRateKey(target));
+      continue;
+    }
     table.set(key, {
       ...readSpeedRates(entry, standard),
       contextTiers: readContextTiers(entry, standard),
     });
   }
+  addBareNames(table);
 
+  // Prefer priced bare names. Consume each edge once so cycles and long chains stay bounded.
+  for (const key of aliasTargets.keys()) {
+    const path: string[] = [];
+    let next = key;
+    while (!table.has(next)) {
+      const target = aliasTargets.get(next);
+      if (target === undefined) break;
+      path.push(next);
+      aliasTargets.delete(next);
+      next = target;
+    }
+    const rate = table.get(next);
+    if (rate !== undefined) {
+      for (const alias of path) table.set(alias, rate);
+    }
+  }
+  addBareNames(table);
+
+  return table;
+}
+
+function addBareNames(table: Map<string, ModelRate>) {
   const aliasCandidates = new Map<string, { rate: ModelRate | null; firstParty: boolean }>();
   for (const [key, rate] of table) {
     const slash = key.indexOf("/");
@@ -238,8 +270,6 @@ export function parseRateTable(document: unknown): RateTable {
   for (const [alias, { rate }] of aliasCandidates) {
     if (rate !== null) table.set(alias, rate);
   }
-
-  return table;
 }
 
 function sameTokenRates(a: TokenRates | null, b: TokenRates | null): boolean {
@@ -328,15 +358,27 @@ function stripVariantSuffix(key: string): string {
   return bracket === -1 ? key : key.slice(0, bracket);
 }
 
-// Synthetic messages are unbilled; bare family names are generation-ambiguous and remain unpriced.
-const UNPRICEABLE_MODELS = new Set([
+// Synthetic messages are unbilled; bare family names and internal/fallback IDs remain unpriced.
+const UNPRICEABLE_BARE_MODELS = new Set([
   "<synthetic>",
   "synthetic",
   "opus",
   "sonnet",
   "haiku",
   "fable",
+  "antigravity-unknown",
 ]);
+const UNPRICEABLE_FULL_MODELS = new Set(["tools/summaries"]);
+const ANTIGRAVITY_NUMERIC_MODEL = /^antigravity-model-\d+$/;
+
+function isUnpriceableModel(key: string, bareName: string): boolean {
+  return (
+    bareName.length === 0 ||
+    UNPRICEABLE_FULL_MODELS.has(key) ||
+    UNPRICEABLE_BARE_MODELS.has(bareName) ||
+    ANTIGRAVITY_NUMERIC_MODEL.test(bareName)
+  );
+}
 
 // Immutable tables permit caching rates across twice-per-record pricing lookups.
 const resolvedRates = new WeakMap<RateTable, Map<string, ModelRate | null>>();
@@ -357,16 +399,15 @@ export function lookupRate(table: RateTable, model: string): ModelRate | null {
 
 /** A priceable model the table has no rate for; a newer table may list it. */
 export function isUnlistedModel(table: RateTable, model: string): boolean {
-  const bareName = bareModelName(stripVariantSuffix(normalizeRateKey(model)));
-  return (
-    bareName.length > 0 && !UNPRICEABLE_MODELS.has(bareName) && lookupRate(table, model) === null
-  );
+  const key = stripVariantSuffix(normalizeRateKey(model));
+  const bareName = bareModelName(key);
+  return !isUnpriceableModel(key, bareName) && lookupRate(table, model) === null;
 }
 
 function resolveRate(table: RateTable, model: string): ModelRate | null {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
-  if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
+  if (isUnpriceableModel(key, bareName)) return null;
   return table.get(key) ?? null;
 }
 
@@ -423,7 +464,10 @@ export function priceUsageWithCacheSavings(
   const { model, totals, reportedCostUsd } = record;
   const override = overrides?.get(model.trim());
   const reported =
-    override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
+    override === undefined &&
+    reportedCostUsd !== null &&
+    reportedCostUsd >= 0 &&
+    Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
       : null;
   const unsplit = (

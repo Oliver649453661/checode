@@ -17,7 +17,7 @@ import {
   htmlRenderThemeFragment,
   htmlRenderThemeMessage,
   htmlRenderResult,
-  readHtmlRenderContentHeight,
+  readHtmlRenderContentSize,
   readHtmlRenderImageRequest,
   readHtmlRenderKeyDown,
   readHtmlRenderLinkRequest,
@@ -312,7 +312,10 @@ export function HtmlRenderDocument(props: {
   readonly frameRef?: React.RefObject<HTMLIFrameElement | null>;
   readonly className?: string;
   readonly threadRef?: ScopedThreadRef | undefined;
-  readonly onContentHeight?: (height: number) => void;
+  readonly onContentHeight?: (
+    displayHeight: number,
+    measured: { readonly width: number | undefined; readonly height: number },
+  ) => void;
   readonly onUnhandledEscape?: () => void;
   /** Keeps the page's scrollIntoView calls from scrolling the host, for frames inline in the chat. */
   readonly containScroll?: boolean | undefined;
@@ -419,9 +422,9 @@ export function HtmlRenderDocument(props: {
   // focus by script, so this blocks opens on load, though not a page that waits for the
   // reader's next input.
   const onFrameMessage = useEffectEvent((frame: HTMLIFrameElement, event: MessageEvent) => {
-    const height = readHtmlRenderContentHeight(event.data);
-    if (height !== undefined) {
-      props.onContentHeight?.(height);
+    const measured = readHtmlRenderContentSize(event.data);
+    if (measured !== undefined) {
+      props.onContentHeight?.(measured.height, measured);
       return;
     }
     if (frame.ownerDocument.activeElement !== frame) return;

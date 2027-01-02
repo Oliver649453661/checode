@@ -7,6 +7,7 @@ import {
   splitPullRequestBody,
   type PullRequestBodySegment,
 } from "@cheche/client-runtime/pull-request-markdown";
+import { resolveRelativeArtifactLink } from "@cheche/client-runtime/pull-request-references";
 import type { EnvironmentId, ProjectId } from "@cheche/contracts";
 import { normalizeMarkdownLinkDestination } from "@cheche/shared/markdownLinks";
 import { msg } from "gt-i18n";
@@ -266,6 +267,7 @@ function collectGalleryItems(
  */
 export const ForgeMarkdown = memo(function ForgeMarkdown(props: {
   readonly text: string;
+  readonly artifactUrl?: string;
   readonly onTaskListItemPress?: (index: number, checked: boolean, text: string) => void;
 }) {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
@@ -285,9 +287,12 @@ export const ForgeMarkdown = memo(function ForgeMarkdown(props: {
         else openThreadPullRequest(navigation, { environmentId, projectId }, web);
       } else if (/^(?:mailto|tel):/i.test(url)) {
         openUrl(url);
+      } else {
+        const link = resolveRelativeArtifactLink(url, props.artifactUrl);
+        if (link) openUrl(link);
       }
     },
-    [navigation, environmentId, projectId],
+    [navigation, environmentId, projectId, props.artifactUrl],
   );
 
   const expanded = useMemo(() => expandGithubEmojiAliases(props.text), [props.text]);

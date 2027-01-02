@@ -10,6 +10,13 @@ import {
   ThreadId,
   sessionGrantsScope,
 } from "@cheche/contracts";
+import {
+  createTerminalPasteSession,
+  hostPlatformFromOs,
+  resolveModifiedTerminalInput,
+  type HostPlatform,
+  type PendingModifier,
+} from "@cheche/client-runtime/mobile-terminal-input";
 import { type KnownTerminalSession } from "@cheche/client-runtime/state/terminal";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppBar } from "../../components/ui/AppBar";
@@ -65,7 +72,7 @@ import {
   useKnownTerminalSessions,
 } from "../../state/use-terminal-session";
 import { useThreadSelection } from "../../state/use-thread-selection";
-import { useSelectedThreadProjection } from "../../state/use-thread-detail";
+import { useSelectedThreadWorktreePath } from "../../state/use-thread-detail";
 import { EnvironmentConnectionNotice } from "../connection/EnvironmentConnectionNotice";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
 import { TerminalSurface, type TerminalSurfaceHandle } from "./NativeTerminalSurface";
@@ -85,13 +92,6 @@ import {
   resolveTerminalSessionLabel,
   type TerminalMenuSession,
 } from "./terminalMenu";
-import {
-  hostPlatformFromOs,
-  resolveModifiedTerminalInput,
-  type HostPlatform,
-  type PendingModifier,
-} from "./terminalInput";
-import { createTerminalPasteSession } from "./terminalPaste";
 import { cacheTerminalGridSize, getCachedTerminalGridSize } from "./terminalUiState";
 import { getKeyboardShowEpoch, subscribeKeyboardShowing } from "./terminalKeyboardShowing";
 
@@ -241,15 +241,7 @@ class TerminalClipboardReadError extends Schema.TaggedError<TerminalClipboardRea
   }
 }
 
-type TerminalToolbarAction =
-  | { readonly kind: "send"; readonly key: string; readonly label: string; readonly data: string }
-  | { readonly kind: "clear"; readonly key: string; readonly label: string }
-  | {
-      readonly kind: "modifier";
-      readonly key: string;
-      readonly label: string;
-      readonly modifier: PendingModifier;
-    };
+import { buildTerminalToolbarActions, type TerminalToolbarAction } from "./terminalToolbar";
 
 function firstRouteParam(value: string | string[] | undefined): string | null {
   const first = Array.isArray(value) ? value[0] : value;
@@ -437,9 +429,7 @@ function ThreadTerminal(props: {
   const clearTerminal = useAtomCommand(terminalEnvironment.clear, "terminal clear");
   const closeTerminal = useAtomCommand(terminalEnvironment.close, "terminal close");
   const retryEnvironment = useRetryEnvironment();
-  const selectedThreadDetail = useSelectedThreadProjection();
-  const selectedThreadDetailWorktreePath =
-    selectedThreadDetail?.projection.thread.worktreePath ?? null;
+  const selectedThreadDetailWorktreePath = useSelectedThreadWorktreePath();
   const routeThreadIdRaw = firstRouteParam(params.threadId);
   const routeThreadId = routeThreadIdRaw ? ThreadId.make(routeThreadIdRaw) : null;
   const environment = useEnvironmentPresentation(routeEnvironmentId);
@@ -594,33 +584,17 @@ function ThreadTerminal(props: {
 
   const terminalTheme = getMobileTerminalTheme(themeId, appearanceScheme);
   const headerSubtitle = selectedThreadProject?.title ?? "";
-  const terminalToolbarActions = useMemo<ReadonlyArray<TerminalToolbarAction>>(() => {
-    const modifierActions: ReadonlyArray<TerminalToolbarAction> =
-      hostPlatform === "mac"
-        ? [
-            { kind: "modifier", key: "cmd", label: "cmd", modifier: "meta" },
-            { kind: "modifier", key: "ctrl", label: "ctrl", modifier: "ctrl" },
-          ]
-        : [
-            { kind: "modifier", key: "ctrl", label: "ctrl", modifier: "ctrl" },
-            { kind: "modifier", key: "alt", label: "alt", modifier: "meta" },
-          ];
-
-    return [
-      { kind: "send", key: "up", label: "↑", data: "\u001b[A" },
-      { kind: "send", key: "down", label: "↓", data: "\u001b[B" },
-      { kind: "send", key: "left", label: "←", data: "\u001b[D" },
-      { kind: "send", key: "right", label: "→", data: "\u001b[C" },
-      { kind: "send", key: "esc", label: "esc", data: "\u001b" },
-      ...modifierActions,
-      { kind: "send", key: "tab", label: "tab", data: "\t" },
-      { kind: "clear", key: "clear", label: "clear" },
-      { kind: "send", key: "tilde", label: "~", data: "~" },
-      { kind: "send", key: "pipe", label: "|", data: "|" },
-      { kind: "send", key: "slash", label: "/", data: "/" },
-      { kind: "send", key: "dash", label: "-", data: "-" },
-    ];
-  }, [hostPlatform]);
+  const terminalToolbarActions = buildTerminalToolbarActions(hostPlatform, {
+    escape: gt`Escape`,
+    interrupt: gt`Interrupt (Ctrl+C)`,
+    enter: gt`Enter`,
+    tab: gt`Tab`,
+    clear: gt`Clear terminal`,
+    arrowUp: gt`Up arrow`,
+    arrowDown: gt`Down arrow`,
+    arrowLeft: gt`Left arrow`,
+    arrowRight: gt`Right arrow`,
+  });
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const keyboardHeight = useKeyboardState((state) => state.height);
   const keyboardShowEpoch = useSyncExternalStore(subscribeKeyboardShowing, getKeyboardShowEpoch);
@@ -1089,6 +1063,7 @@ function ThreadTerminal(props: {
                           return (
                             <ComposerToolbarButton
                               key={action.key}
+                              accessibilityLabel={action.accessibilityLabel}
                               active={active}
                               label={action.label}
                               maxWidth={120}

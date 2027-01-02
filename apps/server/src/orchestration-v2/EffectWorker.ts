@@ -1,4 +1,5 @@
-import { CommandId, type RunId } from "@cheche/contracts";
+import { CommandId, type RunId, type ThreadId } from "@cheche/contracts";
+import type { OrchestrationV2ProviderThread, OrchestrationV2Run } from "@cheche/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -9,8 +10,12 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlError from "effect/sql/SqlError";
 
 import {
@@ -159,9 +164,43 @@ export const layerExecutor: Layer.Layer<
             ),
         ),
       );
+    const failUnreleasedHandoff = Effect.fn("OrchestrationEffectExecutorV2.failUnreleasedHandoff")(
+      function* (
+        threadId: ThreadId,
+        run: OrchestrationV2Run | undefined,
+        cause: unknown,
+        unreleasedProviderThread?: OrchestrationV2ProviderThread,
+      ) {
+        const attemptId = run?.activeAttemptId;
+        const rootNodeId = run?.rootNodeId;
+        if (run?.status !== "starting" || attemptId == null || rootNodeId == null) return;
+        yield* Effect.logWarning("Provider account handoff could not release the source thread", {
+          runId: run.id,
+          cause,
+        });
+        yield* providerTurnStart.failStartingRun({
+          threadId,
+          runId: run.id,
+          attemptId,
+          rootNodeId,
+          message:
+            "The previous provider did not release this conversation. Wait a moment and try again.",
+          ...(unreleasedProviderThread === undefined ? {} : { unreleasedProviderThread }),
+        });
+      },
+    );
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
         const willRetry = options?.willRetry ?? false;
+        const mapExecutionError = (request?: EffectOutbox.OrchestrationEffectRequestV2) =>
+          Effect.mapError(
+            (cause: unknown) =>
+              new OrchestrationEffectExecutionError({
+                effectId: effect.id,
+                effectType: (request ?? effect.request).type,
+                cause,
+              }),
+          );
         switch (effect.request.type) {
           case "provider-runtime.continue": {
             const sourceRunId = effect.request.sourceRunId;
@@ -180,14 +219,7 @@ export const layerExecutor: Layer.Layer<
                   ? Effect.void
                   : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
               ),
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
+              mapExecutionError(),
             );
           }
           case "provider-session.detach": {
@@ -206,41 +238,11 @@ export const layerExecutor: Layer.Layer<
             return Effect.gen(function* () {
               if (handoffRunId === undefined) return yield* detach;
               const run = yield* projectionStore.getRun(effect.threadId, handoffRunId);
-              const attemptId = run?.activeAttemptId;
-              const rootNodeId = run?.rootNodeId;
-              if (run?.status !== "starting" || attemptId == null || rootNodeId == null) return;
+              if (run?.status !== "starting") return;
               yield* detach.pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning(
-                    "Provider account handoff could not release the source thread",
-                    {
-                      runId: handoffRunId,
-                      cause,
-                    },
-                  ).pipe(
-                    Effect.andThen(
-                      providerTurnStart.failStartingRun({
-                        threadId: effect.threadId,
-                        runId: handoffRunId,
-                        attemptId,
-                        rootNodeId,
-                        message:
-                          "The previous provider did not release this conversation. Wait a moment and try again.",
-                      }),
-                    ),
-                  ),
-                ),
+                Effect.catch((cause) => failUnreleasedHandoff(effect.threadId, run, cause)),
               );
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            }).pipe(mapExecutionError());
           }
           case "provider-session.apply-model-selection":
             return providerTurnControl
@@ -250,40 +252,13 @@ export const layerExecutor: Layer.Layer<
                 providerThreadId: effect.request.providerThreadId,
                 modelSelection: effect.request.modelSelection,
               })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+              .pipe(mapExecutionError());
           case "provider-session.apply-thread-title":
             return providerTurnControl
               .applyThreadTitle({ threadId: effect.threadId, title: effect.request.title })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+              .pipe(mapExecutionError());
           case "provider-turn.start":
-            return startRun(effect, effect.request.runId, willRetry).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            return startRun(effect, effect.request.runId, willRetry).pipe(mapExecutionError());
           case "provider-turn.interrupt": {
             const request = effect.request;
             return providerTurnControl
@@ -354,14 +329,7 @@ export const layerExecutor: Layer.Layer<
                           providerTurnId: request.providerTurnId,
                         }),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: request.type,
-                      cause,
-                    }),
-                ),
+                mapExecutionError(request),
               );
           }
           case "provider-turn.steer":
@@ -414,19 +382,17 @@ export const layerExecutor: Layer.Layer<
                     const message = projection.messages.find((item) => item.id === messageId);
                     const run = projection.runs.find((item) => item.id === message?.runId);
                     if (message === undefined || run === undefined) return yield* error;
-                    // Notifications must be queued messages.
-                    const queued =
-                      message.delegatedCompletion !== undefined ||
-                      message.notification !== undefined ||
-                      error.steerDeclined === true;
-                    // Reuse message ids and receipts so retries cannot duplicate messages or follow-ups.
+                    // The end of the turn already requeued this steer as its own run.
+                    if (run.userMessageId === message.id) return;
+                    // A turn can complete while Stop is in flight. Keep the source run so the
+                    // orchestrator checks its Stop marker instead of treating this as a new send.
                     yield* threads
                       .dispatch({
                         type: "message.dispatch",
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
                         messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
+                        steerFollowUpOfRunId: run.id,
                         ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
                           ? {
                               steerFollowUpAfterRunOrdinal:
@@ -441,9 +407,7 @@ export const layerExecutor: Layer.Layer<
                           : message.delegatedCompletion === undefined
                             ? {}
                             : { modelSelection: run.modelSelection }),
-                        dispatchMode: {
-                          type: queued ? "queue_after_active" : "start_immediately",
-                        },
+                        dispatchMode: { type: "queue_after_active" },
                         createdBy: message.createdBy,
                         creationSource: message.creationSource,
                         ...(message.delegatedCompletion === undefined
@@ -479,59 +443,48 @@ export const layerExecutor: Layer.Layer<
                       );
                   }),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
+                mapExecutionError(),
               );
-          case "provider-turn.restart":
-            return providerTurnControl
-              .interruptAndAwaitTerminal({
-                threadId: effect.threadId,
-                providerSessionId: effect.request.providerSessionId,
-                providerThreadId: effect.request.providerThreadId,
-                providerTurnId: effect.request.providerTurnId,
-                interruptedAttemptId: effect.request.interruptedAttemptId,
-                ...(effect.request.sessionTransition?.type === "replace"
-                  ? {
-                      replacementProviderSessionId:
-                        effect.request.sessionTransition.replacementProviderSessionId,
-                    }
+          case "provider-turn.restart": {
+            const { request, threadId } = effect;
+            const transition = request.sessionTransition;
+            return Effect.gen(function* () {
+              yield* providerTurnControl.interruptAndAwaitTerminal({
+                threadId,
+                providerSessionId: request.providerSessionId,
+                providerThreadId: request.providerThreadId,
+                providerTurnId: request.providerTurnId,
+                interruptedAttemptId: request.interruptedAttemptId,
+                ...(transition?.type === "replace"
+                  ? { replacementProviderSessionId: transition.replacementProviderSessionId }
                   : {}),
-              })
-              .pipe(
-                Effect.andThen(
-                  effect.request.sessionTransition?.type === "replace"
-                    ? providerSessions.detach({
-                        providerSessionId: effect.request.providerSessionId,
-                        threadId: effect.threadId,
-                        detail: "Selection change requires a provider session restart.",
-                      })
-                    : effect.request.sessionTransition?.type === "detach"
-                      ? providerSessions.detach({
-                          providerSessionId: effect.request.providerSessionId,
-                          threadId: effect.threadId,
-                          detail: "Provider thread handoff replaced this session binding.",
-                        })
-                      : Effect.void,
-                ),
-                Effect.andThen(
-                  // Failed interruption or detach must not report the old process stopped.
-                  startRun(effect, effect.request.runId, willRetry),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+              });
+              if (transition?.type === "detach") {
+                yield* providerSessions.detach({
+                  providerSessionId: request.providerSessionId,
+                  threadId,
+                  detail: "Provider thread handoff replaced this session binding.",
+                });
+              } else if (transition?.type === "replace") {
+                const handoff = transition.handoffProviderThread;
+                const released = yield* Effect.result(
+                  providerSessions.detach({
+                    providerSessionId: request.providerSessionId,
+                    threadId,
+                    detail: "Selection change requires a provider session restart.",
+                    ...(handoff === undefined ? {} : { handoffProviderThread: handoff }),
+                  }),
+                );
+                if (Result.isFailure(released)) {
+                  if (handoff === undefined) return yield* released.failure;
+                  const run = yield* projectionStore.getRun(threadId, request.runId);
+                  return yield* failUnreleasedHandoff(threadId, run, released.failure, handoff);
+                }
+              }
+              // Failed interruption or detach must not report the old process stopped.
+              yield* startRun(effect, request.runId, willRetry);
+            }).pipe(mapExecutionError());
+          }
           case "runtime-request.respond": {
             const requestId = effect.request.requestId;
             return runtimeRequests
@@ -569,14 +522,7 @@ export const layerExecutor: Layer.Layer<
                           ),
                         ),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
+                mapExecutionError(),
               );
           }
           case "provider-thread.rollback":
@@ -615,14 +561,7 @@ export const layerExecutor: Layer.Layer<
                           ),
                         ),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
+                mapExecutionError(),
               );
           case "checkpoint.capture":
             return runFinalization
@@ -638,26 +577,10 @@ export const layerExecutor: Layer.Layer<
                     completedRunId: effect.request.runId,
                   }),
                 ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
+                mapExecutionError(),
               );
           case "scheduled-tasks.cleanup":
-            return resourceCleanup.cleanupScheduledTasks(effect.threadId).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            return resourceCleanup.cleanupScheduledTasks(effect.threadId).pipe(mapExecutionError());
           // Archive and delete queue this one per-thread teardown, so it also releases the
           // thread's device claims; the devices stay booted for other threads.
           case "terminal.cleanup":
@@ -671,26 +594,10 @@ export const layerExecutor: Layer.Layer<
               Effect.flatMap(([, [failure]]) =>
                 failure === undefined ? Effect.void : Effect.fail(failure),
               ),
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
+              mapExecutionError(),
             );
           case "preview.cleanup":
-            return resourceCleanup.cleanupPreviews(effect.threadId).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            return resourceCleanup.cleanupPreviews(effect.threadId).pipe(mapExecutionError());
           case "attachment.cleanup": {
             const request = effect.request;
             return Effect.gen(function* () {
@@ -705,29 +612,12 @@ export const layerExecutor: Layer.Layer<
               yield* resourceCleanup.cleanupAttachments(
                 request.attachmentIds.filter((id) => !referenced.has(id)),
               );
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            }).pipe(mapExecutionError());
           }
           case "thread-content.purge":
-            return projectionMaintenance.purgeDeletedThread(effect.threadId).pipe(
-              Effect.asVoid,
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationEffectExecutionError({
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    cause,
-                  }),
-              ),
-            );
+            return projectionMaintenance
+              .purgeDeletedThread(effect.threadId)
+              .pipe(Effect.asVoid, mapExecutionError());
           case "thread-title.generate":
             return threadTitleRegeneration
               .execute({
@@ -735,16 +625,7 @@ export const layerExecutor: Layer.Layer<
                 requestId: effect.commandId,
                 kind: effect.request.kind,
               })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+              .pipe(mapExecutionError());
           case "delegated-tasks.stop":
             return threads
               .stopDelegatedTasks({
@@ -752,16 +633,7 @@ export const layerExecutor: Layer.Layer<
                 commandId: effect.commandId,
                 reason: effect.request.reason,
               })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
-              );
+              .pipe(mapExecutionError());
         }
       }),
     });
@@ -771,25 +643,45 @@ export const layerExecutor: Layer.Layer<
 // A running effect blocks later work on its thread and its lease is never reclaimed in-process,
 // so a stop that hangs must give up and fall through to the normal retry/fail path.
 const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
+const BOUNDED_CONTROL_TIMEOUT = Duration.seconds(45);
+
+function executionTimeoutFor(
+  requestType: EffectOutbox.OrchestrationEffectRequestV2["type"],
+): Duration.Duration | undefined {
+  switch (requestType) {
+    case "delegated-tasks.stop":
+    case "provider-session.apply-thread-title":
+      return DELEGATED_TASKS_STOP_TIMEOUT;
+    case "provider-turn.interrupt":
+    case "runtime-request.respond":
+    case "provider-session.apply-model-selection":
+    case "provider-session.detach":
+      return BOUNDED_CONTROL_TIMEOUT;
+    default:
+      return undefined;
+  }
+}
 
 const boundExecution =
   (effect: EffectOutbox.OrchestrationEffectV2) =>
-  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) =>
-    effect.request.type === "delegated-tasks.stop"
-      ? execution.pipe(
+  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) => {
+    const duration = executionTimeoutFor(effect.request.type);
+    return duration === undefined
+      ? execution
+      : execution.pipe(
           Effect.timeoutOrElse({
-            duration: DELEGATED_TASKS_STOP_TIMEOUT,
+            duration,
             orElse: () =>
               Effect.fail(
                 new OrchestrationEffectExecutionError({
                   effectId: effect.id,
                   effectType: effect.request.type,
-                  cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_TIMEOUT)}.`,
+                  cause: `Timed out after ${Duration.format(duration)}.`,
                 }),
               ),
           }),
-        )
-      : execution;
+        );
+  };
 
 export class OrchestrationEffectWorkerError extends Schema.TaggedError<OrchestrationEffectWorkerError>()(
   "OrchestrationEffectWorkerError",
@@ -802,25 +694,32 @@ export class OrchestrationEffectWorkerError extends Schema.TaggedError<Orchestra
 
 const isOrchestrationEffectWorkerError = Schema.is(OrchestrationEffectWorkerError);
 
+const SQLITE_FULL = 13;
+
 // Only the claiming worker settles its row, and a running row blocks every later effect on its
 // thread until the server restarts. onError masks interruption, so retries must restore it.
-const isLockTimeout = (error: EffectOutbox.EffectOutboxError) =>
-  SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
-const lockRetrySchedule = Schedule.spaced(Duration.millis(100));
-const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
+const isLocked = ({ cause }: EffectOutbox.EffectOutboxError) =>
+  SqlError.isSqlError(cause) && cause.reason._tag === "LockTimeoutError";
+const isLockedOrFull = (error: EffectOutbox.EffectOutboxError) =>
+  isLocked(error) ||
+  (SqlError.isSqlError(error.cause) &&
+    Predicate.hasProperty(error.cause.reason.cause, "errcode") &&
+    error.cause.reason.cause.errcode === SQLITE_FULL);
+const settlementRetrySchedule = Schedule.spaced(Duration.millis(100));
+const retryWhileLockedOrFull = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
   Effect.interruptible(
-    Effect.retry(settlement, { schedule: lockRetrySchedule, while: isLockTimeout }),
+    Effect.retry(settlement, { schedule: settlementRetrySchedule, while: isLockedOrFull }),
   );
 
 type ClaimFilter = Omit<Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0], "workerId">;
 
 export interface OrchestrationEffectWorkerV2Shape {
   readonly awaitWork: Effect.Effect<void>;
-  readonly runOnce: (input?: {
-    readonly maxRunningTitleGenerations?: number;
-  }) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
+  readonly awaitWakeup?: Effect.Effect<EffectOutbox.EffectWakeup>;
+  readonly runOnce: (input?: ClaimFilter) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly runRecoveryOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
   readonly nextClaimableAt: (input?: {
+    readonly effectTypes?: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, OrchestrationEffectWorkerError>;
   readonly drain: (maxEffects?: number) => Effect.Effect<number, OrchestrationEffectWorkerError>;
@@ -873,7 +772,7 @@ export const layerWithOptions = (
                 delayMs: 0,
               })
               .pipe(
-                retryWhileLocked,
+                retryWhileLockedOrFull,
                 Effect.flatMap((requeued) =>
                   requeued
                     ? Effect.logWarning("Requeued effect after unexpected worker failure", {
@@ -905,7 +804,7 @@ export const layerWithOptions = (
             error: `Worker failed to settle a process-bound effect after execution started: ${Cause.pretty(cause)}`,
           })
           .pipe(
-            retryWhileLocked,
+            retryWhileLockedOrFull,
             Effect.flatMap((failed) =>
               failed
                 ? Effect.logError("Terminalized process-bound effect after settlement failure", {
@@ -1057,6 +956,7 @@ export const layerWithOptions = (
 
       return OrchestrationEffectWorkerV2.of({
         awaitWork: outbox.awaitAvailable,
+        awaitWakeup: outbox.awaitWakeup,
         runOnce,
         runRecoveryOnce: runOnce({ excludeRestartContinuations: true }),
         // Idle workers poll this; a span per poll would bury useful traces.
@@ -1090,81 +990,211 @@ export interface OrchestrationEffectDaemonOptions {
   readonly livenessPollIntervalMs?: number;
 }
 
-const DEFAULT_EFFECT_WORKER_CONCURRENCY = 4;
+const DEFAULT_CONTROL_LANE_CONCURRENCY = 16;
+const DEFAULT_CONTROL_LANE_DETACHED_PERMITS = 64;
+const DEFAULT_TURN_LANE_CONCURRENCY = 32;
+const DEFAULT_TURN_LANE_DETACHED_PERMITS = 128;
+const DEFAULT_BACKGROUND_LANE_CONCURRENCY = 16;
+const DEFAULT_BACKGROUND_LANE_DETACHED_PERMITS = 64;
+const DEFAULT_TITLE_LANE_CONCURRENCY = 3;
+const DEFAULT_TITLE_LANE_DETACHED_PERMITS = 6;
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 // A provider request can go unanswered indefinitely. After this wait the slot claims other work
 // while the execution keeps its running row (which blocks its own thread) and settles it later.
-const EFFECT_WORKER_SLOT_WAIT = Duration.seconds(30);
+const EFFECT_WORKER_SLOT_WAIT = Duration.seconds(10);
+
+const TITLE_LANE_EFFECT_TYPES: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]> = [
+  "thread-title.generate",
+];
+const BACKGROUND_NON_TITLE_EFFECT_TYPES: ReadonlyArray<
+  EffectOutbox.OrchestrationEffectRequestV2["type"]
+> = EffectOutbox.BACKGROUND_EFFECT_TYPES.filter((type) => type !== "thread-title.generate");
+
+interface EffectWorkerLaneConfig {
+  readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
+  readonly concurrency: number;
+  readonly detachedPermits: number;
+  readonly maxRunningTitleGenerations?: number;
+}
+
+function resolveEffectWorkerLanes(
+  requestedConcurrency?: number,
+): ReadonlyArray<EffectWorkerLaneConfig> {
+  if (requestedConcurrency !== undefined && Number.isFinite(requestedConcurrency)) {
+    const perLane = Math.max(1, Math.floor(requestedConcurrency));
+    const detachedPermits = Math.max(perLane * 4, perLane + 4);
+    return [
+      { effectTypes: EffectOutbox.CONTROL_EFFECT_TYPES, concurrency: perLane, detachedPermits },
+      { effectTypes: EffectOutbox.TURN_EFFECT_TYPES, concurrency: perLane, detachedPermits },
+      { effectTypes: BACKGROUND_NON_TITLE_EFFECT_TYPES, concurrency: perLane, detachedPermits },
+      {
+        effectTypes: TITLE_LANE_EFFECT_TYPES,
+        concurrency: perLane,
+        detachedPermits: Math.max(perLane * 2, perLane + 2),
+        maxRunningTitleGenerations: perLane,
+      },
+    ];
+  }
+  return [
+    {
+      effectTypes: EffectOutbox.CONTROL_EFFECT_TYPES,
+      concurrency: DEFAULT_CONTROL_LANE_CONCURRENCY,
+      detachedPermits: DEFAULT_CONTROL_LANE_DETACHED_PERMITS,
+    },
+    {
+      effectTypes: EffectOutbox.TURN_EFFECT_TYPES,
+      concurrency: DEFAULT_TURN_LANE_CONCURRENCY,
+      detachedPermits: DEFAULT_TURN_LANE_DETACHED_PERMITS,
+    },
+    {
+      effectTypes: BACKGROUND_NON_TITLE_EFFECT_TYPES,
+      concurrency: DEFAULT_BACKGROUND_LANE_CONCURRENCY,
+      detachedPermits: DEFAULT_BACKGROUND_LANE_DETACHED_PERMITS,
+    },
+    {
+      effectTypes: TITLE_LANE_EFFECT_TYPES,
+      concurrency: DEFAULT_TITLE_LANE_CONCURRENCY,
+      detachedPermits: DEFAULT_TITLE_LANE_DETACHED_PERMITS,
+      maxRunningTitleGenerations: DEFAULT_TITLE_LANE_CONCURRENCY,
+    },
+  ];
+}
 
 export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions = {}) =>
   Effect.scoped(
     Effect.gen(function* () {
       const worker = yield* OrchestrationEffectWorkerV2;
       const scope = yield* Effect.scope;
-      const requestedConcurrency = options.concurrency ?? DEFAULT_EFFECT_WORKER_CONCURRENCY;
-      const concurrency = Number.isFinite(requestedConcurrency)
-        ? Math.max(1, Math.floor(requestedConcurrency))
-        : DEFAULT_EFFECT_WORKER_CONCURRENCY;
+      const lanes = resolveEffectWorkerLanes(options.concurrency);
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
         ? Math.max(1, Math.floor(requestedLivenessPollIntervalMs))
         : DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
-      // Title generation can run for minutes; leave at least one worker free for turn work.
-      const claimLimits = concurrency > 1 ? { maxRunningTitleGenerations: concurrency - 1 } : {};
-      // Notifications wake promptly; availableAt persists retry timing, and liveness polling recovers missed wakeups.
-      const runWorker = Effect.gen(function* () {
-        while (true) {
-          const attempt = yield* worker.runOnce(claimLimits).pipe(
-            Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Orchestration effect worker failed", cause).pipe(
-                Effect.as("failed" as const),
-              ),
-            ),
-            Effect.forkIn(scope),
-          );
-          const outcome = yield* Fiber.join(attempt).pipe(
-            Effect.timeoutOption(EFFECT_WORKER_SLOT_WAIT),
-            Effect.map(Option.getOrElse(() => "worked" as const)),
-          );
-          if (outcome === "worked") {
-            yield* Effect.yieldNow;
-            continue;
-          }
-          if (outcome === "failed") {
-            // Failed claims can leave overdue rows; cool off instead of rescheduling at the one-millisecond floor.
-            yield* Effect.sleep(Duration.millis(Math.min(1_000, livenessPollIntervalMs)));
-            continue;
-          }
 
-          const nextClaimableAt = yield* worker
-            .nextClaimableAt(claimLimits)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "Failed to read the next orchestration effect deadline",
-                  cause,
-                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
-              ),
-            );
-          const now = DateTime.toEpochMillis(yield* DateTime.now);
-          const sleepMs = Option.match(nextClaimableAt, {
-            onNone: () => livenessPollIntervalMs,
-            onSome: (availableAt) => {
-              const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
-              return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
-            },
-          });
-          yield* Effect.raceFirst(
-            worker.awaitWork.pipe(Effect.as("notified" as const)),
-            Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
-          );
+      const laneStates = yield* Effect.forEach(lanes, (lane) =>
+        Effect.all({
+          wake: Queue.dropping<void>(Math.max(64, lane.concurrency * 4)),
+          // Cap detached fibers per lane so slow/wedged turns cannot spawn unbounded fibers.
+          detachedPermits: Semaphore.make(lane.detachedPermits),
+        }).pipe(Effect.map((state) => ({ lane, ...state }))),
+      );
+
+      const laneByEffectType = new Map<
+        EffectOutbox.OrchestrationEffectRequestV2["type"],
+        (typeof laneStates)[number]
+      >();
+      for (const state of laneStates) {
+        for (const effectType of state.lane.effectTypes) {
+          laneByEffectType.set(effectType, state);
         }
-      });
+      }
+      const emptyTypeCounts = new Map<EffectOutbox.OrchestrationEffectRequestV2["type"], number>();
+      const awaitNextWakeup: Effect.Effect<EffectOutbox.EffectWakeup> =
+        worker.awaitWakeup ??
+        worker.awaitWork.pipe(
+          Effect.as({
+            allCount: Number.MAX_SAFE_INTEGER,
+            typeCounts: emptyTypeCounts,
+          }),
+        );
+
+      // Route typed notifications only to matching lanes; untyped wakeups fall back to every lane.
+      const broadcastWakeups = Effect.forever(
+        awaitNextWakeup.pipe(
+          Effect.flatMap(({ allCount, typeCounts }) => {
+            const laneCounts = new Map<(typeof laneStates)[number], number>();
+            if (allCount > 0) {
+              for (const state of laneStates) {
+                laneCounts.set(state, allCount);
+              }
+            }
+            for (const [effectType, count] of typeCounts) {
+              const state = laneByEffectType.get(effectType);
+              if (state === undefined || count <= 0) continue;
+              laneCounts.set(state, (laneCounts.get(state) ?? 0) + count);
+            }
+            return Effect.forEach(
+              laneCounts,
+              ([state, count]) =>
+                Queue.offerAll(
+                  state.wake,
+                  Array.from({ length: Math.min(count, state.lane.concurrency) }, () => undefined),
+                ),
+              { discard: true },
+            );
+          }),
+        ),
+      );
+
+      const runLaneWorker = ({ lane, wake, detachedPermits }: (typeof laneStates)[number]) => {
+        const claimLimits: ClaimFilter = {
+          effectTypes: lane.effectTypes,
+          ...(lane.maxRunningTitleGenerations === undefined
+            ? {}
+            : { maxRunningTitleGenerations: lane.maxRunningTitleGenerations }),
+        };
+        return Effect.gen(function* () {
+          while (true) {
+            yield* detachedPermits.take(1);
+            const attempt = yield* worker.runOnce(claimLimits).pipe(
+              Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Orchestration effect worker failed", cause).pipe(
+                  Effect.as("failed" as const),
+                ),
+              ),
+              Effect.ensuring(detachedPermits.release(1)),
+              Effect.forkIn(scope),
+            );
+            const outcome = yield* Fiber.join(attempt).pipe(
+              Effect.timeoutOption(EFFECT_WORKER_SLOT_WAIT),
+              Effect.map(Option.getOrElse(() => "worked" as const)),
+            );
+            if (outcome === "worked") {
+              yield* Queue.offer(wake, undefined).pipe(Effect.asVoid);
+              yield* Effect.yieldNow;
+              continue;
+            }
+            if (outcome === "failed") {
+              // Failed claims can leave overdue rows; cool off instead of rescheduling at the one-millisecond floor.
+              yield* Effect.sleep(Duration.millis(Math.min(1_000, livenessPollIntervalMs)));
+              continue;
+            }
+
+            const nextClaimableAt = yield* worker
+              .nextClaimableAt(claimLimits)
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "Failed to read the next orchestration effect deadline",
+                    cause,
+                  ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+                ),
+              );
+            const now = DateTime.toEpochMillis(yield* DateTime.now);
+            const sleepMs = Option.match(nextClaimableAt, {
+              onNone: () => livenessPollIntervalMs,
+              onSome: (availableAt) => {
+                const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
+                return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
+              },
+            });
+            yield* Effect.raceFirst(
+              Queue.take(wake).pipe(Effect.as("notified" as const)),
+              Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
+            );
+          }
+        });
+      };
 
       return yield* Effect.all(
-        Array.from({ length: concurrency }, () => runWorker),
+        [
+          broadcastWakeups,
+          ...laneStates.flatMap((state) =>
+            Array.from({ length: state.lane.concurrency }, () => runLaneWorker(state)),
+          ),
+        ],
         {
           concurrency: "unbounded",
           discard: true,

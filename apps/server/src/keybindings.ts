@@ -110,6 +110,16 @@ const LATE_DEFAULT_KEYBINDINGS: ReadonlyArray<{
   readonly rule: KeybindingRule;
 }> = [
   {
+    id: "thread.next:ctrl+tab",
+    alongside: defaultKeybinding("thread.next", "mod+shift+]"),
+    rule: defaultKeybinding("thread.next", "ctrl+tab"),
+  },
+  {
+    id: "thread.previous:ctrl+shift+tab",
+    alongside: defaultKeybinding("thread.previous", "mod+shift+["),
+    rule: defaultKeybinding("thread.previous", "ctrl+shift+tab"),
+  },
+  {
     id: "composer.sendBackground:mod+enter",
     alongside: defaultKeybinding("composer.sendBackground", "mod+alt+enter"),
     rule: defaultKeybinding("composer.sendBackground", "mod+enter"),

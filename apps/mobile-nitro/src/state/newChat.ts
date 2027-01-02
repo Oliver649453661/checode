@@ -1,5 +1,6 @@
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import { managedRuntimeModeDenial } from "@cheche/client-runtime/contract-labels";
+import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import { deriveThreadTitleSeed } from "@cheche/client-runtime/operations";
 import {
   CommandId,
@@ -16,42 +17,29 @@ import {
 } from "@cheche/contracts";
 import { resolveProjectSettings } from "@cheche/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@cheche/shared/usageLimits";
-import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
 
 import { buildModelOptions, findModelOption } from "../features/modelPicker/modelOptions.ts";
 import { armLiveActivityForLocalWork } from "../features/notifications/pushRegistration.ts";
 import { m as mNow } from "../i18n/messages.ts";
 import { randomUUID } from "../platform/native.ts";
-import type { DraftAttachment } from "./composerAttachments.ts";
+import { type DraftAttachment, moveDraftAttachments } from "./composerAttachments.ts";
+import { migrateComposerDraft } from "./composerDrafts.ts";
 import { isScratchProject } from "@cheche/client-runtime/state/projects";
 import { readPreferences, savePreferences } from "./preferences.ts";
 import { appAtomRegistry } from "./registry.ts";
 import { serverEnvironment } from "./server.ts";
-import { takeReviewComments } from "./reviewComments.ts";
+import {
+  clearReviewComments,
+  rememberReviewCheckout,
+  takeReviewComments,
+  waitForReviewCommentsLoaded,
+} from "./reviewComments.ts";
 import { enqueueNewChat } from "./threadOutbox.ts";
 import { composerSettingsAtom, environmentProjects } from "./threads.ts";
 
-/**
- * The new-thread draft, like apps/mobile's new-task flow: where it runs and on which branch. The
- * model and permissions sit in the composer settings of `threadId`, the id the thread is created
- * with, so the composer's model picker edits them as it does for a thread.
- */
-export type NewChatDraft = {
-  readonly threadId: ThreadId;
-  readonly environmentId: EnvironmentId | null;
-  readonly projectId: ProjectId | null;
-  /** null follows the project's default (`defaultThreadEnvMode`). */
-  readonly workspaceMode: "local" | "worktree" | null;
-  /** The new worktree's base branch; null takes the checkout's current branch. */
-  readonly baseBranch: string | null;
-  /** null follows the project's `newWorktreesStartFromOrigin`. */
-  readonly startFromOrigin: boolean | null;
-  /** Tracked repositories the new worktree takes, by path; null leaves the choice to the server. */
-  readonly repositories: ReadonlyArray<string> | null;
-  /** A pull request the thread starts from, in its own worktree at the PR's head. */
-  readonly pullRequestReference?: string;
-};
+import { newChatDraftAtom, type NewChatDraft } from "./newChatDraft.ts";
+export { newChatDraftAtom, type NewChatDraft };
 
 const freshDraft = (previous?: NewChatDraft): NewChatDraft => ({
   threadId: ThreadId.make(randomUUID()),
@@ -69,10 +57,31 @@ export function selectNewChatProject(environmentId: EnvironmentId, projectId: Pr
   updateNewChat({ environmentId, projectId, baseBranch: null, repositories: null });
 }
 
-export const newChatDraftAtom = Atom.make<NewChatDraft | null>(null).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("nitro:new-chat-draft"),
-);
+/** Clears a removed project from the draft, unless the draft has since moved to another one. */
+export function leaveNewChatProject(environmentId: EnvironmentId, projectId: ProjectId): void {
+  const draft = appAtomRegistry.get(newChatDraftAtom);
+  if (draft?.environmentId !== environmentId || draft.projectId !== projectId) return;
+  updateNewChat({ projectId: null, baseBranch: null, repositories: null });
+}
+
+const sending = new Map<ThreadId, Promise<unknown>>();
+
+/** Marks the draft as sending until `run` (handoff, navigation and reset) settles. */
+export function sendNewChat<T>(threadId: ThreadId, run: () => Promise<T>): Promise<T> {
+  const pending: Promise<T> = run().finally(() => {
+    if (sending.get(threadId) === pending) sending.delete(threadId);
+  });
+  sending.set(threadId, pending);
+  return pending;
+}
+
+/** Settles once the draft's send has handed off and reset, or failed. */
+export function newChatSent(threadId: ThreadId): Promise<void> {
+  return (sending.get(threadId) ?? Promise.resolve()).then(
+    () => undefined,
+    () => undefined,
+  );
+}
 
 /** Opens a draft: reuses the last project when `useLastProjectForNewThreads` is enabled. */
 export function beginNewChat(): void {
@@ -123,11 +132,34 @@ export function updateNewChat(patch: Partial<Omit<NewChatDraft, "threadId">>): v
   const sameProject =
     (patch.environmentId === undefined || patch.environmentId === current.environmentId) &&
     (patch.projectId === undefined || patch.projectId === current.projectId);
-  appAtomRegistry.set(newChatDraftAtom, {
+  const nextEnvironmentId =
+    patch.environmentId === undefined ? current.environmentId : patch.environmentId;
+  if (
+    current.environmentId !== null &&
+    nextEnvironmentId !== null &&
+    nextEnvironmentId !== current.environmentId
+  ) {
+    const fromKey = scopedThreadKey({
+      environmentId: current.environmentId,
+      threadId: current.threadId,
+    });
+    const toKey = scopedThreadKey({
+      environmentId: nextEnvironmentId,
+      threadId: current.threadId,
+    });
+    migrateComposerDraft(fromKey, toKey);
+    moveDraftAttachments(fromKey, toKey, nextEnvironmentId, current.environmentId);
+  }
+  if (current.environmentId !== null && !sameProject) {
+    clearReviewComments({ environmentId: current.environmentId, threadId: current.threadId });
+  }
+  const updated = {
     ...rest,
     ...(sameProject && pullRequestReference !== undefined ? { pullRequestReference } : {}),
     ...patch,
-  });
+  };
+  appAtomRegistry.set(newChatDraftAtom, updated);
+  rememberReviewCheckout(updated);
 }
 
 export function projectSettingsOf(config: ServerConfig | null, project: EnvironmentProject | null) {
@@ -234,6 +266,7 @@ export async function startNewChat(input: {
     input.isGitRepo !== false &&
     (draft.startFromOrigin ?? projectSettingsOf(config, project).newWorktreesStartFromOrigin);
   // Context chips added to the draft, such as the pull request it starts from.
+  await waitForReviewCommentsLoaded();
   const chips = takeReviewComments({ environmentId, threadId: draft.threadId }, text);
   const records = [...(input.mentions?.records ?? []), ...(chips.context?.records ?? [])];
   const title = deriveThreadTitleSeed(
@@ -246,32 +279,42 @@ export async function startNewChat(input: {
     },
     mNow,
   );
-  const outcome = await enqueueNewChat({
-    environmentId,
-    threadId: draft.threadId,
-    messageId: MessageId.make(randomUUID()),
-    commandId: CommandId.make(randomUUID()),
-    text: chips.text,
-    ...(records.length > 0 ? { context: { version: 1 as const, records } } : {}),
-    ...(workspaceMode === "worktree" && draft.pullRequestReference
-      ? { pullRequestReference: draft.pullRequestReference }
-      : {}),
-    attachments: input.attachments,
-    title,
-    modelSelection,
-    runtimeMode,
-    interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-    projectId: project.id,
-    projectTitle: project.title,
-    projectCwd: project.workspaceRoot,
-    workspaceMode,
-    branch,
-    startFromOrigin,
-    ...(workspaceMode === "worktree" && draft.repositories !== null
-      ? { repositories: draft.repositories }
-      : {}),
-    createdAt: new Date().toISOString(),
-  });
+  let outcome: Awaited<ReturnType<typeof enqueueNewChat>>;
+  try {
+    outcome = await enqueueNewChat({
+      environmentId,
+      threadId: draft.threadId,
+      messageId: MessageId.make(randomUUID()),
+      commandId: CommandId.make(randomUUID()),
+      text: chips.text,
+      ...(records.length > 0 ? { context: { version: 1 as const, records } } : {}),
+      ...(workspaceMode === "worktree" && draft.pullRequestReference
+        ? { pullRequestReference: draft.pullRequestReference }
+        : {}),
+      attachments: input.attachments,
+      title,
+      modelSelection,
+      runtimeMode,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      projectId: project.id,
+      projectTitle: project.title,
+      projectCwd: project.workspaceRoot,
+      workspaceMode,
+      branch,
+      startFromOrigin,
+      ...(workspaceMode === "worktree" && draft.repositories !== null
+        ? { repositories: draft.repositories }
+        : {}),
+      createdAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    chips.restore();
+    throw error;
+  }
+  if (outcome === null) {
+    chips.restore();
+    return { failure: mNow(msg("The task could not be saved to the outbox.")) };
+  }
   armLiveActivityForLocalWork({
     environmentId,
     threadTitle: title,

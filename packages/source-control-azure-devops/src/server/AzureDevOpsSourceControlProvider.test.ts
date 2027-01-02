@@ -1,9 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { SourceControlProviderKind } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { processOutput } from "@cheche/source-control-testing/TestSourceControlHost";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -13,6 +14,24 @@ import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsSourceControlProvider from "./AzureDevOpsSourceControlProvider.ts";
 
 const { parseAuth } = AzureDevOpsSourceControlProvider.discovery;
+
+const makeLayer = (options: {
+  readonly run: SourceControlHost.SourceControlHost["Service"]["process"]["run"];
+  readonly git?: TestSourceControlHost.TestSourceControlHostOptions["git"];
+}) => {
+  const support = Layer.mergeAll(
+    TestSourceControlHost.layer({
+      process: {
+        run: (input) =>
+          input.command === "git" ? Effect.succeed(processOutput("")) : options.run(input),
+      },
+      ...(options.git === undefined ? {} : { git: options.git }),
+    }),
+    NodeServices.layer,
+    Layer.succeed(HostProcess.Platform, "linux"),
+  );
+  return Layer.mergeAll(AzureDevOpsCli.layer.pipe(Layer.provide(support)), support);
+};
 
 it("reads the signed-in Azure account and says when az is signed out", () => {
   assert.deepStrictEqual(parseAuth(processOutput("azure-user@example.com\n")), {
@@ -34,23 +53,23 @@ it("reads the signed-in Azure account and says when az is signed out", () => {
 });
 
 it.effect("names the remote's repository when reading the default branch", () => {
-  const run = vi.fn<SourceControlHost.SourceControlHost["Service"]["process"]["run"]>(() =>
-    Effect.succeed(
-      processOutput(
-        JSON.stringify({
-          name: "My Repo",
-          webUrl: "https://dev.azure.com/acme/project/_git/My%20Repo",
-          remoteUrl: "https://dev.azure.com/acme/project/_git/My%20Repo",
-          sshUrl: "git@ssh.dev.azure.com:v3/acme/project/My%20Repo",
-          defaultBranch: "refs/heads/master",
-        }),
-      ),
-    ),
-  );
-  const support = Layer.mergeAll(
-    TestSourceControlHost.layer({ process: { run } }),
-    NodeServices.layer,
-  );
+  const calls: Array<SourceControlHost.SourceControlProcessInput> = [];
+  const layer = makeLayer({
+    run: (input) => {
+      calls.push(input);
+      return Effect.succeed(
+        processOutput(
+          JSON.stringify({
+            name: "My Repo",
+            webUrl: "https://dev.azure.com/acme/project/_git/My%20Repo",
+            remoteUrl: "https://dev.azure.com/acme/project/_git/My%20Repo",
+            sshUrl: "git@ssh.dev.azure.com:v3/acme/project/My%20Repo",
+            defaultBranch: "refs/heads/master",
+          }),
+        ),
+      );
+    },
+  });
   return Effect.gen(function* () {
     const provider = yield* AzureDevOpsSourceControlProvider.make;
     for (const [remoteUrl, repository, scoped] of [
@@ -63,7 +82,7 @@ it.effect("names the remote's repository when reading the default branch", () =>
       ["https://dev.azure.com/acme/project/_git/-repo", "-repo", true],
       ["https://dev.azure.com/acme/project/_git/%40.env", null, false],
     ] as const) {
-      run.mockClear();
+      calls.length = 0;
       const branch = yield* provider.getDefaultBranch({
         cwd: "/repo",
         context: {
@@ -78,16 +97,16 @@ it.effect("names the remote's repository when reading the default branch", () =>
       });
       if (repository === null) {
         assert.strictEqual(branch, null, remoteUrl);
-        assert.strictEqual(run.mock.calls.length, 0, remoteUrl);
+        assert.strictEqual(calls.length, 0, remoteUrl);
         continue;
       }
       assert.strictEqual(branch, "master", remoteUrl);
-      const args = [...(run.mock.calls.find(([input]) => input.command !== "git")?.[0].args ?? [])];
+      const args = [...(calls[0]?.args ?? [])];
       assert.include(args, `--repository=${repository}`, remoteUrl);
       // The selected remote names the project, not the checkout's primary remote.
       if (scoped) assert.include(args, "--project=project", remoteUrl);
     }
-  }).pipe(Effect.provide(AzureDevOpsCli.layer.pipe(Layer.provideMerge(support))));
+  }).pipe(Effect.provide(layer));
 });
 
 it.effect.each([
@@ -99,6 +118,40 @@ it.effect.each([
   ["fetches without resetting an existing branch", ["feature/x"], ["fetchRemoteTrackingBranch"]],
 ] as const)("checks a pull request out with git and %s", ([, localBranches, fetches]) => {
   const calls: Array<string> = [];
+  const layer = makeLayer({
+    run: () =>
+      Effect.succeed(
+        processOutput(
+          JSON.stringify({
+            pullRequestId: 42,
+            title: "Change",
+            sourceRefName: "refs/heads/feature/x",
+            targetRefName: "refs/heads/main",
+            status: "active",
+            _links: {
+              web: { href: "https://dev.azure.com/acme/project/_git/repo/pullrequest/42" },
+            },
+          }),
+        ),
+      ),
+    git: {
+      listLocalBranchNames: () => Effect.succeed([...localBranches]),
+      fetchRemoteBranch: (input) => {
+        calls.push(
+          `fetchRemoteBranch:${input.remoteName}/${input.remoteBranch}->${input.localBranch}`,
+        );
+        return Effect.void;
+      },
+      fetchRemoteTrackingBranch: () => {
+        calls.push("fetchRemoteTrackingBranch");
+        return Effect.void;
+      },
+      switchRef: (input) => {
+        calls.push(`switchRef:${input.refName}`);
+        return Effect.succeed({ refName: input.refName });
+      },
+    },
+  });
   return Effect.gen(function* () {
     const provider = yield* AzureDevOpsSourceControlProvider.make;
     yield* provider.checkoutChangeRequest({
@@ -115,44 +168,5 @@ it.effect.each([
       },
     });
     assert.deepStrictEqual(calls, [...fetches, "switchRef:feature/x"]);
-  }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
-          getPullRequest: () =>
-            Effect.succeed({
-              number: 42,
-              title: "Change",
-              url: "https://dev.azure.com/acme/project/_git/repo/pullrequest/42",
-              baseRefName: "main",
-              headRefName: "feature/x",
-              state: "open",
-              isCrossRepository: false,
-              closedAt: null,
-              mergedAt: null,
-              updatedAt: Option.none(),
-            }),
-        }),
-        TestSourceControlHost.layer({
-          git: {
-            listLocalBranchNames: () => Effect.succeed([...localBranches]),
-            fetchRemoteBranch: (input) => {
-              calls.push(
-                `fetchRemoteBranch:${input.remoteName}/${input.remoteBranch}->${input.localBranch}`,
-              );
-              return Effect.void;
-            },
-            fetchRemoteTrackingBranch: () => {
-              calls.push("fetchRemoteTrackingBranch");
-              return Effect.void;
-            },
-            switchRef: (input) => {
-              calls.push(`switchRef:${input.refName}`);
-              return Effect.succeed({ refName: input.refName });
-            },
-          },
-        }),
-      ),
-    ),
-  );
+  }).pipe(Effect.provide(layer));
 });

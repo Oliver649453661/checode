@@ -1,7 +1,11 @@
 import { collectComposerModelMentions } from "@cheche/client-runtime/composer-model-mentions";
+import { pastedSecretReferenceFiles } from "@cheche/client-runtime/secret-request";
 import type { AssistantCitation } from "@cheche/contracts";
 import { collectAssistantCitations } from "@cheche/shared/assistantCitations";
-import { collectComposerContextReferences } from "@cheche/shared/composerContextReferences";
+import {
+  collectComposerContextReferences,
+  type ComposerContextReferenceOccurrence,
+} from "@cheche/shared/composerContextReferences";
 import {
   collectComposerInlineTokens,
   composerMathRanges,
@@ -17,6 +21,11 @@ export type ComposerPromptSegment =
   | {
       type: "mention";
       path: string;
+      source: string;
+    }
+  | {
+      type: "secret";
+      name: string;
       source: string;
     }
   | {
@@ -42,6 +51,8 @@ export type ComposerPromptSegment =
       label: string;
       source: string;
     };
+
+type ContextReferences = ReadonlyArray<ComposerContextReferenceOccurrence>;
 
 function rangeIncludesIndex(start: number, end: number, index: number): boolean {
   return start <= index && index < end;
@@ -85,12 +96,19 @@ function forEachMentionMatch(
 }
 
 // Like `$skill`, a typed reference waits for whitespace so `gpt-6` cannot chip while typing `gpt-6.1`.
-function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerInlineToken>) {
+function collectModelTokens(
+  text: string,
+  inlineTokens: ReadonlyArray<{ start: number; end: number }>,
+  references: ContextReferences,
+) {
   const mentions = collectComposerModelMentions(text).filter((mention) =>
     /\s/.test(text[mention.end] ?? ""),
   );
   if (mentions.length === 0) return [];
-  const taken = [...inlineTokens, ...composerMathRanges(text, markdownMathRanges)];
+  const taken = [
+    ...inlineTokens,
+    ...composerMathRanges(text, markdownMathRanges, undefined, references),
+  ];
   return mentions
     .filter(
       (mention) => !taken.some((range) => mention.start < range.end && mention.end > range.start),
@@ -98,15 +116,41 @@ function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerIn
     .map((mention) => ({ ...mention, type: "model" as const }));
 }
 
-export function collectComposerPromptInlineTokens(text: string) {
-  const inlineTokens = collectComposerInlineTokens(text, { findMath: markdownMathRanges });
-  const models = collectModelTokens(text, inlineTokens);
+function withPastedSecretFiles(text: string, tokens: ReadonlyArray<ComposerInlineToken>) {
+  const files = pastedSecretReferenceFiles(text);
+  if (files.length === 0) return tokens;
+  return [
+    ...tokens.filter(
+      (token) => !files.some((file) => token.start < file.end && token.end > file.start),
+    ),
+    ...files.map((file) => ({
+      type: "secret" as const,
+      value: file.name,
+      source: text.slice(file.start, file.end),
+      start: file.start,
+      end: file.end,
+    })),
+  ].sort((left, right) => left.start - right.start);
+}
+
+/** `references` must be the context references collected from this exact `text`. */
+export function collectComposerPromptInlineTokens(
+  text: string,
+  references: ContextReferences = collectComposerContextReferences(text),
+) {
+  const inlineTokens = withPastedSecretFiles(
+    text,
+    collectComposerInlineTokens(text, {
+      findMath: markdownMathRanges,
+      contextReferences: references,
+    }),
+  );
+  const models = collectModelTokens(text, inlineTokens, references);
   const tokens =
     models.length === 0
       ? inlineTokens
       : [...inlineTokens, ...models].sort((left, right) => left.start - right.start);
   const citations = collectAssistantCitations(text);
-  const references = collectComposerContextReferences(text);
   if (citations.length === 0 && references.length === 0) return tokens;
 
   // An unfinished @ mention can otherwise consume the start of a link label.
@@ -122,13 +166,16 @@ export function collectComposerPromptInlineTokens(text: string) {
   ].sort((left, right) => left.start - right.start);
 }
 
-function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegment[] {
+function splitPromptTextIntoComposerSegments(
+  text: string,
+  references?: ContextReferences,
+): ComposerPromptSegment[] {
   const segments: ComposerPromptSegment[] = [];
   if (!text) {
     return segments;
   }
 
-  const tokenMatches = collectComposerPromptInlineTokens(text);
+  const tokenMatches = collectComposerPromptInlineTokens(text, references);
   let cursor = 0;
   for (const match of tokenMatches) {
     if (match.start < cursor) {
@@ -163,7 +210,7 @@ function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegmen
         source: match.source,
       });
     } else {
-      segments.push({ type: "skill", name: match.value, source: match.source });
+      segments.push({ type: match.type, name: match.value, source: match.source });
     }
 
     cursor = match.end;
@@ -213,7 +260,10 @@ export function selectionTouchesMentionBoundary(
 const SPLIT_COMPOSER_SEGMENTS_CACHE_LIMIT = 8;
 const splitComposerSegmentsCache = new Map<string, ReadonlyArray<ComposerPromptSegment>>();
 
-export function splitPromptIntoComposerSegments(prompt: string): ComposerPromptSegment[] {
+export function splitPromptIntoComposerSegments(
+  prompt: string,
+  references?: ContextReferences,
+): ComposerPromptSegment[] {
   if (!prompt) return [];
   const cached = splitComposerSegmentsCache.get(prompt);
   if (cached !== undefined) {
@@ -221,7 +271,7 @@ export function splitPromptIntoComposerSegments(prompt: string): ComposerPromptS
     splitComposerSegmentsCache.set(prompt, cached);
     return cached.slice();
   }
-  const segments = splitPromptTextIntoComposerSegments(prompt);
+  const segments = splitPromptTextIntoComposerSegments(prompt, references);
   if (splitComposerSegmentsCache.size >= SPLIT_COMPOSER_SEGMENTS_CACHE_LIMIT) {
     const oldest = splitComposerSegmentsCache.keys().next().value;
     if (oldest !== undefined) splitComposerSegmentsCache.delete(oldest);

@@ -33,6 +33,7 @@ import { previewDownloadFailure, type PreviewFailure } from "./previewFailure";
 import { openPdf } from "./pdfDocument";
 import {
   currentPdfPage,
+  foldPdfPageText,
   pdfFindIncludes,
   pdfFindMatchRuns,
   pdfPageOffsets,
@@ -304,6 +305,7 @@ export default function PdfViewer(props: {
   const [findError, setFindError] = useState<string | null>(null);
   const [match, setMatch] = useState(0);
   const scroll = useRef<HTMLDivElement>(null);
+  const findText = useRef<{ folded: string; extractedLength: number; ratio: number }[]>([]);
   const find = useRef<HTMLInputElement>(null);
   const zoomAnchor = useRef<{ page: number; offset: number; width: number } | null>(null);
   const initialPage = initialView.page;
@@ -384,6 +386,7 @@ export default function PdfViewer(props: {
     return () => {
       disposed = true;
       submitPassword.current = null;
+      findText.current = [];
       controller.abort();
       clearTimeout(timeout);
       void task?.destroy();
@@ -476,6 +479,7 @@ export default function PdfViewer(props: {
     showPage(next);
   };
   const changeZoom = (value: number | null) => {
+    if (value === zoom) return;
     zoomAnchor.current = {
       page: current,
       offset: (scroll.current?.scrollTop ?? 0) - (offsets[current]! - 16),
@@ -489,19 +493,32 @@ export default function PdfViewer(props: {
     if (atLimit) scroll.current?.focus({ preventScroll: true });
     changeZoom(next);
   };
+  const syncLayoutView = useEffectEvent(
+    (
+      nextPdf: NonNullable<typeof pdf>,
+      nextOffsets: readonly number[],
+      nextWidth: number,
+      nextResized: boolean,
+      nextScrollTop: number,
+    ) => {
+      void nextPdf;
+      const anchor = zoomAnchor.current;
+      zoomAnchor.current = null;
+      const node = scroll.current;
+      if (!node) return;
+      if (anchor && anchor.width !== nextWidth) {
+        node.scrollTo({
+          top: nextOffsets[anchor.page]! - 16 + (anchor.offset * nextWidth) / anchor.width,
+        });
+      } else if (nextResized) node.scrollTo({ top: nextScrollTop });
+      saveView(node, anchor !== null);
+    },
+  );
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- Restore the DOM scroll anchor after a zoom or resize has committed the new page width.
   useLayoutEffect(() => {
-    const anchor = zoomAnchor.current;
-    zoomAnchor.current = null;
-    const node = scroll.current;
-    if (!node || !pdf) return;
-    if (anchor && anchor.width !== width) {
-      node.scrollTo({
-        top: offsets[anchor.page]! - 16 + (anchor.offset * width) / anchor.width,
-      });
-    } else if (resized) node.scrollTo({ top: scrollTop });
-    saveView(node, anchor !== null);
-  });
+    if (!pdf) return;
+    syncLayoutView(pdf, offsets, width, resized, scrollTop);
+  }, [offsets, pdf, resized, scrollTop, width]);
   const firstMatch = matches[0];
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- Scroll to the first asynchronous search result after its measured page offsets have committed.
   useLayoutEffect(() => {
@@ -521,22 +538,33 @@ export default function PdfViewer(props: {
       setMatches([]);
       setMatch(0);
       void (async () => {
+        const pages = findText.current;
         const found: number[] = [];
         const sizes: number[] = [];
         let size = 0;
         for (let index = 0; index < pdf.numPages; index++) {
-          const page = await pdf.getPage(index + 1);
-          const pageSize = page.getViewport({ scale: 1 });
-          sizes.push(pageSize.height / pageSize.width);
-          const content = await page.getTextContent();
-          if (cancelled) return;
-          const text = pdfPageText(content.items);
-          size += text.length;
+          let text = pages[index];
+          if (!text) {
+            const page = await pdf.getPage(index + 1);
+            if (cancelled) return;
+            const viewport = page.getViewport({ scale: 1 });
+            const content = await page.getTextContent();
+            if (cancelled) return;
+            const extracted = pdfPageText(content.items);
+            text = {
+              extractedLength: extracted.length,
+              folded: foldPdfPageText(extracted),
+              ratio: viewport.height / viewport.width,
+            };
+          }
+          size += text.extractedLength;
           if (size > MAX_FIND_TEXT)
             throw new Error(
               m(msg("This PDF has too much text to search. Save it to search in another app.")),
             );
-          if (!pdfFindIncludes(text, query)) continue;
+          pages[index] = text;
+          sizes.push(text.ratio);
+          if (!pdfFindIncludes(text.folded, query)) continue;
           found.push(index);
           if (found.length > 1) continue;
           // Pages up to the first hit are measured, so its jump lands before the scan finishes.

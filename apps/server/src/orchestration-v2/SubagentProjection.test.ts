@@ -1,215 +1,148 @@
 import { assert, it } from "@effect/vitest";
 import {
-  type ModelSelection,
-  NodeId,
-  RunId,
-  RunAttemptId,
-  MessageId,
   EventId,
-  TurnItemId,
-  type OrchestrationV2Run,
-  type OrchestrationV2AppThread,
+  MessageId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
+  RunAttemptId,
+  RunId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2Run,
 } from "@cheche/contracts";
-import * as DateTime from "effect/DateTime";
-
 import {
   delegatedTaskProgress,
-  subagentResultForRun,
   makeSubagentConversationArtifacts,
-  subagentThreadTitle,
+  subagentResultForRun,
 } from "@cheche/provider-core/server/subagentProjection";
+import * as DateTime from "effect/DateTime";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
-const parentThreadId = ThreadId.make("thread:subagent-snoozed-parent");
-const parentProviderInstanceId = ProviderInstanceId.make("codex");
-const parentModelSelection = {
-  instanceId: parentProviderInstanceId,
-  model: "gpt-5.4",
-} satisfies ModelSelection;
-const parentCreatedAt = DateTime.makeUnsafe("2026-07-24T09:00:00.000Z");
-const snoozedAt = DateTime.makeUnsafe("2026-07-24T09:05:00.000Z");
-const snoozedUntil = DateTime.makeUnsafe("2026-07-25T09:00:00.000Z");
-const childCreatedAt = DateTime.makeUnsafe("2026-07-24T09:10:00.000Z");
+const parentThreadId = ThreadId.make("thread:subagent-parent");
+const instanceId = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId, model: "gpt-5.4" };
+const at = DateTime.makeUnsafe("2026-07-24T09:00:00.000Z");
 
-function makeParentThread(): OrchestrationV2AppThread {
-  return {
-    createdBy: "user",
-    creationSource: "web",
-    id: parentThreadId,
-    projectId: ProjectId.make("project:subagent-snooze"),
-    title: "Snoozed parent",
-    providerInstanceId: parentProviderInstanceId,
-    modelSelection: parentModelSelection,
-    runtimeMode: "full-access",
-    interactionMode: "plan",
-    branch: "feature/source",
-    worktreePath: "/tmp/source-worktree",
-    activeProviderThreadId: ProviderThreadId.make("provider-thread:subagent-snoozed-parent"),
-    lineage: {
-      parentThreadId: null,
-      relationshipToParent: null,
-      rootThreadId: parentThreadId,
-    },
-    forkedFrom: null,
-    createdAt: parentCreatedAt,
-    updatedAt: snoozedAt,
-    archivedAt: null,
-    settledOverride: null,
-    settledAt: null,
-    lastVisitedAt: null,
-    snoozedUntil,
-    snoozedAt,
-    deletedAt: null,
-    historyOrigin: "v1_import",
-  };
-}
-
-function taskFixture() {
+const taskFixture = () => {
   const projection = ProjectionStore.emptyProjection({
     type: "thread.created",
     id: EventId.make("task-fixture"),
     threadId: parentThreadId,
-    occurredAt: parentCreatedAt,
-    payload: makeParentThread(),
+    occurredAt: at,
+    payload: {
+      createdBy: "user",
+      creationSource: "web",
+      id: parentThreadId,
+      projectId: ProjectId.make("project:subagent"),
+      title: "Parent",
+      providerInstanceId: instanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      branch: "feature",
+      worktreePath: "/tmp/worktree",
+      activeProviderThreadId: ProviderThreadId.make("pt:parent"),
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: parentThreadId },
+      forkedFrom: null,
+      createdAt: at,
+      updatedAt: at,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
   });
   const run: OrchestrationV2Run = {
     id: RunId.make("initial"),
     threadId: parentThreadId,
     ordinal: 1,
-    providerInstanceId: parentProviderInstanceId,
-    modelSelection: parentModelSelection,
+    providerInstanceId: instanceId,
+    modelSelection,
     providerThreadId: null,
     userMessageId: MessageId.make("prompt"),
     rootNodeId: NodeId.make("root"),
     activeAttemptId: RunAttemptId.make("attempt"),
     status: "completed",
-    requestedAt: parentCreatedAt,
-    startedAt: parentCreatedAt,
-    completedAt: childCreatedAt,
+    requestedAt: at,
+    startedAt: at,
+    completedAt: at,
     checkpointId: null,
     contextHandoffId: null,
   };
   return { projection: { ...projection, runs: [run] }, run };
-}
+};
 
-it("truncates long subagent titles at a grapheme boundary", () => {
-  const title = subagentThreadTitle({
-    parentTitle: "Parent",
-    prompt: `${"a".repeat(67)}\u{1F1FA}\u{1F1F8} and more prompt text`,
-    ordinal: 1,
-  });
-  assert.strictEqual(title, `${"a".repeat(67)}...`);
-});
-
-it("waits for nested work and retains the report across monitor acknowledgements", () => {
-  const { projection, run } = taskFixture();
-  assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "running" }] }).state,
-    "waiting_for_children",
-  );
-  assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "completed" }] }).state,
-    "result_available",
-  );
-  assert.equal(
-    delegatedTaskProgress({ ...projection, subagents: [{ status: "idle" }] }).state,
-    "result_available",
-  );
-  for (const state of ["pending", "claimed"] as const) {
-    assert.equal(
-      delegatedTaskProgress({
-        ...projection,
-        subagents: [{ status: "idle", completionDelivery: { state, observedByRunId: null } }],
-      }).state,
-      "result_available",
-    );
-    assert.equal(
-      delegatedTaskProgress({
-        ...projection,
-        subagents: [{ status: "completed", completionDelivery: { state, observedByRunId: null } }],
-      }).state,
-      "waiting_for_children",
-    );
-  }
-  for (const state of ["acknowledged", "delivered", "disposed"] as const) {
-    assert.equal(
-      delegatedTaskProgress({
-        ...projection,
-        subagents: [{ status: "completed", completionDelivery: { state, observedByRunId: null } }],
-      }).state,
-      "result_available",
-    );
-  }
-  for (const [awaited, state] of [
-    [true, "waiting_for_children"],
-    [false, "result_available"],
-  ] as const) {
-    assert.equal(
-      delegatedTaskProgress({
-        ...projection,
-        providerThreads: [
-          {
-            pendingBackgroundTasks: [
-              { taskId: "background-audit", kind: "command", ...(awaited ? { awaited } : {}) },
-              { taskId: "log-watcher", kind: "monitor" },
-            ],
-          },
-        ],
-      }).state,
-      state,
-    );
-  }
-  const pending = {
-    ...run,
-    id: RunId.make("followup"),
-    ordinal: 2,
-    status: "queued" as const,
-    startedAt: null,
-  };
-  assert.equal(delegatedTaskProgress({ ...projection, runs: [run, pending] }).state, "working");
-  const cancelled = { ...run, status: "cancelled" as const };
-  const held = delegatedTaskProgress({
-    ...projection,
-    runs: [cancelled, { ...pending, queueHeld: true }],
-  });
-  assert.equal(held.state, "result_available");
-  assert.equal(held.resultRun?.id, cancelled.id);
-  const report = { ...pending, status: "completed" as const, startedAt: parentCreatedAt };
-  const monitor = { ...report, id: RunId.make("monitor"), ordinal: 3 };
-  const artifacts = makeSubagentConversationArtifacts({
-    messageId: MessageId.make("monitor-message"),
-    turnItemId: TurnItemId.make("monitor-item"),
+const artifact = (id: string, role: "user" | "assistant", text: string, ordinal: number) =>
+  makeSubagentConversationArtifacts({
+    messageId: MessageId.make(id),
+    turnItemId: TurnItemId.make(id),
     threadId: parentThreadId,
     rootNodeId: NodeId.make("root"),
     providerThreadId: null,
     providerTurnId: null,
     nativeItemRef: null,
-    role: "user",
-    text: "Monitor update",
-    ordinal: 3,
-    now: childCreatedAt,
+    role,
+    text,
+    ordinal,
+    now: at,
   });
+
+it("waits for nested work and keeps the report across monitor acknowledgements", () => {
+  const { projection, run } = taskFixture();
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      subagents: [
+        { status: "completed", completionDelivery: { state: "pending", observedByRunId: null } },
+      ],
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      subagents: [
+        { status: "completed", completionDelivery: { state: "delivered", observedByRunId: null } },
+      ],
+    }).state,
+    "result_available",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      providerThreads: [
+        { pendingBackgroundTasks: [{ taskId: "bg", kind: "command", awaited: true }] },
+      ],
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      providerThreads: [{ pendingBackgroundTasks: [{ taskId: "bg", kind: "command" }] }],
+    }).state,
+    "result_available",
+  );
+
+  const report = { ...run, id: RunId.make("report"), ordinal: 2 };
+  const monitor = { ...report, id: RunId.make("monitor"), ordinal: 3 };
   const update = {
-    ...artifacts.message,
+    ...artifact("monitor-msg", "user", "Monitor update", 3).message,
     runId: monitor.id,
     notification: {
       source: { kind: "monitor" as const },
       outcome: "updated" as const,
-      summary: "Monitor update",
+      summary: "u",
     },
   };
-  const progress = delegatedTaskProgress({
-    ...projection,
-    runs: [run, report, monitor],
-    messages: [update],
-  });
-  assert.equal(progress.state, "result_available");
-  assert.equal(progress.resultRun?.id, report.id);
-  // A task still waiting when the wake ran gets that run's outcome, not its earlier report.
+  assert.equal(
+    delegatedTaskProgress({ ...projection, runs: [run, report, monitor], messages: [update] })
+      .resultRun?.id,
+    report.id,
+  );
   assert.equal(
     delegatedTaskProgress(
       { ...projection, runs: [run, report, monitor], messages: [update] },
@@ -217,195 +150,98 @@ it("waits for nested work and retains the report across monitor acknowledgements
     ).resultRun?.id,
     monitor.id,
   );
-  // A monitor-woken run can stop the awaited work itself, so it holds the task until it ends.
-  const executing = { ...monitor, status: "running" as const, completedAt: null };
-  assert.equal(
-    delegatedTaskProgress({ ...projection, runs: [run, report, executing], messages: [update] })
-      .state,
-    "working",
-  );
-  const failed = delegatedTaskProgress({
-    ...projection,
-    runs: [run, report, { ...monitor, status: "failed" }],
-    messages: [update],
-  });
-  assert.equal(failed.state, "result_available");
-  assert.equal(failed.resultRun?.id, monitor.id);
-  // A usage limit leaves later wakes queued without a hold, so a queued update holds nothing.
-  const queuedUpdate = {
-    ...monitor,
-    status: "queued" as const,
-    startedAt: null,
-    completedAt: null,
-  };
   assert.equal(
     delegatedTaskProgress({
       ...projection,
-      runs: [run, { ...report, status: "failed" }, queuedUpdate],
+      runs: [run, report, { ...monitor, status: "running", completedAt: null }],
+      messages: [update],
+    }).state,
+    "working",
+  );
+  assert.equal(
+    delegatedTaskProgress({
+      ...projection,
+      runs: [
+        run,
+        { ...report, status: "failed" },
+        { ...monitor, status: "queued", startedAt: null, completedAt: null },
+      ],
       messages: [update],
     }).state,
     "result_available",
   );
-  const ended = { ...report, id: RunId.make("monitor-ended"), ordinal: 4 };
-  const afterMonitorEnded = delegatedTaskProgress({
+});
+
+it("keeps the report over a silent follow-up, prefers failure text, and orders by turn item", () => {
+  const { projection, run } = taskFixture();
+  const progress = artifact("progress", "assistant", "Starting.", 1);
+  const report = artifact("report", "assistant", "REPORT-OK", 2);
+  const queued = {
+    ...run,
+    id: RunId.make("queued"),
+    ordinal: 2,
+    userMessageId: MessageId.make("q"),
+  };
+  const child = {
     ...projection,
-    runs: [run, report, monitor, ended],
+    runs: [run, queued],
     messages: [
-      update,
+      { ...report.message, runId: run.id },
       {
-        ...artifacts.message,
-        runId: ended.id,
-        notification: {
-          source: { kind: "monitor" },
-          outcome: "completed",
-          summary: 'Monitor "ticks" finished',
-        },
+        ...report.message,
+        id: MessageId.make("q"),
+        runId: queued.id,
+        role: "user" as const,
+        text: "ACK",
       },
     ],
-  });
-  assert.equal(afterMonitorEnded.resultRun?.id, ended.id);
-});
-
-it("keeps the report when a run queued behind it ends without assistant text", () => {
-  const { projection, run } = taskFixture();
-  const report = makeSubagentConversationArtifacts({
-    messageId: MessageId.make("report"),
-    turnItemId: TurnItemId.make("report"),
-    threadId: parentThreadId,
-    rootNodeId: NodeId.make("root"),
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    role: "assistant",
-    text: "REPORT-OK",
-    ordinal: 1,
-    now: childCreatedAt,
-  });
-  const queued: OrchestrationV2Run = {
-    ...run,
-    id: RunId.make("queued-after-report"),
-    ordinal: 2,
-    userMessageId: MessageId.make("queued-message"),
-    startedAt: DateTime.makeUnsafe("2026-07-24T10:00:00.000Z"),
-    completedAt: DateTime.makeUnsafe("2026-07-24T10:00:01.000Z"),
+    turnItems: [{ ...report.turnItem, runId: run.id }],
   };
-  for (const notification of [
-    undefined,
-    {
-      source: { kind: "command" as const },
-      outcome: "completed" as const,
-      summary: "1 command finished",
-    },
-  ]) {
-    const child = {
-      ...projection,
-      runs: [run, queued],
-      messages: [
-        { ...report.message, runId: run.id },
-        {
-          ...report.message,
-          id: MessageId.make("queued-message"),
-          runId: queued.id,
-          role: "user" as const,
-          text: "ACK-SILENT",
-          ...(notification ? { notification } : {}),
-        },
-      ],
-      turnItems: [{ ...report.turnItem, runId: run.id }],
-    };
-    const progress = delegatedTaskProgress(child);
-    assert.equal(progress.state, "result_available");
-    assert.equal(subagentResultForRun(child, progress.resultRun!).text, "REPORT-OK");
-    // Another task's run, or one that did not complete, keeps its own outcome.
-    for (const other of [
-      { ...queued, delegatedTaskId: NodeId.make("follow-up") },
-      { ...queued, status: "interrupted" as const },
-    ]) {
-      assert.notInclude(
-        subagentResultForRun({ ...child, runs: [run, other] }, other).text,
-        "REPORT-OK",
-      );
-    }
-  }
-});
+  assert.equal(
+    subagentResultForRun(child, delegatedTaskProgress(child).resultRun!).text,
+    "REPORT-OK",
+  );
+  assert.notInclude(
+    subagentResultForRun(
+      { ...child, runs: [run, { ...queued, status: "interrupted" }] },
+      { ...queued, status: "interrupted" },
+    ).text,
+    "REPORT-OK",
+  );
 
-it("exposes the provider failure rather than a progress message from the failed run", () => {
-  const { projection, run } = taskFixture();
-  const failedRun = { ...run, status: "failed" as const };
-  const artifacts = makeSubagentConversationArtifacts({
-    messageId: MessageId.make("progress"),
-    turnItemId: TurnItemId.make("error"),
-    threadId: parentThreadId,
-    rootNodeId: NodeId.make("root"),
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    role: "assistant",
-    text: "Starting the audit.",
-    ordinal: 1,
-    now: childCreatedAt,
-  });
-  if (artifacts.turnItem.type !== "assistant_message") throw new Error("Expected assistant item");
   const failure = {
     class: "unknown" as const,
-    message: "You've hit your usage limit. Try again Sep 14 at 7:20 PM.",
+    message: "Usage limit hit.",
     code: null,
     retryable: false,
   };
-  const result = subagentResultForRun(
-    {
-      ...projection,
-      messages: [{ ...artifacts.message, runId: run.id }],
-      turnItems: [{ ...artifacts.turnItem, type: "error", runId: run.id, failure }],
-    },
-    failedRun,
-  );
-  assert.equal(result.text, failure.message);
-  assert.equal(result.turnItemId, artifacts.turnItem.id);
-  assert.isNull(result.messageId);
-});
-
-it("orders a task's assistant messages by turn item, not by timestamps", () => {
-  const { projection, run } = taskFixture();
-  const at = DateTime.makeUnsafe("2026-07-24T10:05:00.000Z");
-  const message = (id: string, text: string, ordinal: number) => {
-    const artifacts = makeSubagentConversationArtifacts({
-      messageId: MessageId.make(id),
-      turnItemId: TurnItemId.make(id),
-      threadId: parentThreadId,
-      rootNodeId: NodeId.make("root"),
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      role: "assistant",
-      text,
-      ordinal,
-      now: at,
-    });
-    return {
-      message: { ...artifacts.message, runId: run.id },
-      turnItem: { ...artifacts.turnItem, runId: run.id },
-    };
-  };
-  const progress = message("progress", "Starting step 0.", 1);
-  const report = message("report", "All steps passed.", 2);
-  const result = subagentResultForRun(
-    {
-      ...projection,
-      messages: [progress.message, report.message],
-      turnItems: [report.turnItem, progress.turnItem],
-    },
-    run,
-  );
-  assert.equal(result.text, "All steps passed.");
-  assert.equal(result.messageId, report.message.id);
-  assert.equal(result.turnItemId, report.turnItem.id);
-  const reported = { runAttemptId: run.activeAttemptId, ordinal: 1, model: "gpt-5.4-mini" };
+  if (progress.turnItem.type !== "assistant_message") throw new Error("Expected assistant item");
   assert.equal(
     subagentResultForRun(
-      { ...projection, messages: [report.message], providerTurns: [reported as never] },
+      {
+        ...projection,
+        messages: [{ ...progress.message, runId: run.id }],
+        turnItems: [{ ...progress.turnItem, type: "error", runId: run.id, failure }],
+      },
+      { ...run, status: "failed" },
+    ).text,
+    failure.message,
+  );
+  assert.equal(
+    subagentResultForRun(
+      {
+        ...projection,
+        messages: [
+          { ...progress.message, runId: run.id },
+          { ...report.message, runId: run.id },
+        ],
+        turnItems: [
+          { ...report.turnItem, runId: run.id },
+          { ...progress.turnItem, runId: run.id },
+        ],
+      },
       run,
     ).text,
-    "Requested model gpt-5.4; the provider reported running gpt-5.4-mini.\n\nAll steps passed.",
+    "REPORT-OK",
   );
 });

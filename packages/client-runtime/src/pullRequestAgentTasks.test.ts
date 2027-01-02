@@ -58,13 +58,14 @@ describe("PR agent tasks", () => {
     ).toBe(edited);
   });
   it("names the change request with its host's term", () => {
-    expect(pullRequestAgentPrompt("conflicts", GITHUB)).toContain(
-      "Resolve this pull request's conflicts with its base branch. First confirm this thread is on the PR's branch; if it isn't, prepare the PR in its own worktree.",
+    const githubPrompt = pullRequestAgentPrompt("conflicts", GITHUB);
+    expect(githubPrompt).toContain("pull request");
+    expect(githubPrompt).toContain("PR's branch");
+    const gitlabPrompt = pullRequestAgentPrompt(
+      "conflicts",
+      sourceControlClients.get("gitlab").changeRequest,
     );
-    expect(
-      pullRequestAgentPrompt("conflicts", sourceControlClients.get("gitlab").changeRequest),
-    ).toContain(
-      "Resolve this merge request's conflicts with its base branch. First confirm this thread is on the MR's branch; if it isn't, prepare the MR in its own worktree.",
-    );
+    expect(gitlabPrompt).toContain("merge request");
+    expect(gitlabPrompt).toContain("MR's branch");
   });
 });

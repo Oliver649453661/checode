@@ -13,12 +13,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@cheche/shared/model";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import * as LaunchedChild from "../process/launchedChild.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
@@ -267,8 +270,10 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly spawnVia: LaunchedChild.Spawn | "launcher-thread" | undefined;
+  readonly platform?: NodeJS.Platform;
 }): ClaudeQueryOptions {
   const { spawnVia } = input;
+  const platform = input.platform ?? HostProcess.Platform.defaultValue();
   return {
     ...(spawnVia === "launcher-thread"
       ? { spawnClaudeCodeProcess: spawnClaudeProbeOffThread }
@@ -285,15 +290,18 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     // Exclude filesystem MCP servers; omit strict mode when managed-mcp.json already excludes them and forbids the flag.
     mcpServers: {},
     ...(input.managedMcpConfig ? {} : { strictMcpConfig: true }),
-    env: {
-      ...providerProbeEnvironment(input.environment),
-      // Disable claude.ai MCP separately; it is discovered outside filesystem config.
-      ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-      // Skipping this avoids a Windows tasklist | findstr process tree on every refresh.
-      FORCE_CODE_TERMINAL: undefined,
-      CLAUDE_CODE_AUTO_CONNECT_IDE: "0",
-      CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
-    },
+    env: mergeEnvironmentVariables(
+      providerProbeEnvironment(input.environment, platform),
+      {
+        // Disable claude.ai MCP separately; it is discovered outside filesystem config.
+        ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+        // Skipping this avoids a Windows tasklist | findstr process tree on every refresh.
+        FORCE_CODE_TERMINAL: undefined,
+        CLAUDE_CODE_AUTO_CONNECT_IDE: "0",
+        CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
+      },
+      platform,
+    ),
     ...(input.cwd ? { cwd: input.cwd } : {}),
     stderr: () => {},
   };
@@ -531,6 +539,7 @@ const probeClaudeCapabilities = (
             cwd,
             managedMcpConfig,
             spawnVia,
+            platform,
           }),
         });
         const init = await q.initializationResult();
@@ -652,13 +661,24 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > {
   if (!claudeSettings.enabled) return machineSnapshot;
-  const skills = yield* discoverClaudeSkills(claudeSettings, cwd, environment);
   const fileSystem = yield* FileSystem.FileSystem;
-  // A deleted worktree can never answer the probe. Pending would make clients rescan it forever.
-  const cwdExists = yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true));
-  const probeResult = cwdExists
-    ? yield* probeClaudeCapabilities(claudeSettings, environment, cwd, false).pipe(Effect.result)
-    : undefined;
+  // Run local skill scanning concurrently with the SDK workspace capabilities probe.
+  const [skills, { cwdExists, probeResult }] = yield* Effect.all(
+    [
+      discoverClaudeSkills(claudeSettings, cwd, environment),
+      Effect.gen(function* () {
+        // A deleted worktree can never answer the probe. Pending would make clients rescan it forever.
+        const cwdExists = yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true));
+        const probeResult = cwdExists
+          ? yield* probeClaudeCapabilities(claudeSettings, environment, cwd, false).pipe(
+              Effect.result,
+            )
+          : undefined;
+        return { cwdExists, probeResult };
+      }),
+    ],
+    { concurrency: "unbounded" },
+  );
   const capabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   return {
@@ -713,6 +733,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
+  const missingClaudeBinary = "Error: claude native binary not installed.";
+
+  const isExecFormatError = (cause: unknown) =>
+    Predicate.hasProperty(cause, "code") && cause.code === "ENOEXEC";
+
   const versionProbe = yield* runClaudeCommand(
     claudeSettings,
     ["--version"],
@@ -722,13 +747,27 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     Effect.timeoutOption(
       resolveProviderProbeTimeoutMs("claude", CLAUDE_VERSION_CHECK_TIMEOUT_MS, resolvedEnvironment),
     ),
+    // Node can throw ENOEXEC synchronously before the launcher produces any stderr.
+    Effect.catchDefect((cause) =>
+      isExecFormatError(cause)
+        ? Effect.fail(
+            PlatformError.systemError({
+              _tag: "BadResource",
+              module: "ChildProcess",
+              method: "spawn",
+              cause,
+            }),
+          )
+        : Effect.die(cause),
+    ),
     Effect.result,
   );
 
   if (Result.isFailure(versionProbe)) {
     const error = versionProbe.failure;
+    const invalidLauncher = error._tag === "PlatformError" && isExecFormatError(error.reason.cause);
     yield* Effect.logWarning("Claude Agent CLI health check failed.", {
-      errorTag: error._tag,
+      errorTag: invalidLauncher ? "ENOEXEC" : error._tag,
     });
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
@@ -742,7 +781,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         auth: { status: "unknown" },
         message: isCommandMissingCause(error)
           ? "Claude Agent CLI (`claude`) was not found on PATH."
-          : "Failed to execute Claude Agent CLI health check.",
+          : invalidLauncher
+            ? "Claude Agent CLI could not start (ENOEXEC). Check the executable path or reinstall Claude Code for this platform."
+            : "Failed to execute Claude Agent CLI health check.",
       },
     });
   }
@@ -767,8 +808,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const version = versionProbe.success.value;
   const parsedVersion = parseCliVersionResult(version);
   if (version.code !== 0) {
+    // Wrapper output can contain secrets. Recognize the npm stub without copying its text.
+    const missingBinary = version.stderr.split(/\r?\n/, 1)[0] === missingClaudeBinary;
     yield* Effect.logWarning("Claude Agent CLI version probe exited with a non-zero status.", {
       exitCode: version.code,
+      missingBinary,
       stdoutLength: version.stdout.length,
       stderrLength: version.stderr.length,
     });
@@ -782,7 +826,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         version: parsedVersion,
         status: "error",
         auth: { status: "unknown" },
-        message: "Claude Agent CLI is installed but failed to run.",
+        message: missingBinary
+          ? `${missingClaudeBinary} Reinstall Claude Code with optional dependencies and install scripts enabled.`
+          : "Claude Agent CLI is installed but failed to run.",
       },
     });
   }
@@ -871,7 +917,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // A proxy's ANTHROPIC_AUTH_TOKEN reads as an API key; the endpoint is what the token is for.
   const authMetadata =
-    apiProviderAuthMetadata(capabilities.apiProvider) ??
+    // A gateway is the custom endpoint itself, unlike a cloud deployment.
+    (customApiEndpoint && capabilities.apiProvider === "gateway"
+      ? undefined
+      : apiProviderAuthMetadata(capabilities.apiProvider)) ??
     (customApiEndpoint
       ? { type: "customEndpoint", label: "Custom API endpoint", ...(endpoint ? { endpoint } : {}) }
       : undefined) ??

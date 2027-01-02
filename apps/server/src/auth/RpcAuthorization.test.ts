@@ -4,6 +4,7 @@ import {
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
+  AuthPreviewOperateScope,
   AuthAccessWriteScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -79,6 +80,30 @@ describe("RPC authorization scopes", () => {
   );
   it("declares exactly one scope for every RPC in the server group", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
+  });
+
+  it("separates PR reads from reruns and guards browser and thread mutations", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.pullRequestsArtifacts)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.pullRequestsCheckLogs)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.pullRequestsRerunChecks)).toBe(
+      AuthSourceControlWriteScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.previewSetDefaultProfile)).toBe(
+      AuthPreviewOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.threadForkLatest)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.threadSendAllQueued)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.secretsStorePasted)).toBe(
+      AuthOrchestrationOperateScope,
+    );
   });
 
   it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {

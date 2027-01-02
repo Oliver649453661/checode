@@ -1,7 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
-const branding = vi.hoisted(() => ({ APP_VERSION: "0.0.34" }));
-vi.mock("./branding", () => branding);
 import { manualServerUpdateCommand, resolveVersionMismatch } from "./versionSkew";
 
 const MISMATCH_HINT =
@@ -30,12 +28,9 @@ describe("versionSkew", () => {
       }),
     ).toBe("'/opt/maria'\\''s bin/che' update --base-dir '/data/che home' 0.0.45");
   });
-  beforeEach(() => {
-    branding.APP_VERSION = "0.0.34";
-  });
 
   it("returns a mismatch when the server is behind the client", () => {
-    expect(resolveVersionMismatch("0.0.33")).toEqual({
+    expect(resolveVersionMismatch("0.0.33", "0.0.34")).toEqual({
       clientVersion: "0.0.34",
       serverVersion: "0.0.33",
       hint: MISMATCH_HINT,
@@ -43,20 +38,17 @@ describe("versionSkew", () => {
   });
 
   it("does not warn when the server is ahead of the client", () => {
-    expect(resolveVersionMismatch("0.0.35")).toBeNull();
-    expect(resolveVersionMismatch("9.9.9")).toBeNull();
+    expect(resolveVersionMismatch("0.0.35", "0.0.34")).toBeNull();
+    expect(resolveVersionMismatch("9.9.9", "0.0.34")).toBeNull();
   });
 
-  it.each(["0.0.34-nightly.20260823.1124"])(
-    "warns when nightly server %s is behind a nightly client on the same release",
-    (serverVersion) => {
-      branding.APP_VERSION = "0.0.34-nightly.20260824.1125";
-
-      expect(resolveVersionMismatch(serverVersion)).toEqual({
-        clientVersion: "0.0.34-nightly.20260824.1125",
-        serverVersion,
-        hint: MISMATCH_HINT,
-      });
-    },
-  );
+  it("warns when a nightly server is behind a nightly client on the same release", () => {
+    expect(
+      resolveVersionMismatch("0.0.34-nightly.20260823.1124", "0.0.34-nightly.20260824.1125"),
+    ).toEqual({
+      clientVersion: "0.0.34-nightly.20260824.1125",
+      serverVersion: "0.0.34-nightly.20260823.1124",
+      hint: MISMATCH_HINT,
+    });
+  });
 });

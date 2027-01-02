@@ -159,6 +159,7 @@ function PairingForm({
 
     setScannerLocked(true);
 
+    let scanned: { readonly host: string; readonly code: string } | null = null;
     try {
       const pairingUrl = extractPairingUrlFromQrPayload(data);
       const { host, code } = parsePairingUrl(pairingUrl);
@@ -167,6 +168,8 @@ function PairingForm({
       onChangeConnectionPairingUrl(pairingUrl);
       setScanComplete(true);
       setScannerLocked(false);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      scanned = { host, code };
     } catch (error) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       Dialog.alert(
@@ -179,10 +182,13 @@ function PairingForm({
         setScannerLocked(false);
       }, 600);
     }
+    if (scanned !== null && scanned.host.trim().length > 0 && scanned.code.trim().length > 0) {
+      void submitPairing(scanned.host, scanned.code);
+    }
   };
 
-  const handleSubmit = async () => {
-    const pairingUrl = buildPairingUrl(hostInput, codeInput);
+  const submitPairing = async (host: string, code: string) => {
+    const pairingUrl = buildPairingUrl(host, code);
     setOwnAttempt(true);
     setSubmitError(null);
     setIsSubmitting(true);
@@ -207,6 +213,8 @@ function PairingForm({
       }
     }
   };
+
+  const handleSubmit = () => submitPairing(hostInput, codeInput);
 
   return (
     <SettingsScreen
@@ -410,6 +418,7 @@ function CheConnectSection() {
       </Text>
       {isSignedIn ? (
         <CloudEnvironmentRows
+          addRelayRoute
           connectedCloudEnvironments={connectedCloudEnvironments}
           onSetEnvironmentEnabled={onSetEnvironmentEnabled}
           onRemoveEnvironment={onRemoveEnvironmentPress}

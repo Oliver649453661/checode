@@ -363,9 +363,14 @@ describe("tailscale", () => {
             }
             return { stdout: "" };
           }),
-          Layer.mock(NetService.NetService, {
-            hasListenerOnHost: (port) => Effect.succeed(port === 9000 ? otherLive : port === 3773),
-          }),
+          Layer.succeed(
+            NetService.NetService,
+            NetService.NetService.of({
+              ...NetService.make(),
+              hasListenerOnHost: (port) =>
+                Effect.succeed(port === 9000 ? otherLive : port === 3773),
+            }),
+          ),
         );
 
         const scope = yield* Scope.make("sequential");

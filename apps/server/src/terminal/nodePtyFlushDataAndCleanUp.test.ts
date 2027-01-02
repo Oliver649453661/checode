@@ -17,8 +17,9 @@ const {
 interface FakeAgent {
   _useConptyDll: boolean;
   _closeTimeout?: unknown;
-  _inSocket: { readable: boolean };
+  _inSocket: { readable: boolean; destroy: () => void };
   _outSocket: { readable: boolean; destroy: () => void };
+  _conoutSocketWorker: { dispose: () => void };
   _cleanUpProcess: () => void;
 }
 
@@ -26,8 +27,9 @@ interface FakeAgent {
 const makeAgent = (): FakeAgent => {
   const agent: FakeAgent = {
     _useConptyDll: false,
-    _inSocket: { readable: true },
+    _inSocket: { readable: true, destroy: vi.fn() },
     _outSocket: { readable: true, destroy: vi.fn() },
+    _conoutSocketWorker: { dispose: vi.fn() },
     _cleanUpProcess: () => WindowsPtyAgent.prototype._cleanUpProcess.call(agent),
   };
   return agent;
@@ -100,11 +102,19 @@ describe("node-pty Windows exit flush", () => {
 
     loopIteration(150, () => flush(agent));
     expect(agent._outSocket.destroy).not.toHaveBeenCalled();
+    expect(agent._inSocket.destroy).not.toHaveBeenCalled();
+    expect(agent._conoutSocketWorker.dispose).not.toHaveBeenCalled();
 
     loopIteration(99);
     expect(agent._outSocket.destroy).not.toHaveBeenCalled();
+    expect(agent._inSocket.destroy).not.toHaveBeenCalled();
+    expect(agent._conoutSocketWorker.dispose).not.toHaveBeenCalled();
 
     loopIteration(1);
     expect(agent._outSocket.destroy).toHaveBeenCalledTimes(1);
+    expect(agent._inSocket.destroy).toHaveBeenCalledTimes(1);
+    expect(agent._conoutSocketWorker.dispose).toHaveBeenCalledTimes(1);
+    expect(agent._inSocket.readable).toBe(false);
+    expect(agent._outSocket.readable).toBe(false);
   });
 });

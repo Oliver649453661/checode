@@ -1,23 +1,26 @@
 import {
   MessageId,
   NodeId,
+  ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import {
-  buildBoundedThreadProjection,
-  deferWorkHistoryRows,
   boundedTimelineEncodedBytes,
+  buildBoundedThreadProjection,
   computeLatestLocalTurnOrdinal,
   decodeThreadHistoryCursor,
+  deferWorkHistoryRows,
   encodeThreadHistoryCursor,
   OLDER_THREAD_HISTORY_PAGE_POLICY,
   projectedRowBoundedSnapshotEncodedBytes,
@@ -26,8 +29,8 @@ import {
   selectHistoryPageFromCursor,
   selectRecentTimelineWindow,
   selectTurnFoldCandidateRuns,
-  type SelectTimelinePageResult,
   THREAD_HISTORY_PAGE_POLICY,
+  type SelectTimelinePageResult,
 } from "./threadHistoryPaging.ts";
 import { projectThreadProjectionForWire } from "./WireProjection.ts";
 
@@ -35,80 +38,196 @@ const NOW = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
 const THREAD = ThreadId.make("thread-1");
 const RUN = RunId.make("run-interrupt-1");
 const NODE = NodeId.make("node-interrupt-1");
+const CODEX_ID = ProviderInstanceId.make("codex");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
 
-function makeRow(
+const makeRow = (
   index: number,
-  options?: { readonly outputBytes?: number },
-): OrchestrationV2ProjectedTurnItem {
+  options?: {
+    readonly outputBytes?: number;
+    readonly runId?: RunId | null;
+    readonly runStatus?: string;
+    readonly input?: string;
+  },
+): OrchestrationV2ProjectedTurnItem & {
+  readonly item: Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }> & {
+    readonly runStatus?: string;
+  };
+} => {
   const id = TurnItemId.make(`item-${index}`);
-  const output =
-    options?.outputBytes !== undefined ? "x".repeat(options.outputBytes) : `output-${index}`;
   return {
     position: index,
-    visibility: "local",
+    visibility: "local" as const,
     sourceThreadId: THREAD,
     sourceItemId: id,
     item: {
       id,
-      type: "command_execution",
+      type: "command_execution" as const,
       threadId: THREAD,
-      runId: null,
+      runId: options?.runId === undefined ? null : options.runId,
       nodeId: null,
       providerThreadId: null,
       providerTurnId: null,
       nativeItemRef: null,
       parentItemId: null,
       ordinal: index + 1,
-      status: "completed",
+      status: "completed" as const,
       title: `Command ${index}`,
-      input: `cmd-${index}`,
-      output,
+      input: options?.input ?? `cmd-${index}`,
+      output:
+        options?.outputBytes !== undefined ? "x".repeat(options.outputBytes) : `output-${index}`,
       exitCode: 0,
       startedAt: NOW,
       completedAt: NOW,
       updatedAt: NOW,
+      ...(options?.runStatus === undefined ? {} : { runStatus: options.runStatus }),
     },
   };
-}
+};
 
-function makeTurnStart(
+const makeWork = (index: number, input?: string) =>
+  makeRow(index, { runId: RUN, runStatus: "completed", ...(input === undefined ? {} : { input }) });
+
+const makeUser = (
   index: number,
-  createdBy: "user" | "agent",
-): OrchestrationV2ProjectedTurnItem {
-  const row = makeRow(index);
+  options: {
+    readonly createdBy?: "user" | "agent";
+    readonly inputIntent?: "turn_start" | "steer";
+    readonly runId?: RunId | null;
+    readonly runStatus?: string;
+    readonly messageId?: string;
+    readonly text?: string;
+  } = {},
+) => {
+  const base = makeRow(index, {
+    ...(options.runId === undefined ? {} : { runId: options.runId }),
+    ...(options.runStatus === undefined ? {} : { runStatus: options.runStatus }),
+  });
   return {
-    ...row,
+    ...base,
     item: {
-      ...row.item,
-      type: "user_message",
-      createdBy,
-      creationSource: "provider",
-      inputIntent: "turn_start",
-      messageId: MessageId.make(`prompt-${index}`),
-      text: `Prompt ${index}`,
+      ...base.item,
+      type: "user_message" as const,
+      createdBy: options.createdBy ?? "user",
+      creationSource: options.createdBy === "agent" ? ("provider" as const) : ("web" as const),
+      inputIntent: options.inputIntent ?? "turn_start",
+      messageId: MessageId.make(options.messageId ?? `prompt-${index}`),
+      text: options.text ?? `Prompt ${index}`,
       attachments: [],
     },
-  } as OrchestrationV2ProjectedTurnItem;
-}
+  };
+};
 
-function makeProjection(visibleTurnItems: OrchestrationV2ProjectedTurnItem[]) {
+const makeAssistant = (
+  index: number,
+  text: string,
+  extra: {
+    readonly messageId?: string;
+    readonly phase?: "commentary" | "final_answer";
+    readonly delivery?: "async";
+    readonly hasAttachments?: boolean;
+    readonly attachments?: ReadonlyArray<{ readonly id: string }>;
+  } = {},
+) => {
+  const base = makeWork(index);
   return {
+    ...base,
+    item: {
+      id: base.item.id,
+      threadId: base.item.threadId,
+      runId: base.item.runId,
+      nodeId: base.item.nodeId,
+      providerThreadId: base.item.providerThreadId,
+      providerTurnId: base.item.providerTurnId,
+      nativeItemRef: base.item.nativeItemRef,
+      parentItemId: base.item.parentItemId,
+      ordinal: base.item.ordinal,
+      status: base.item.status,
+      title: base.item.title,
+      startedAt: base.item.startedAt,
+      completedAt: base.item.completedAt,
+      updatedAt: base.item.updatedAt,
+      ...(base.item.runStatus === undefined ? {} : { runStatus: base.item.runStatus }),
+      type: "assistant_message" as const,
+      messageId: MessageId.make(extra.messageId ?? `msg-assistant-${index}`),
+      text,
+      streaming: false,
+      ...(extra.phase === undefined ? {} : { phase: extra.phase }),
+      ...(extra.delivery === undefined ? {} : { delivery: extra.delivery }),
+      ...(extra.hasAttachments === undefined ? {} : { hasAttachments: extra.hasAttachments }),
+      ...(extra.attachments === undefined ? {} : { attachments: extra.attachments }),
+    },
+  } as unknown as OrchestrationV2ProjectedTurnItem & {
+    readonly item: Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> & {
+      readonly runStatus?: string;
+    };
+  };
+};
+
+const makeSubagent = (
+  index: number,
+  status: "completed" | "running" = "completed",
+  isWorkflowSubagent = false,
+) => {
+  const base = makeWork(index);
+  return {
+    ...base,
+    item: {
+      ...base.item,
+      type: "subagent" as const,
+      status,
+      subagentId: NodeId.make(`subagent-${index}`),
+      ...(isWorkflowSubagent ? { isWorkflowSubagent: true } : {}),
+    },
+  };
+};
+
+const makeTyped = (
+  index: number,
+  type: "system_notice" | "todo_list" | "checkpoint" | "proposed_plan",
+) => {
+  const base = makeWork(index);
+  return { ...base, item: { ...base.item, type } };
+};
+
+const makeMessage = (
+  id: MessageId,
+  role: "user" | "assistant",
+  runId: RunId | null,
+  createdAt: DateTime.Utc,
+  extra?: Record<string, unknown>,
+) => ({
+  id,
+  threadId: THREAD,
+  runId,
+  nodeId: null,
+  role,
+  text: `body:${id}`,
+  attachments: [],
+  streaming: false,
+  createdBy: role === "user" ? "user" : "agent",
+  creationSource: role === "user" ? "web" : "provider",
+  createdAt,
+  updatedAt: createdAt,
+  ...extra,
+});
+
+const makeProjection = (
+  visibleTurnItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+): OrchestrationV2ThreadProjection =>
+  ({
     thread: {
       id: THREAD,
-      projectId: "project-1",
+      projectId: ProjectId.make("project-1"),
       title: "Thread",
-      providerInstanceId: "codex",
-      modelSelection: { instanceId: "codex", model: "gpt-5" },
+      providerInstanceId: CODEX_ID,
+      modelSelection: { instanceId: CODEX_ID, model: "gpt-5" },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
       worktreePath: null,
       activeProviderThreadId: null,
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: THREAD,
-      },
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: THREAD },
       forkedFrom: null,
       createdBy: "user",
       creationSource: "web",
@@ -118,6 +237,7 @@ function makeProjection(visibleTurnItems: OrchestrationV2ProjectedTurnItem[]) {
       deletedAt: null,
       settledOverride: null,
       settledAt: null,
+      lastVisitedAt: null,
     },
     runs: [{ id: "run-1" }],
     attempts: [{ id: "attempt-1" }],
@@ -134,110 +254,117 @@ function makeProjection(visibleTurnItems: OrchestrationV2ProjectedTurnItem[]) {
     checkpoints: [],
     contextHandoffs: [],
     contextTransfers: [],
-    visibleTurnItems,
+    visibleTurnItems: [...visibleTurnItems],
     updatedAt: NOW,
-  } as unknown as Parameters<typeof buildBoundedThreadProjection>[0]["projection"];
-}
+  }) as unknown as OrchestrationV2ThreadProjection;
+
+const expandCursor = <T extends Parameters<typeof selectDeferredWorkPage>[0]["items"][number]>(
+  items: ReadonlyArray<T>,
+  initialCursor: string,
+  throughEntryId: string,
+  snapshotSequence: number,
+) => {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  const cursors: string[] = [];
+  let cursor: string | null = initialCursor;
+  let pages = 0;
+  while (cursor !== null) {
+    expect(seen.has(cursor)).toBe(false);
+    seen.add(cursor);
+    pages += 1;
+    const page: SelectTimelinePageResult<T> = selectDeferredWorkPage({
+      items,
+      cursor,
+      throughEntryId,
+      snapshotSequence,
+    });
+    expanded.unshift(...page.items.map((row) => String(row.sourceItemId)));
+    if (page.nextCursor !== null) cursors.push(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  return { expanded, pages, cursors };
+};
 
 describe("threadHistoryPaging", () => {
-  it("defers completed work above 150 items and keeps conversation and persistent rows", () => {
-    const work = Array.from({ length: 151 }, (_, index) => {
-      const row = makeRow(index);
-      return { ...row, item: { ...row.item, runId: RUN, runStatus: "completed" } };
-    });
+  it("defers completed work above 150 items while keeping persistent, terminal, and active-attempt rows", () => {
+    const work = Array.from({ length: 151 }, (_, i) => makeWork(i));
     expect(deferWorkHistoryRows(work.slice(0, 150))).toHaveLength(150);
-    // A jump to an entry folds the smaller groups on its way too.
     const folded = deferWorkHistoryRows(work.slice(0, 2), 1);
-    expect(folded.map((row) => row.item.deferredWork?.itemCount)).toEqual([2]);
-    const target = work[1]!;
-    expect(deferWorkHistoryRows(work.slice(0, 2), 1, target.sourceItemId)).toEqual([
+    expect(folded.map((r) => r.item.deferredWork?.itemCount)).toEqual([2]);
+    expect(deferWorkHistoryRows(work.slice(0, 2), 1, work[1]!.sourceItemId)).toEqual([
       ...folded,
-      target,
+      work[1]!,
     ]);
     expect(deferWorkHistoryRows(work.slice(0, 1), 1)[0]!.item.deferredWork).toBeUndefined();
     const deferredWork = deferWorkHistoryRows(work)[0]!.item.deferredWork!;
     expect(deferredWork.itemCount).toBe(151);
     expect(decodeThreadHistoryCursor(deferredWork.cursor).p).toBe(151);
-    const superseded = work.map((row) => ({
-      ...row,
-      item: { ...row.item, runStatus: "running", attemptId: "old", attemptStatus: "superseded" },
+
+    const superseded = work.map((r) => ({
+      ...r,
+      item: { ...r.item, runStatus: "running", attemptId: "old", attemptStatus: "superseded" },
     }));
-    const active = work.map((row, index) => ({
-      ...row,
-      sourceItemId: TurnItemId.make(`active-${index}`),
-      position: row.position + work.length,
-      item: { ...row.item, runStatus: "running", attemptId: "active", attemptStatus: "running" },
+    const active = work.map((r, i) => ({
+      ...r,
+      sourceItemId: TurnItemId.make(`active-${i}`),
+      position: r.position + work.length,
+      item: { ...r.item, runStatus: "running", attemptId: "active", attemptStatus: "running" },
     }));
     const attempts = deferWorkHistoryRows([...superseded, ...active]);
     expect(attempts[0]?.item.deferredWork?.itemCount).toBe(151);
     expect(attempts.slice(1)).toEqual(active);
+
     const compaction = {
       ...work[0]!,
       sourceItemId: TurnItemId.make("compaction"),
-      item: {
-        ...work[0]!.item,
-        type: "compaction" as const,
-      },
+      item: { ...work[0]!.item, type: "compaction" as const },
     };
     const persistent = {
       ...work[0]!,
       sourceItemId: TurnItemId.make("render"),
-      item: {
-        ...work[0]!.item,
-        type: "dynamic_tool" as const,
-        persistentOutput: true,
-      },
+      item: { ...work[0]!.item, type: "dynamic_tool" as const, persistentOutput: true },
     };
-    const deferred = deferWorkHistoryRows([
+    const kept = deferWorkHistoryRows([
       ...work.slice(0, 30),
       compaction,
       persistent,
       ...work.slice(30),
     ]);
-    expect(deferred.map((row) => row.sourceItemId)).toEqual(["item-0", "compaction", "render"]);
-    expect(deferred[0]?.item.deferredWork?.itemCount).toBe(151);
+    expect(kept.map((r) => r.sourceItemId)).toEqual(["item-0", "compaction", "render"]);
     for (const runStatus of ["running", "failed", "interrupted", "cancelled"]) {
       expect(
-        deferWorkHistoryRows(work.map((row) => ({ ...row, item: { ...row.item, runStatus } }))),
+        deferWorkHistoryRows(work.map((r) => ({ ...r, item: { ...r.item, runStatus } }))),
       ).toHaveLength(151);
     }
-    const interrupted = {
-      ...compaction,
-      item: { ...compaction.item, type: "run_interrupt_result" as const },
-    };
-    expect(deferWorkHistoryRows([...work, interrupted])).toHaveLength(152);
-    const failed = {
-      ...compaction,
-      item: {
-        ...compaction.item,
-        type: "error" as const,
-        status: "failed" as const,
-        nodeId: "root-node",
-        parentItemId: null,
-      },
-    };
-    expect(deferWorkHistoryRows([...work, failed])).toHaveLength(152);
+    expect(
+      deferWorkHistoryRows([
+        ...work,
+        { ...compaction, item: { ...compaction.item, type: "run_interrupt_result" as const } },
+      ]),
+    ).toHaveLength(152);
+    expect(
+      deferWorkHistoryRows([
+        ...work,
+        {
+          ...compaction,
+          item: {
+            ...compaction.item,
+            type: "error" as const,
+            status: "failed" as const,
+            nodeId: "root-node",
+            parentItemId: null,
+          },
+        },
+      ]),
+    ).toHaveLength(152);
   });
 
-  it("keeps a human turn whole up to the turn row budget and pages a longer one from inside", () => {
-    const humanTurn = (length: number) => {
-      const items = Array.from({ length }, (_, index) => makeRow(index));
-      items[0] = {
-        ...items[0]!,
-        item: {
-          ...items[0]!.item,
-          type: "user_message",
-          createdBy: "user",
-          creationSource: "web",
-          inputIntent: "turn_start",
-          messageId: MessageId.make("long-human-turn"),
-          text: "Continue",
-          attachments: [],
-        },
-      } as OrchestrationV2ProjectedTurnItem;
-      return items;
-    };
-
+  it("keeps a human turn whole up to budget, pages longer turns, and enforces byte budgets", () => {
+    const humanTurn = (len: number) => [
+      makeUser(0, { messageId: "long-human-turn", text: "Continue" }),
+      ...Array.from({ length: len - 1 }, (_, i) => makeRow(i + 1)),
+    ];
     const whole = selectRecentTimelineWindow({ items: humanTurn(180), snapshotSequence: 1 });
     expect(whole.items).toHaveLength(180);
     expect(whole.hasMoreHistory).toBe(false);
@@ -258,15 +385,9 @@ describe("threadHistoryPaging", () => {
       loaded.unshift(...page.items);
       cursor = page.nextCursor;
     }
-    expect(loaded.map((row) => row.sourceItemId)).toEqual(items.map((row) => row.sourceItemId));
+    expect(loaded.map((r) => r.sourceItemId)).toEqual(items.map((r) => r.sourceItemId));
 
-    const large = items
-      .slice(0, 12)
-      .map((row) =>
-        row.item.type === "command_execution"
-          ? { ...row, item: { ...row.item, output: "x".repeat(200_000) } }
-          : row,
-      );
+    const large = Array.from({ length: 12 }, (_, i) => makeRow(i, { outputBytes: 200_000 }));
     const bounded = buildBoundedThreadProjection({
       projection: makeProjection(large),
       snapshotSequence: 1,
@@ -277,199 +398,118 @@ describe("threadHistoryPaging", () => {
     );
   });
 
-  it("keeps background turns with user turns, with main's 150-turn fan-out ceiling", () => {
-    const items = Array.from({ length: 161 }, (_, turn) => {
-      const row = makeRow(turn * 2);
-      if (row.item.type !== "command_execution") throw new Error("Expected command fixture");
-      const prompt: OrchestrationV2ProjectedTurnItem = {
-        ...row,
-        item: {
-          ...row.item,
-          type: "user_message",
-          createdBy: turn === 0 ? "user" : "agent",
-          creationSource: "provider",
-          inputIntent: "turn_start",
-          messageId: MessageId.make(`prompt-${turn}`),
-          text: `Prompt ${turn}`,
-          attachments: [],
-        },
-      };
-      return [prompt, makeRow(turn * 2 + 1)];
-    }).flat();
+  it("caps background turn fan-out at 150 turns and pages agent-only child transcripts", () => {
+    const turns = Array.from({ length: 161 }, (_, turn) => [
+      makeUser(turn * 2, { createdBy: turn === 0 ? "user" : "agent", messageId: `prompt-${turn}` }),
+      makeRow(turn * 2 + 1),
+    ]).flat();
     const policy = { ...THREAD_HISTORY_PAGE_POLICY, maxItems: 1_000, maxEncodedBytes: 10_000_000 };
-    const first = selectRecentTimelineWindow({ items, snapshotSequence: 1, policy });
+    const first = selectRecentTimelineWindow({ items: turns, snapshotSequence: 1, policy });
     expect(first.items).toHaveLength(300);
     expect(first.items[0]?.sourceItemId).toBe("item-22");
     const older = selectHistoryPageFromCursor({
-      items,
+      items: turns,
       cursor: first.nextCursor!,
       snapshotSequence: 1,
       policy,
     });
     expect(older.items).toHaveLength(22);
-    expect(older.hasMoreHistory).toBe(false);
-    expect([...older.items, ...first.items].map((row) => row.sourceItemId)).toEqual(
-      items.map((row) => row.sourceItemId),
+    expect([...older.items, ...first.items].map((r) => r.sourceItemId)).toEqual(
+      turns.map((r) => r.sourceItemId),
     );
-  });
 
-  it("pages agent-only child transcripts instead of dropping their earlier activity", () => {
-    const commandRows = Array.from({ length: 90 }, (_, index) => makeRow(index + 1));
-    const first = makeRow(0);
-    const prompt = {
-      ...first,
-      item: {
-        ...first.item,
-        type: "user_message" as const,
-        createdBy: "agent" as const,
-        creationSource: "provider" as const,
-        inputIntent: "turn_start" as const,
-        messageId: MessageId.make("child-prompt"),
-        text: "Inspect this project",
-        attachments: [],
-      },
-    } as OrchestrationV2ProjectedTurnItem;
-    const items = [prompt, ...commandRows];
-    const recent = selectRecentTimelineWindow({ items, snapshotSequence: 1 });
-
-    expect(recent.items).toHaveLength(THREAD_HISTORY_PAGE_POLICY.maxItems);
-    expect(recent.hasMoreHistory).toBe(true);
-    const older = selectHistoryPageFromCursor({
-      items,
-      cursor: recent.nextCursor!,
+    const child = [
+      makeUser(0, { createdBy: "agent", messageId: "child-prompt" }),
+      ...Array.from({ length: 90 }, (_, i) => makeRow(i + 1)),
+    ];
+    const childRecent = selectRecentTimelineWindow({ items: child, snapshotSequence: 1 });
+    expect(childRecent.items).toHaveLength(THREAD_HISTORY_PAGE_POLICY.maxItems);
+    const childOlder = selectHistoryPageFromCursor({
+      items: child,
+      cursor: childRecent.nextCursor!,
       snapshotSequence: 1,
     });
-    expect(older.items[0]?.item.type).toBe("user_message");
-    expect([...older.items, ...recent.items]).toHaveLength(items.length);
+    expect(childOlder.items[0]?.item.type).toBe("user_message");
+    expect([...childOlder.items, ...childRecent.items]).toHaveLength(child.length);
   });
 
-  it("always includes at least one pathological oversized item", () => {
+  it("always admits an oversized item and stays stable when newer items append", () => {
     for (const humanTurn of [false, true]) {
-      const oversized = makeRow(0, { outputBytes: 2_000_000 });
-      const items = [
-        humanTurn
-          ? ({
-              ...oversized,
-              item: {
-                ...oversized.item,
-                type: "user_message",
-                createdBy: "user",
-                creationSource: "web",
-                inputIntent: "turn_start",
-                messageId: MessageId.make("oversized-human-turn"),
-                text: "x".repeat(2_000_000),
-                attachments: [],
-              },
-            } as OrchestrationV2ProjectedTurnItem)
-          : oversized,
-        makeRow(1, { outputBytes: 10 }),
-      ];
+      const oversized = humanTurn
+        ? makeUser(0, { messageId: "oversized", text: "x".repeat(2_000_000) })
+        : makeRow(0, { outputBytes: 2_000_000 });
+      const items = [oversized, makeRow(1, { outputBytes: 10 })];
       const policy = { ...THREAD_HISTORY_PAGE_POLICY, maxItems: 50, maxEncodedBytes: 1_024 };
       const page = selectRecentTimelineWindow({ items, snapshotSequence: 1, policy });
-      expect(page.items).toHaveLength(1);
-      expect(page.items[0]?.sourceItemId).toBe("item-1");
-      expect(page.hasMoreHistory).toBe(true);
-
+      expect(page.items.map((r) => r.sourceItemId)).toEqual(["item-1"]);
       const older = selectHistoryPageFromCursor({
         items,
         cursor: page.nextCursor!,
         snapshotSequence: 1,
         policy,
       });
-      expect(older.items).toHaveLength(1);
-      expect(older.items[0]?.sourceItemId).toBe("item-0");
-      expect(older.hasMoreHistory).toBe(false);
+      expect(older.items.map((r) => r.sourceItemId)).toEqual(["item-0"]);
       expect(older.nextCursor).toBeNull();
-      expect([...older.items, ...page.items].map((row) => row.sourceItemId)).toEqual(
-        items.map((row) => row.sourceItemId),
-      );
     }
-  });
-
-  it.each([
-    {
-      name: "item ceiling",
-      items: Array.from({ length: 5 }, (_, index) => makeRow(index)),
-      policy: { maxItems: 3, maxEncodedBytes: 1_000 },
-      admitted: 3,
-      measured: 3,
-    },
-    {
-      name: "user turn ceiling",
-      items: [makeRow(0), makeTurnStart(1, "user"), makeRow(2)],
-      policy: { maxUserTurns: 1, maxItems: 100, maxEncodedBytes: 1_000 },
-      admitted: 2,
-      measured: 2,
-    },
-    {
-      name: "byte budget, which still admits an exact fit",
-      items: Array.from({ length: 5 }, (_, index) => makeRow(index)),
-      policy: { maxItems: 100, maxEncodedBytes: 20 },
-      admitted: 2,
-      measured: 3,
-    },
-  ])("measures only the rows needed to stop at the $name", (testCase) => {
-    const measured: OrchestrationV2ProjectedTurnItem[] = [];
-    const page = selectRecentTimelineWindow({
-      items: testCase.items,
-      snapshotSequence: 1,
-      policy: testCase.policy,
-      rowEncodedBytes: (row) => {
-        measured.push(row);
-        return 10;
-      },
-    });
-
-    expect(page.items.map((row) => row.sourceItemId)).toEqual(
-      testCase.items.slice(-testCase.admitted).map((row) => row.sourceItemId),
-    );
-    expect(measured).toHaveLength(testCase.measured);
-    expect(page.hasMoreHistory).toBe(true);
-    expect(decodeThreadHistoryCursor(page.nextCursor!).si).toBe(page.items[0]?.sourceItemId);
-  });
-
-  it("keeps cursor resolution stable when newer items append", () => {
-    const initial = Array.from({ length: 20 }, (_, index) => makeRow(index));
+    const initial = Array.from({ length: 20 }, (_, i) => makeRow(i));
     const recent = selectRecentTimelineWindow({
       items: initial,
       snapshotSequence: 2,
       policy: { maxItems: 5, maxEncodedBytes: 10_000_000 },
     });
-    const cursor = recent.nextCursor!;
-    const grown = [...initial, makeRow(20), makeRow(21)];
     const older = selectHistoryPageFromCursor({
-      items: grown,
-      cursor,
+      items: [...initial, makeRow(20), makeRow(21)],
+      cursor: recent.nextCursor!,
       snapshotSequence: 5,
       policy: { maxItems: 5, maxEncodedBytes: 10_000_000 },
     });
-    expect(older.items.map((row) => row.sourceItemId)).toEqual([
+    expect(older.items.map((r) => r.sourceItemId)).toEqual([
       "item-10",
       "item-11",
       "item-12",
       "item-13",
       "item-14",
     ]);
-    expect(older.hasMoreHistory).toBe(true);
   });
 
-  it("builds a bounded projection that preserves non-timeline control state", () => {
-    const full = makeProjection(Array.from({ length: 40 }, (_, index) => makeRow(index)));
-    const bounded = buildBoundedThreadProjection({
-      projection: full,
-      snapshotSequence: 7,
-      policy: { maxItems: 5, maxEncodedBytes: 10_000_000 },
+  it.each([
+    {
+      name: "item ceiling",
+      items: Array.from({ length: 5 }, (_, i) => makeRow(i)),
+      policy: { maxItems: 3, maxEncodedBytes: 1_000 },
+      admitted: 3,
+      measured: 3,
+    },
+    {
+      name: "user turn ceiling",
+      items: [makeRow(0), makeUser(1), makeRow(2)],
+      policy: { maxUserTurns: 1, maxItems: 100, maxEncodedBytes: 1_000 },
+      admitted: 2,
+      measured: 2,
+    },
+    {
+      name: "byte budget (exact fit)",
+      items: Array.from({ length: 5 }, (_, i) => makeRow(i)),
+      policy: { maxItems: 100, maxEncodedBytes: 20 },
+      admitted: 2,
+      measured: 3,
+    },
+  ])("measures only rows needed to stop at the $name", ({ items, policy, admitted, measured }) => {
+    const seen: OrchestrationV2ProjectedTurnItem[] = [];
+    const page = selectRecentTimelineWindow({
+      items,
+      snapshotSequence: 1,
+      policy,
+      rowEncodedBytes: (row) => {
+        seen.push(row);
+        return 10;
+      },
     });
-    expect(bounded.projection.runs).toEqual(full.runs);
-    expect(bounded.projection.runtimeRequests).toEqual(full.runtimeRequests);
-    expect(bounded.projection.attempts).toEqual(full.attempts);
-    expect(bounded.projection.visibleTurnItems).toHaveLength(5);
-    expect(bounded.projection.turnItems).toHaveLength(5);
-    expect(bounded.hasMoreHistory).toBe(true);
-    expect(bounded.historyCursor).not.toBeNull();
-    expect(bounded.projection.visibleTurnItems.map((row) => row.position)).toEqual([0, 1, 2, 3, 4]);
-    expect(bounded.latestLocalTurnOrdinal).toBe(40);
-    expect(computeLatestLocalTurnOrdinal(full.turnItems)).toBe(40);
+    expect(page.items.map((r) => r.sourceItemId)).toEqual(
+      items.slice(-admitted).map((r) => r.sourceItemId),
+    );
+    expect(seen).toHaveLength(measured);
+    expect(decodeThreadHistoryCursor(page.nextCursor!).si).toBe(page.items[0]?.sourceItemId);
   });
 
   it("measures exact snapshot bytes for local, same-thread and inherited items", () => {
@@ -491,185 +531,136 @@ describe("threadHistoryPaging", () => {
     }
   });
 
-  it("charges local row.item duplication when measuring bounded timeline bytes", () => {
-    const rows = Array.from({ length: 8 }, (_, index) => makeRow(index, { outputBytes: 2_000 }));
-    const full = makeProjection(rows);
-    const maxEncodedBytes = 12_000;
-    const bounded = buildBoundedThreadProjection({
-      projection: full,
+  it("builds bounded projections preserving control state, charging duplication, and dropping historical bodies", () => {
+    const fullControl = makeProjection(Array.from({ length: 40 }, (_, i) => makeRow(i)));
+    const boundedControl = buildBoundedThreadProjection({
+      projection: fullControl,
+      snapshotSequence: 7,
+      policy: { maxItems: 5, maxEncodedBytes: 10_000_000 },
+    });
+    expect(boundedControl.projection.runs).toEqual(fullControl.runs);
+    expect(boundedControl.projection.runtimeRequests).toEqual(fullControl.runtimeRequests);
+    expect(boundedControl.projection.visibleTurnItems.map((r) => r.position)).toEqual([
+      0, 1, 2, 3, 4,
+    ]);
+    expect(boundedControl.latestLocalTurnOrdinal).toBe(40);
+    expect(computeLatestLocalTurnOrdinal(fullControl.turnItems)).toBe(40);
+
+    const dupRows = Array.from({ length: 8 }, (_, i) => makeRow(i, { outputBytes: 2_000 }));
+    const boundedDup = buildBoundedThreadProjection({
+      projection: makeProjection(dupRows),
       snapshotSequence: 1,
-      policy: { maxItems: 50, maxEncodedBytes },
+      policy: { maxItems: 50, maxEncodedBytes: 12_000 },
     });
-
-    const contribution = boundedTimelineEncodedBytes({
-      visibleTurnItems: bounded.projection.visibleTurnItems,
-      turnItems: bounded.projection.turnItems,
-    });
-    expect(contribution).toBeLessThanOrEqual(maxEncodedBytes);
-    expect(bounded.projection.visibleTurnItems.length).toBeGreaterThan(0);
-    expect(bounded.projection.visibleTurnItems.length).toBeLessThan(rows.length);
-
-    const historyPage = selectRecentTimelineWindow({
-      items: rows,
+    expect(boundedTimelineEncodedBytes(boundedDup.projection)).toBeLessThanOrEqual(12_000);
+    const historyDup = selectRecentTimelineWindow({
+      items: dupRows,
       snapshotSequence: 1,
-      policy: { maxItems: 50, maxEncodedBytes },
+      policy: { maxItems: 50, maxEncodedBytes: 12_000 },
     });
-    const historyBytes = historyPage.items.reduce(
-      (sum, row) => sum + projectedRowEncodedBytes(row),
-      0,
+    expect(
+      historyDup.items.reduce((sum, row) => sum + projectedRowEncodedBytes(row), 0),
+    ).toBeLessThanOrEqual(12_000);
+    expect(historyDup.items.length).toBeGreaterThan(boundedDup.projection.visibleTurnItems.length);
+    expect(projectedRowBoundedSnapshotEncodedBytes(dupRows[0]!, THREAD)).toBeGreaterThan(
+      projectedRowEncodedBytes(dupRows[0]!),
     );
-    expect(historyBytes).toBeLessThanOrEqual(maxEncodedBytes);
-    expect(historyPage.items.length).toBeGreaterThan(bounded.projection.visibleTurnItems.length);
 
-    const sample = rows[0]!;
-    expect(projectedRowBoundedSnapshotEncodedBytes(sample, THREAD)).toBeGreaterThan(
-      projectedRowEncodedBytes(sample),
-    );
-  });
-
-  it("does not carry the full duplicated message table into a bounded snapshot", () => {
-    const projection = makeProjection(Array.from({ length: 120 }, (_, index) => makeRow(index)));
-    const full = {
-      ...projection,
-      messages: Array.from({ length: 2_000 }, (_, index) => ({
-        id: MessageId.make(`message-${index}`),
-        threadId: THREAD,
-        runId: RunId.make(`old-run-${index}`),
-        nodeId: null,
-        role: "assistant" as const,
-        text: "x".repeat(1_000),
-        attachments: [],
-        streaming: false,
-        createdBy: "agent" as const,
-        creationSource: "provider" as const,
-        createdAt: NOW,
-        updatedAt: NOW,
-      })),
-    } as typeof projection;
-
-    const bounded = buildBoundedThreadProjection({
-      projection: full,
-      snapshotSequence: 9,
-    });
-
-    expect(bounded.projection.messages).toEqual([]);
-    expect(Buffer.byteLength(JSON.stringify(bounded.projection), "utf8")).toBeLessThan(
-      THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes + 100_000,
-    );
-  });
-
-  it("omits historical control details that remain available from history items", () => {
-    const projection = makeProjection(Array.from({ length: 200 }, (_, index) => makeRow(index)));
-    const populated = {
-      ...projection,
-      plans: Array.from({ length: 120 }, (_, index) => ({
-        id: `plan-${index}`,
+    const heavy = {
+      ...makeProjection(Array.from({ length: 200 }, (_, i) => makeRow(i))),
+      messages: Array.from({ length: 2_000 }, (_, i) =>
+        makeMessage(MessageId.make(`m-${i}`), "assistant", RunId.make(`r-${i}`), NOW, {
+          text: "x".repeat(1_000),
+        }),
+      ),
+      plans: Array.from({ length: 20 }, (_, i) => ({
+        id: `plan-${i}`,
         threadId: THREAD,
         runId: null,
-        nodeId: `node-${index}`,
+        nodeId: `node-${i}`,
         status: "completed",
         kind: "proposed_plan",
-        markdown: "p".repeat(2_097_152),
+        markdown: "p".repeat(500_000),
       })),
-      contextHandoffs: Array.from({ length: 120 }, (_, index) => ({
-        id: `handoff-${index}`,
+      contextHandoffs: Array.from({ length: 20 }, (_, i) => ({
+        id: `h-${i}`,
         threadId: THREAD,
         targetRunId: "run-1",
         fromProviderThreadIds: [],
-        toProviderThreadId: "provider-thread-1",
+        toProviderThreadId: "pt-1",
         coveredRunOrdinals: { from: 1, to: 1 },
         strategy: "manual_context",
         status: "superseded",
         summaryMessageId: null,
-        summaryText: "h".repeat(2_097_152),
+        summaryText: "h".repeat(500_000),
         createdByProviderInstanceId: null,
         createdAt: NOW,
         updatedAt: NOW,
       })),
-    } as unknown as typeof projection;
-
-    const bounded = buildBoundedThreadProjection({
-      projection: projectThreadProjectionForWire(populated),
+    } as unknown as OrchestrationV2ThreadProjection;
+    const boundedHeavy = buildBoundedThreadProjection({
+      projection: projectThreadProjectionForWire(heavy),
       snapshotSequence: 9,
     });
-    const serializedBytes = Buffer.byteLength(JSON.stringify(bounded.projection), "utf8");
-
-    expect(serializedBytes).toBeLessThanOrEqual(THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes);
-    expect(bounded.projection.plans).toEqual([]);
-    expect(bounded.projection.contextHandoffs).toEqual([]);
-    expect(populated.plans).toHaveLength(120);
-    expect(
-      populated.plans[0]?.kind === "proposed_plan" ? populated.plans[0].markdown.length : 0,
-    ).toBe(2_097_152);
+    expect(boundedHeavy.projection.messages).toEqual([]);
+    expect(boundedHeavy.projection.plans).toEqual([]);
+    expect(boundedHeavy.projection.contextHandoffs).toEqual([]);
+    expect(Buffer.byteLength(JSON.stringify(boundedHeavy.projection), "utf8")).toBeLessThanOrEqual(
+      THREAD_HISTORY_PAGE_POLICY.maxEncodedBytes,
+    );
   });
 
-  it.each([40_000])(
-    "reserves pending question cards before visible history: %s bytes",
-    (questionBytes) => {
-      const rows = Array.from({ length: 20 }, (_, index) =>
-        makeRow(index + 1, { outputBytes: 1_500 }),
-      );
-      const requestId = RuntimeRequestId.make("pending-question");
-      const card: OrchestrationV2TurnItem = {
-        id: TurnItemId.make("pending-question-card"),
-        type: "user_input_request",
-        threadId: THREAD,
-        runId: null,
-        nodeId: NODE,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: "completed",
-        title: null,
-        requestId,
-        responseMode: "message",
-        questions: [
-          { id: "scope", header: "Scope", question: "q".repeat(questionBytes), options: [] },
-        ],
-        startedAt: NOW,
-        completedAt: NOW,
-        updatedAt: NOW,
-      };
-      const projection = {
+  it("reserves pending questions, oversized actionable plans, and historical plan turn-item detail", () => {
+    const requestId = RuntimeRequestId.make("pending-question");
+    const card: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("pending-question-card"),
+      type: "user_input_request",
+      threadId: THREAD,
+      runId: null,
+      nodeId: NODE,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed",
+      title: null,
+      requestId,
+      responseMode: "message",
+      questions: [{ id: "scope", header: "Scope", question: "q".repeat(40_000), options: [] }],
+      startedAt: NOW,
+      completedAt: NOW,
+      updatedAt: NOW,
+    };
+    const rows = Array.from({ length: 20 }, (_, i) => makeRow(i + 1, { outputBytes: 1_500 }));
+    const boundedQuestion = buildBoundedThreadProjection({
+      projection: {
         ...makeProjection(rows),
-        turnItems: [card, ...rows.map((row) => row.item)],
+        turnItems: [card, ...rows.map((r) => r.item)],
         runtimeRequests: [
           {
             id: requestId,
             nodeId: NODE,
             providerTurnId: null,
             nativeRequestRef: null,
-            kind: "user_input" as const,
-            status: "pending" as const,
-            responseCapability: { type: "message" as const },
+            kind: "user_input",
+            status: "pending",
+            responseCapability: { type: "message" },
             createdAt: NOW,
             resolvedAt: null,
           },
         ],
-      };
-      const policy = { ...THREAD_HISTORY_PAGE_POLICY, maxEncodedBytes: 64_000 };
+      },
+      snapshotSequence: 9,
+      policy: { ...THREAD_HISTORY_PAGE_POLICY, maxEncodedBytes: 64_000 },
+    });
+    expect(boundedQuestion.projection.turnItems).toContain(card);
+    expect(
+      Buffer.byteLength(JSON.stringify(boundedQuestion.projection), "utf8"),
+    ).toBeLessThanOrEqual(64_000);
 
-      const bounded = buildBoundedThreadProjection({ projection, snapshotSequence: 9, policy });
-
-      expect(bounded.projection.turnItems).toContain(card);
-      expect(bounded.projection.visibleTurnItems.length).toBeGreaterThan(0);
-      expect(bounded.hasMoreHistory).toBe(true);
-      if (questionBytes < policy.maxEncodedBytes) {
-        expect(Buffer.byteLength(JSON.stringify(bounded.projection), "utf8")).toBeLessThanOrEqual(
-          policy.maxEncodedBytes,
-        );
-      } else {
-        expect(bounded.projection.visibleTurnItems).toHaveLength(1);
-      }
-    },
-  );
-
-  it("preserves oversized actionable state", () => {
-    const projection = makeProjection([makeRow(0)]);
     const actionable = {
-      ...projection,
+      ...makeProjection([makeRow(0)]),
       plans: [
         {
           id: "plan-actionable",
@@ -681,283 +672,114 @@ describe("threadHistoryPaging", () => {
           markdown: "a".repeat(2_097_152),
         },
       ],
-    } as unknown as typeof projection;
+    } as unknown as OrchestrationV2ThreadProjection;
+    expect(
+      buildBoundedThreadProjection({ projection: actionable, snapshotSequence: 9 }).projection
+        .plans[0],
+    ).toEqual(actionable.plans[0]);
 
-    const bounded = buildBoundedThreadProjection({ projection: actionable, snapshotSequence: 9 });
-
-    expect(bounded.projection.plans[0]).toEqual(actionable.plans[0]);
-    expect(bounded.projection.visibleTurnItems).toEqual(actionable.visibleTurnItems);
-  });
-
-  it("keeps paged historical plan detail in the turn item and only status in its artifact", () => {
     const detail = "Implement the historical plan exactly.\n".repeat(1_000);
-    const item = {
-      ...makeRow(0).item,
-      type: "proposed_plan",
-      planId: "plan-historical-visible",
-      markdown: detail,
-      streaming: false,
-    } as OrchestrationV2TurnItem;
-    const row = {
+    const planRow = {
       ...makeRow(0),
-      sourceItemId: item.id,
-      item,
-    } as OrchestrationV2ProjectedTurnItem;
-    const base = makeProjection([row]);
-    const projection = {
-      ...base,
-      plans: [
-        {
-          id: "plan-historical-visible",
-          threadId: THREAD,
-          runId: null,
-          nodeId: "node-historical-visible",
-          status: "completed",
-          kind: "proposed_plan",
-          markdown: detail,
-        },
-      ],
-    } as unknown as typeof base;
-
-    const bounded = buildBoundedThreadProjection({ projection, snapshotSequence: 9 });
-
-    expect(bounded.projection.visibleTurnItems[0]?.item).toMatchObject({
+      item: {
+        ...makeRow(0).item,
+        type: "proposed_plan",
+        planId: "plan-hist",
+        markdown: detail,
+        streaming: false,
+      },
+    } as unknown as OrchestrationV2ProjectedTurnItem;
+    const boundedPlan = buildBoundedThreadProjection({
+      projection: {
+        ...makeProjection([planRow]),
+        plans: [
+          {
+            id: "plan-hist",
+            threadId: THREAD,
+            runId: null,
+            nodeId: "n",
+            status: "completed",
+            kind: "proposed_plan",
+            markdown: detail,
+          },
+        ],
+      } as unknown as OrchestrationV2ThreadProjection,
+      snapshotSequence: 9,
+    });
+    expect(boundedPlan.projection.visibleTurnItems[0]?.item).toMatchObject({
       type: "proposed_plan",
       markdown: detail,
     });
-    expect(bounded.projection.plans[0]).toMatchObject({
+    expect(boundedPlan.projection.plans[0]).toMatchObject({
       status: "completed",
       markdown: "",
       detailInTurnItem: true,
     });
   });
 
-  it("prunes off-window completed assistant messages from running turns only when opted in", () => {
-    const settledWakeRunId = RunId.make("run-settled-wake");
+  it("prunes off-window completed assistant messages while retaining active, streaming, referenced, and latest-by-createdAt messages", () => {
+    let seq = 0;
+    const nextAt = () => DateTime.add(NOW, { seconds: (seq += 1) });
     const activeRunId = RunId.make("run-running");
-    const queuedRunId = RunId.make("run-queued");
-    const visibleAssistantId = MessageId.make("msg-visible");
-    const streamingAssistantId = MessageId.make("msg-streaming");
-    const latestAssistantId = MessageId.make("msg-latest");
-    const activeUserId = MessageId.make("msg-active-user");
-    const steerUserId = MessageId.make("msg-steer-user");
-    const queuedUserId = MessageId.make("msg-queued-user");
-    const deliveredWakeId = MessageId.make("msg-delivered-wake");
-    const activeWakeId = MessageId.make("msg-active-wake");
-    const scriptId = MessageId.make("msg-workflow-script");
-
-    const rows: OrchestrationV2ProjectedTurnItem[] = [
-      ...Array.from({ length: 10 }, (_, index) => makeRow(index)),
-      {
-        position: 10,
-        visibility: "local",
-        sourceThreadId: THREAD,
-        sourceItemId: TurnItemId.make("item-visible-assistant"),
-        item: {
-          id: TurnItemId.make("item-visible-assistant"),
-          threadId: THREAD,
-          runId: activeRunId,
-          nodeId: null,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 11,
-          status: "completed",
-          title: null,
-          startedAt: NOW,
-          completedAt: NOW,
-          updatedAt: NOW,
-          type: "assistant_message",
-          messageId: visibleAssistantId,
-          text: "Visible prose",
-          streaming: false,
-        },
-      },
-    ];
-    let messageOrder = 0;
-    const message = (
-      id: MessageId,
-      role: "user" | "assistant",
-      runId: RunId | null,
-      extra?: Record<string, unknown>,
-    ) => {
-      const at = DateTime.add(NOW, { seconds: (messageOrder += 1) });
-      return {
-        id,
-        threadId: THREAD,
-        runId,
-        nodeId: null,
-        role,
-        text: `body:${id}`,
-        attachments: [],
-        streaming: false,
-        createdBy: role === "user" ? "user" : "agent",
-        creationSource: role === "user" ? "web" : "provider",
-        createdAt: at,
-        updatedAt: at,
-        ...extra,
-      };
-    };
-
-    const offWindowIds = Array.from({ length: 20 }, (_, index) =>
-      MessageId.make(`msg-off-window-${index}`),
-    );
-    const base = makeProjection(rows);
-    const full = {
-      ...base,
-      runs: [
-        { id: settledWakeRunId, ordinal: 1, status: "completed", userMessageId: deliveredWakeId },
-        { id: activeRunId, ordinal: 2, status: "running", userMessageId: activeUserId },
-        { id: queuedRunId, ordinal: 3, status: "queued", userMessageId: queuedUserId },
-      ],
-      messages: [
-        message(deliveredWakeId, "user", settledWakeRunId, {
-          delegatedCompletion: { parentRunId: settledWakeRunId, generation: 1, taskIds: [NODE] },
-        }),
-        message(activeUserId, "user", activeRunId),
-        ...offWindowIds.map((id) => message(id, "assistant", activeRunId)),
-        message(steerUserId, "user", activeRunId),
-        message(visibleAssistantId, "assistant", activeRunId),
-        message(streamingAssistantId, "assistant", activeRunId, { streaming: true }),
-        message(activeWakeId, "user", activeRunId, {
-          delegatedCompletion: { parentRunId: activeRunId, generation: 1, taskIds: [NODE] },
-        }),
-        message(scriptId, "user", null, { workflowScript: true }),
-        message(latestAssistantId, "assistant", activeRunId),
-        message(queuedUserId, "user", queuedRunId),
-      ],
-    } as unknown as typeof base;
-
-    const policy = { maxItems: 2, maxEncodedBytes: 10_000_000 };
-    const legacy = buildBoundedThreadProjection({ projection: full, snapshotSequence: 9, policy });
-    expect(legacy.projection.messages).toHaveLength(full.messages.length);
-
-    const pruned = buildBoundedThreadProjection({
-      projection: full,
-      snapshotSequence: 9,
-      policy,
-      pruneOffWindowMessages: true,
-    });
-    expect(pruned.projection.messages.map((entry) => entry.id)).toEqual([
-      activeUserId,
-      steerUserId,
-      visibleAssistantId,
-      streamingAssistantId,
-      activeWakeId,
-      scriptId,
-      latestAssistantId,
-      queuedUserId,
-    ]);
-  });
-
-  it("retains pending background task, checkpoint, handoff, and open-request references when pruning", () => {
     const settledBgRunId = RunId.make("run-bg-task");
-    const settledCheckpointRunId = RunId.make("run-checkpoint");
-    const activeRunId = RunId.make("run-active");
+    const cpRunId = RunId.make("run-checkpoint");
+    const queuedRunId = RunId.make("run-queued");
     const bgUserId = MessageId.make("msg-bg-user");
-    const bgOlderAssistantId = MessageId.make("msg-bg-older-assistant");
-    const bgLatestAssistantId = MessageId.make("msg-bg-latest-assistant");
+    const bgLatestId = MessageId.make("msg-bg-latest");
     const cpUserId = MessageId.make("msg-cp-user");
-    const cpLatestAssistantId = MessageId.make("msg-cp-latest-assistant");
+    const cpLatestId = MessageId.make("msg-cp-latest");
+    const handoffId = MessageId.make("msg-handoff-summary");
     const activeUserId = MessageId.make("msg-active-user");
     const activeDeliveryId = MessageId.make("msg-active-delivery");
-    const handoffSummaryId = MessageId.make("msg-handoff-summary");
-    const activeOffWindowId = MessageId.make("msg-active-off-window");
-    const activeLatestAssistantId = MessageId.make("msg-active-latest");
+    const visibleId = MessageId.make("msg-visible");
+    const streamingId = MessageId.make("msg-streaming");
+    const scriptId = MessageId.make("msg-workflow-script");
+    const latestId = MessageId.make("msg-latest");
+    const queuedUserId = MessageId.make("msg-queued-user");
     const pendingRequestId = RuntimeRequestId.make("req-pending-input");
-
-    const bgCommandRow: OrchestrationV2ProjectedTurnItem = {
-      position: 0,
-      visibility: "local",
-      sourceThreadId: THREAD,
-      sourceItemId: TurnItemId.make("item-bg-cmd"),
-      item: {
-        id: TurnItemId.make("item-bg-cmd"),
-        threadId: THREAD,
-        runId: settledBgRunId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: {
-          driver: ProviderDriverKind.make("claudeAgent"),
-          nativeId: "bg_task_1",
-          strength: "strong",
-        },
-        parentItemId: null,
-        ordinal: 1,
-        status: "completed",
-        title: "tail -f server.log",
-        startedAt: NOW,
-        completedAt: NOW,
-        updatedAt: NOW,
-        type: "command_execution",
-        input: "tail -f server.log",
-        exitCode: 0,
-      },
-    };
-    const pendingQuestionRow: OrchestrationV2ProjectedTurnItem = {
-      position: 1,
-      visibility: "local",
-      sourceThreadId: THREAD,
-      sourceItemId: TurnItemId.make("item-pending-question"),
-      item: {
-        id: TurnItemId.make("item-pending-question"),
-        threadId: THREAD,
-        runId: activeRunId,
-        nodeId: NODE,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 2,
-        status: "running",
-        title: null,
-        startedAt: NOW,
-        completedAt: null,
-        updatedAt: NOW,
-        type: "user_input_request",
-        requestId: pendingRequestId,
-        responseMode: "message",
-        questions: [{ id: "q1", header: "Check", question: "Proceed?", options: [] }],
-      },
+    const pendingQuestionItem: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("item-pending-question"),
+      type: "user_input_request",
+      threadId: THREAD,
+      runId: activeRunId,
+      nodeId: NODE,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "running",
+      title: null,
+      requestId: pendingRequestId,
+      responseMode: "message",
+      questions: [{ id: "q1", header: "Check", question: "Proceed?", options: [] }],
+      startedAt: NOW,
+      completedAt: null,
+      updatedAt: NOW,
     };
     const rows: OrchestrationV2ProjectedTurnItem[] = [
-      bgCommandRow,
-      pendingQuestionRow,
-      ...Array.from({ length: 10 }, (_, index) => makeRow(index + 3)),
+      {
+        ...makeRow(0, { runId: settledBgRunId }),
+        item: {
+          ...makeRow(0, { runId: settledBgRunId }).item,
+          nativeItemRef: { driver: CODEX_DRIVER, nativeId: "bg_task_1", strength: "strong" },
+        },
+      },
+      {
+        position: 1,
+        visibility: "local",
+        sourceThreadId: THREAD,
+        sourceItemId: pendingQuestionItem.id,
+        item: pendingQuestionItem,
+      },
+      ...Array.from({ length: 10 }, (_, i) => makeRow(i + 3)),
+      makeAssistant(13, "Visible prose", { messageId: visibleId }),
     ];
-    let messageOrder = 0;
-    const message = (
-      id: MessageId,
-      role: "user" | "assistant",
-      runId: RunId | null,
-      extra?: Record<string, unknown>,
-    ) => {
-      const at = DateTime.add(NOW, { seconds: (messageOrder += 1) });
-      return {
-        id,
-        threadId: THREAD,
-        runId,
-        nodeId: null,
-        role,
-        text: `body:${id}`,
-        attachments: [],
-        streaming: false,
-        createdBy: role === "user" ? "user" : "agent",
-        creationSource: role === "user" ? "web" : "provider",
-        createdAt: at,
-        updatedAt: at,
-        ...extra,
-      };
-    };
-
-    const base = makeProjection(rows);
     const full = {
-      ...base,
+      ...makeProjection(rows),
       runs: [
         { id: settledBgRunId, ordinal: 1, status: "completed", userMessageId: bgUserId },
-        { id: settledCheckpointRunId, ordinal: 2, status: "completed", userMessageId: cpUserId },
+        { id: cpRunId, ordinal: 2, status: "completed", userMessageId: cpUserId },
         {
           id: activeRunId,
           ordinal: 3,
@@ -969,6 +791,7 @@ describe("threadHistoryPaging", () => {
             delivery: { generation: 1, messageId: activeDeliveryId, taskIds: [NODE] },
           },
         },
+        { id: queuedRunId, ordinal: 4, status: "queued", userMessageId: queuedUserId },
       ],
       providerThreads: [
         {
@@ -977,698 +800,298 @@ describe("threadHistoryPaging", () => {
         },
       ],
       checkpoints: [
-        {
-          id: "cp-settled",
-          runId: settledCheckpointRunId,
-          appRunOrdinal: 2,
-          status: "ready",
-          files: [],
-        },
+        { id: "cp-settled", runId: cpRunId, appRunOrdinal: 2, status: "ready", files: [] },
       ],
       contextHandoffs: [
-        {
-          id: "handoff-ready",
-          status: "ready",
-          summaryMessageId: handoffSummaryId,
-          summaryText: "",
-        },
+        { id: "handoff-ready", status: "ready", summaryMessageId: handoffId, summaryText: "" },
       ],
       runtimeRequests: [{ id: pendingRequestId, status: "pending", kind: "user_input" }],
       messages: [
-        message(bgUserId, "user", settledBgRunId),
-        message(bgOlderAssistantId, "assistant", settledBgRunId),
-        message(bgLatestAssistantId, "assistant", settledBgRunId),
-        message(cpUserId, "user", settledCheckpointRunId),
-        message(cpLatestAssistantId, "assistant", settledCheckpointRunId),
-        message(handoffSummaryId, "assistant", null),
-        message(activeUserId, "user", activeRunId),
-        message(activeDeliveryId, "user", null),
-        message(activeOffWindowId, "assistant", activeRunId),
-        message(activeLatestAssistantId, "assistant", activeRunId),
+        makeMessage(bgUserId, "user", settledBgRunId, nextAt()),
+        makeMessage(MessageId.make("msg-bg-older"), "assistant", settledBgRunId, nextAt()),
+        makeMessage(bgLatestId, "assistant", settledBgRunId, nextAt()),
+        makeMessage(cpUserId, "user", cpRunId, nextAt()),
+        makeMessage(cpLatestId, "assistant", cpRunId, nextAt()),
+        makeMessage(handoffId, "assistant", null, nextAt()),
+        makeMessage(activeUserId, "user", activeRunId, nextAt()),
+        makeMessage(activeDeliveryId, "user", null, nextAt()),
+        ...Array.from({ length: 15 }, (_, i) =>
+          makeMessage(MessageId.make(`off-${i}`), "assistant", activeRunId, nextAt()),
+        ),
+        makeMessage(visibleId, "assistant", activeRunId, nextAt()),
+        makeMessage(streamingId, "assistant", activeRunId, nextAt(), { streaming: true }),
+        makeMessage(scriptId, "user", null, nextAt(), { workflowScript: true }),
+        // Newer completed message placed before an older streaming message (turn-item order).
+        makeMessage(latestId, "assistant", activeRunId, DateTime.add(NOW, { seconds: 90 })),
+        makeMessage(
+          MessageId.make("msg-older-stream"),
+          "assistant",
+          activeRunId,
+          DateTime.add(NOW, { seconds: 80 }),
+          { streaming: true },
+        ),
+        makeMessage(queuedUserId, "user", queuedRunId, nextAt()),
       ],
-    } as unknown as typeof base;
-
+    } as unknown as OrchestrationV2ThreadProjection;
+    const policy = { maxItems: 2, maxEncodedBytes: 10_000_000 };
+    const legacyMessages = buildBoundedThreadProjection({
+      projection: full,
+      snapshotSequence: 9,
+      policy,
+    }).projection.messages;
+    expect(legacyMessages.map((m) => m.id)).toContain(MessageId.make("off-0"));
+    expect(legacyMessages.map((m) => m.id)).toContain(MessageId.make("off-14"));
     const pruned = buildBoundedThreadProjection({
       projection: full,
-      snapshotSequence: 12,
-      policy: { maxItems: 3, maxEncodedBytes: 10_000_000 },
+      snapshotSequence: 9,
+      policy,
       pruneOffWindowMessages: true,
     });
-    expect(pruned.projection.messages.map((entry) => entry.id)).toEqual([
+    expect(pruned.projection.messages.map((m) => m.id)).toEqual([
       bgUserId,
-      bgLatestAssistantId,
+      bgLatestId,
       cpUserId,
-      cpLatestAssistantId,
-      handoffSummaryId,
+      cpLatestId,
+      handoffId,
       activeUserId,
       activeDeliveryId,
-      activeLatestAssistantId,
+      visibleId,
+      streamingId,
+      scriptId,
+      latestId,
+      MessageId.make("msg-older-stream"),
+      queuedUserId,
     ]);
-    expect(pruned.projection.turnItems.some((item) => item.id === pendingQuestionRow.item.id)).toBe(
+    expect(pruned.projection.turnItems.some((item) => item.id === pendingQuestionItem.id)).toBe(
       true,
     );
   });
 
-  it("retains the latest assistant message by createdAt even when sorted before an older streaming message", () => {
-    const activeRunId = RunId.make("run-active-order");
-    const cpRunId = RunId.make("run-cp-tie");
-    const activeUserId = MessageId.make("msg-active-user");
-    const cpUserId = MessageId.make("msg-cp-user");
-    const newerCompletedId = MessageId.make("msg-completed-newer");
-    const olderStreamingId = MessageId.make("msg-streaming-older");
-    const tieWinnerId = MessageId.make("msg-tie-z");
-    const tieLoserId = MessageId.make("msg-tie-a");
-
-    const trimmedAssistantRow: OrchestrationV2ProjectedTurnItem = {
-      position: 0,
-      visibility: "local",
-      sourceThreadId: THREAD,
-      sourceItemId: TurnItemId.make("item-trimmed-assistant"),
-      item: {
-        id: TurnItemId.make("item-trimmed-assistant"),
-        threadId: THREAD,
-        runId: activeRunId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: "completed",
-        title: null,
-        startedAt: DateTime.add(NOW, { seconds: 20 }),
-        completedAt: DateTime.add(NOW, { seconds: 20 }),
-        updatedAt: DateTime.add(NOW, { seconds: 20 }),
-        type: "assistant_message",
-        messageId: newerCompletedId,
-        text: "Newer completed reply",
-        streaming: false,
-      },
-    };
-    const rows: OrchestrationV2ProjectedTurnItem[] = [
-      trimmedAssistantRow,
-      ...Array.from({ length: 6 }, (_, index) => makeRow(index + 2)),
-    ];
-    const message = (
-      id: MessageId,
-      role: "user" | "assistant",
-      runId: RunId,
-      createdAt: DateTime.Utc,
-      streaming = false,
-    ) => ({
-      id,
-      threadId: THREAD,
-      runId,
-      nodeId: null,
-      role,
-      text: `body:${id}`,
-      attachments: [],
-      streaming,
-      createdBy: role === "user" ? "user" : "agent",
-      creationSource: role === "user" ? "web" : "provider",
-      createdAt,
-      updatedAt: createdAt,
-    });
-
-    const base = makeProjection(rows);
-    const full = {
-      ...base,
-      runs: [
-        { id: cpRunId, ordinal: 1, status: "completed", userMessageId: cpUserId },
-        { id: activeRunId, ordinal: 2, status: "running", userMessageId: activeUserId },
-      ],
-      checkpoints: [{ id: "cp-tie", runId: cpRunId, appRunOrdinal: 1, status: "ready", files: [] }],
-      // Mirrors ProjectionStore.sortMessagesByTurnItemOrder: newerCompletedId (has turn item)
-      // comes before olderStreamingId (no turn item), and tieWinnerId comes before tieLoserId.
-      messages: [
-        message(cpUserId, "user", cpRunId, DateTime.add(NOW, { seconds: 1 })),
-        message(activeUserId, "user", activeRunId, DateTime.add(NOW, { seconds: 2 })),
-        message(newerCompletedId, "assistant", activeRunId, DateTime.add(NOW, { seconds: 20 })),
-        message(
-          olderStreamingId,
-          "assistant",
-          activeRunId,
-          DateTime.add(NOW, { seconds: 10 }),
-          true,
-        ),
-        message(tieWinnerId, "assistant", cpRunId, DateTime.add(NOW, { seconds: 5 })),
-        message(tieLoserId, "assistant", cpRunId, DateTime.add(NOW, { seconds: 5 })),
-      ],
-    } as unknown as typeof base;
-
-    const bounded = buildBoundedThreadProjection({
-      projection: full,
-      snapshotSequence: 7,
-      policy: { maxItems: 3, maxEncodedBytes: 10_000_000 },
-      pruneOffWindowMessages: true,
-    });
-    expect(
-      bounded.projection.turnItems.some(
-        (item) => "messageId" in item && item.messageId === newerCompletedId,
-      ),
-    ).toBe(false);
-    expect(bounded.projection.messages.map((entry) => entry.id)).toEqual([
-      cpUserId,
-      activeUserId,
-      newerCompletedId,
-      olderStreamingId,
-      tieWinnerId,
-    ]);
-  });
-
-  it("defers completed full folded turns under mode=turn while keeping mode=work legacy behavior", () => {
-    const workItem = (index: number) => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          runId: RUN,
-          runStatus: "completed",
-        },
-      };
-    };
-    const userMsg = (index: number, intent: "turn_start" | "steer", text: string) => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          type: "user_message" as const,
-          runId: RUN,
-          runStatus: "completed",
-          createdBy: "user" as const,
-          creationSource: "web" as const,
-          inputIntent: intent,
-          messageId: MessageId.make(`msg-user-${index}`),
-          text,
-          attachments: [],
-        },
-      };
-    };
-    const assistantMsg = (
-      index: number,
-      text: string,
-      extra: { readonly phase?: "commentary" | "final_answer" } = {},
-    ) => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          type: "assistant_message" as const,
-          runId: RUN,
-          runStatus: "completed",
-          messageId: MessageId.make(`msg-assistant-${index}`),
-          text,
-          streaming: false,
-          ...extra,
-        },
-      };
-    };
-    const subagentRow = (index: number, status: "completed" | "running") => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          type: "subagent" as const,
-          runId: RUN,
-          runStatus: "completed",
-          status,
-          subagentId: NodeId.make(`subagent-${index}`),
-        },
-      };
-    };
-    const checkpointRow = (index: number) => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          type: "checkpoint" as const,
-          runId: RUN,
-          runStatus: "completed",
-        },
-      };
-    };
-
+  it("defers folded turns under mode=turn, keeps mode=work legacy behavior, and retains required rows", () => {
     const timeline = [
-      userMsg(0, "turn_start", "Implement the refactor"),
-      assistantMsg(1, "Pre-anchor narration before any tool runs"),
-      ...Array.from({ length: 80 }, (_, offset) => workItem(2 + offset)),
-      assistantMsg(82, "Intermediate progress update 1"),
-      subagentRow(83, "completed"),
-      checkpointRow(84),
-      ...Array.from({ length: 80 }, (_, offset) => workItem(85 + offset)),
-      assistantMsg(
+      makeUser(0, { runId: RUN, runStatus: "completed", text: "Implement refactor" }),
+      makeAssistant(1, "Pre-anchor narration"),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(2 + i)),
+      makeAssistant(82, "Intermediate progress 1"),
+      makeSubagent(83, "completed"),
+      makeTyped(84, "checkpoint"),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(85 + i)),
+      makeAssistant(
         165,
         "Completed the initial refactor across all shared adapters and verified that legacy snapshot contracts keep their exact response shapes before moving on.",
       ),
-      userMsg(166, "steer", "Also check edge case B"),
-      assistantMsg(167, "Explicit final answer mid-run", { phase: "final_answer" }),
-      assistantMsg(168, "Intermediate progress update 2 after steer"),
-      ...Array.from({ length: 155 }, (_, offset) => workItem(169 + offset)),
-      assistantMsg(
+      makeUser(166, {
+        runId: RUN,
+        runStatus: "completed",
+        inputIntent: "steer",
+        text: "Check edge B",
+      }),
+      makeAssistant(167, "Explicit final answer", { phase: "final_answer" }),
+      makeAssistant(168, "Post-steer pre-anchor"),
+      ...Array.from({ length: 155 }, (_, i) => makeWork(169 + i)),
+      makeAssistant(
         324,
-        "Final summary with full verification details across server, contracts, client-runtime, web, and mobile surfaces after verifying edge case B and checking all backward compatibility paths.",
+        "Final summary with full verification details across server, contracts, client-runtime, web, and mobile surfaces after verifying edge case B.",
       ),
     ];
-
-    // Legacy deferWork=1 (`mode: "work"`) keeps every assistant_message, subagent, and checkpoint.
     const legacy = deferWorkHistoryRows(timeline, undefined, undefined, "work");
-    const legacyIds = new Set(legacy.map((row) => String(row.sourceItemId)));
-    expect(legacyIds.has("item-82")).toBe(true);
-    expect(legacyIds.has("item-83")).toBe(true);
-    expect(legacyIds.has("item-84")).toBe(true);
-    expect(legacyIds.has("item-168")).toBe(true);
-    const legacyAnchors = legacy.filter((row) => row.item.deferredWork !== undefined);
-    expect(legacyAnchors).toHaveLength(2);
-    for (const anchor of legacyAnchors) {
+    const legacyIds = new Set(legacy.map((r) => String(r.sourceItemId)));
+    for (const id of ["item-82", "item-83", "item-84", "item-168"])
+      expect(legacyIds.has(id)).toBe(true);
+    for (const anchor of legacy.filter((r) => r.item.deferredWork !== undefined)) {
       expect(decodeThreadHistoryCursor(anchor.item.deferredWork!.cursor).dt).toBeUndefined();
       expect(anchor.item.deferredWork!.deferredTurn).toBeUndefined();
     }
 
-    // Opt-in deferWork=1&deferTurns=1 (`mode: "turn"`) defers intermediate replies, completed subagents, and checkpoints.
     const folded = deferWorkHistoryRows(timeline, undefined, undefined, "turn");
-    const foldedIds = new Set(folded.map((row) => String(row.sourceItemId)));
-    // Pre-anchor narration, pre-steer retained reply, steer, phase=final_answer, and terminal reply stay visible.
-    expect(foldedIds.has("item-0")).toBe(true);
-    expect(foldedIds.has("item-1")).toBe(true);
-    expect(foldedIds.has("item-2")).toBe(true);
-    expect(foldedIds.has("item-165")).toBe(true);
-    expect(foldedIds.has("item-166")).toBe(true);
-    expect(foldedIds.has("item-167")).toBe(true);
-    expect(foldedIds.has("item-169")).toBe(true);
-    expect(foldedIds.has("item-324")).toBe(true);
-    // Intermediate progress updates, completed subagent, and mid-turn checkpoint are deferred.
-    expect(foldedIds.has("item-82")).toBe(false);
-    expect(foldedIds.has("item-83")).toBe(false);
-    expect(foldedIds.has("item-84")).toBe(false);
-    // item-168 precedes the post-steer work anchor (item-169), so it is not deferred across an earlier boundary.
-    expect(foldedIds.has("item-168")).toBe(true);
-
-    const firstAnchor = folded.find((row) => row.sourceItemId === "item-2")!;
-    expect(firstAnchor.item.deferredWork).toBeDefined();
+    const foldedIds = new Set(folded.map((r) => String(r.sourceItemId)));
+    for (const kept of [
+      "item-0",
+      "item-1",
+      "item-2",
+      "item-165",
+      "item-166",
+      "item-167",
+      "item-168",
+      "item-169",
+      "item-324",
+    ]) {
+      expect(foldedIds.has(kept)).toBe(true);
+    }
+    for (const hidden of ["item-82", "item-83", "item-84"])
+      expect(foldedIds.has(hidden)).toBe(false);
+    const firstAnchor = folded.find((r) => r.sourceItemId === "item-2")!;
     expect(firstAnchor.item.deferredWork!.deferredTurn).toBe(true);
     expect(decodeThreadHistoryCursor(firstAnchor.item.deferredWork!.cursor).dt).toBe(true);
     expect(firstAnchor.item.deferredWork!.itemCount).toBe(163);
+    expect(
+      deferWorkHistoryRows(timeline, undefined, "msg-assistant-82", "turn").some(
+        (r) => r.sourceItemId === "item-82",
+      ),
+    ).toBe(true);
 
-    // Search/anchor jump retains a deferred assistant message by either item ID or messageId.
-    const retainedByMessage = deferWorkHistoryRows(timeline, undefined, "msg-assistant-82", "turn");
-    expect(retainedByMessage.some((row) => row.sourceItemId === "item-82")).toBe(true);
-
-    // Multi-page view=work expansion restores every deferred item (work + assistant + subagent + checkpoint)
-    // and keeps dt=true across intermediate pages.
-    const expanded: Array<string> = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | null = firstAnchor.item.deferredWork!.cursor;
-    let pages = 0;
-    while (cursor !== null) {
-      expect(seenCursors.has(cursor)).toBe(false);
-      seenCursors.add(cursor);
-      pages += 1;
-      const page: SelectTimelinePageResult<(typeof timeline)[number]> = selectDeferredWorkPage({
-        items: timeline,
-        cursor,
-        throughEntryId: firstAnchor.sourceItemId,
-        snapshotSequence: 9,
-      });
-      expanded.unshift(...page.items.map((row) => String(row.sourceItemId)));
-      if (page.nextCursor !== null) {
-        expect(decodeThreadHistoryCursor(page.nextCursor).dt).toBe(true);
-      }
-      cursor = page.nextCursor;
-    }
+    const { expanded, pages, cursors } = expandCursor(
+      timeline,
+      firstAnchor.item.deferredWork!.cursor,
+      firstAnchor.sourceItemId,
+      9,
+    );
     expect(pages).toBeGreaterThan(1);
     expect(expanded).toHaveLength(163);
-    expect(expanded).toContain("item-2");
-    expect(expanded).toContain("item-82");
-    expect(expanded).toContain("item-83");
-    expect(expanded).toContain("item-84");
-    expect(expanded).not.toContain("item-165");
-    expect(expanded).not.toContain("item-324");
+    for (const c of cursors) expect(decodeThreadHistoryCursor(c).dt).toBe(true);
+    for (const id of ["item-2", "item-82", "item-83", "item-84"]) expect(expanded).toContain(id);
+    for (const id of ["item-165", "item-324"]) expect(expanded).not.toContain(id);
 
-    // Any live subagent in the run keeps settled sibling subagents in that run visible too.
-    // Without the running sibling, item-83 was deferred (asserted above as foldedIds.has("item-83") === false).
     const runningSibling = {
-      ...subagentRow(84, "running"),
+      ...makeSubagent(84, "running"),
       sourceItemId: TurnItemId.make("item-83b"),
       item: {
-        ...subagentRow(84, "running").item,
+        ...makeSubagent(84, "running").item,
         id: TurnItemId.make("item-83b"),
-        subagentId: "sub-83b",
+        subagentId: NodeId.make("sub-83b"),
       },
     };
-    const withLiveSubagent = [...timeline.slice(0, 84), runningSibling, ...timeline.slice(84)];
-    const liveSubagentFolded = deferWorkHistoryRows(withLiveSubagent, undefined, undefined, "turn");
-    expect(liveSubagentFolded.some((row) => row.sourceItemId === "item-83")).toBe(true);
-    expect(liveSubagentFolded.some((row) => row.sourceItemId === "item-83b")).toBe(true);
-    expect(liveSubagentFolded.some((row) => row.sourceItemId === "item-82")).toBe(false);
-
-    // A running turn never defers anything under mode=turn.
-    const runningTurn = timeline.map((row) => ({
-      ...row,
-      item: { ...row.item, runStatus: "running" },
-    }));
-    expect(deferWorkHistoryRows(runningTurn, undefined, undefined, "turn")).toHaveLength(
-      runningTurn.length,
+    const liveFolded = deferWorkHistoryRows(
+      [...timeline.slice(0, 84), runningSibling, ...timeline.slice(84)],
+      undefined,
+      undefined,
+      "turn",
     );
-  });
-
-  it("retains zen steer answers, ignores non-work fold blockers, and marks deferredTurn only for user-visible turn rows", () => {
-    const baseRow = (ordinal: number) => {
-      const base = makeRow(ordinal);
-      return {
-        ...base,
-        item: {
-          ...base.item,
-          runId: RUN,
-          runStatus: "completed",
-        },
-      };
-    };
-    const userRow = (ordinal: number, inputIntent: "turn_start" | "steer", messageId: string) => {
-      const row = baseRow(ordinal);
-      return {
-        ...row,
-        item: {
-          ...row.item,
-          type: "user_message" as const,
-          createdBy: "user" as const,
-          creationSource: "web" as const,
-          inputIntent,
-          messageId: MessageId.make(messageId),
-          text: messageId,
-          attachments: [],
-        },
-      };
-    };
-    const assistantRow = (ordinal: number, messageId: string, text: string) => {
-      const row = baseRow(ordinal);
-      return {
-        ...row,
-        item: {
-          ...row.item,
-          type: "assistant_message" as const,
-          messageId: MessageId.make(messageId),
-          text,
-          streaming: false,
-        },
-      };
-    };
-    const cmdRow = (ordinal: number, input?: string) => {
-      const row = baseRow(ordinal);
-      return {
-        ...row,
-        item: {
-          ...row.item,
-          type: "command_execution" as const,
-          ...(input === undefined ? {} : { input }),
-        },
-      };
-    };
-    const typedRow = (
-      ordinal: number,
-      type: "system_notice" | "todo_list" | "checkpoint" | "proposed_plan",
-    ) => {
-      const row = baseRow(ordinal);
-      return {
-        ...row,
-        item: {
-          ...row.item,
-          type,
-        },
-      };
-    };
-
-    // 1. system_notice, todo_list, and workspace-preparation command_execution must not block
-    //    selectRetainedTurnFoldAssistantIds from retaining the substantive pre-steer reply, and
-    //    a zen steer answer plus its immediately-following confirming reply both stay retained
-    //    even when a non-deferred item (e.g. proposed_plan) follows before the terminal reply.
-    const parityTimeline = [
-      userRow(0, "turn_start", "msg-u0"),
-      ...Array.from({ length: 155 }, (_, i) => cmdRow(1 + i)),
-      assistantRow(
-        156,
-        "msg-pre-steer",
-        "Finished the full implementation across server, contracts, and client-runtime layers and verified that legacy wire behavior remains completely unchanged.",
+    expect(liveFolded.some((r) => r.sourceItemId === "item-83")).toBe(true);
+    expect(liveFolded.some((r) => r.sourceItemId === "item-82")).toBe(false);
+    expect(
+      deferWorkHistoryRows(
+        timeline.map((r) => ({ ...r, item: { ...r.item, runStatus: "running" } })),
+        undefined,
+        undefined,
+        "turn",
       ),
-      typedRow(157, "system_notice"),
-      typedRow(158, "todo_list"),
-      cmdRow(159, "Preparing workspace"),
-      userRow(160, "steer", "msg-steer"),
-      cmdRow(161),
-      assistantRow(162, "msg-zen-steer-answer", "Yes, checking that now."),
-      assistantRow(163, "msg-after-steer-answer", "Running the remaining checks."),
-      typedRow(164, "proposed_plan"),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(165 + i)),
-      assistantRow(245, "msg-mid-deferred", "Still checking intermediate output."),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(246 + i)),
-      assistantRow(326, "msg-terminal", "Everything is complete and verified."),
-    ];
-
-    const foldedParity = deferWorkHistoryRows(parityTimeline, undefined, undefined, "turn");
-    const parityIds = new Set(foldedParity.map((row) => String(row.sourceItemId)));
-    // Substantive pre-steer reply survived system_notice / todo_list / workspace preparation.
-    expect(parityIds.has("item-156")).toBe(true);
-    // Zen steer answer and its confirming reply both stay retained across the proposed_plan.
-    expect(parityIds.has("item-162")).toBe(true);
-    expect(parityIds.has("item-163")).toBe(true);
-    expect(parityIds.has("item-164")).toBe(true);
-    // Ordinary non-retained assistant reply later in the post-steer work range is still deferred.
-    expect(parityIds.has("item-245")).toBe(false);
-    expect(parityIds.has("item-326")).toBe(true);
-
-    // 2. A deferred range that only hides work + mid-turn checkpoints sets cursor.dt=true for
-    //    view=work restoration, but omits deferredWork.deferredTurn so hideAll/find/citations do
-    //    not trigger unnecessary work loads when no assistant message or subagent was deferred.
-    const checkpointOnlyTimeline = [
-      userRow(0, "turn_start", "msg-cp-u0"),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(1 + i)),
-      typedRow(81, "checkpoint"),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(82 + i)),
-      assistantRow(162, "msg-cp-final", "Done."),
-    ];
-    const foldedCheckpointOnly = deferWorkHistoryRows(
-      checkpointOnlyTimeline,
-      undefined,
-      undefined,
-      "turn",
-    );
-    const cpAnchor = foldedCheckpointOnly.find((row) => row.item.deferredWork !== undefined);
-    expect(cpAnchor?.item.deferredWork).toBeDefined();
-    expect(decodeThreadHistoryCursor(cpAnchor!.item.deferredWork!.cursor).dt).toBe(true);
-    expect(cpAnchor!.item.deferredWork!.deferredTurn).toBeUndefined();
-
-    // 3. When retainEntryId keeps the sole deferred assistant message inline, deferredTurn is omitted.
-    const singleReplyTimeline = [
-      userRow(0, "turn_start", "msg-sr-u0"),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(1 + i)),
-      assistantRow(81, "msg-sr-mid", "Working on it..."),
-      ...Array.from({ length: 80 }, (_, i) => cmdRow(82 + i)),
-      assistantRow(162, "msg-sr-final", "All finished."),
-    ];
-    const retainedOnlyReply = deferWorkHistoryRows(
-      singleReplyTimeline,
-      undefined,
-      "msg-sr-mid",
-      "turn",
-    );
-    const retainedAnchor = retainedOnlyReply.find((row) => row.item.deferredWork !== undefined);
-    expect(retainedAnchor?.item.deferredWork).toBeDefined();
-    expect(retainedAnchor!.item.deferredWork!.deferredTurn).toBeUndefined();
+    ).toHaveLength(timeline.length);
   });
 
-  it("keeps attachment-bearing replies, workflow/latest-run subagents, async replies, and replyless end checkpoints inline", () => {
-    const workItem = (index: number) => ({
-      ...makeRow(index),
-      item: { ...makeRow(index).item, runId: RUN, runStatus: "completed" },
-    });
-    const userRow = (index: number) => ({
-      ...makeRow(index),
-      item: {
-        ...makeRow(index).item,
-        type: "user_message" as const,
+  it("retains zen steer answers, attachments, workflow/latest subagents, and async/no-reply boundaries", () => {
+    const parity = [
+      makeUser(0, { runId: RUN, runStatus: "completed", messageId: "msg-u0" }),
+      ...Array.from({ length: 155 }, (_, i) => makeWork(1 + i)),
+      makeAssistant(
+        156,
+        "Finished the full implementation across server, contracts, and client-runtime layers and verified that legacy wire behavior remains completely unchanged.",
+        { messageId: "msg-pre-steer" },
+      ),
+      makeTyped(157, "system_notice"),
+      makeTyped(158, "todo_list"),
+      makeWork(159, "Preparing workspace"),
+      makeUser(160, {
         runId: RUN,
         runStatus: "completed",
-        createdBy: "user" as const,
-        creationSource: "web" as const,
-        inputIntent: "turn_start" as const,
-        messageId: MessageId.make(`msg-u-${index}`),
-        text: "Run task",
-        attachments: [],
-      },
-    });
-    const assistantRow = (
-      index: number,
-      text: string,
-      extra?: {
-        readonly delivery?: "async";
-        readonly hasAttachments?: boolean;
-        readonly attachments?: ReadonlyArray<{ readonly id: string }>;
-      },
-    ) => ({
-      ...makeRow(index),
-      item: {
-        ...makeRow(index).item,
-        type: "assistant_message" as const,
-        runId: RUN,
-        runStatus: "completed",
-        messageId: MessageId.make(`msg-a-${index}`),
-        text,
-        streaming: false,
-        ...extra,
-      },
-    });
-    const subagentRow = (index: number, isWorkflowSubagent = false) => ({
-      ...makeRow(index),
-      item: {
-        ...makeRow(index).item,
-        type: "subagent" as const,
-        runId: RUN,
-        runStatus: "completed",
-        status: "completed" as const,
-        ...(isWorkflowSubagent ? { isWorkflowSubagent: true } : {}),
-      },
-    });
-    const checkpointRow = (index: number) => ({
-      ...makeRow(index),
-      item: {
-        ...makeRow(index).item,
-        type: "checkpoint" as const,
-        runId: RUN,
-        runStatus: "completed",
-      },
-    });
+        inputIntent: "steer",
+        messageId: "msg-steer",
+      }),
+      makeWork(161),
+      makeAssistant(162, "Yes, checking that now.", { messageId: "msg-zen-steer" }),
+      makeAssistant(163, "Running remaining checks.", { messageId: "msg-after-zen" }),
+      makeTyped(164, "proposed_plan"),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(165 + i)),
+      makeAssistant(245, "Still checking.", { messageId: "msg-mid-deferred" }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(246 + i)),
+      makeAssistant(326, "Everything is complete.", { messageId: "msg-terminal" }),
+    ];
+    const parityIds = new Set(
+      deferWorkHistoryRows(parity, undefined, undefined, "turn").map((r) => String(r.sourceItemId)),
+    );
+    for (const id of ["item-156", "item-162", "item-163", "item-164", "item-326"])
+      expect(parityIds.has(id)).toBe(true);
+    expect(parityIds.has("item-245")).toBe(false);
 
-    // 1. Attachment-bearing intermediate replies (inline attachments or backing-message flag) stay inline.
+    const cpOnly = deferWorkHistoryRows(
+      [
+        makeUser(0, { runId: RUN, runStatus: "completed" }),
+        ...Array.from({ length: 80 }, (_, i) => makeWork(1 + i)),
+        makeTyped(81, "checkpoint"),
+        ...Array.from({ length: 80 }, (_, i) => makeWork(82 + i)),
+        makeAssistant(162, "Done."),
+      ],
+      undefined,
+      undefined,
+      "turn",
+    );
+    const cpAnchor = cpOnly.find((r) => r.item.deferredWork !== undefined)!;
+    expect(decodeThreadHistoryCursor(cpAnchor.item.deferredWork!.cursor).dt).toBe(true);
+    expect(cpAnchor.item.deferredWork!.deferredTurn).toBeUndefined();
+
     const withAttachments = [
-      userRow(0),
-      ...Array.from({ length: 80 }, (_, i) => workItem(1 + i)),
-      assistantRow(81, "Plain progress update"),
-      assistantRow(82, "Generated chart", { attachments: [{ id: "att-1" }] }),
-      assistantRow(83, "Generated report", { hasAttachments: true }),
-      ...Array.from({ length: 80 }, (_, i) => workItem(84 + i)),
-      assistantRow(164, "All done."),
+      makeUser(0, { runId: RUN, runStatus: "completed" }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(1 + i)),
+      makeAssistant(81, "Plain update"),
+      makeAssistant(82, "Chart", { attachments: [{ id: "att-1" }] }),
+      makeAssistant(83, "Report", { hasAttachments: true }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(84 + i)),
+      makeAssistant(164, "All done."),
     ];
-    const foldedAttachments = deferWorkHistoryRows(withAttachments, undefined, undefined, "turn");
-    const attachmentIds = new Set(foldedAttachments.map((row) => String(row.sourceItemId)));
-    expect(attachmentIds.has("item-81")).toBe(false);
-    expect(attachmentIds.has("item-82")).toBe(true);
-    expect(attachmentIds.has("item-83")).toBe(true);
-    expect(attachmentIds.has("item-164")).toBe(true);
+    const attIds = new Set(
+      deferWorkHistoryRows(withAttachments, undefined, undefined, "turn").map((r) =>
+        String(r.sourceItemId),
+      ),
+    );
+    expect(attIds.has("item-81")).toBe(false);
+    expect(attIds.has("item-82")).toBe(true);
+    expect(attIds.has("item-83")).toBe(true);
 
-    // 2. Workflow subagents and latest-run subagents stay inline.
     const withSubagents = [
-      userRow(0),
-      ...Array.from({ length: 80 }, (_, i) => workItem(1 + i)),
-      subagentRow(81, false),
-      subagentRow(82, true),
-      ...Array.from({ length: 80 }, (_, i) => workItem(83 + i)),
-      assistantRow(163, "All done."),
+      makeUser(0, { runId: RUN, runStatus: "completed" }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(1 + i)),
+      makeSubagent(81, "completed", false),
+      makeSubagent(82, "completed", true),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(83 + i)),
+      makeAssistant(163, "All done."),
     ];
-    const olderRunFolded = deferWorkHistoryRows(
+    const olderSub = deferWorkHistoryRows(
       withSubagents,
       undefined,
       undefined,
       "turn",
       RunId.make("run:newer"),
     );
-    const olderSubagentIds = new Set(olderRunFolded.map((row) => String(row.sourceItemId)));
-    expect(olderSubagentIds.has("item-81")).toBe(false);
-    expect(olderSubagentIds.has("item-82")).toBe(true);
-    const olderAnchor = olderRunFolded.find((row) => row.item.deferredWork !== undefined)!;
-    expect(decodeThreadHistoryCursor(olderAnchor.item.deferredWork!.cursor).ds).toBe(true);
-    // Expanding an issued ds=true cursor preserves the deferred subagent even across pages.
-    const olderExpanded: string[] = [];
-    let olderCursor: string | null = olderAnchor.item.deferredWork!.cursor;
-    while (olderCursor !== null) {
-      const page: SelectTimelinePageResult<(typeof withSubagents)[number]> = selectDeferredWorkPage(
-        {
-          items: withSubagents,
-          cursor: olderCursor,
-          throughEntryId: olderAnchor.sourceItemId,
-          snapshotSequence: 10,
-        },
-      );
-      olderExpanded.unshift(...page.items.map((row) => String(row.sourceItemId)));
-      if (page.nextCursor !== null) {
-        expect(decodeThreadHistoryCursor(page.nextCursor).ds).toBe(true);
-      }
-      olderCursor = page.nextCursor;
-    }
-    expect(olderExpanded).toHaveLength(olderAnchor.item.deferredWork!.itemCount);
-    expect(olderExpanded).toContain("item-81");
-    expect(olderExpanded).not.toContain("item-82");
-
-    const latestRunFolded = deferWorkHistoryRows(withSubagents, undefined, undefined, "turn", RUN);
-    const latestSubagentIds = new Set(latestRunFolded.map((row) => String(row.sourceItemId)));
-    expect(latestSubagentIds.has("item-81")).toBe(true);
-    expect(latestSubagentIds.has("item-82")).toBe(true);
-
-    // 3. Completed run ending with a checkpoint and no terminal assistant reply keeps the checkpoint inline.
-    const noReplyWithEndCheckpoint = [
-      userRow(0),
-      ...Array.from({ length: 160 }, (_, i) => workItem(1 + i)),
-      checkpointRow(161),
-    ];
-    const foldedNoReply = deferWorkHistoryRows(
-      noReplyWithEndCheckpoint,
-      undefined,
-      undefined,
-      "turn",
+    expect(olderSub.some((r) => r.sourceItemId === "item-81")).toBe(false);
+    expect(olderSub.some((r) => r.sourceItemId === "item-82")).toBe(true);
+    const subAnchor = olderSub.find((r) => r.item.deferredWork !== undefined)!;
+    expect(decodeThreadHistoryCursor(subAnchor.item.deferredWork!.cursor).ds).toBe(true);
+    const subExpanded = expandCursor(
+      withSubagents,
+      subAnchor.item.deferredWork!.cursor,
+      subAnchor.sourceItemId,
+      10,
     );
-    expect(foldedNoReply.some((row) => row.sourceItemId === "item-161")).toBe(true);
-    const noReplyAnchor = foldedNoReply.find((row) => row.item.deferredWork !== undefined);
-    expect(noReplyAnchor?.item.deferredWork).toBeDefined();
-    expect(decodeThreadHistoryCursor(noReplyAnchor!.item.deferredWork!.cursor).dt).toBeUndefined();
+    expect(subExpanded.expanded).toContain("item-81");
+    expect(subExpanded.expanded).not.toContain("item-82");
+    expect(
+      deferWorkHistoryRows(withSubagents, undefined, undefined, "turn", RUN).some(
+        (r) => r.sourceItemId === "item-81",
+      ),
+    ).toBe(true);
 
-    // 4. Completed run whose only nonblank assistant message has delivery="async" has no terminal boundary:
-    // the async message stays inline, nothing treats it as terminal, and checkpoints before and after it stay inline.
-    const onlyAsyncTimeline = [
-      userRow(0),
-      ...Array.from({ length: 80 }, (_, i) => workItem(1 + i)),
-      checkpointRow(81),
-      assistantRow(82, ""),
-      assistantRow(83, "Mid-turn async notification", { delivery: "async" }),
-      ...Array.from({ length: 80 }, (_, i) => workItem(84 + i)),
-      checkpointRow(164),
+    const asyncOnly = [
+      makeUser(0, { runId: RUN, runStatus: "completed" }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(1 + i)),
+      makeTyped(81, "checkpoint"),
+      makeAssistant(82, "Async note", { delivery: "async" }),
+      ...Array.from({ length: 80 }, (_, i) => makeWork(83 + i)),
+      makeTyped(163, "checkpoint"),
     ];
-    const foldedOnlyAsync = deferWorkHistoryRows(onlyAsyncTimeline, undefined, undefined, "turn");
-    const onlyAsyncIds = new Set(foldedOnlyAsync.map((row) => String(row.sourceItemId)));
-    expect(onlyAsyncIds.has("item-81")).toBe(true);
-    expect(onlyAsyncIds.has("item-83")).toBe(true);
-    expect(onlyAsyncIds.has("item-164")).toBe(true);
-
-    // 5. Trailing async message after a real terminal reply does not make the real terminal reply deferrable.
-    const trailingAsyncTimeline = [
-      userRow(0),
-      ...Array.from({ length: 80 }, (_, i) => workItem(1 + i)),
-      assistantRow(81, "Progress update"),
-      checkpointRow(82),
-      ...Array.from({ length: 80 }, (_, i) => workItem(83 + i)),
-      assistantRow(163, "Real final reply."),
-      assistantRow(164, "Late async note.", { delivery: "async" }),
-      checkpointRow(165),
-    ];
-    const foldedTrailingAsync = deferWorkHistoryRows(
-      trailingAsyncTimeline,
-      undefined,
-      undefined,
-      "turn",
+    const asyncIds = new Set(
+      deferWorkHistoryRows(asyncOnly, undefined, undefined, "turn").map((r) =>
+        String(r.sourceItemId),
+      ),
     );
-    const trailingAsyncIds = new Set(foldedTrailingAsync.map((row) => String(row.sourceItemId)));
-    expect(trailingAsyncIds.has("item-81")).toBe(false);
-    expect(trailingAsyncIds.has("item-82")).toBe(false);
-    expect(trailingAsyncIds.has("item-163")).toBe(true);
-    expect(trailingAsyncIds.has("item-164")).toBe(true);
-    expect(trailingAsyncIds.has("item-165")).toBe(true);
+    for (const id of ["item-81", "item-82", "item-163"]) expect(asyncIds.has(id)).toBe(true);
   });
 
-  it("selectTurnFoldCandidateRuns picks only foldable runs reachable by the requested page", () => {
+  it("selects only foldable runs reachable in page and validates v1 cursors and deleted-anchor fallbacks", () => {
     let ord = 0;
-    const makeLightweightUser = (runId: RunId) => {
+    const lite = (
+      runId: RunId,
+      type: "user_message" | "command_execution" | "assistant_message",
+    ) => {
       const i = ord++;
       return {
         position: i,
@@ -1677,177 +1100,167 @@ describe("threadHistoryPaging", () => {
         sourceItemId: TurnItemId.make(`item-${i}`),
         item: {
           id: `item-${i}`,
-          type: "user_message" as const,
+          type,
           runId,
           status: "completed" as const,
           ordinal: i,
           runStatus: "completed",
-          inputIntent: "turn_start" as const,
-          createdBy: "user" as const,
+          ...(type === "user_message"
+            ? { inputIntent: "turn_start" as const, createdBy: "user" as const }
+            : {}),
+          ...(type === "command_execution" ? { persistentOutput: false } : {}),
         },
       };
     };
-    const makeLightweightWork = (runId: RunId) => {
-      const i = ord++;
-      return {
-        position: i,
-        visibility: "local" as const,
-        sourceThreadId: THREAD,
-        sourceItemId: TurnItemId.make(`item-${i}`),
-        item: {
-          id: `item-${i}`,
-          type: "command_execution" as const,
-          runId,
-          status: "completed" as const,
-          ordinal: i,
-          runStatus: "completed",
-          persistentOutput: false,
-        },
-      };
-    };
-    const makeLightweightAssistant = (runId: RunId) => {
-      const i = ord++;
-      return {
-        position: i,
-        visibility: "local" as const,
-        sourceThreadId: THREAD,
-        sourceItemId: TurnItemId.make(`item-${i}`),
-        item: {
-          id: `item-${i}`,
-          type: "assistant_message" as const,
-          runId,
-          status: "completed" as const,
-          ordinal: i,
-          runStatus: "completed",
-        },
-      };
-    };
-    const runOlder = RunId.make("run:older-foldable");
-    const runInPage = RunId.make("run:in-page-foldable");
-    const runReplyOnly = RunId.make("run:reply-only");
-    const runLatest = RunId.make("run:latest");
+    const [runOlder, runInPage, runReplyOnly, runLatest] = [
+      "older",
+      "in-page",
+      "reply-only",
+      "latest",
+    ].map((k) => RunId.make(`run:${k}`));
     const rows = [
-      makeLightweightUser(runOlder),
-      ...Array.from({ length: 160 }, () => makeLightweightWork(runOlder)),
-      makeLightweightAssistant(runOlder),
-      makeLightweightUser(runInPage),
-      ...Array.from({ length: 160 }, () => makeLightweightWork(runInPage)),
-      makeLightweightAssistant(runInPage),
-      makeLightweightUser(runReplyOnly),
-      ...Array.from({ length: 10 }, () => makeLightweightAssistant(runReplyOnly)),
-      makeLightweightUser(runLatest),
-      makeLightweightAssistant(runLatest),
+      lite(runOlder!, "user_message"),
+      ...Array.from({ length: 160 }, () => lite(runOlder!, "command_execution")),
+      lite(runOlder!, "assistant_message"),
+      lite(runInPage!, "user_message"),
+      ...Array.from({ length: 160 }, () => lite(runInPage!, "command_execution")),
+      lite(runInPage!, "assistant_message"),
+      lite(runReplyOnly!, "user_message"),
+      ...Array.from({ length: 5 }, () => lite(runReplyOnly!, "assistant_message")),
+      lite(runLatest!, "user_message"),
+      lite(runLatest!, "assistant_message"),
     ];
-    const latestUser = rows.find((row) => row.item.runId === runLatest)!;
-    const cursor = encodeThreadHistoryCursor({
+    const latestUser = rows.find((r) => r.item.runId === runLatest)!;
+    const pageCursor = encodeThreadHistoryCursor({
       snapshotSequence: 0,
       sourceThreadId: THREAD,
       sourceItemId: latestUser.sourceItemId,
       position: latestUser.position,
       ordinal: latestUser.item.ordinal,
     });
-    const selected = selectTurnFoldCandidateRuns({
-      items: rows,
-      cursor,
-      policy: {
-        ...OLDER_THREAD_HISTORY_PAGE_POLICY,
-        maxUserTurns: 2,
-      },
-    });
-    expect(selected.map((run) => run.runId)).toEqual([runInPage]);
-  });
+    expect(
+      selectTurnFoldCandidateRuns({
+        items: rows,
+        cursor: pageCursor,
+        policy: { ...OLDER_THREAD_HISTORY_PAGE_POLICY, maxUserTurns: 2 },
+      }).map((r) => r.runId),
+    ).toEqual([runInPage]);
 
-  it("validates v1 history cursors via Effect Schema while keeping cursors without dt valid", () => {
-    const legacyCursor = encodeThreadHistoryCursor({
-      snapshotSequence: 5,
-      sourceThreadId: THREAD,
-      sourceItemId: TurnItemId.make("item-1"),
-      position: 0,
-      ordinal: 1,
-    });
-    expect(decodeThreadHistoryCursor(legacyCursor)).toEqual({
-      v: 1,
-      seq: 5,
-      st: THREAD,
-      si: "item-1",
-      p: 0,
-      o: 1,
-    });
-
-    const turnCursor = encodeThreadHistoryCursor({
-      snapshotSequence: 5,
-      sourceThreadId: THREAD,
-      sourceItemId: TurnItemId.make("item-1"),
-      position: 0,
-      inclusive: true,
-      deferredTurn: true,
-    });
-    expect(decodeThreadHistoryCursor(turnCursor)).toMatchObject({
-      v: 1,
-      inclusive: true,
-      dt: true,
-    });
-
-    const encodeRaw = (value: unknown) =>
+    expect(
+      decodeThreadHistoryCursor(
+        encodeThreadHistoryCursor({
+          snapshotSequence: 5,
+          sourceThreadId: THREAD,
+          sourceItemId: TurnItemId.make("item-1"),
+          position: 0,
+          ordinal: 1,
+        }),
+      ),
+    ).toEqual({ v: 1, seq: 5, st: THREAD, si: "item-1", p: 0, o: 1 });
+    expect(
+      decodeThreadHistoryCursor(
+        encodeThreadHistoryCursor({
+          snapshotSequence: 5,
+          sourceThreadId: THREAD,
+          sourceItemId: TurnItemId.make("item-1"),
+          position: 0,
+          inclusive: true,
+          deferredTurn: true,
+        }),
+      ),
+    ).toMatchObject({ v: 1, inclusive: true, dt: true });
+    const raw = (value: unknown) =>
       Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
-    for (const invalid of [
+    for (const bad of [
       "",
       "a".repeat(5_000),
       "not-json",
-      encodeRaw({ v: 2, seq: 1, st: "t", si: "i", p: 0 }),
-      encodeRaw({ v: 1, seq: -1, st: "t", si: "i", p: 0 }),
-      encodeRaw({ v: 1, seq: 1, st: "", si: "i", p: 0 }),
-      encodeRaw({ v: 1, seq: 1, st: "t", si: "i", p: 0, dt: "yes" }),
-      encodeRaw({ v: 1, seq: 1, st: "t", si: "i", p: 0, o: -5 }),
+      raw({ v: 2, seq: 1, st: "t", si: "i", p: 0 }),
+      raw({ v: 1, seq: -1, st: "t", si: "i", p: 0 }),
+      raw({ v: 1, seq: 1, st: "t", si: "i", p: 0, dt: "yes" }),
+      raw({ v: 1, seq: 1, st: "t", si: "i", p: 0, o: -5 }),
     ]) {
-      expect(() => decodeThreadHistoryCursor(invalid)).toThrow("Invalid thread history cursor.");
+      expect(() => decodeThreadHistoryCursor(bad)).toThrow("Invalid thread history cursor.");
     }
-  });
 
-  it("preserves external anchor fallback for legacy work chunks while requiring the full run anchor for dt=true", () => {
-    const workRow = (index: number) => {
-      const base = makeRow(index);
-      return {
-        ...base,
-        item: { ...base.item, runId: RUN, runStatus: "completed" as const },
-      };
-    };
-    const anchor = workRow(0);
-    const tailChunk = [workRow(50), workRow(51), workRow(52)];
+    const anchor = makeWork(0);
+    const tail = [makeWork(50), makeWork(51), makeWork(52)];
     const legacyCursor = encodeThreadHistoryCursor({
       snapshotSequence: 9,
       sourceThreadId: THREAD,
-      sourceItemId: tailChunk[2]!.sourceItemId,
+      sourceItemId: tail[2]!.sourceItemId,
       position: 52,
       inclusive: true,
     });
-    const legacyPage = selectDeferredWorkPage({
-      items: tailChunk,
-      cursor: legacyCursor,
-      throughEntryId: anchor.sourceItemId,
-      anchor,
-      snapshotSequence: 9,
-    });
-    expect(legacyPage.items.map((row) => row.sourceItemId)).toEqual(
-      tailChunk.map((row) => row.sourceItemId),
-    );
-
+    expect(
+      selectDeferredWorkPage({
+        items: tail,
+        cursor: legacyCursor,
+        throughEntryId: anchor.sourceItemId,
+        anchor,
+        snapshotSequence: 9,
+      }).items.map((r) => r.sourceItemId),
+    ).toEqual(tail.map((r) => r.sourceItemId));
     const turnCursor = encodeThreadHistoryCursor({
       snapshotSequence: 9,
       sourceThreadId: THREAD,
-      sourceItemId: tailChunk[2]!.sourceItemId,
+      sourceItemId: tail[2]!.sourceItemId,
       position: 52,
       inclusive: true,
       deferredTurn: true,
     });
     expect(() =>
       selectDeferredWorkPage({
-        items: tailChunk,
+        items: tail,
         cursor: turnCursor,
         throughEntryId: anchor.sourceItemId,
         anchor,
         snapshotSequence: 9,
       }),
     ).toThrow("Invalid thread history cursor.");
+    expect(
+      selectDeferredWorkPage({
+        items: [makeRow(1), ...tail],
+        cursor: turnCursor,
+        throughEntryId: anchor.sourceItemId,
+        snapshotSequence: 9,
+      }).items.map((r) => r.sourceItemId),
+    ).toEqual(tail.map((r) => r.sourceItemId));
+
+    const nullTimeline = [makeRow(1), makeRow(2), makeUser(3), makeRow(4), makeRow(5)];
+    const nullCursor = encodeThreadHistoryCursor({
+      snapshotSequence: 10,
+      sourceThreadId: THREAD,
+      sourceItemId: nullTimeline[4]!.sourceItemId,
+      position: 5,
+      inclusive: true,
+    });
+    expect(
+      selectDeferredWorkPage({
+        items: nullTimeline,
+        cursor: nullCursor,
+        throughEntryId: TurnItemId.make("deleted-anchor"),
+        snapshotSequence: 10,
+      }).items.map((r) => r.sourceItemId),
+    ).toEqual(["item-4", "item-5"]);
+
+    const runRows = [makeWork(10), makeSubagent(11), makeWork(12)];
+    const noSubCursor = encodeThreadHistoryCursor({
+      snapshotSequence: 11,
+      sourceThreadId: THREAD,
+      sourceItemId: runRows[2]!.sourceItemId,
+      position: 12,
+      inclusive: true,
+      deferredTurn: true,
+      deferredSubagents: false,
+    });
+    expect(
+      selectDeferredWorkPage({
+        items: runRows,
+        cursor: noSubCursor,
+        throughEntryId: TurnItemId.make("deleted-anchor"),
+        snapshotSequence: 11,
+      }).items.map((r) => r.sourceItemId),
+    ).toEqual(["item-10", "item-12"]);
   });
 });

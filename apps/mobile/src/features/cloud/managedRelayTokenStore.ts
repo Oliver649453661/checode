@@ -1,6 +1,7 @@
 import { ManagedRelay } from "@cheche/client-runtime/relay";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { isKeystoreDecryptionError } from "../../persistence/mobile-secure-storage";
 import * as SecureStore from "expo-secure-store";
 
 const MANAGED_RELAY_TOKEN_CACHE_KEY = "checode.cloud.relay-access-tokens";
@@ -48,12 +49,21 @@ function logStoreFailure(error: ManagedRelayTokenStoreError) {
     errorTag: error._tag,
     operation: error.operation,
     storageKey: error.storageKey,
-    cause: error,
+    // Omit raw Schema parse error trees so cached accessToken values are never logged.
+    reason: error.cause instanceof Error ? error.cause.name : error.operation,
   });
 }
 
 const loadManagedRelayAccessTokens = Effect.tryPromise({
-  try: () => SecureStore.getItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY),
+  try: async () => {
+    try {
+      return await SecureStore.getItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY);
+    } catch (cause) {
+      if (!isKeystoreDecryptionError(cause)) throw cause;
+      await SecureStore.deleteItemAsync(MANAGED_RELAY_TOKEN_CACHE_KEY).catch(() => {});
+      return null;
+    }
+  },
   catch: (cause) =>
     new ManagedRelayTokenStoreError({
       operation: "read",

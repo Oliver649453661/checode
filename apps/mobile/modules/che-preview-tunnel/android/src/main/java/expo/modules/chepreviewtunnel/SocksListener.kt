@@ -139,9 +139,11 @@ internal class SocksListener(private val requestAccess: () -> String?) {
     }
   }
 
+  private fun DataInputStream.readField(size: Int) = ByteArray(size).also(this::readFully)
+
   @Suppress("ReturnCount") // One refusal per malformed or forbidden request field.
   private fun readSocks5(input: DataInputStream, output: OutputStream): Handshake? {
-    val methods = ByteArray(input.readUnsignedByte()).also { input.readFully(it) }
+    val methods = input.readField(input.readUnsignedByte())
     if (!methods.contains(0)) {
       output.write(byteArrayOf(5, 0xff.toByte()))
       return null
@@ -151,31 +153,27 @@ internal class SocksListener(private val requestAccess: () -> String?) {
     val command = input.readUnsignedByte()
     input.readUnsignedByte()
     val loopback = when (input.readUnsignedByte()) {
-      1 -> ByteArray(4).also { input.readFully(it) }[0] == 127.toByte()
-      4 -> InetAddress.getByAddress(ByteArray(16).also { input.readFully(it) }).isLoopbackAddress
-      3 -> isLoopbackName(String(ByteArray(input.readUnsignedByte()).also { input.readFully(it) }))
+      1 -> input.readField(4)[0] == 127.toByte()
+      4 -> InetAddress.getByAddress(input.readField(16)).isLoopbackAddress
+      3 -> isLoopbackName(String(input.readField(input.readUnsignedByte())))
       else -> return Handshake.Refuse(socks5Reply(8))
     }
     val port = input.readUnsignedShort()
     if (version != 5 || command != 1) return Handshake.Refuse(socks5Reply(7))
-    if (!loopback) return Handshake.Refuse(socks5Reply(2))
+    if (!loopback || port !in 1..65535) return Handshake.Refuse(socks5Reply(2))
     return Handshake.Connect(port) { ok -> socks5Reply(if (ok) 0 else 1) }
   }
 
   private fun readSocks4(input: DataInputStream): Handshake {
     val command = input.readUnsignedByte()
     val port = input.readUnsignedShort()
-    val address = ByteArray(4).also { input.readFully(it) }
+    val address = input.readField(4)
     readCString(input)
     // SOCKS4a: 0.0.0.x means a host name follows the user id.
     val isSocks4a = address.take(3).all { it == 0.toByte() } && address[3] != 0.toByte()
-    val loopback = if (isSocks4a) {
-      isLoopbackName(readCString(input))
-    } else {
-      address[0] == 127.toByte()
-    }
+    val loopback = if (isSocks4a) isLoopbackName(readCString(input)) else address[0] == 127.toByte()
     val refused = byteArrayOf(0, 0x5b, 0, 0, 0, 0, 0, 0)
-    if (command != 1 || !loopback) return Handshake.Refuse(refused)
+    if (command != 1 || !loopback || port !in 1..65535) return Handshake.Refuse(refused)
     val granted = byteArrayOf(0, 0x5a, 0, 0, 0, 0, 0, 0)
     return Handshake.Connect(port) { ok -> if (ok) granted else refused }
   }

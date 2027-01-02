@@ -6,7 +6,6 @@ import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -31,18 +30,16 @@ import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 
 import { signalProcessGroup } from "@cheche/provider-core/server/processGroup";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
   collectSessionConfigOptionValues,
-  decideToolCallUpdateEmission,
   extractModelConfigId,
   findModelConfigOption,
   findSessionConfigOption,
-  mergeToolCallState,
-  toolCallProgressLength,
   parseSessionModeState,
   parseSessionUpdateEvent,
   sessionUpdateCountsAsLoadReplayActivity,
@@ -51,16 +48,7 @@ import {
   type SessionLoadGate,
   type AcpParsedSessionEvent,
   type AcpSessionModeState,
-  type AcpToolCallState,
 } from "./runtimeModel.ts";
-
-const MAX_SHOWN_TOOL_CALL_IDS = 256;
-
-interface AcpToolCallTrackedState {
-  readonly state: AcpToolCallState;
-  readonly lastEmittedDetailLength: number | undefined;
-  readonly skippedSinceEmit: number;
-}
 
 function formatConfigOptionValue(value: string | boolean): string {
   return JSON.stringify(value);
@@ -72,7 +60,15 @@ export interface AcpSessionEventStreamBarrier {
 }
 
 export type AcpSessionRuntimeEvent =
-  | AcpParsedSessionEvent
+  | Extract<AcpParsedSessionEvent, { readonly _tag: "PlanUpdated" }>
+  | {
+      readonly _tag: "AvailableCommandsUpdated";
+      readonly availableCommands: ReadonlyArray<EffectAcpSchema.AvailableCommand>;
+    }
+  | {
+      readonly _tag: "ConfigOptionsUpdated";
+      readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+    }
   | AcpSessionEventStreamBarrier
   | {
       readonly _tag: "ConnectionTerminated";
@@ -85,11 +81,10 @@ export type AcpSessionRuntimeEvent =
       readonly result: AcpSessionRuntimeStartResult;
     };
 
-const defaultSessionLoadTimeout = Duration.seconds(90);
 // A live child that never answers the handshake would otherwise hold the start open forever.
 const startupRequestTimeout = Duration.seconds(90);
 const defaultSessionLoadReplayIdleGap = Duration.seconds(2);
-const defaultCancelTimeout = Duration.seconds(15);
+const cancelTimeout = Duration.seconds(15);
 const maxStartupMetadataUpdates = 32;
 // Antigravity can emit an accepted 16 KiB Google authorization URL on stderr.
 const maxStderrChunkLength = 32_768;
@@ -113,7 +108,6 @@ export interface AcpSessionRuntimeOptions {
   readonly cwd: string;
   readonly resumeSessionId?: string;
   readonly resumeMethod?: "load" | "resume";
-  readonly sessionLoadTimeout?: Duration.Input;
   readonly sessionLoadReplayIdleGap?: Duration.Input;
   // Treat replay going quiet as loaded, for agents whose session/load may never reply.
   readonly sessionLoadReplayIdleReadiness?: boolean;
@@ -130,14 +124,16 @@ export interface AcpSessionRuntimeOptions {
   readonly posixProcessTreeController?: AcpPosixProcessTreeController;
   readonly linuxCgroupController?: AcpLinuxCgroupController | null;
   readonly cancelBehavior?: "interrupt" | "wait-for-prompt";
-  readonly cancelTimeout?: Duration.Input;
   readonly clientCapabilities?: EffectAcpSchema.InitializeRequest["clientCapabilities"];
   readonly clientInfo: {
     readonly name: string;
     readonly title?: string;
     readonly version: string;
   };
-  readonly authMethodId?: string;
+  /** A function picks the method from the negotiated agent's advertised `authMethods`. */
+  readonly authMethodId?:
+    | string
+    | ((initializeResult: EffectAcpSchema.InitializeResponse) => string | undefined);
   /** Authenticate before opening: Antigravity selects its credential source from the method. */
   readonly authenticateEagerly?: boolean;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
@@ -215,9 +211,12 @@ export interface AcpPosixProcessIdentity {
 
 export interface AcpPosixProcessTreeController {
   readonly childPidsOf: (pid: number) => ReadonlyArray<number>;
+  readonly childPidsOfAsync?: (pid: number) => Promise<ReadonlyArray<number>>;
   readonly childrenOf: (pid: number) => ReadonlyArray<AcpPosixProcessIdentity>;
   readonly identity: (pid: number) => AcpPosixProcessIdentity | undefined;
+  readonly identityAsync?: (pid: number) => Promise<AcpPosixProcessIdentity | undefined>;
   readonly snapshot: () => ReadonlyArray<AcpPosixProcessIdentity>;
+  readonly snapshotAsync?: () => Promise<ReadonlyArray<AcpPosixProcessIdentity>>;
   readonly signalProcess: (pid: number, signal: NodeJS.Signals) => void;
 }
 
@@ -569,37 +568,66 @@ export function signalLinuxCgroupRootTerm(input: {
   } catch {}
 }
 
+function parseLinuxProcessStat(
+  pid: number,
+  stat: string,
+): Omit<AcpPosixProcessIdentity, "executable"> | undefined {
+  const commandEnd = stat.lastIndexOf(")");
+  if (commandEnd < 0) return undefined;
+  const fields = stat
+    .slice(commandEnd + 2)
+    .trim()
+    .split(/\s+/);
+  // After comm: state, ppid, pgrp, session, … starttime (field 22 / index 19).
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgid = Number(fields[2]);
+  const sid = Number(fields[3]);
+  const startTime = fields[19];
+  if (
+    state === undefined ||
+    !Number.isSafeInteger(ppid) ||
+    !Number.isSafeInteger(pgid) ||
+    !Number.isSafeInteger(sid) ||
+    startTime === undefined
+  ) {
+    return undefined;
+  }
+  return { pgid, pid, ppid, sid, startTime, state };
+}
+
 function readLinuxProcessIdentity(pid: number): AcpPosixProcessIdentity | undefined {
   try {
-    const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const commandEnd = stat.lastIndexOf(")");
-    if (commandEnd < 0) return undefined;
-    const fields = stat
-      .slice(commandEnd + 2)
-      .trim()
-      .split(/\s+/);
-    // After comm: state, ppid, pgrp, session, … starttime (field 22 / index 19).
-    const state = fields[0];
-    const ppid = Number(fields[1]);
-    const pgid = Number(fields[2]);
-    const sid = Number(fields[3]);
-    const startTime = fields[19];
-    if (
-      state === undefined ||
-      !Number.isSafeInteger(ppid) ||
-      !Number.isSafeInteger(pgid) ||
-      !Number.isSafeInteger(sid) ||
-      startTime === undefined
-    ) {
-      return undefined;
-    }
+    const parsed = parseLinuxProcessStat(pid, NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8"));
+    if (parsed === undefined) return undefined;
     let executable: string | undefined;
     try {
       executable = NodeFS.readlinkSync(`/proc/${pid}/exe`);
     } catch {
       executable = undefined;
     }
-    return { executable, pgid, pid, ppid, sid, startTime, state };
+    return { ...parsed, executable };
+  } catch {
+    return undefined;
+  }
+}
+
+async function readLinuxProcessIdentityAsync(
+  pid: number,
+): Promise<AcpPosixProcessIdentity | undefined> {
+  try {
+    const parsed = parseLinuxProcessStat(
+      pid,
+      await NodeFS.promises.readFile(`/proc/${pid}/stat`, "utf8"),
+    );
+    if (parsed === undefined) return undefined;
+    let executable: string | undefined;
+    try {
+      executable = await NodeFS.promises.readlink(`/proc/${pid}/exe`);
+    } catch {
+      executable = undefined;
+    }
+    return { ...parsed, executable };
   } catch {
     return undefined;
   }
@@ -634,15 +662,64 @@ function readLinuxChildPids(pid: number): ReadonlyArray<number> {
   return [...childPids];
 }
 
+async function readLinuxChildPidsAsync(pid: number): Promise<ReadonlyArray<number>> {
+  const childPids = new Set<number>();
+  let taskIds: ReadonlyArray<string> = [];
+  try {
+    taskIds = (await NodeFS.promises.readdir(`/proc/${pid}/task`)).filter((entry) =>
+      /^[1-9][0-9]*$/.test(entry),
+    );
+  } catch {
+    return [];
+  }
+  const lists = await Promise.all(
+    taskIds.map((taskId) =>
+      NodeFS.promises.readFile(`/proc/${pid}/task/${taskId}/children`, "utf8").catch(() => ""),
+    ),
+  );
+  for (const raw of lists) {
+    for (const childPid of raw.trim().split(/\s+/).filter(Boolean).map(Number)) {
+      childPids.add(childPid);
+    }
+  }
+  return [...childPids];
+}
+
+const LINUX_PROC_SNAPSHOT_CONCURRENCY = 32;
+
+async function readLinuxProcessSnapshotAsync(): Promise<ReadonlyArray<AcpPosixProcessIdentity>> {
+  // By name only: withFileTypes lstats entries, which throws when a process exits mid-scan.
+  const entries = (await NodeFS.promises.readdir("/proc")).filter((entry) =>
+    /^[1-9][0-9]*$/.test(entry),
+  );
+  const results: Array<AcpPosixProcessIdentity> = [];
+  let cursor = 0;
+  const workerCount = Math.min(LINUX_PROC_SNAPSHOT_CONCURRENCY, entries.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= entries.length) return;
+        const identity = await readLinuxProcessIdentityAsync(Number(entries[index]!));
+        if (identity !== undefined) results.push(identity);
+      }
+    }),
+  );
+  return results;
+}
+
 function makeLinuxProcessTreeController(): AcpPosixProcessTreeController {
   return {
     childPidsOf: readLinuxChildPids,
+    childPidsOfAsync: readLinuxChildPidsAsync,
     childrenOf: (pid) =>
       readLinuxChildPids(pid).flatMap((childPid) => {
         const identity = readLinuxProcessIdentity(childPid);
         return identity === undefined ? [] : [identity];
       }),
     identity: readLinuxProcessIdentity,
+    identityAsync: readLinuxProcessIdentityAsync,
     snapshot: () =>
       // By name only: withFileTypes lstats entries, which throws when a process exits mid-scan.
       NodeFS.readdirSync("/proc").flatMap((entry) => {
@@ -650,6 +727,7 @@ function makeLinuxProcessTreeController(): AcpPosixProcessTreeController {
         const identity = readLinuxProcessIdentity(Number(entry));
         return identity === undefined ? [] : [identity];
       }),
+    snapshotAsync: readLinuxProcessSnapshotAsync,
     signalProcess: (pid, signal) => process.kill(pid, signal),
   };
 }
@@ -745,6 +823,114 @@ function observePosixOwnershipLedger(input: {
   }
 }
 
+const POSIX_OWNERSHIP_ACTIVE_INTERVAL_MS = 50;
+const POSIX_OWNERSHIP_IDLE_MAX_INTERVAL_MS = 500;
+
+async function observePosixOwnershipLedgerAsync(input: {
+  readonly childQueues: Map<number, Array<number>>;
+  readonly controller: AcpPosixProcessTreeController;
+  readonly frontier: Map<number, AcpOwnedPosixProcess>;
+  readonly ledger: Map<string, AcpOwnedPosixProcess>;
+  readonly maxProcesses?: number;
+  readonly root: AcpPosixOwnershipRoot;
+  readonly rootPid: number;
+}): Promise<boolean> {
+  const readIdentity = (pid: number) =>
+    input.controller.identityAsync !== undefined
+      ? input.controller.identityAsync(pid)
+      : Promise.resolve(input.controller.identity(pid));
+  const readChildPids = (pid: number) =>
+    input.controller.childPidsOfAsync !== undefined
+      ? input.controller.childPidsOfAsync(pid)
+      : Promise.resolve(input.controller.childPidsOf(pid));
+  let changed = false;
+  let rootIdentity: AcpPosixProcessIdentity | undefined = input.root.value;
+  if (rootIdentity === undefined) {
+    if (input.root.captureAttempted === true) {
+      throw new AcpProcessGroupTerminationError({
+        detail: `ACP process ${input.rootPid} exited before its ownership ledger was captured`,
+      });
+    }
+    input.root.captureAttempted = true;
+    rootIdentity = await readIdentity(input.rootPid);
+    if (rootIdentity === undefined) {
+      throw new AcpProcessGroupTerminationError({
+        detail: `ACP process ${input.rootPid} exited before its ownership ledger was captured`,
+      });
+    }
+    const parent = await readIdentity(rootIdentity.ppid);
+    const ownedRoot = {
+      ...rootIdentity,
+      parentExecutable: parent?.executable,
+      parentStartTime: parent?.startTime ?? "",
+    };
+    input.ledger.set(processIdentityKey(rootIdentity), ownedRoot);
+    input.frontier.set(rootIdentity.pid, ownedRoot);
+    input.root.value = ownedRoot;
+    changed = true;
+  }
+  const maxProcesses = Math.max(1, input.maxProcesses ?? Number.POSITIVE_INFINITY);
+  let remainingBudget = maxProcesses;
+  const pending = [...input.frontier.entries()];
+  const visited = new Set<number>();
+  while (pending.length > 0 && remainingBudget > 0) {
+    const entry = pending.shift();
+    if (entry === undefined) continue;
+    const [parentPid, parent] = entry;
+    input.frontier.delete(parentPid);
+    if (visited.has(parent.pid)) continue;
+    visited.add(parent.pid);
+    remainingBudget -= 1;
+    const observedParent = await readIdentity(parent.pid);
+    if (!samePosixProcessIdentity(parent, observedParent)) {
+      input.childQueues.delete(parent.pid);
+      changed = true;
+      continue;
+    }
+    const refreshedParent = { ...parent, ...observedParent };
+    input.ledger.set(processIdentityKey(refreshedParent), refreshedParent);
+    input.frontier.set(refreshedParent.pid, refreshedParent);
+    let queuedChildren = input.childQueues.get(refreshedParent.pid);
+    if (queuedChildren === undefined) {
+      if (remainingBudget === 0) continue;
+      remainingBudget -= 1;
+      queuedChildren = [...(await readChildPids(refreshedParent.pid))];
+    }
+    while (queuedChildren.length > 0 && remainingBudget > 0) {
+      const childPid = queuedChildren.shift();
+      if (childPid === undefined) continue;
+      remainingBudget -= 1;
+      const child = await readIdentity(childPid);
+      if (child === undefined) continue;
+      if (child.ppid !== parent.pid) continue;
+      let reservedPid = input.frontier.get(child.pid);
+      if (reservedPid !== undefined && !samePosixProcessIdentity(reservedPid, child)) {
+        input.frontier.delete(child.pid);
+        for (const [key, owned] of input.ledger.entries()) {
+          if (owned.pid === child.pid) input.ledger.delete(key);
+        }
+        reservedPid = undefined;
+        changed = true;
+      }
+      const childKey = processIdentityKey(child);
+      if (!input.ledger.has(childKey)) changed = true;
+      const owned =
+        reservedPid === undefined
+          ? {
+              ...child,
+              parentExecutable: refreshedParent.executable,
+              parentStartTime: refreshedParent.startTime,
+            }
+          : { ...reservedPid, ...child };
+      input.ledger.set(childKey, owned);
+      input.frontier.set(child.pid, owned);
+    }
+    if (queuedChildren.length === 0) input.childQueues.delete(refreshedParent.pid);
+    else input.childQueues.set(refreshedParent.pid, queuedChildren);
+  }
+  return changed || input.childQueues.size > 0;
+}
+
 function observePosixOwnershipLedgerContinuously(input: {
   readonly childQueues: Map<number, Array<number>>;
   readonly controller: AcpPosixProcessTreeController;
@@ -753,13 +939,24 @@ function observePosixOwnershipLedgerContinuously(input: {
   readonly root: AcpPosixOwnershipRoot;
   readonly rootPid: number;
 }): Effect.Effect<never> {
+  let idleTicks = 0;
   return Effect.forever(
     Effect.gen(function* () {
       const startedAt = yield* Clock.currentTimeMillis;
-      yield* Effect.sync(() => observePosixOwnershipLedger({ ...input, maxProcesses: 64 })).pipe(
-        Effect.exit,
-      );
-      const targetInterval = input.frontier.size <= 32 ? 25 : input.frontier.size <= 128 ? 50 : 100;
+      const result = yield* Effect.promise(() =>
+        observePosixOwnershipLedgerAsync({ ...input, maxProcesses: 64 }),
+      ).pipe(Effect.exit);
+      const active = Exit.isSuccess(result) && result.value;
+      idleTicks = active ? 0 : Math.min(idleTicks + 1, 4);
+      const baseInterval =
+        input.frontier.size <= 32
+          ? POSIX_OWNERSHIP_ACTIVE_INTERVAL_MS
+          : input.frontier.size <= 128
+            ? 100
+            : 200;
+      const targetInterval = active
+        ? baseInterval
+        : Math.min(POSIX_OWNERSHIP_IDLE_MAX_INTERVAL_MS, baseInterval * 2 ** idleTicks);
       const completedAt = yield* Clock.currentTimeMillis;
       yield* Effect.sleep(`${Math.max(5, targetInterval - (completedAt - startedAt))} millis`);
     }),
@@ -812,26 +1009,30 @@ function processDepth(
   return depth;
 }
 
-function capturePosixOwnershipLedger(input: {
+async function readPosixProcessSnapshot(
+  controller: AcpPosixProcessTreeController,
+  rootPid: number,
+): Promise<ReadonlyArray<AcpPosixProcessIdentity>> {
+  try {
+    return controller.snapshotAsync !== undefined
+      ? await controller.snapshotAsync()
+      : controller.snapshot();
+  } catch (cause) {
+    throw new AcpProcessGroupTerminationError({
+      cause,
+      detail: `Failed to snapshot ACP process tree ${rootPid}`,
+    });
+  }
+}
+
+async function capturePosixOwnershipLedger(input: {
   readonly controller: AcpPosixProcessTreeController;
   readonly ledger: Map<string, AcpOwnedPosixProcess>;
   readonly root?: AcpPosixOwnershipRoot;
   readonly rootPid: number;
   readonly table?: ReadonlyArray<AcpPosixProcessIdentity>;
-}): ReadonlyArray<AcpPosixProcessIdentity> {
-  let table: ReadonlyArray<AcpPosixProcessIdentity>;
-  if (input.table === undefined) {
-    try {
-      table = input.controller.snapshot();
-    } catch (cause) {
-      throw new AcpProcessGroupTerminationError({
-        cause,
-        detail: `Failed to snapshot ACP process tree ${input.rootPid}`,
-      });
-    }
-  } else {
-    table = input.table;
-  }
+}): Promise<ReadonlyArray<AcpPosixProcessIdentity>> {
+  const table = input.table ?? (await readPosixProcessSnapshot(input.controller, input.rootPid));
   const byPid = new Map(table.map((process) => [process.pid, process]));
   let rootIdentity: AcpPosixProcessIdentity | undefined =
     input.root?.value ??
@@ -914,12 +1115,38 @@ export function terminatePosixOwnedProcessTree(input: {
 
   const fail = (detail: string, cause?: unknown) =>
     new AcpProcessGroupTerminationError({ detail, ...(cause === undefined ? {} : { cause }) });
-  const snapshot = () => {
-    try {
-      return input.controller.snapshot();
-    } catch (cause) {
-      throw fail(`Failed to snapshot ACP process tree ${input.rootPid}`, cause);
+  const toTerminationError = (cause: unknown): AcpProcessGroupTerminationError =>
+    isAcpProcessGroupTerminationError(cause)
+      ? cause
+      : fail(`Failed to terminate ACP process tree ${input.rootPid}`, cause);
+  const snapshot = () => readPosixProcessSnapshot(input.controller, input.rootPid);
+  const readIdentity = (pid: number) =>
+    input.controller.identityAsync !== undefined
+      ? input.controller.identityAsync(pid)
+      : Promise.resolve(input.controller.identity(pid));
+  const readChildren = async (pid: number): Promise<ReadonlyArray<AcpPosixProcessIdentity>> => {
+    if (
+      input.controller.childPidsOfAsync === undefined ||
+      input.controller.identityAsync === undefined
+    ) {
+      return input.controller.childrenOf(pid);
     }
+    const childPids = await input.controller.childPidsOfAsync(pid);
+    const identities: Array<AcpPosixProcessIdentity> = [];
+    let cursor = 0;
+    const workerCount = Math.min(LINUX_PROC_SNAPSHOT_CONCURRENCY, childPids.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const index = cursor;
+          cursor += 1;
+          if (index >= childPids.length) return;
+          const identity = await input.controller.identityAsync!(childPids[index]!);
+          if (identity !== undefined) identities.push(identity);
+        }
+      }),
+    );
+    return identities;
   };
   const discover = (table: ReadonlyArray<AcpPosixProcessIdentity>) =>
     capturePosixOwnershipLedger({
@@ -929,20 +1156,32 @@ export function terminatePosixOwnedProcessTree(input: {
       rootPid: input.rootPid,
       table,
     });
-  const signalPhase = (signal: NodeJS.Signals, includeRoot: boolean) => {
-    const table = snapshot();
-    discover(table);
+  const signalPhase = async (signal: NodeJS.Signals, includeRoot: boolean) => {
+    const table = await snapshot();
+    await discover(table);
     const byPid = new Map(table.map((entry) => [entry.pid, entry]));
-    const current = input.controller.identity(process.pid);
+    const current = await readIdentity(process.pid);
     if (current === undefined) throw fail("Cannot identify the current Che process group");
     const ledgerByPid = new Map(
       [...ledger.values()].map((process) => [process.pid, process] as const),
     );
+    // Keyed by object: a queued candidate can predate a reparent recorded for its pid.
+    const depths = new Map<AcpPosixProcessIdentity, number>();
+    const depthOf = (candidate: AcpPosixProcessIdentity) => {
+      let depth = depths.get(candidate);
+      if (depth === undefined) {
+        depth = processDepth(candidate, ledgerByPid);
+        depths.set(candidate, depth);
+      }
+      return depth;
+    };
+    const sortPending = () => pending.sort((left, right) => depthOf(right) - depthOf(left));
     const pending = [...ledger.values()].filter(
       (candidate) =>
         (includeRoot || candidate.pid !== input.rootPid) &&
         samePosixProcessIdentity(candidate, byPid.get(candidate.pid)),
     );
+    sortPending();
     const retainedByPid = new Map(
       [...ledger.values()]
         .filter((owned) => samePosixProcessIdentity(owned, byPid.get(owned.pid)))
@@ -950,12 +1189,9 @@ export function terminatePosixOwnedProcessTree(input: {
     );
     const signalled = new Set<number>();
     while (pending.length > 0) {
-      pending.sort(
-        (left, right) => processDepth(right, ledgerByPid) - processDepth(left, ledgerByPid),
-      );
       const candidate = pending.shift();
       if (candidate === undefined || signalled.has(candidate.pid)) continue;
-      const observed = input.controller.identity(candidate.pid);
+      const observed = await readIdentity(candidate.pid);
       if (
         candidate.pid <= 1 ||
         candidate.pid === process.pid ||
@@ -966,7 +1202,8 @@ export function terminatePosixOwnedProcessTree(input: {
       ) {
         continue;
       }
-      for (const child of input.controller.childrenOf(candidate.pid)) {
+      let resort = false;
+      for (const child of await readChildren(candidate.pid)) {
         if (child.ppid !== candidate.pid) continue;
         const reservedPid = retainedByPid.get(child.pid);
         if (reservedPid !== undefined && !samePosixProcessIdentity(reservedPid, child)) continue;
@@ -978,6 +1215,10 @@ export function terminatePosixOwnedProcessTree(input: {
                 parentStartTime: observed.startTime,
               }
             : { ...reservedPid, ...child };
+        if (ledgerByPid.get(child.pid)?.ppid !== owned.ppid) {
+          depths.clear();
+          resort = true;
+        }
         ledger.set(processIdentityKey(child), owned);
         ledgerByPid.set(child.pid, owned);
         retainedByPid.set(child.pid, owned);
@@ -985,17 +1226,19 @@ export function terminatePosixOwnedProcessTree(input: {
         if (
           (includeRoot || child.pid !== input.rootPid) &&
           !signalled.has(child.pid) &&
-          samePosixProcessIdentity(owned, input.controller.identity(child.pid))
+          samePosixProcessIdentity(owned, await readIdentity(child.pid))
         ) {
           pending.push(owned);
+          resort = true;
         }
       }
+      if (resort) sortPending();
       try {
         // Node lacks pidfd_send_signal, so starttime checks still leave a read-to-kill race.
         input.controller.signalProcess(candidate.pid, signal);
         signalled.add(candidate.pid);
       } catch (cause) {
-        if (samePosixProcessIdentity(candidate, input.controller.identity(candidate.pid))) {
+        if (samePosixProcessIdentity(candidate, await readIdentity(candidate.pid))) {
           throw fail(`Failed to signal ACP process ${candidate.pid}`, cause);
         }
       }
@@ -1005,27 +1248,33 @@ export function terminatePosixOwnedProcessTree(input: {
   return Effect.gen(function* () {
     const passes = Math.max(2, Math.min(input.discoveryPasses ?? 4, 8));
     for (let pass = 0; pass < passes; pass += 1) {
-      yield* Effect.try({
+      yield* Effect.tryPromise({
         try: () => signalPhase("SIGTERM", false),
-        catch: (cause) => cause as AcpProcessGroupTerminationError,
+        catch: toTerminationError,
       });
       yield* Effect.sleep("10 millis");
     }
-    yield* Effect.try({
+    yield* Effect.tryPromise({
       try: () => signalPhase("SIGTERM", true),
-      catch: (cause) => cause as AcpProcessGroupTerminationError,
+      catch: toTerminationError,
     });
     const grace = input.grace ?? "1 second";
     if (grace !== 0) yield* Effect.sleep(grace);
     for (let pass = 0; pass < passes; pass += 1) {
-      yield* Effect.try({
+      yield* Effect.tryPromise({
         try: () => signalPhase("SIGKILL", true),
-        catch: (cause) => cause as AcpProcessGroupTerminationError,
+        catch: toTerminationError,
       });
       yield* Effect.sleep("10 millis");
     }
-    const finalTable = snapshot();
-    discover(finalTable);
+    const finalTable = yield* Effect.tryPromise({
+      try: () => snapshot(),
+      catch: toTerminationError,
+    });
+    yield* Effect.tryPromise({
+      try: () => discover(finalTable),
+      catch: toTerminationError,
+    });
     const survivors = new Map(finalTable.map((entry) => [entry.pid, entry]));
     const residual = [...ledger.values()].filter((owned) => {
       const observed = survivors.get(owned.pid);
@@ -1258,16 +1507,6 @@ type AcpInitializeState =
     }
   | { readonly _tag: "Started"; readonly result: EffectAcpSchema.InitializeResponse };
 
-interface AcpAssistantSegmentState {
-  readonly nextSegmentIndex: number;
-  readonly activeItemId?: string;
-}
-
-interface EnsureActiveAssistantSegmentResult {
-  readonly itemId: string;
-  readonly startedEvent?: Extract<AcpParsedSessionEvent, { readonly _tag: "AssistantItemStarted" }>;
-}
-
 interface AcpActivePrompt {
   readonly fiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
   readonly completed: Deferred.Deferred<void>;
@@ -1284,9 +1523,8 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 ): Effect.fn.Return<
   AcpSessionRuntime["Service"],
   EffectAcpErrors.AcpError,
-  ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+  ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
 > {
-  const random = yield* SecureRandom.SecureRandom;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const hostPlatform = yield* HostProcess.Platform;
   // Loading the transport also constructs the generated ACP codecs. Do it
@@ -1298,18 +1536,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const runtimeScope = yield* Scope.fork(yield* Scope.Scope);
   const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
-  const toolCallsRef = yield* Ref.make(new Map<string, AcpToolCallTrackedState>());
-  const shownToolCallIds = new Set<string>();
-  const assistantItemRuntimeId = yield* random.uuidV4().pipe(
-    Effect.mapError(
-      (cause) =>
-        new EffectAcpErrors.AcpTransportError({
-          detail: "Failed to generate an ACP assistant item runtime identifier.",
-          cause,
-        }),
-    ),
-  );
-  const assistantSegmentRef = yield* Ref.make<AcpAssistantSegmentState>({ nextSegmentIndex: 0 });
   const configOptionsRef = yield* SubscriptionRef.make(sessionConfigOptionsFromSetup(undefined));
   const initializeStateRef = yield* Ref.make<AcpInitializeState>({ _tag: "NotStarted" });
   const startStateRef = yield* Ref.make<AcpStartState>({ _tag: "NotStarted" });
@@ -1331,7 +1557,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const sessionLoadSemaphore = yield* Semaphore.make(1);
   const promptDispatchSemaphore = yield* Semaphore.make(1);
   const activePromptRef = yield* Ref.make<Option.Option<AcpActivePrompt>>(Option.none());
-  const assistantUpdatesOpenRef = yield* Ref.make(true);
   const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
   // When replay idle makes a loaded session usable first, the agent's real
   // session/load response is still pending; it is adopted once it arrives.
@@ -1403,7 +1628,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       return yield* Deferred.await(terminationRecorded);
     }
     yield* Effect.gen(function* () {
-      yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
       yield* Queue.offer(eventQueue, { _tag: "ConnectionTerminated", error: enriched });
       yield* options.onTermination?.(enriched) ?? Effect.void;
     }).pipe(Effect.ensuring(Deferred.succeed(terminationRecorded, undefined)));
@@ -1488,7 +1712,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           extendEnv: spawnExtendsEnv(options.spawn),
         });
   const commandLookupEnv = spawnExtendsEnv(options.spawn)
-    ? { ...process.env, ...options.spawn.env }
+    ? mergeEnvironmentVariables(yield* HostProcess.Environment, options.spawn.env, hostPlatform)
     : (options.spawn.env ?? {});
   const linuxCgroupLease =
     options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
@@ -1823,11 +2047,8 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           queue: eventQueue,
           modeStateRef,
           configOptionsRef,
-          toolCallsRef,
-          shownToolCallIds,
-          assistantSegmentRef,
-          assistantItemRuntimeId,
-          params: notification,
+          sessionId: notification.sessionId,
+          update: notification.update,
         }),
       ),
     );
@@ -1893,13 +2114,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         if (
           startState._tag !== "Started" ||
           notification.sessionId !== startState.result.sessionId
-        ) {
-          return;
-        }
-        if (
-          !(yield* Ref.get(assistantUpdatesOpenRef)) &&
-          (notification.update.sessionUpdate === "agent_message_chunk" ||
-            notification.update.sessionUpdate === "agent_thought_chunk")
         ) {
           return;
         }
@@ -2011,7 +2225,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     yield* Queue.offer(eventQueue, {
       _tag: "ConfigOptionsUpdated",
       configOptions,
-      rawPayload: response,
     });
   });
 
@@ -2066,8 +2279,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       sessionSetupResult,
       modelConfigId: nextModelConfigId,
     } satisfies AcpStartedState;
-    yield* Ref.set(toolCallsRef, new Map());
-    yield* Ref.set(assistantSegmentRef, { nextSegmentIndex: 0 });
     yield* Ref.set(startStateRef, { _tag: "Started", result: nextState });
     return nextState;
   });
@@ -2182,9 +2393,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   ): Effect.Effect<EffectAcpSchema.LoadSessionResponse, EffectAcpErrors.AcpError> =>
     sessionLoadSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const sessionLoadTimeout = Duration.fromInputUnsafe(
-          options.sessionLoadTimeout ?? defaultSessionLoadTimeout,
-        );
         const sessionLoadReplayIdleGap = Duration.fromInputUnsafe(
           options.sessionLoadReplayIdleGap ?? defaultSessionLoadReplayIdleGap,
         );
@@ -2212,7 +2420,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           // still bounds it and the runtime scope cancels it on shutdown.
           const responseFiber = yield* acp.agent
             .loadSession(loadPayload)
-            .pipe(Effect.timeoutOption(sessionLoadTimeout), Effect.forkIn(runtimeScope));
+            .pipe(Effect.timeoutOption(startupRequestTimeout), Effect.forkIn(runtimeScope));
           const awaitResponse = Fiber.join(responseFiber).pipe(
             Effect.map(Option.map((response) => ({ response, provisional: false }))),
           );
@@ -2231,7 +2439,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 })
               : awaitResponse;
           const loaded = yield* loadOrReplayIdle.pipe(
-            Effect.timeoutOption(sessionLoadTimeout),
+            Effect.timeoutOption(startupRequestTimeout),
             Effect.flatMap((result) =>
               Effect.fromOption(
                 Option.flatten(result),
@@ -2434,12 +2642,16 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
   const startOnce = Effect.gen(function* () {
     const initializeResult = yield* initialize;
+    const configuredAuthMethodId = (
+      typeof options.authMethodId === "function"
+        ? options.authMethodId(initializeResult)
+        : options.authMethodId
+    )?.trim();
 
     const authenticateAfterRequired = Effect.fn("AcpSessionRuntime.authenticateAfterRequired")(
       function* (
         authRequiredError: EffectAcpErrors.AcpError,
       ): Effect.fn.Return<void, EffectAcpErrors.AcpError> {
-        const configuredAuthMethodId = options.authMethodId?.trim();
         const authMethod = selectAcpAgentAuthMethod(
           initializeResult.authMethods,
           configuredAuthMethodId,
@@ -2541,7 +2753,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       // The configured method is authoritative here: Antigravity accepts
       // methods (API key, Vertex) it does not list in `initialize`.
       const authenticatePayload = {
-        methodId: options.authMethodId ?? "",
+        methodId: configuredAuthMethodId ?? "",
       } satisfies EffectAcpSchema.AuthenticateRequest;
       yield* runLoggedRequest(
         "authenticate",
@@ -2621,13 +2833,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     }
     const acknowledge = yield* Deferred.make<void>();
     yield* notificationSemaphore.withPermit(
-      Effect.gen(function* () {
-        if (Option.isNone(yield* Ref.get(activePromptRef))) {
-          yield* Ref.set(assistantUpdatesOpenRef, false);
-          yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
-        }
-        yield* Queue.offer(eventQueue, { _tag: "EventStreamBarrier", acknowledge });
-      }),
+      Queue.offer(eventQueue, { _tag: "EventStreamBarrier", acknowledge }),
     );
     yield* Effect.raceFirst(Deferred.await(acknowledge), Deferred.await(runtimeClosed));
   });
@@ -2660,9 +2866,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     // An agent drops a cancel that reaches it before the prompt it targets, so the cancel waits
     // until the prompt is queued, for at most the cancel timeout.
     const promptQueued = Option.isSome(activePrompt)
-      ? awaitPromptQueued(activePrompt.value).pipe(
-          Effect.timeoutOption(options.cancelTimeout ?? defaultCancelTimeout),
-        )
+      ? awaitPromptQueued(activePrompt.value).pipe(Effect.timeoutOption(cancelTimeout))
       : Effect.void;
     if (options.cancelBehavior !== "wait-for-prompt") {
       if (options.interruptPromptOnCancel === false) {
@@ -2689,7 +2893,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         yield* drainEvents;
       }
       return result;
-    }).pipe(Effect.timeoutOption(options.cancelTimeout ?? defaultCancelTimeout));
+    }).pipe(Effect.timeoutOption(cancelTimeout));
     if (Option.isNone(completed)) {
       const error = new EffectAcpErrors.AcpTransportError({
         operation: "call-rpc",
@@ -2908,8 +3112,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             promptDispatchSemaphore.withPermit(
               Effect.gen(function* () {
                 const started = yield* getStartedState;
-                yield* closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef });
-                yield* Ref.set(assistantUpdatesOpenRef, true);
                 const requestPayload = {
                   sessionId: started.sessionId,
                   ...payload,
@@ -2936,9 +3138,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ),
             (activePrompt) => {
               const settled = joinPrompt(activePrompt.fiber).pipe(
-                Effect.tap(() =>
-                  closeActiveAssistantSegment({ queue: eventQueue, assistantSegmentRef }),
-                ),
                 Effect.map((response) => ({ _tag: "Settled" as const, response })),
               );
               return promptOptions?.released === undefined
@@ -3057,7 +3256,7 @@ export const layer = (
 ): Layer.Layer<
   AcpSessionRuntime,
   EffectAcpErrors.AcpError,
-  ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom
+  ChildProcessSpawner.ChildProcessSpawner
 > => Layer.effect(AcpSessionRuntime, make(options));
 
 function sessionConfigOptionsFromSetup(
@@ -3095,126 +3294,79 @@ function isStartupMetadataUpdate(notification: EffectAcpSchema.SessionNotificati
   }
 }
 
+// The adapter handles text and tools directly; only session metadata and plans need this queue.
 const handleSessionUpdate =
   /* Provider events include streaming deltas; avoid a span for each update. */
   Effect.fnUntraced(function* ({
     queue,
     modeStateRef,
     configOptionsRef,
-    toolCallsRef,
-    shownToolCallIds,
-    assistantSegmentRef,
-    assistantItemRuntimeId,
-    params,
+    sessionId,
+    update,
   }: {
     readonly queue: Queue.Queue<AcpSessionRuntimeEvent>;
     readonly modeStateRef: Ref.Ref<AcpSessionModeState | undefined>;
     readonly configOptionsRef: SubscriptionRef.SubscriptionRef<
       ReadonlyArray<EffectAcpSchema.SessionConfigOption>
     >;
-    readonly toolCallsRef: Ref.Ref<Map<string, AcpToolCallTrackedState>>;
-    readonly shownToolCallIds: Set<string>;
-    readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
-    readonly assistantItemRuntimeId: string;
-    readonly params: EffectAcpSchema.SessionNotification;
+    readonly sessionId: string;
+    readonly update: EffectAcpSchema.SessionUpdate;
   }): Effect.fn.Return<void> {
-    if (params.update.sessionUpdate === "config_option_update") {
-      const configOptions = params.update.configOptions;
+    if (
+      update.sessionUpdate === "plan" ||
+      update.sessionUpdate === "plan_update" ||
+      update.sessionUpdate === "plan_removed"
+    ) {
+      for (const event of parseSessionUpdateEvent({ sessionId, update }).events) {
+        if (event._tag === "PlanUpdated") yield* Queue.offer(queue, event);
+      }
+    } else if (update.sessionUpdate === "available_commands_update") {
+      const { availableCommands } = update;
+      yield* Queue.offer(queue, { _tag: "AvailableCommandsUpdated", availableCommands });
+    } else if (update.sessionUpdate === "config_option_update") {
+      const { configOptions } = update;
+      const modeState = parseSessionModeState({ configOptions });
       yield* SubscriptionRef.set(configOptionsRef, configOptions);
-      yield* Ref.update(
-        modeStateRef,
-        (current) => parseSessionModeState({ configOptions }) ?? current,
-      );
-    }
-    const parsed = parseSessionUpdateEvent(params);
-    const modeId = parsed.modeId;
-    if (modeId !== undefined) {
+      if (modeState !== undefined) {
+        yield* Ref.set(modeStateRef, modeState);
+        yield* selectModeOption(configOptionsRef, modeState.currentModeId);
+      }
+      yield* Queue.offer(queue, { _tag: "ConfigOptionsUpdated", configOptions });
+    } else if (update.sessionUpdate === "current_mode_update") {
+      const modeId = update.currentModeId.trim();
+      // An empty ID is a mode an agent can advertise; a whitespace-only ID is not.
+      if (modeId === "" && update.currentModeId !== "") return;
       yield* Ref.update(modeStateRef, (current) =>
         current === undefined ? current : updateModeState(current, modeId),
       );
-      // A mode-only update would otherwise leave the mode option showing the old mode.
-      const configOptions = yield* SubscriptionRef.get(configOptionsRef);
-      const isStaleMode = (option: (typeof configOptions)[number]) =>
-        option.category === "mode" &&
-        option.type === "select" &&
-        option.currentValue !== modeId &&
-        (modeId !== "" || collectSessionConfigOptionValues(option).includes(""));
-      if (configOptions.some(isStaleMode)) {
-        yield* SubscriptionRef.set(
-          configOptionsRef,
-          configOptions.map((option) =>
-            option.type === "select" && isStaleMode(option)
-              ? { ...option, currentValue: modeId }
-              : option,
-          ),
-        );
-      }
-    }
-    for (const event of parsed.events) {
-      if (event._tag === "ToolCallUpdated") {
-        const { merged, decision, active } = yield* Ref.modify(toolCallsRef, (current) => {
-          const tracked = current.get(event.toolCall.toolCallId);
-          const previous = tracked?.state;
-          const nextToolCall = mergeToolCallState(previous, event.toolCall);
-          const decision = decideToolCallUpdateEmission({
-            previous,
-            next: nextToolCall,
-            lastEmittedDetailLength: tracked?.lastEmittedDetailLength,
-            skippedSinceEmit: tracked?.skippedSinceEmit ?? 0,
-          });
-          const next = new Map(current);
-          if (nextToolCall.status === "completed" || nextToolCall.status === "failed") {
-            next.delete(nextToolCall.toolCallId);
-          } else {
-            next.set(nextToolCall.toolCallId, {
-              state: nextToolCall,
-              lastEmittedDetailLength: decision.emit
-                ? toolCallProgressLength(nextToolCall)
-                : tracked?.lastEmittedDetailLength,
-              skippedSinceEmit: decision.skippedSinceEmit,
-            });
-          }
-          return [{ merged: nextToolCall, decision, active: tracked !== undefined }, next] as const;
-        });
-        if (!decision.emit) {
-          continue;
-        }
-        if (!shownToolCallIds.has(merged.toolCallId)) {
-          shownToolCallIds.add(merged.toolCallId);
-          if (shownToolCallIds.size > MAX_SHOWN_TOOL_CALL_IDS) {
-            shownToolCallIds.delete(shownToolCallIds.values().next().value!);
-          }
-          if (!active) yield* closeActiveAssistantSegment({ queue, assistantSegmentRef });
-        }
-        yield* Queue.offer(queue, {
-          _tag: "ToolCallUpdated",
-          toolCall: merged,
-          rawPayload: event.rawPayload,
-        });
-        continue;
-      }
-      if (event._tag === "ContentDelta") {
-        if (event.text.trim().length === 0) {
-          const assistantSegmentState = yield* Ref.get(assistantSegmentRef);
-          if (!assistantSegmentState.activeItemId) {
-            continue;
-          }
-        }
-        const itemId = yield* ensureActiveAssistantSegment({
-          queue,
-          assistantSegmentRef,
-          sessionId: params.sessionId,
-          assistantItemRuntimeId,
-        });
-        yield* Queue.offer(queue, {
-          ...event,
-          itemId,
-        });
-        continue;
-      }
-      yield* Queue.offer(queue, event);
+      yield* selectModeOption(configOptionsRef, modeId);
     }
   });
+
+// A mode-only update would otherwise leave the mode option showing the old mode.
+const selectModeOption = Effect.fnUntraced(function* (
+  configOptionsRef: SubscriptionRef.SubscriptionRef<
+    ReadonlyArray<EffectAcpSchema.SessionConfigOption>
+  >,
+  modeId: string,
+) {
+  const configOptions = yield* SubscriptionRef.get(configOptionsRef);
+  const isStaleMode = (option: (typeof configOptions)[number]) =>
+    option.category === "mode" &&
+    option.type === "select" &&
+    option.currentValue !== modeId &&
+    (modeId !== "" || collectSessionConfigOptionValues(option).includes(""));
+  if (configOptions.some(isStaleMode)) {
+    yield* SubscriptionRef.set(
+      configOptionsRef,
+      configOptions.map((option) =>
+        option.type === "select" && isStaleMode(option)
+          ? { ...option, currentValue: modeId }
+          : option,
+      ),
+    );
+  }
+});
 
 function updateModeState(modeState: AcpSessionModeState, nextModeId: string): AcpSessionModeState {
   const normalized = nextModeId.trim();
@@ -3228,68 +3380,3 @@ function updateModeState(modeState: AcpSessionModeState, nextModeId: string): Ac
       }
     : modeState;
 }
-
-const assistantItemId = (sessionId: string, runtimeId: string, segmentIndex: number) =>
-  `assistant:${sessionId}:runtime:${runtimeId}:segment:${segmentIndex}`;
-
-const ensureActiveAssistantSegment = ({
-  queue,
-  assistantSegmentRef,
-  sessionId,
-  assistantItemRuntimeId,
-}: {
-  readonly queue: Queue.Queue<AcpSessionRuntimeEvent>;
-  readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
-  readonly sessionId: string;
-  readonly assistantItemRuntimeId: string;
-}) =>
-  Ref.modify<AcpAssistantSegmentState, EnsureActiveAssistantSegmentResult>(
-    assistantSegmentRef,
-    (current) => {
-      if (current.activeItemId) {
-        return [{ itemId: current.activeItemId }, current] as const;
-      }
-      const itemId = assistantItemId(sessionId, assistantItemRuntimeId, current.nextSegmentIndex);
-      return [
-        {
-          itemId,
-          startedEvent: {
-            _tag: "AssistantItemStarted",
-            itemId,
-          } satisfies Extract<AcpParsedSessionEvent, { readonly _tag: "AssistantItemStarted" }>,
-        },
-        {
-          nextSegmentIndex: current.nextSegmentIndex + 1,
-          activeItemId: itemId,
-        } satisfies AcpAssistantSegmentState,
-      ] as const;
-    },
-  ).pipe(
-    Effect.flatMap((result) =>
-      result.startedEvent
-        ? Queue.offer(queue, result.startedEvent).pipe(Effect.as(result.itemId))
-        : Effect.succeed(result.itemId),
-    ),
-  );
-
-const closeActiveAssistantSegment = ({
-  queue,
-  assistantSegmentRef,
-}: {
-  readonly queue: Queue.Queue<AcpSessionRuntimeEvent>;
-  readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
-}) =>
-  Ref.modify(assistantSegmentRef, (current) => {
-    if (!current.activeItemId) {
-      return [undefined, current] as const;
-    }
-    return [
-      {
-        _tag: "AssistantItemCompleted",
-        itemId: current.activeItemId,
-      } satisfies AcpParsedSessionEvent,
-      {
-        nextSegmentIndex: current.nextSegmentIndex,
-      } satisfies AcpAssistantSegmentState,
-    ] as const;
-  }).pipe(Effect.flatMap((event) => (event ? Queue.offer(queue, event) : Effect.void)));

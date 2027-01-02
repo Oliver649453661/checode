@@ -1,6 +1,14 @@
 import { fileBasename } from "@cheche/shared/path";
 import { msg, part, plural } from "gt-i18n";
-import { createContext, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   createListDataSource,
   List,
@@ -101,7 +109,24 @@ export function ChangedFilesInspectorPane(props: {
   const theme = useTheme();
   const m = useMessages();
   const insets = useSafeArea("left", "right", "bottom");
-  const [rows] = useState(() => createListDataSource<Rows>());
+  const onSelect = useRef(props.onSelectFile);
+  useLayoutEffect(() => {
+    onSelect.current = props.onSelectFile;
+  }, [props.onSelectFile]);
+  const selectFile = useCallback((id: string) => onSelect.current(id), []);
+  const [rows] = useState(() =>
+    createListDataSource<Rows>({
+      isContentEqualByType: {
+        file: ({ data: a }, { data: b }) =>
+          a.selected === b.selected &&
+          a.viewed === b.viewed &&
+          a.file.id === b.file.id &&
+          a.file.path === b.file.path &&
+          a.file.additions === b.file.additions &&
+          a.file.deletions === b.file.deletions,
+      },
+    }),
+  );
 
   useEffect(() => {
     const items: Array<ListItem<Rows>> = props.files.map((file) => ({
@@ -127,7 +152,7 @@ export function ChangedFilesInspectorPane(props: {
   );
 
   return (
-    <SelectFileContext.Provider value={props.onSelectFile}>
+    <SelectFileContext.Provider value={selectFile}>
       <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
         <NavigationBar title={{ text: m(msg("Changed files")), subtitle }} />
         <List

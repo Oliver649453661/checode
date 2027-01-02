@@ -1,6 +1,6 @@
 {
   "fill": {
-    "solid": "display-p3:0.00000,0.00000,0.00000,1.00000"
+    "solid": "display-p3:0.98000,0.98000,1.00000,1.00000"
   },
   "groups": [
     {
@@ -26,21 +26,22 @@
     {
       "layers": [
         {
-          "image-name": "text.svg",
-          "name": "Text",
+          "glass": false,
+          "image-name": "checode.png",
+          "name": "CheCode 2A",
           "position": {
-            "scale": 8.5,
-            "translation-in-points": [0, -40]
+            "scale": 1.14,
+            "translation-in-points": [-8, -46]
           }
         }
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.5
+        "opacity": 0
       },
       "translucency": {
-        "enabled": true,
-        "value": 0.5
+        "enabled": false,
+        "value": 0
       }
     }
   ],

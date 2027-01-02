@@ -46,6 +46,36 @@ export type IssueActor = typeof IssueActor.Type;
 export const IssueLabel = PullRequestLabel;
 export type IssueLabel = typeof IssueLabel.Type;
 
+const IssueBlockerFields = {
+  blocked: Schema.optionalKey(Schema.Boolean),
+  openBlockerCount: Schema.optionalKey(NonNegativeInt),
+};
+
+export const SourceControlLinkSubject = Schema.Struct({
+  title: Schema.String,
+  body: Schema.NullOr(Schema.String),
+  kind: Schema.optionalKey(Schema.Literals(["issue", "pull-request"])),
+  labels: Schema.optionalKey(Schema.Array(IssueLabel)),
+  ...IssueBlockerFields,
+});
+export type SourceControlLinkSubject = typeof SourceControlLinkSubject.Type;
+
+export const IssueLinkMetadata = Schema.Struct({
+  kind: Schema.optionalKey(Schema.Literal("issue")),
+  labels: SourceControlLinkSubject.fields.labels,
+  ...IssueBlockerFields,
+});
+export type IssueLinkMetadata = typeof IssueLinkMetadata.Type;
+
+export function issueLinkMetadata(issue: IssueLinkMetadata): IssueLinkMetadata {
+  return {
+    ...(issue.kind === undefined ? {} : { kind: issue.kind }),
+    ...(issue.labels === undefined ? {} : { labels: issue.labels }),
+    ...(issue.blocked === undefined ? {} : { blocked: issue.blocked }),
+    ...(issue.openBlockerCount === undefined ? {} : { openBlockerCount: issue.openBlockerCount }),
+  };
+}
+
 /**
  * Where an issue stands: the tracker's own name for the state ("In Review", "Closed as not
  * planned"), which is what people read and what a move is asked for by, and the category every
@@ -116,6 +146,8 @@ export type IssueCandidatesInput = typeof IssueCandidatesInput.Type;
 
 /** One row of a listing. Carries everything a list needs and nothing a detail needs. */
 export const IssueSummary = Schema.Struct({
+  ...IssueBlockerFields,
+  kind: IssueLinkMetadata.fields.kind,
   tracker: IssueTrackerKind,
   host: TrimmedNonEmptyString,
   scope: TrimmedNonEmptyString,
@@ -573,6 +605,7 @@ export type ThreadIssueKey = typeof ThreadIssueKey.Type;
  * detail panel needs; `url` is what the agent or user handed over.
  */
 export const ThreadIssueLink = Schema.Struct({
+  ...IssueLinkMetadata.fields,
   ...ThreadIssueKey.fields,
   projectId: ProjectId,
   url: TrimmedNonEmptyString,

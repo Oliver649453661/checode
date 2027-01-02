@@ -70,7 +70,7 @@ const VIEWER_PERMISSIONS: IssueViewerPermissions = {
 
 const REST_API_VERSION = "7.1";
 const PAGE_SIZE = 100;
-const CLOSED_STATES_TTL = Duration.minutes(10);
+const WORK_ITEM_TYPES_TTL = Duration.minutes(10);
 /** Updates are read a page per `az` process, oldest first, so a long history is bounded. */
 const UPDATE_PAGE_LIMIT = 5;
 /** Linked pull requests are read one `az` process each, so a work item's links are bounded. */
@@ -342,7 +342,15 @@ export const make: Effect.Effect<
     });
   }, Effect.scoped);
 
-  const workItemTypes = (input: {
+  type WorkItemTypes = ReadonlyArray<{
+    readonly name: string;
+    readonly isDisabled?: boolean | undefined;
+    readonly states?:
+      | ReadonlyArray<{ readonly name: string; readonly category: string }>
+      | undefined;
+  }>;
+
+  const fetchWorkItemTypes = (input: {
     readonly cwd: string;
     readonly operation: string;
     readonly organization: string;
@@ -358,35 +366,58 @@ export const make: Effect.Effect<
         "{value: value[].{name: name, isDisabled: isDisabled || `false`, states: (states || `[]`)[].{name: name, category: category}}}",
       ],
       decode: decodeAs(decodeTypes),
-    }).pipe(Effect.map((types) => types.value));
+    }).pipe(Effect.map((types): WorkItemTypes => types.value));
 
-  // Shares one in-flight workflow read per project; only a success replaces the cached states.
+  // Shares one in-flight workflow read per project; only a success replaces the cached types.
   const workflowReads = yield* Cache.makeWith(
     (key: string) => {
       const [cwd, organization, project] = JSON.parse(key) as [string, string, string];
-      return workItemTypes({ cwd, organization, project, operation: "listIssues" }).pipe(
-        Effect.map(closedStateNames),
-        Effect.tap((closed) => Cache.set(listClosedStates, key, closed)),
+      return fetchWorkItemTypes({ cwd, organization, project, operation: "listIssues" }).pipe(
+        Effect.tap((types) => Cache.set(cachedWorkItemTypes, key, types)),
       );
     },
     { capacity: Infinity, timeToLive: () => Duration.zero },
   );
-  // Each `az` call costs seconds of startup, and a project's states rarely change.
-  const listClosedStates: Cache.Cache<string, ClosedStates, IssueTrackerError> =
+  // Each `az` call costs seconds of startup, and a project's workflow types rarely change.
+  const cachedWorkItemTypes: Cache.Cache<string, WorkItemTypes, IssueTrackerError> =
     yield* Cache.makeWith((key: string) => Cache.get(workflowReads, key), {
       capacity: 256,
-      timeToLive: (exit) => (Exit.isSuccess(exit) ? CLOSED_STATES_TTL : Duration.zero),
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? WORK_ITEM_TYPES_TTL : Duration.zero),
     });
 
-  const workItem = (input: {
+  const workItemTypes = (input: {
     readonly cwd: string;
     readonly operation: string;
     readonly organization: string;
     readonly project: string;
+    readonly refresh?: boolean;
+  }) => {
+    const key = JSON.stringify([input.cwd, input.organization, input.project]);
+    const load =
+      input.refresh === true ? Cache.get(workflowReads, key) : Cache.get(cachedWorkItemTypes, key);
+    return load.pipe(
+      Effect.mapError((error) =>
+        error.operation === input.operation
+          ? error
+          : new IssueTrackerError({
+              tracker: error.tracker,
+              operation: input.operation,
+              reason: error.reason,
+              detail: error.detail,
+              ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
+              ...(error.cause === undefined ? {} : { cause: error.cause }),
+            }),
+      ),
+    );
+  };
+
+  const fetchWorkItemRaw = (input: {
+    readonly cwd: string;
+    readonly operation: string;
+    readonly organization: string;
     readonly number: number;
-    readonly closed: ClosedStates;
-  }): Effect.Effect<AzureDevOpsWorkItem, IssueTrackerError> =>
-    read({
+  }) =>
+    run({
       cwd: input.cwd,
       operation: input.operation,
       args: [
@@ -402,19 +433,38 @@ export const make: Effect.Effect<
         "--expand",
         "relations",
       ],
-      decode: (raw) => decodeWorkItemJson(raw, input.closed),
-    }).pipe(
-      Effect.filterOrFail(
-        (item) => item !== null,
-        () => notFound(input.operation),
-      ),
-      // `az` addresses a work item by organization and id alone, so one from another project
-      // answers too; the scope names a project, and an item outside it is not this scope's.
-      Effect.filterOrFail(
-        (item) => item.project?.toLowerCase() === input.project.toLowerCase(),
-        () => notFound(input.operation),
-      ),
-    );
+    });
+
+  const decodeWorkItemChecked = (
+    raw: string,
+    input: {
+      readonly operation: string;
+      readonly project: string;
+      readonly closed: ClosedStates;
+    },
+  ): Effect.Effect<AzureDevOpsWorkItem, IssueTrackerError> => {
+    const decoded = decodeWorkItemJson(raw, input.closed);
+    if (Result.isFailure(decoded)) {
+      return Effect.fail(unreadable(input.operation, decoded.failure));
+    }
+    const item = decoded.success;
+    // `az` addresses a work item by organization and id alone, so one from another project
+    // answers too; the scope names a project, and an item outside it is not this scope's.
+    if (item === null || item.project?.toLowerCase() !== input.project.toLowerCase()) {
+      return Effect.fail(notFound(input.operation));
+    }
+    return Effect.succeed(item);
+  };
+
+  const workItem = (input: {
+    readonly cwd: string;
+    readonly operation: string;
+    readonly organization: string;
+    readonly project: string;
+    readonly number: number;
+    readonly closed: ClosedStates;
+  }): Effect.Effect<AzureDevOpsWorkItem, IssueTrackerError> =>
+    fetchWorkItemRaw(input).pipe(Effect.flatMap((raw) => decodeWorkItemChecked(raw, input)));
 
   /** The work item as `az` addresses it, or a not-found for a key that names no id. */
   const target = (
@@ -458,16 +508,16 @@ export const make: Effect.Effect<
       decode: decodeCommentsJson,
     }).pipe(Effect.map((page) => ({ ...page, comments: page.comments.toReversed() })));
 
-  const updates = Effect.fn("AzureDevOpsIssueTracker.updates")(function* (input: {
+  const fetchUpdatePages = Effect.fn("AzureDevOpsIssueTracker.fetchUpdatePages")(function* (input: {
     readonly cwd: string;
     readonly organization: string;
     readonly project: string;
     readonly number: number;
-    readonly closed: ClosedStates;
   }) {
-    const events: IssueEvent[] = [];
+    const pages: Array<string> = [];
+    const emptyClosed: ClosedStates = new Set();
     for (let page = 0; page < UPDATE_PAGE_LIMIT; page += 1) {
-      const answer = yield* read({
+      const raw = yield* run({
         cwd: input.cwd,
         operation: "getIssue",
         args: invokeArgs({
@@ -476,12 +526,15 @@ export const make: Effect.Effect<
           route: [`id=${input.number}`],
           query: [`$top=${PAGE_SIZE}`, ...(page === 0 ? [] : [`$skip=${page * PAGE_SIZE}`])],
         }),
-        decode: (raw) => decodeUpdatesJson(raw, input.closed),
       });
-      events.push(...answer.events);
-      if (answer.count < PAGE_SIZE) break;
+      const decoded = decodeUpdatesJson(raw, emptyClosed);
+      if (Result.isFailure(decoded)) {
+        return yield* unreadable("getIssue", decoded.failure);
+      }
+      pages.push(raw);
+      if (decoded.success.count < PAGE_SIZE) break;
     }
-    return events;
+    return pages;
   });
 
   const linkedPullRequests = (input: {
@@ -608,12 +661,14 @@ export const make: Effect.Effect<
       const created = input.sort === "created";
       const dateField = created ? "[System.CreatedDate]" : "[System.ChangedDate]";
       return yield* scoped("listIssues", input).pipe(
-        Effect.flatMap((scope) => {
-          const key = JSON.stringify([input.cwd, scope.organization, scope.project]);
-          const refresh = cursor === undefined && input.refresh === true;
-          const closed = refresh ? Cache.get(workflowReads, key) : Cache.get(listClosedStates, key);
-          return closed.pipe(Effect.map((closed) => ({ scope, closed })));
-        }),
+        Effect.flatMap((scope) =>
+          workItemTypes({
+            ...scope,
+            cwd: input.cwd,
+            operation: "listIssues",
+            refresh: cursor === undefined && input.refresh === true,
+          }).pipe(Effect.map((types) => ({ scope, closed: closedStateNames(types) }))),
+        ),
         Effect.flatMap(({ scope, closed }) =>
           invokeWithBody({
             cwd: input.cwd,
@@ -692,43 +747,51 @@ export const make: Effect.Effect<
       );
     }),
 
-    getIssue: (input) =>
-      target("getIssue", input).pipe(
-        Effect.flatMap((scope) =>
-          workItemTypes({ ...scope, cwd: input.cwd, operation: "getIssue" }).pipe(
-            Effect.flatMap((types) => {
-              const closed = closedStateNames(types);
-              return workItem({ ...scope, cwd: input.cwd, operation: "getIssue", closed }).pipe(
-                Effect.map((item) => ({ item, closed, states: workItemStates(types, item) })),
-              );
-            }),
-            Effect.flatMap(({ item, closed, states }) =>
-              Effect.all(
-                [
-                  comments({ ...scope, cwd: input.cwd, operation: "getIssue" }),
-                  updates({ ...scope, cwd: input.cwd, closed }),
-                  linkedPullRequests({ cwd: input.cwd, organization: scope.organization, item }),
-                ],
-                { concurrency: 3 },
-              ).pipe(
-                Effect.map(([conversation, events, links]) => ({
-                  ...item,
-                  // Its type's own entry, so the category is the one that type gives the name.
-                  state: states.find((state) => state.name === item.state.name) ?? item.state,
-                  states,
-                  // Nothing cheap names the viewer here; the service already read it per host.
-                  viewer: null,
-                  viewerPermissions: VIEWER_PERMISSIONS,
-                  comments: conversation.comments,
-                  commentsCursor: conversation.nextCursor,
-                  events,
-                  linkedPullRequests: links,
-                })),
-              ),
-            ),
-          ),
-        ),
-      ),
+    getIssue: Effect.fn("AzureDevOpsIssueTracker.getIssue")(function* (input) {
+      const scope = yield* target("getIssue", input);
+      const [types, rawItem, conversation, updatePages] = yield* Effect.all(
+        [
+          workItemTypes({ ...scope, cwd: input.cwd, operation: "getIssue" }),
+          fetchWorkItemRaw({ ...scope, cwd: input.cwd, operation: "getIssue" }),
+          comments({ ...scope, cwd: input.cwd, operation: "getIssue" }),
+          fetchUpdatePages({ ...scope, cwd: input.cwd }),
+        ],
+        { concurrency: 4 },
+      );
+      const closed = closedStateNames(types);
+      const item = yield* decodeWorkItemChecked(rawItem, {
+        operation: "getIssue",
+        project: scope.project,
+        closed,
+      });
+      const events: Array<IssueEvent> = [];
+      for (const page of updatePages) {
+        const decoded = decodeUpdatesJson(page, closed);
+        if (Result.isFailure(decoded)) {
+          return yield* unreadable("getIssue", decoded.failure);
+        }
+        events.push(...decoded.success.events);
+      }
+      const states = workItemStates(types, item);
+      const links = yield* linkedPullRequests({
+        cwd: input.cwd,
+        organization: scope.organization,
+        item,
+      });
+      return {
+        ...item,
+        // Its type's own entry, so the category is the one that type gives the name.
+        state: states.find((state) => state.name === item.state.name) ?? item.state,
+        states,
+        // Nothing cheap names the viewer here; the service already read it per host.
+        viewer: null,
+        viewerPermissions: VIEWER_PERMISSIONS,
+        comments: conversation.comments,
+        commentsCursor: conversation.nextCursor,
+        events,
+        linkedPullRequests: links,
+      };
+    }),
 
     getComments: (input) =>
       target("getComments", input).pipe(

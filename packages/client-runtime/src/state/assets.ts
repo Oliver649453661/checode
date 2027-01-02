@@ -30,6 +30,8 @@ import { createEnvironmentQueryAtomFamily } from "./runtime.ts";
 const ASSET_URL_REFRESH_INTERVAL_MS = 30 * 60_000;
 const ASSET_URL_IDLE_TTL_MS = 60 * 60_000;
 export const ASSET_URL_MAX_IN_FLIGHT = 6;
+export const ASSET_URL_NOT_FOUND_COOLDOWN_MS = 60_000;
+export const ASSET_URL_REMINT_COOLDOWN_MS = 15_000;
 
 export class InvalidAssetCollectionKeyError extends Schema.TaggedError<InvalidAssetCollectionKeyError>()(
   "InvalidAssetCollectionKeyError",
@@ -132,6 +134,17 @@ export function assetUrlStateFromResult(
   };
 }
 
+export interface OpenAssetUrl {
+  readonly url: string | null;
+  readonly isLoaded: boolean;
+}
+
+export function retainLoadedAssetUrl(open: OpenAssetUrl, latest: string | null): OpenAssetUrl {
+  return latest === null || latest === open.url || open.isLoaded
+    ? open
+    : { url: latest, isLoaded: false };
+}
+
 type AssetUrlTarget = {
   readonly environmentId: EnvironmentId;
   readonly input: { readonly resource: AssetResource };
@@ -145,6 +158,37 @@ const isSettled = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
   !AsyncResult.isInitial(result) && !result.waiting;
 
 const KEEP_URL_MIN_LIFE_MS = 5 * 60_000;
+
+const ASSET_NOT_FOUND_ERROR_TAGS = new Set([
+  "AssetWorkspaceAssetNotFoundError",
+  "AssetWorkspaceContextNotFoundError",
+  "AssetAttachmentNotFoundError",
+  "AssetProjectFaviconNotFoundError",
+]);
+
+type AssetUrlResult = AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>;
+
+const isAssetNotFoundFailure = (result: AssetUrlResult) => {
+  if (result._tag !== "Failure") return false;
+  const tag = (Cause.squash(result.cause) as { readonly _tag?: unknown } | null)?._tag;
+  return typeof tag === "string" && ASSET_NOT_FOUND_ERROR_TAGS.has(tag);
+};
+
+const MANUAL_REFRESH_SUFFIX = /(?:^|:)(refresh:\d+)$/;
+const manualRefreshSuffix = (revision: string | null) =>
+  revision === null ? null : (MANUAL_REFRESH_SUFFIX.exec(revision)?.[1] ?? null);
+
+interface RevisionedMintState {
+  revision: string | null;
+  lastMintAt: number | null;
+  notFoundAt: number | null;
+}
+
+export interface RevisionedAssetUrlOptions {
+  readonly now?: () => number;
+  readonly notFoundCooldownMs?: number;
+  readonly reMintCooldownMs?: number;
+}
 
 /**
  * A re-mint signs a new URL even when the file is unchanged, and a new URL reloads the image.
@@ -169,22 +213,22 @@ function keepUnchangedFile(
 }
 
 /**
- * The URL is minted per resource and shared across revisions, so reading a
- * different revision (even an earlier one after a revert) re-mints it. An
- * in-flight mint is shared only on first read; after an edit the server must
- * re-read the file, so the re-mint waits for that mint to settle.
+ * Re-mints shared asset URLs across workspace revisions while throttling automatic
+ * background ticks and negative-caching NotFound failures per resource.
  */
 export function makeRevisionedAssetUrlFamily(
   createUrl: (
     target: AssetUrlTarget,
   ) => Atom.Atom<AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>>,
-  now: () => number = Date.now,
+  nowOrOptions: (() => number) | RevisionedAssetUrlOptions = Date.now,
 ) {
-  // Outside the nodes: a node is dropped once unmounted, and the next read of
-  // its revision must still see the revisions minted since. Never pruned on
-  // purpose: pruning would forget the revision and re-mint on the next mount.
-  // It holds one short entry per file shown, and goes with the registry.
-  const mintedUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, string | null>>();
+  const opts = typeof nowOrOptions === "function" ? { now: nowOrOptions } : nowOrOptions;
+  const now = opts.now ?? Date.now;
+  const notFoundCooldownMs = opts.notFoundCooldownMs ?? ASSET_URL_NOT_FOUND_COOLDOWN_MS;
+  const reMintCooldownMs = opts.reMintCooldownMs ?? ASSET_URL_REMINT_COOLDOWN_MS;
+
+  // Per-registry records survive unmounted nodes so remounts and rapid revision ticks share cooldowns.
+  const mintedUnder = new WeakMap<AtomRegistry.AtomRegistry, Map<string, RevisionedMintState>>();
   // Also per resource: a new revision builds a new node, which must keep the URL on screen.
   const shownUnder = new WeakMap<
     AtomRegistry.AtomRegistry,
@@ -202,33 +246,72 @@ export function makeRevisionedAssetUrlFamily(
           minted = new Map();
           mintedUnder.set(get.registry, minted);
         }
-        const firstRead = !minted.has(resourceKey);
-        let pending = minted.get(resourceKey) !== revision;
+        const existing = minted.get(resourceKey);
+        const firstRead = existing === undefined;
+        const refreshTag = manualRefreshSuffix(revision);
+        const explicitRefresh =
+          refreshTag !== null && refreshTag !== manualRefreshSuffix(existing?.revision ?? null);
+        let pending = firstRead || existing.revision !== revision;
+
+        const commitSettled = (
+          value: AssetUrlResult,
+          time: number,
+          state: RevisionedMintState | undefined,
+          notFound: boolean,
+        ) => {
+          const cooldownBase = notFound ? (state?.notFoundAt ?? null) : (state?.lastMintAt ?? null);
+          const refresh =
+            explicitRefresh ||
+            cooldownBase === null ||
+            (value._tag === "Success" && value.value.expiresAt - time <= KEEP_URL_MIN_LIFE_MS) ||
+            time - cooldownBase >= (notFound ? notFoundCooldownMs : reMintCooldownMs);
+          minted.set(resourceKey, {
+            revision,
+            lastMintAt: refresh ? time : (state?.lastMintAt ?? time),
+            notFoundAt: refresh ? null : notFound ? (state?.notFoundAt ?? time) : null,
+          });
+          if (refresh) get.refresh(query);
+        };
+
         const current = get.once(query);
-        if (pending && (firstRead || isSettled(current))) {
+        const currentSettled = isSettled(current);
+        let initialTime: number | undefined;
+        if (pending && (firstRead || currentSettled)) {
           pending = false;
-          minted.set(resourceKey, revision);
-          if (isSettled(current)) get.refresh(query);
+          if (currentSettled) {
+            initialTime = now();
+            commitSettled(current, initialTime, existing, isAssetNotFoundFailure(current));
+          } else {
+            minted.set(resourceKey, { revision, lastMintAt: null, notFoundAt: null });
+          }
         }
         let shownByResource = shownUnder.get(get.registry);
         if (shownByResource === undefined) {
           shownByResource = new Map();
           shownUnder.set(get.registry, shownByResource);
         }
-        const show = (value: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>) => {
+        const show = (value: AssetUrlResult, at?: number) => {
           const previous = shownByResource.get(resourceKey);
-          const shown = previous === undefined ? value : keepUnchangedFile(previous, value, now());
+          const shown =
+            previous === undefined ? value : keepUnchangedFile(previous, value, at ?? now());
           shownByResource.set(resourceKey, shown);
           return shown;
         };
         get.subscribe(query, (value) => {
-          get.setSelf(show(value));
-          if (!pending || !isSettled(value)) return;
+          const at = now();
+          get.setSelf(show(value, at));
+          if (!isSettled(value)) return;
+          const state = minted.get(resourceKey);
+          const notFound = isAssetNotFoundFailure(value);
+          if (state !== undefined) {
+            state.lastMintAt = at;
+            state.notFoundAt = notFound ? at : null;
+          }
+          if (!pending) return;
           pending = false;
-          minted.set(resourceKey, revision);
-          get.refresh(query);
+          commitSettled(value, at, state, notFound);
         });
-        return show(get.once(query));
+        return show(get.once(query), initialTime);
       },
       { initialValueTarget: query },
       // No idle TTL: each mount rebuilds the node, so a revision read again after

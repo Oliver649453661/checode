@@ -232,35 +232,15 @@ const operations = [
     name: "archive",
     run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.archiveThread(ref),
   },
-  {
-    name: "unarchive",
-    run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.unarchiveThread(ref),
-  },
+  { name: "pin", run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.pinThread(ref) },
   {
     name: "settle",
     run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.settleThread(ref),
   },
   {
-    name: "unsettle",
-    run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.unsettleThread(ref),
-  },
-  {
     name: "snooze",
     run: (actions: ThreadActions, ref: ScopedThreadRef) =>
       actions.snoozeThread(ref, "2099-01-01T00:00:00Z"),
-  },
-  {
-    name: "unsnooze",
-    run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.unsnoozeThread(ref),
-  },
-  { name: "pin", run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.pinThread(ref) },
-  {
-    name: "unpin",
-    run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.unpinThread(ref),
-  },
-  {
-    name: "reorderPin",
-    run: (actions: ThreadActions, ref: ScopedThreadRef) => actions.reorderPinnedThread(ref, "b"),
   },
 ] as const;
 

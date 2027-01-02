@@ -20,28 +20,14 @@ export function enqueueThreadOutboxMessage(message: QueuedThreadMessage): Promis
   return threadOutboxManager.enqueue(message);
 }
 
-export function confirmThreadOutboxMessageQueued(message: QueuedThreadMessage): Promise<boolean> {
-  return threadOutboxManager.confirmQueued(message);
-}
+export const confirmThreadOutboxMessageQueued = threadOutboxManager.confirmQueued;
 
 /** Returns false if removed or if expectedRevision differs from threadOutboxRevision; otherwise rewrites the message. */
-export function updateThreadOutboxMessage(
-  message: QueuedThreadMessage,
-  expectedRevision?: number,
-): Promise<boolean> {
-  return threadOutboxManager.update(message, expectedRevision);
-}
+export const updateThreadOutboxMessage = threadOutboxManager.update;
 
 /** Changes the message as it is when its turn comes; false when it is gone or `change` returns null. */
-export function modifyThreadOutboxMessage(
-  messageId: QueuedThreadMessage["messageId"],
-  change: (message: QueuedThreadMessage) => QueuedThreadMessage | null,
-): Promise<boolean> {
-  return threadOutboxManager.modify(messageId, change);
-}
+export const modifyThreadOutboxMessage = threadOutboxManager.modify;
 
-export function threadOutboxRevision(messageId: QueuedThreadMessage["messageId"]): number {
-  return threadOutboxManager.revisionOf(messageId);
-}
+export const threadOutboxRevision = threadOutboxManager.revisionOf;
 
 // Removal needs draft-state ownership to release files; keep that dependency outside this module.

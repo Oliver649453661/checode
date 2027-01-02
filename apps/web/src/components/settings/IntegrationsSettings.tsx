@@ -54,7 +54,7 @@ import { deviceEnvironment, useDeviceState } from "~/state/device";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { formatEnvironmentQueryError } from "~/state/query";
-import { previewEnvironment } from "~/state/preview";
+import { previewEnvironment, useHostDefaultProfile } from "~/state/preview";
 import { useServerConfigs } from "~/state/entities";
 import { squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import {
@@ -1169,6 +1169,87 @@ function BrowserAutoShowFloatingPreviewSetting({ disabled }: { readonly disabled
   );
 }
 
+function HostDefaultProfileMenu({
+  environmentId,
+  host,
+  profiles,
+}: {
+  environmentId: EnvironmentId;
+  host: string;
+  profiles: readonly BrowserProfile[];
+}) {
+  const gt = useGT();
+  const { canSetHostDefault, savingDefault, selectHostDefault } =
+    useHostDefaultProfile(environmentId);
+  const profileName = (profile: BrowserProfile) =>
+    profile.id === DEFAULT_BROWSER_PROFILE_ID
+      ? gt({ context: "browser profile" })`Default`
+      : profile.name;
+  return (
+    <Menu>
+      <MenuTrigger
+        render={
+          <Button size="sm" variant="outline" disabled={!canSetHostDefault || savingDefault} />
+        }
+      >
+        {savingDefault ? gt`Saving on ${{ host }}…` : gt`Set default on ${{ host }}`}
+      </MenuTrigger>
+      <MenuPopup align="end">
+        {profiles.map((profile) => (
+          <MenuItem key={profile.id} onClick={() => void selectHostDefault(profile.id)}>
+            {profileName(profile)}
+          </MenuItem>
+        ))}
+        <MenuSeparator />
+        <MenuItem onClick={() => void selectHostDefault(null)}>
+          <T>Clear host default</T>
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function HostDefaultProfilesSetting() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const { scope, connectedEnvironments } = useSettingsScope();
+  const hydrated = useClientSettingsHydrated();
+  const userProfiles = useClientSettings((settings) => settings.browserProfiles);
+  const profiles = resolveBrowserProfiles(userProfiles).filter(
+    (profile) => profile.kind === "persistent",
+  );
+  const hosts = connectedEnvironments.filter(
+    (environment) => environment.serverConfig?.environment.capabilities.serverBrowser === true,
+  );
+  if (!hydrated || scope.kind === "project" || scope.kind === "checkout") return null;
+  if (hosts.length === 0) {
+    return (
+      <SettingsRow
+        {...setting("browser-host-default-profile")}
+        description={gt`Connect to an environment with a server browser to choose a host default.`}
+      />
+    );
+  }
+  return (
+    <SettingsRow
+      {...setting("browser-host-default-profile")}
+      description={gt`Choose the profile for new tabs opened on a host without an explicit profile. Clearing the override restores the reported default. Existing tabs keep their profile.`}
+      control={
+        <div className="flex min-w-0 flex-wrap justify-end gap-2">
+          {hosts.map((host) => (
+            <HostDefaultProfileMenu
+              key={host.environmentId}
+              environmentId={host.environmentId}
+              host={host.label}
+              profiles={profiles}
+            />
+          ))}
+        </div>
+      }
+    />
+  );
+}
+
 function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
@@ -1689,6 +1770,7 @@ export function BrowserSettingsPanel() {
           <BrowserLinkTargetSetting disabled={desktopOnly} />
           <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} />
         </SettingsUnavailableGroup>
+        <HostDefaultProfilesSetting />
         {/* Not desktop-only: web clients search from server-run browser tabs too. */}
         <BrowserSearchEngineSetting />
         <AdvancedSettings

@@ -20,7 +20,6 @@ import {
   ThreadId,
   TurnItemId,
 } from "@cheche/contracts";
-import { chatMarkdownImageSources } from "@cheche/shared/markdownPipeline";
 import { htmlRenderFromToolItem } from "@cheche/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -39,8 +38,9 @@ import * as PayloadSigner from "../auth/PayloadSigner.ts";
 import {
   attachmentFileExtension,
   createAttachmentId,
+  removeAttachmentFiles,
   resolveAttachmentPath,
-  resolveAttachmentPathById,
+  resolveAttachmentPathByIdAsync,
   threadHtmlRenderAttachmentIds,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -53,6 +53,7 @@ import { coalesceThreadLiveStream } from "../orchestration-v2/ThreadLiveEventCoa
 import { boundedSnapshotResponseFields } from "../orchestration-v2/ThreadStream.ts";
 import {
   projectThreadProjectionForWire,
+  isToolOutputExpired,
   projectTurnItemForDetail,
   threadStreamEventItem,
 } from "../orchestration-v2/WireProjection.ts";
@@ -411,12 +412,14 @@ const make = Effect.gen(function* () {
         const path = resolveAttachmentPath({ attachmentsDir, attachment });
         return path === null
           ? Effect.void
-          : fileSystem
-              .remove(path, { force: true })
-              .pipe(
-                Effect.andThen(fileSystem.remove(`${path}.txt`, { force: true })),
-                Effect.ignore,
-              );
+          : removeAttachmentFiles(fileSystem, path).pipe(
+              Effect.catch((errors) =>
+                Effect.logWarning("Guest attachment cleanup failed.", {
+                  attachmentId: attachment.id,
+                  errors,
+                }),
+              ),
+            );
       },
       { discard: true },
     );
@@ -706,13 +709,16 @@ const make = Effect.gen(function* () {
     const path =
       attachmentId === undefined
         ? null
-        : resolveAttachmentPathById({ attachmentsDir, attachmentId });
+        : yield* Effect.promise(() =>
+            resolveAttachmentPathByIdAsync({ attachmentsDir, attachmentId }),
+          );
     if (reference === undefined || path === null) return yield* unavailable;
     return { path, title: reference.title };
   });
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item } = yield* threadItem(session, itemId);
+    if (isToolOutputExpired(item)) return yield* unavailable;
     return { item: projectTurnItemForDetail(withoutFileText(item)) };
   });
 
@@ -802,14 +808,22 @@ const make = Effect.gen(function* () {
     const { share } = yield* authorize(session, "session");
     const mimeType = guestHostImageType(path);
     if (mimeType === null) return yield* unavailable;
-    const sent = sentImageReplies.get(share.id)?.replies.values() ?? [];
+    const sent = [...(sentImageReplies.get(share.id)?.replies.values() ?? [])];
+    if (!sent.some((reply) => reply.text.includes("![") || /<img/i.test(reply.text))) {
+      return yield* unavailable;
+    }
+    const { chatMarkdownImageSources } = yield* Effect.promise(
+      () => import("@cheche/shared/markdownPipeline"),
+    );
     // Each sent reply is parsed once, on the first request that needs it.
     if (
-      !repliesShowImage(
-        path,
-        [...sent],
-        (reply) => (reply.sources ??= chatMarkdownImageSources(reply.text)),
-      )
+      !(yield* Effect.promise(() =>
+        repliesShowImage(
+          path,
+          sent,
+          (reply) => (reply.sources ??= chatMarkdownImageSources(reply.text)),
+        ),
+      ))
     ) {
       return yield* unavailable;
     }

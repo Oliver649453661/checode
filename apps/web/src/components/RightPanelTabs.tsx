@@ -14,8 +14,8 @@ import {
 import {
   useProjects,
   useQuietThreadShell,
+  useQuietThreadShells,
   useServerConfigs,
-  useThreadShells,
 } from "~/state/entities";
 import {
   threadPullRequestKeysEqual,
@@ -50,7 +50,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
-  Bot,
+  MousePointer2,
   CircleDotIcon,
   Smartphone,
   ChevronDown,
@@ -461,7 +461,7 @@ function RightPanelEmptyState(props: {
           {
             label: msg("Subagents"),
             description: msg("Watch and open subagents running for this thread."),
-            icon: Bot,
+            icon: WorkflowIcon,
             shortcut: "A",
             available: props.subagentsAvailable,
             disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.subagents),
@@ -783,7 +783,7 @@ function SurfaceIcon({
     case "subagents":
       return (
         <>
-          <Bot className="size-3 shrink-0" />
+          <WorkflowIcon className="size-3.5 shrink-0" />
           {subagentsStatus ? (
             <span
               className={cn(
@@ -838,7 +838,7 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
     props.environmentId === null ? null : scopeThreadRef(props.environmentId, props.threadId),
   );
   const state = sideChatTabState(shell);
-  const Icon = shell !== null && shell.lineage.sideChat !== true ? Bot : MessagesSquare;
+  const Icon = shell !== null && shell.lineage.sideChat !== true ? WorkflowIcon : MessagesSquare;
   return (
     <>
       <Icon className="size-3 shrink-0" />
@@ -926,7 +926,7 @@ function PullRequestSurfaceIcon({
   const resolvedEnvironmentId =
     (surface.environmentId as EnvironmentId | undefined) ?? environmentId;
   const projects = useProjects();
-  const threads = useThreadShells();
+  const threads = useQuietThreadShells();
   const project = projects.find(
     (entry) => entry.environmentId === resolvedEnvironmentId && entry.id === surface.projectId,
   );
@@ -1074,6 +1074,7 @@ function RightPanelTab(
     pending: boolean;
     title: string;
     audio: TabAudioState;
+    agentControlled: boolean;
     audioRuntimeTabId: string | null;
     previewUrl: string | null;
     previewCapturedUrl: string | null;
@@ -1142,6 +1143,7 @@ function RightPanelTab(
           ? "needs input"
           : "running";
   const tabActivityState = sideChatState ?? subagentsTabState;
+  const controlLabel = props.agentControlled ? gt`Agent is using ${{ title }}` : undefined;
   const content = (
     <>
       <PanelTabCloseButton label={gt`Close ${{ title }}`} onClick={() => onClose(surface)}>
@@ -1154,7 +1156,13 @@ function RightPanelTab(
           pullRequestStatusSeed={props.pullRequestStatusSeed}
           subagentsStatus={props.subagentsStatus}
         />
-        {props.pending ? (
+        {props.agentControlled ? (
+          <MousePointer2
+            aria-hidden
+            strokeWidth={3}
+            className="absolute -right-1 -bottom-1 size-3 fill-info-foreground stroke-background [paint-order:stroke]"
+          />
+        ) : props.pending ? (
           <span
             className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-current"
             aria-hidden
@@ -1222,7 +1230,7 @@ function RightPanelTab(
               aria-pressed={props.active || props.selected}
               aria-label={
                 tabActivityState === null
-                  ? undefined
+                  ? controlLabel
                   : gt`${{ title }}, ${{ state: messages(SIDE_CHAT_STATE_LABELS[tabActivityState]) }}`
               }
               onPointerEnter={
@@ -1244,7 +1252,7 @@ function RightPanelTab(
                 title={title}
               />
             ) : (
-              title
+              (controlLabel ?? title)
             )
           }
         />
@@ -1254,6 +1262,7 @@ function RightPanelTab(
   return (
     <div
       data-active-tab={props.active}
+      data-agent-controlled={props.agentControlled || undefined}
       data-selected-tab={props.selected || undefined}
       onClick={(event) => {
         if (event.target === event.currentTarget) onActivate(surface, event.shiftKey);
@@ -1271,6 +1280,9 @@ function RightPanelTab(
         props.active
           ? "bg-accent text-foreground"
           : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+        props.agentControlled &&
+          "text-info-foreground ring-1 ring-inset ring-info/35 hover:bg-info/15",
+        props.agentControlled && (props.active ? "bg-info/15 ring-info/60" : "bg-info/5"),
         props.selected &&
           "bg-primary/15 text-foreground ring-1 ring-inset ring-primary/50 hover:bg-primary/20",
         props.selected &&
@@ -1424,7 +1436,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       ? [
           {
             label: msg("Subagents"),
-            icon: Bot,
+            icon: WorkflowIcon,
             shortcut: "A",
             available: props.subagentsAvailable === true,
             disabledReason: messages(SURFACE_DISABLED_REASONS.subagents),
@@ -1772,6 +1784,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
               >
                 {props.surfaces.map((surface) => {
                   const previewTabId = previewTabIdOf(surface, props.previewSessions);
+                  const tabOverlay = previewTabId
+                    ? (props.desktopByTabId[previewTabId] ?? null)
+                    : null;
                   const favicon = previewFaviconOf(
                     surface,
                     props.previewSessions,
@@ -1792,9 +1807,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                         props.terminalLabelsById,
                         messages,
                       )}
-                      audio={tabAudioState(
-                        previewTabId ? (props.desktopByTabId[previewTabId] ?? null) : null,
-                      )}
+                      agentControlled={tabOverlay?.controller === "agent"}
+                      audio={tabAudioState(tabOverlay)}
                       audioRuntimeTabId={
                         previewTabId ? (props.previewRuntimeTabId?.(previewTabId) ?? null) : null
                       }

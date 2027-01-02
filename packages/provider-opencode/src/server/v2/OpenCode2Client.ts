@@ -1,6 +1,6 @@
 import * as Path from "effect/Path";
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@cheche/contracts";
-import { OpenCode, type OpenCodeClient } from "@opencode/client/effect";
+import { Event, OpenCode, type OpenCodeClient } from "@opencode/client/effect";
 import { OpenCodeEvent } from "@opencode/protocol/groups/event";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -26,6 +26,7 @@ export interface OpenCode2UnreadableTerminal {
   readonly type: "unreadable.execution.ended";
   readonly executionType: (typeof EXECUTION_ENDS)[number];
   readonly sessionID: string;
+  readonly eventID: Event.ID | undefined;
 }
 
 export interface OpenCode2UnreadableStart {
@@ -133,21 +134,65 @@ export class OpenCode2Client extends Context.Service<
 const SILENT_STREAM_TIMEOUT = "45 seconds";
 const SUBSCRIPTION_TIMEOUT = "10 seconds";
 
-const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
-const decodeEnvelope = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      type: Schema.String,
-      data: Schema.optional(Schema.Struct({ sessionID: Schema.optional(Schema.String) })),
-    }),
-  ),
-);
+type EventDecodeFn = (input: unknown) => Result.Result<OpenCodeEvent, Schema.SchemaError>;
+
+const decodeEventByType = new Map<string, Array<EventDecodeFn>>();
+const prefixEventDecoders: Array<{ readonly prefix: string; readonly decode: EventDecodeFn }> = [];
+const fallbackEventDecoders: Array<EventDecodeFn> = [];
+
+// Dispatch SSE frames by literal `type` in O(1) instead of probing all ~94 union members linearly.
+for (const member of OpenCodeEvent.members) {
+  const decode = Schema.decodeUnknownResult(
+    member as unknown as Schema.Codec<OpenCodeEvent, unknown>,
+  );
+  const typeField =
+    "fields" in member && typeof member.fields === "object" && member.fields !== null
+      ? (member.fields as Record<string, unknown>).type
+      : undefined;
+  const literal =
+    typeof typeField === "object" &&
+    typeField !== null &&
+    "literal" in typeField &&
+    typeof (typeField as { readonly literal?: unknown }).literal === "string"
+      ? (typeField as { readonly literal: string }).literal
+      : undefined;
+  if (literal !== undefined) {
+    const decoders = decodeEventByType.get(literal);
+    if (decoders === undefined) decodeEventByType.set(literal, [decode]);
+    else decoders.push(decode);
+    continue;
+  }
+  const ast =
+    typeof typeField === "object" && typeField !== null && "ast" in typeField
+      ? (typeField as { readonly ast?: unknown }).ast
+      : undefined;
+  const firstPart =
+    typeof ast === "object" &&
+    ast !== null &&
+    "_tag" in ast &&
+    ast._tag === "TemplateLiteral" &&
+    "parts" in ast &&
+    Array.isArray(ast.parts)
+      ? (ast.parts[0] as { readonly literal?: unknown } | undefined)
+      : undefined;
+  if (typeof firstPart?.literal === "string") {
+    prefixEventDecoders.push({ prefix: firstPart.literal, decode });
+  } else {
+    fallbackEventDecoders.push(decode);
+  }
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const decodeEventId = Schema.decodeUnknownOption(Event.ID);
 
 // Rejected stream frames can be frequent when the server introduces new event types.
-const undecodable = Effect.fnUntraced(function* (data: string) {
-  const envelope = decodeEnvelope(data);
-  const type = envelope._tag === "Some" ? envelope.value.type.slice(0, 80) : "<unreadable>";
-  const sessionID = envelope._tag === "Some" ? envelope.value.data?.sessionID : undefined;
+const undecodable = Effect.fnUntraced(function* (record: Record<string, unknown> | undefined) {
+  const type = typeof record?.type === "string" ? record.type.slice(0, 80) : "<unreadable>";
+  const rawData = record?.data;
+  const sessionID =
+    isPlainRecord(rawData) && typeof rawData.sessionID === "string" ? rawData.sessionID : undefined;
   if (isExecutionEnd(type) && sessionID !== undefined) {
     yield* Effect.logWarning(
       "Ended an OpenCode execution from an event this build cannot decode.",
@@ -159,6 +204,7 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
       type: "unreadable.execution.ended",
       executionType: type,
       sessionID,
+      eventID: Option.getOrUndefined(decodeEventId(record?.id)),
     });
   }
   if (type === "session.execution.started" && sessionID !== undefined) {
@@ -171,6 +217,52 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
   yield* Effect.logDebug("Skipped an OpenCode event this build cannot decode.", { type });
   return Result.failVoid;
 });
+
+const decodeSseEventFrame = (
+  text: string,
+): Effect.Effect<Result.Result<OpenCode2StreamEvent, void>> => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undecodable(undefined);
+  }
+  const record = isPlainRecord(parsed) ? parsed : undefined;
+  const rawType = typeof record?.type === "string" ? record.type : undefined;
+  if (rawType !== undefined && record !== undefined) {
+    // Live OpenCode 2.1 compactions lack `recent`; fill it directly without re-parsing JSON.
+    const candidate =
+      (rawType === "session.compaction.started" || rawType === "session.compaction.ended") &&
+      isPlainRecord(record.data) &&
+      !("recent" in record.data)
+        ? { ...record, data: { recent: "", ...record.data } }
+        : parsed;
+    const direct = decodeEventByType.get(rawType);
+    if (direct !== undefined) {
+      for (const decode of direct) {
+        const decoded = decode(candidate);
+        if (Result.isSuccess(decoded)) {
+          return Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success));
+        }
+      }
+    } else {
+      for (const { prefix, decode } of prefixEventDecoders) {
+        if (!rawType.startsWith(prefix)) continue;
+        const decoded = decode(candidate);
+        if (Result.isSuccess(decoded)) {
+          return Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success));
+        }
+      }
+      for (const fallback of fallbackEventDecoders) {
+        const decoded = fallback(candidate);
+        if (Result.isSuccess(decoded)) {
+          return Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success));
+        }
+      }
+    }
+  }
+  return undecodable(record);
+};
 
 const readEvents = HttpClient.HttpClient.pipe(
   // Recovery subscribes before reading history, so its stream may never be consumed.
@@ -188,12 +280,7 @@ const readEvents = HttpClient.HttpClient.pipe(
       }),
       Stream.decodeText,
       Stream.pipeThroughChannel(Sse.decode()),
-      Stream.filterMapEffect((frame) => {
-        const decoded = decodeEvent(frame.data);
-        return Result.isSuccess(decoded)
-          ? Effect.succeed(Result.succeed<OpenCode2StreamEvent>(decoded.success))
-          : undecodable(frame.data);
-      }),
+      Stream.filterMapEffect((frame) => decodeSseEventFrame(frame.data)),
     ),
   ),
 );
@@ -256,15 +343,24 @@ const fillCompactionRecents = HttpClient.transformResponse(
       return response;
     }
     const text = yield* response.text;
+    // The response caches its body, so untouched payloads pass straight through without re-parsing.
+    if (!text.includes('"compaction"')) return response;
+    let changed = false;
+    const fillMessage = (message: unknown) => {
+      const next = fillCompactionRecent(message);
+      if (next !== message) changed = true;
+      return next;
+    };
     const filled = list
-      ? Option.map(decodePage(text), (page) =>
-          encodePage({ ...page, data: page.data.map(fillCompactionRecent) }),
-        )
-      : Option.map(decodeMessage(text), (envelope) =>
-          encodeMessage({ ...envelope, data: fillCompactionRecent(envelope.data) }),
-        );
-    // The response caches its body, so the untouched one still decodes downstream.
-    if (Option.isNone(filled)) return response;
+      ? Option.map(decodePage(text), (page) => {
+          const data = page.data.map(fillMessage);
+          return changed ? encodePage({ ...page, data }) : undefined;
+        })
+      : Option.map(decodeMessage(text), (envelope) => {
+          const data = fillMessage(envelope.data);
+          return changed ? encodeMessage({ ...envelope, data }) : undefined;
+        });
+    if (Option.isNone(filled) || filled.value === undefined) return response;
     // The filled body is longer than the one the server measured.
     const { "content-length": _, ...headers } = response.headers;
     return HttpClientResponse.fromWeb(

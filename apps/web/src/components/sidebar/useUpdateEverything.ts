@@ -17,7 +17,8 @@ import { environmentSessionStatesAtom } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import { useProviderUpdates } from "../ProviderUpdatesAction";
-import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
+import { canUpdateServer } from "../serverUpdatePermissions";
+import type { ServerUpdateOutcome } from "../ServerUpdateAction";
 import {
   type ChannelSwitchRelease,
   closeFinishedUpdateRun,
@@ -41,6 +42,7 @@ import {
 } from "./updateEverythingRun";
 
 const UPDATE_RESTART_DELAY_MS = 5_000;
+const loadServerUpdateAction = () => import("../ServerUpdateAction");
 
 /** Servers this desktop app runs; they update with it. */
 export function isHostedByThisApp(
@@ -107,7 +109,6 @@ export function useUpdateEverything(
   const providerUpdates = useProviderUpdates();
   // A track switch moves app and servers only; provider updates stay a separate choice.
   const providers = channelSwitch ? { machines: [], updateAll: async () => [] } : providerUpdates;
-  const updateServer = useServerUpdate();
   const stageServerUpdate = useAtomCommand(serverEnvironment.stageServerUpdate, {
     reportFailure: false,
   });
@@ -243,9 +244,11 @@ export function useUpdateEverything(
               }
             : {}),
           updateServers: async (staged) => {
+            if (servers.length === 0) return [];
+            const { runServerUpdate } = await loadServerUpdateAction();
             const runs = servers.map(async (server) => {
               await staged.get(server.environmentId);
-              const serverOutcome = await updateServer(server, { quiet: true });
+              const serverOutcome = await runServerUpdate(server, { quiet: true });
               settleUpdateRunMachine(
                 server.environmentId,
                 serverOutcome.status === "failed"

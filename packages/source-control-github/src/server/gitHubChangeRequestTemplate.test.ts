@@ -12,8 +12,6 @@ import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourc
 
 import * as GitHubChangeRequestTemplate from "./gitHubChangeRequestTemplate.ts";
 
-const TEMPLATE_DIRECTORIES = [".github/PULL_REQUEST_TEMPLATE"] as const;
-
 const layerPrTemplateDetectionTest = Layer.merge(
   TestSourceControlHost.layerWithRealGit(),
   NodeServices.layer,
@@ -61,8 +59,8 @@ const commitTemplates = (cwd: string) =>
 
 const detectTemplate = (cwd: string, treeish = "HEAD") =>
   Effect.gen(function* () {
-    const { git } = yield* SourceControlHost.SourceControlHost;
-    return yield* GitHubChangeRequestTemplate.detect(cwd, treeish, git.execute);
+    const { git, process } = yield* SourceControlHost.SourceControlHost;
+    return yield* GitHubChangeRequestTemplate.detect(cwd, treeish, git.execute, process.run);
   });
 
 it.effect("reads templates from the requested base tree", () =>
@@ -84,10 +82,10 @@ it.effect("reads templates from the requested base tree", () =>
   ),
 );
 
-it.effect.each(TEMPLATE_DIRECTORIES)("recognizes the $0 directory", (relativeDirectory) =>
+it.effect("recognizes the .github/PULL_REQUEST_TEMPLATE directory", () =>
   runWithTempDirectory((cwd) =>
     Effect.gen(function* () {
-      yield* writeTemplate(cwd, `${relativeDirectory}/template.MD`, "directory template");
+      yield* writeTemplate(cwd, ".github/PULL_REQUEST_TEMPLATE/template.MD", "directory template");
       yield* commitTemplates(cwd);
 
       const template = yield* detectTemplate(cwd);
@@ -124,26 +122,43 @@ it.effect.skipIf(!symlinksSupported)(
     ),
 );
 
-it.effect.each(["docs/PuLl_ReQuEsT_TeMpLaTe.Md"])(
-  "reads committed text and mixed-case template $0 from a subdirectory",
-  (relativePath) =>
-    runWithTempDirectory((cwd) =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        yield* runGit(cwd, ["config", "grep.patternType", "fixed"]);
-        yield* runGit(cwd, ["config", "color.grep", "always"]);
-        yield* writeTemplate(cwd, relativePath, "committed template");
-        yield* writeTemplate(cwd, "nested/README.md", "project");
-        for (let index = 0; index < 600; index += 1) {
-          yield* writeTemplate(cwd, `docs/${index}-${"a".repeat(180)}.md`, "guide");
-        }
-        yield* commitTemplates(cwd);
-        yield* writeTemplate(cwd, relativePath, "uncommitted template");
+it.effect("reads committed text and mixed-case template from a subdirectory", () =>
+  runWithTempDirectory((cwd) =>
+    Effect.gen(function* () {
+      const relativePath = "docs/PuLl_ReQuEsT_TeMpLaTe.Md";
+      const path = yield* Path.Path;
+      yield* runGit(cwd, ["config", "grep.patternType", "fixed"]);
+      yield* runGit(cwd, ["config", "color.grep", "always"]);
+      yield* writeTemplate(cwd, relativePath, "committed template");
+      yield* writeTemplate(cwd, "nested/README.md", "project");
+      for (let index = 0; index < 600; index += 1) {
+        yield* writeTemplate(cwd, `docs/${index}-${"a".repeat(180)}.md`, "guide");
+      }
+      yield* commitTemplates(cwd);
+      yield* writeTemplate(cwd, relativePath, "uncommitted template");
 
-        assert.strictEqual(
-          Option.getOrUndefined(yield* detectTemplate(path.join(cwd, "nested"))),
-          "committed template",
-        );
-      }),
-    ),
+      assert.strictEqual(
+        Option.getOrUndefined(yield* detectTemplate(path.join(cwd, "nested"))),
+        "committed template",
+      );
+    }),
+  ),
+);
+
+it.effect("batches directory template reads across empty and multiple template files", () =>
+  runWithTempDirectory((cwd) =>
+    Effect.gen(function* () {
+      yield* writeTemplate(cwd, ".github/PULL_REQUEST_TEMPLATE/00-empty.md", "   \n");
+      yield* writeTemplate(cwd, ".github/PULL_REQUEST_TEMPLATE/01-blank.txt", "\t\n");
+      yield* writeTemplate(cwd, ".github/PULL_REQUEST_TEMPLATE/02-only.md", "single template");
+      yield* commitTemplates(cwd);
+
+      assert.strictEqual(Option.getOrUndefined(yield* detectTemplate(cwd)), "single template");
+
+      yield* writeTemplate(cwd, ".github/PULL_REQUEST_TEMPLATE/03-second.md", "second template");
+      yield* commitTemplates(cwd);
+
+      assert.isTrue(Option.isNone(yield* detectTemplate(cwd)));
+    }),
+  ),
 );

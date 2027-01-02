@@ -154,16 +154,21 @@ const EMPTY_THREAD_CHIP_ICONS_ATOM = Atom.make(EMPTY_THREAD_CHIP_ICONS).pipe(
 );
 
 const threadChipIconsAtom = Atom.family((key: string) => {
-  const targets = decodeThreadChipTargets(JSON.parse(key));
-  return Atom.make((get) => {
-    const icons = new Map<string, string>();
-    for (const target of targets) {
-      const link = target.link ? parseThreadLinkHref(target.href) : null;
+  const chips = decodeThreadChipTargets(JSON.parse(key)).map((target) => {
+    const link = target.link ? parseThreadLinkHref(target.href) : null;
+    const icon = Atom.make((get) => {
       const ref =
         (link ? resolveThreadLink(get, link, target.environmentId) : null) ??
         scopeThreadRef(target.environmentId, target.threadId);
-      const icon = get(threadProjectChipIconAtom(threadKey(ref)));
-      if (icon) icons.set(target.href, icon);
+      return get(threadProjectChipIconAtom(threadKey(ref)));
+    });
+    return [target.href, icon] as const;
+  });
+  return Atom.make((get) => {
+    const icons = new Map<string, string>();
+    for (const [href, atom] of chips) {
+      const icon = get(atom);
+      if (icon) icons.set(href, icon);
     }
     return icons;
   }).pipe(Atom.withLabel(`mobile-thread-chip-icons:${key}`));

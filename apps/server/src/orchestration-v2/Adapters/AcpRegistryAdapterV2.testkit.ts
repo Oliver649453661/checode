@@ -7,6 +7,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
@@ -40,6 +42,22 @@ function layerAcpRegistryProviderAdapterRegistryReplay(
   const layerHost = TestProviderHost.layer().pipe(
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+  const layerRegistry = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(request, Response.json({ version: "1.0.0", agents: [] })),
+      ),
+    ),
+  );
+  const layerBase = Layer.mergeAll(layerHost, NodeServices.layer, NodeCrypto.layer, layerRegistry);
+  const layerReplayCatalog = Layer.effect(
+    AcpRegistrySupport.AcpRegistryCatalog,
+    Effect.map(AcpRegistrySupport.AcpRegistryCatalog, (catalog) => ({
+      ...catalog,
+      resolve: () => Effect.die("ACP registry resolver must not run during replay"),
+    })),
+  ).pipe(Layer.provide(AcpRegistrySupport.layerFromHost), Layer.provide(layerBase));
 
   return ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
@@ -80,9 +98,7 @@ function layerAcpRegistryProviderAdapterRegistryReplay(
         NodeServices.layer,
         NodeCrypto.layer,
         IdAllocator.layer,
-        Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
-          resolve: () => Effect.die("ACP registry resolver must not run during replay"),
-        }),
+        layerReplayCatalog,
       ),
     ),
     // Held inbound lines must not outlive the scenario and wedge teardown.

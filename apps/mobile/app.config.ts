@@ -26,7 +26,6 @@ const observeEndpointUrl = repoEnv.CHECODE_RELAY_URL?.trim()
   : "https://observe.invalid";
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
-const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
 
 if (
   isIosPersonalTeamBuild &&
@@ -38,63 +37,36 @@ if (
   );
 }
 
-const DEVELOPMENT_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#347FF8",
-  androidAdaptiveBackgroundImage: "./assets/android-icon-background-dev.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
-  androidNotificationIcon: "./assets/android-notification-icon.png",
-  androidNotificationColor: "#00639B",
-} as const;
-
-const PREVIEW_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#111533",
-  androidAdaptiveBackgroundImage: "./assets/android-icon-background-nightly.png",
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
-  androidNotificationIcon: "./assets/android-notification-icon.png",
-  androidNotificationColor: "#7565C7",
-} as const;
-
-const RELEASE_ASSETS = {
-  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
-  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIconComposerProject),
-  androidAdaptiveForeground,
-  androidAdaptiveBackgroundColor: "#000000",
-  androidAdaptiveBackgroundImage: undefined,
-  androidMonochromeIcon: "./assets/android-icon-mark.png",
-  androidNotificationIcon: "./assets/android-notification-icon.png",
-  androidNotificationColor: "#FFFFFF",
-} as const;
-
 const VARIANT_CONFIG = {
   development: {
     appName: "CheCode Dev",
     scheme: "checode-dev",
-    iosBundleIdentifier: "com.cheche.checode.dev",
-    androidPackage: "com.cheche.checode.dev",
-    relyingParty: "clerk.checode.dev",
-    assets: DEVELOPMENT_ASSETS,
+    id: "com.cheche.checode.dev",
+    appIcon: BRAND_ASSET_PATHS.developmentIosIconPng,
+    iosIcon: BRAND_ASSET_PATHS.developmentIconComposerProject,
+    backgroundColor: "#347FF8",
+    backgroundImage: "./assets/android-icon-background-dev.png",
+    notificationColor: "#00639B",
   },
   preview: {
     appName: "CheCode Preview",
     scheme: "checode-preview",
-    iosBundleIdentifier: "com.cheche.checode.preview",
-    androidPackage: "com.cheche.checode.preview",
-    relyingParty: "clerk.checode.dev",
-    assets: PREVIEW_ASSETS,
+    id: "com.cheche.checode.preview",
+    appIcon: BRAND_ASSET_PATHS.nightlyIosIconPng,
+    iosIcon: BRAND_ASSET_PATHS.nightlyIconComposerProject,
+    backgroundColor: "#111533",
+    backgroundImage: "./assets/android-icon-background-nightly.png",
+    notificationColor: "#7565C7",
   },
   production: {
     appName: "CheCode",
     scheme: "checode",
-    iosBundleIdentifier: "com.cheche.checode",
-    androidPackage: "com.cheche.checode",
-    relyingParty: "clerk.checode.dev",
-    assets: RELEASE_ASSETS,
+    id: "com.cheche.checode",
+    appIcon: BRAND_ASSET_PATHS.productionIosIconPng,
+    iosIcon: BRAND_ASSET_PATHS.productionIconComposerProject,
+    backgroundColor: "#F8F8FE",
+    backgroundImage: "./assets/android-icon-background.png",
+    notificationColor: "#FFFFFF",
   },
 } as const;
 
@@ -112,11 +84,19 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
+const relyingParty = "clerk.checode.dev";
+const appIcon = fromRepoRoot(variant.appIcon);
+const launcher = {
+  backgroundColor: variant.backgroundColor,
+  backgroundImage: variant.backgroundImage,
+  foregroundImage:
+    APP_VARIANT === "production"
+      ? "./assets/android-icon-foreground-prod.png"
+      : "./assets/android-icon-foreground.png",
+};
 // Copied thread links open the app. app.checode.dev/.well-known lists every variant's identifiers.
 const HOSTED_APP_HOST = "app.checode.dev";
-const iosBundleIdentifier = isIosPersonalTeamBuild
-  ? personalTeamBundleIdentifier!
-  : variant.iosBundleIdentifier;
+const iosBundleIdentifier = isIosPersonalTeamBuild ? personalTeamBundleIdentifier! : variant.id;
 
 const dmSansFonts = {
   regular: "@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf",
@@ -238,34 +218,36 @@ const config: ExpoConfig = {
   slug: "che-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.CHECODE_MOBILE_VERSION ?? "2.5.0",
+  version: repoEnv.CHECODE_MOBILE_VERSION ?? "0.8.12",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
   },
   orientation: "portrait",
-  icon: variant.assets.appIcon,
+  icon: appIcon,
   userInterfaceStyle: "automatic",
   updates: {
-    enabled: repoEnv.CHECODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+    enabled: repoEnv.CHECODE_MOBILE_UPDATES_ENABLED === "1",
+    url:
+      repoEnv.CHECODE_MOBILE_UPDATES_URL?.trim() ||
+      "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
     checkAutomatically: "ON_LOAD",
     fallbackToCacheTimeout: 0,
   },
   ios: {
-    icon: variant.assets.iosIcon,
+    icon: fromRepoRoot(variant.iosIcon),
     supportsTablet: true,
     requireFullScreen: process.env.Che_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
     appleTeamId: "ARK85ZXQ4Z",
     associatedDomains: [
-      `applinks:${variant.relyingParty}`,
-      `webcredentials:${variant.relyingParty}`,
+      `applinks:${relyingParty}`,
+      `webcredentials:${relyingParty}`,
       `applinks:${HOSTED_APP_HOST}`,
     ],
     entitlements: {
-      "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.iosBundleIdentifier}`],
+      "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.id}`],
     },
     infoPlist: {
       UISupportedInterfaceOrientations: [
@@ -299,19 +281,13 @@ const config: ExpoConfig = {
     },
   },
   android: {
-    icon: variant.assets.appIcon,
-    package: variant.androidPackage,
+    icon: appIcon,
+    package: variant.id,
+    versionCode: 812,
     ...(repoEnv.CHECODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.CHECODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
-    adaptiveIcon: {
-      backgroundColor: variant.assets.androidAdaptiveBackgroundColor,
-      ...(variant.assets.androidAdaptiveBackgroundImage
-        ? { backgroundImage: variant.assets.androidAdaptiveBackgroundImage }
-        : {}),
-      foregroundImage: variant.assets.androidAdaptiveForeground,
-      monochromeImage: variant.assets.androidMonochromeIcon,
-    },
+    adaptiveIcon: { ...launcher, monochromeImage: "./assets/android-icon-mark.png" },
     // JS back dispatch needs RN's Android 16 shim and withAndroidPredictiveBackCompat on Android 13-15.
     predictiveBackGestureEnabled: true,
     // expo-sensors declares this for its pedometer, which the app does not use.
@@ -326,7 +302,7 @@ const config: ExpoConfig = {
     ],
   },
   web: {
-    favicon: variant.assets.appIcon,
+    favicon: appIcon,
   },
   plugins: [
     "expo-asset",
@@ -381,28 +357,14 @@ const config: ExpoConfig = {
     [
       "expo-notifications",
       {
-        icon: variant.assets.androidNotificationIcon,
-        color: variant.assets.androidNotificationColor,
+        icon: "./assets/android-notification-icon.png",
+        color: variant.notificationColor,
         mode: APP_VARIANT === "development" ? "development" : "production",
       },
     ],
     // Gate Clerk here: withoutIosPersonalTeamCapabilities runs too early to strip its entitlement.
     ["@clerk/expo", { theme: "./clerk-theme.json", appleSignIn: !isIosPersonalTeamBuild }],
     "expo-web-browser",
-    [
-      "expo-quick-actions",
-      {
-        androidIcons: {
-          shortcut_icon: {
-            foregroundImage: variant.assets.androidAdaptiveForeground,
-            backgroundColor: variant.assets.androidAdaptiveBackgroundColor,
-            ...(variant.assets.androidAdaptiveBackgroundImage
-              ? { backgroundImage: variant.assets.androidAdaptiveBackgroundImage }
-              : {}),
-          },
-        },
-      },
-    ],
     [
       "expo-audio",
       {
@@ -433,6 +395,15 @@ const config: ExpoConfig = {
     [
       "expo-splash-screen",
       {
+        ...(APP_VARIANT === "production"
+          ? {
+              android: {
+                image: launcher.foregroundImage,
+                imageWidth: 208,
+                dark: { image: launcher.foregroundImage },
+              },
+            }
+          : {}),
         backgroundColor: "#ffffff",
         dark: {
           backgroundColor: "#0a0a0a",
@@ -444,6 +415,9 @@ const config: ExpoConfig = {
       {
         android: {
           minSdkVersion: 24,
+          cmakeVersion: repoEnv.CHECODE_ANDROID_CMAKE_VERSION ?? "3.31.6",
+          enableMinifyInReleaseBuilds: true,
+          enableShrinkResourcesInReleaseBuilds: true,
           // SDK 58 lacks Kotlin 2.3's runtime-inert annotation. R8 needs explicit InputMerger constructors for widgets.
           extraProguardRules: [
             "-dontwarn kotlin.MustUseReturnValues",
@@ -466,6 +440,10 @@ const config: ExpoConfig = {
     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
     ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
     "./plugins/withAndroidNetworkSecurityConfig.cjs",
+    "./plugins/withAndroidWebSocketWrites.cjs",
+    "./plugins/withAndroidBackupRules.cjs",
+    "./plugins/withAndroidReleaseSigning.cjs",
+    "./plugins/withAndroidSubprojectCmakeVersion.cjs",
     "./plugins/withAndroidGradleHeap.cjs",
     "./plugins/withAndroidInputBackground.cjs",
     "./plugins/withAndroidModernPopupMenu.cjs",

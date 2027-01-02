@@ -13,21 +13,22 @@ export interface EnvironmentSections {
   readonly availableCloudEnvironments: ReadonlyArray<RelayClientEnvironmentRecord>;
 }
 
-export function relayManagedEnvironmentIds(
-  environments: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly isRelayManaged: boolean;
-  }>,
+/** A host may offer both a direct and a relay route. Only the Add flow lists missing routes. */
+export function registeredEnvironmentIds(
+  environments: ReadonlyArray<
+    Pick<ConnectedEnvironmentSummary, "environmentId" | "isRelayManaged">
+  >,
+  relayOnly = false,
 ): ReadonlySet<EnvironmentId> {
   return new Set(
-    environments
-      .filter((environment) => environment.isRelayManaged)
-      .map((environment) => environment.environmentId),
+    environments.flatMap((entry) =>
+      relayOnly && !entry.isRelayManaged ? [] : [entry.environmentId],
+    ),
   );
 }
 
 export function splitEnvironmentSections(input: EnvironmentSectionsInput): EnvironmentSections {
-  const savedEnvironmentIds = relayManagedEnvironmentIds(input.connectedEnvironments);
+  const savedEnvironmentIds = registeredEnvironmentIds(input.connectedEnvironments);
 
   return {
     localEnvironments: input.connectedEnvironments.filter(

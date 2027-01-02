@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   decodeCommentsJson,
+  decodePipelineJson,
   decodePullRequestJson,
   decodePullRequestPageJson,
   decodeRepositoryPermissionJson,
@@ -72,18 +73,15 @@ describe("decodePullRequestPageJson", () => {
 
 describe("decodePullRequestJson", () => {
   // regression: #18402 a pull request with no head commit hash still decodes, headSha null
-  it.each([{ metadata: "null commit", commit: null }])(
-    "reads detail and list payloads with $metadata",
-    ({ commit }) => {
-      const raw = pullRequest({ source: { branch: { name: "feat/page" }, commit } });
-      const detail = expectSuccess(decodePullRequestJson(JSON.stringify(raw)));
-      const list = expectSuccess(decodePullRequestPageJson(page([raw])));
+  it("reads detail and list payloads with null commit", () => {
+    const raw = pullRequest({ source: { branch: { name: "feat/page" }, commit: null } });
+    const detail = expectSuccess(decodePullRequestJson(JSON.stringify(raw)));
+    const list = expectSuccess(decodePullRequestPageJson(page([raw])));
 
-      expect(detail).toMatchObject({ number: 897, headBranch: "feat/page", headSha: null });
-      expect(list.items).toHaveLength(1);
-      expect(list.items[0]).toMatchObject({ number: 897, headBranch: "feat/page", headSha: null });
-    },
-  );
+    expect(detail).toMatchObject({ number: 897, headBranch: "feat/page", headSha: null });
+    expect(list.items).toHaveLength(1);
+    expect(list.items[0]).toMatchObject({ number: 897, headBranch: "feat/page", headSha: null });
+  });
 
   it("reads a participant's vote as a review", () => {
     const decoded = expectSuccess(
@@ -190,6 +188,7 @@ describe("decodeStatusesJson", () => {
             state: "SUCCESSFUL",
             description: "",
             url: "https://bitbucket.org/acme/web/pipelines/results/8126",
+            commit: { hash: "9f3a7c2d8b1e6f045a9c3d7e2b8f1a6c0d4e5f93" },
           },
         ]),
       ),
@@ -202,16 +201,51 @@ describe("decodeStatusesJson", () => {
           status: "success",
           description: null,
           url: "https://bitbucket.org/acme/web/pipelines/results/8126",
+          nativeId: "9f3a7c2d8b1e6f045a9c3d7e2b8f1a6c0d4e5f93",
         },
       ],
       next: null,
     });
   });
 
-  it.each([["FAILED", "failure"]])("reads the %s build state as %s", (state, expected) => {
-    const decoded = expectSuccess(decodeStatusesJson(page([{ name: "Pipeline", state }])));
+  it("reads the FAILED build state as failure", () => {
+    const decoded = expectSuccess(
+      decodeStatusesJson(page([{ name: "Pipeline", state: "FAILED" }])),
+    );
 
-    expect(decoded.items[0]?.status).toBe(expected);
+    expect(decoded.items[0]?.status).toBe("failure");
+  });
+});
+
+describe("decodePipelineJson", () => {
+  const commit = { type: "commit", hash: "9f3a7c2d8b1e6f045a9c3d7e2b8f1a6c0d4e5f93" };
+  const branch = { type: "pipeline_ref_target", ref_type: "branch", ref_name: "main", commit };
+  const custom = { type: "custom", pattern: "deploy" };
+
+  it.each([
+    {
+      run: "a branch's own pipeline by its ref and commit",
+      pipeline: { target: { ...branch, selector: { type: "branches", pattern: "main" } } },
+      target: branch,
+    },
+    {
+      run: "a custom pipeline by its name too",
+      pipeline: { target: { ...branch, selector: custom } },
+      target: { ...branch, selector: custom },
+    },
+    {
+      run: "no pipeline that ran with variables",
+      pipeline: { has_variables: true, target: branch },
+      target: null,
+    },
+  ])("re-runs $run", ({ pipeline, target }) => {
+    const { rerunBody } = expectSuccess(
+      decodePipelineJson(JSON.stringify({ uuid: "{pipe}", ...pipeline })),
+    );
+
+    expect(rerunBody === null ? null : JSON.parse(rerunBody)).toEqual(
+      target === null ? null : { target },
+    );
   });
 });
 

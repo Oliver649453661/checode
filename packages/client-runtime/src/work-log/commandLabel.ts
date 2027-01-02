@@ -17,6 +17,25 @@ const SHELL_OPTIONS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file"]
 const SHELL_OPTION_BUNDLE_WITH_VALUE = /^[-+][a-zA-Z]*[oO]$/;
 const TIMEOUT_OPTION =
   /^(?:-(?:[fpv]+|[fpv]*[ks].+)|--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)=.+)$/u;
+// `complete` options stand alone; a `valued` option takes the next token too.
+const OPTION_WRAPPERS: ReadonlyMap<string, { complete: RegExp; valued: RegExp }> = new Map([
+  [
+    "stdbuf",
+    {
+      complete: /^(?:-[ioe].+|--(?:input|output|error)=.+)$/u,
+      valued: /^-[ioe]$|^--(?:input|output|error)$/u,
+    },
+  ],
+  ["setsid", { complete: /^(?:-[cfw]+|--(?:ctty|fork|wait))$/u, valued: /^$/u }],
+  ["caffeinate", { complete: /^-(?:[dimsu]+|[dimsu]*[tw]\d+)$/u, valued: /^-[dimsu]*[tw]$/u }],
+  [
+    "ionice",
+    {
+      complete: /^(?:-t|-t?[cn].+|--ignore|--class(?:data)?=.+)$/u,
+      valued: /^(?:-t?[cn]|--class(?:data)?)$/u,
+    },
+  ],
+]);
 const SHELL_COMMAND_WRAPPERS = new Set(["builtin", "command", "exec"]);
 const SHELL_PRECOMMAND_MODIFIERS = new Set(["nocorrect", "noglob", "time"]);
 const POWERSHELL_SETUP_PROGRAMS = new Set(["pop-location", "push-location", "set-location"]);
@@ -1184,6 +1203,19 @@ function transparentWrapperCommandIndex(
       tokens[targetIndex + 1] !== undefined
       ? targetIndex + 1
       : null;
+  }
+
+  const options = OPTION_WRAPPERS.get(wrapper);
+  if (options) {
+    let targetIndex = index + 1;
+    while (true) {
+      const option = tokens[targetIndex];
+      if (option === "--") return tokens[targetIndex + 1] ? targetIndex + 1 : null;
+      if (!option?.startsWith("-")) return option ? targetIndex : null;
+      if (options.valued.test(option)) targetIndex += 2;
+      else if (options.complete.test(option)) targetIndex += 1;
+      else return null;
+    }
   }
 
   return null;

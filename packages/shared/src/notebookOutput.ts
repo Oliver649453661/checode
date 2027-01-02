@@ -10,7 +10,8 @@ export function notebookStreamText(
   text: string,
   stripControls: (text: string) => string = terminalOutputPlainText,
 ): string {
-  if (!ERASE_IN_LINE.test(text)) return terminalOutputCollapseRedraws(stripControls(text));
+  if (!text.includes("K") || !ERASE_IN_LINE.test(text))
+    return terminalOutputCollapseRedraws(stripControls(text));
 
   // Replay horizontal commands on lines with erases. Other cursor commands stay
   // out of the replay so a saved stream cannot overwrite previous rows.

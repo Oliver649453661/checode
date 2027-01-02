@@ -116,12 +116,12 @@ describe("ProviderCommandNotFoundError", () => {
 });
 
 describe("resolveProviderProbeTimeoutMs", () => {
-  it.each(["codex"])("uses only %s's readiness override", (provider) => {
-    const key = `CHECODE_${provider.toUpperCase()}_PROBE_TIMEOUT_MS`;
-    expect(resolveProviderProbeTimeoutMs(provider, 25000, { [key]: "60000" })).toBe(60000);
-    expect(resolveProviderProbeTimeoutMs(provider, 25000, { [key]: "1000" })).toBe(25000);
+  it("uses only codex's readiness override", () => {
+    const key = "CHECODE_CODEX_PROBE_TIMEOUT_MS";
+    expect(resolveProviderProbeTimeoutMs("codex", 25000, { [key]: "60000" })).toBe(60000);
+    expect(resolveProviderProbeTimeoutMs("codex", 25000, { [key]: "1000" })).toBe(25000);
     expect(
-      resolveProviderProbeTimeoutMs(provider, 25000, { CHECODE_OTHER_PROBE_TIMEOUT_MS: "60000" }),
+      resolveProviderProbeTimeoutMs("codex", 25000, { CHECODE_OTHER_PROBE_TIMEOUT_MS: "60000" }),
     ).toBe(25000);
   });
 });

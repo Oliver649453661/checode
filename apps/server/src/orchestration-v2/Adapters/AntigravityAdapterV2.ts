@@ -44,6 +44,7 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
@@ -70,6 +71,7 @@ import {
   type AcpAdapterV2RuntimeInput,
 } from "@cheche/provider-acp/server/adapter";
 
+const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 
 const AntigravityProviderCapabilitiesV2 = {
@@ -167,8 +169,32 @@ export function makeAntigravityAcpAdapterFlavor(
     ...extraRoots,
     options.host.paths.attachmentsDir,
   ];
+  const ensureSameWorkspaceSession = (sessionId: string | undefined, cwd: string) =>
+    sessionId !== undefined && profileDirectory !== undefined
+      ? antigravitySessionBelongsToOtherWorkspace({
+          profileDirectory,
+          sessionId,
+          cwd,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+          Effect.provideService(Path.Path, options.path),
+          Effect.flatMap((otherWorkspace) =>
+            otherWorkspace
+              ? // A failed resume makes the adapter start a fresh session with the thread's history.
+                Effect.fail(
+                  new EffectAcpErrors.AcpRequestError({
+                    code: -32602,
+                    method: "session/resume",
+                    errorMessage: "The Antigravity session belongs to another workspace.",
+                  }),
+                )
+              : Effect.void,
+          ),
+        )
+      : Effect.void;
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
+      yield* ensureSameWorkspaceSession(input.resumeSessionId, input.cwd);
       const scope = yield* Scope.fork(yield* Effect.scope);
       const spawnedAt = yield* Clock.currentTimeMillis;
       let profileMcpChecked = profileDirectory === undefined;
@@ -180,6 +206,7 @@ export function makeAntigravityAcpAdapterFlavor(
             ...input,
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            eagerMcpServers: ["che-code"],
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));
@@ -253,17 +280,23 @@ export function makeAntigravityAcpAdapterFlavor(
             return update === undefined ? Effect.void : updates.withPermit(handler(update));
           });
         },
-        start: () =>
-          runtime.start().pipe(
-            Effect.tap(
-              (started) =>
-                options.onSessionStarted?.(started, input.cwd, {
-                  resumed:
-                    input.resumeSessionId !== undefined &&
-                    started.sessionId === input.resumeSessionId,
-                }) ?? Effect.void,
-            ),
+        resumeSession: (sessionId, resumeOptions) =>
+          ensureSameWorkspaceSession(sessionId, input.cwd).pipe(
+            Effect.andThen(runtime.resumeSession(sessionId, resumeOptions)),
           ),
+        start: Effect.fn("AntigravityAdapterV2.start")(
+          function* () {
+            return yield* runtime.start();
+          },
+          Effect.tap(
+            (started) =>
+              options.onSessionStarted?.(started, input.cwd, {
+                resumed:
+                  input.resumeSessionId !== undefined &&
+                  started.sessionId === input.resumeSessionId,
+              }) ?? Effect.void,
+          ),
+        ),
       } satisfies typeof runtime;
     },
     Effect.provideService(SecureRandom.SecureRandom, options.random),
@@ -298,6 +331,7 @@ export function makeAntigravityAcpAdapterFlavor(
       ),
     // Loading history replays tool calls; resume avoids replay.
     preferResumeSession: true,
+    idleTimeoutMs: ANTIGRAVITY_IDLE_TIMEOUT_MS,
     // agy auto-resumes interrupted sessions during startup before session/resume attaches CheCode MCP;
     // cancelling before the restart continuation keeps MCP tools bound to the resumed turn.
     cancelResumedSessionBeforeRestartContinuation: true,
@@ -351,7 +385,14 @@ export function makeAntigravityAcpAdapterFlavor(
         }),
     },
     permissionDisposition: antigravityPermissionDisposition,
-    approvalOptions: antigravityApprovalOptions,
+    approvalOptions: (request) => {
+      const options = antigravityApprovalOptions(request);
+      // ACP selects by kind. Two remembered choices cannot be relayed as one session grant.
+      const remembered = request.options.filter((option) => option.kind === "allow_always");
+      return remembered.length === 1 && remembered[0]!.optionId.trim()
+        ? options
+        : options.filter((option) => option.decision !== "acceptForSession");
+    },
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
       if (question === undefined) return undefined;

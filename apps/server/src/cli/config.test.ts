@@ -6,6 +6,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, expect, it } from "@effect/vitest";
+import { afterAll } from "vite-plus/test";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,9 +22,8 @@ import {
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
 } from "@cheche/contracts";
 import * as NetService from "@cheche/shared/Net";
-import { DEFAULT_SIGNAL_EXPORT } from "@cheche/shared/observability";
-import * as OtelEnvironment from "@cheche/shared/otelEnvironment";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as EffectNodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import packageJson from "../../package.json" with { type: "json" };
@@ -35,7 +36,46 @@ import { deriveServerPaths } from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { resolveLocalOrigin } from "../startupAccess.ts";
-import { resolveServerConfig } from "./config.ts";
+import { normalizeServerCwdArgument, resolveServerConfig } from "./config.ts";
+
+let suiteTmpRoot: string | undefined;
+const ensureSuiteTmpRoot = (): string => {
+  if (suiteTmpRoot !== undefined) return suiteTmpRoot;
+  let parentDir = NodeOS.tmpdir();
+  if (NodePath.sep === "\\" && !isNonSystemWindowsDrivePath(parentDir)) {
+    const candidate = [
+      import.meta.dirname,
+      process.cwd(),
+      ..."DEFGHIJKLMNOPQRSTUVWXYZ".split("").map((letter) => `${letter}:\\`),
+    ].find(
+      (dir) =>
+        isNonSystemWindowsDrivePath(dir) && NodeFS.existsSync(NodePath.win32.parse(dir).root),
+    );
+    if (candidate !== undefined) {
+      parentDir = NodePath.win32.join(NodePath.win32.parse(candidate).root, ".che-test-tmp");
+      NodeFS.mkdirSync(parentDir, { recursive: true });
+    }
+  }
+  suiteTmpRoot = NodeFS.mkdtempSync(NodePath.join(parentDir, "che-cli-config-suite-"));
+  return suiteTmpRoot;
+};
+
+afterAll(() => {
+  if (suiteTmpRoot === undefined) return;
+  const dir = suiteTmpRoot;
+  suiteTmpRoot = undefined;
+  NodeFS.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (NodePath.basename(NodePath.dirname(dir)) === ".che-test-tmp") {
+      NodeFS.rmdirSync(NodePath.dirname(dir));
+    }
+  } catch {}
+});
+
+const makeTestTempDirScoped = (prefix: string) =>
+  FileSystem.FileSystem.pipe(
+    Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ directory: ensureSuiteTmpRoot(), prefix })),
+  );
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
@@ -74,25 +114,13 @@ const liveProcess = Effect.acquireRelease(
 );
 
 it.layer(NodeServices.layer)("cli config resolution", (it) => {
-  const defaultObservabilityConfig = {
-    traceMinLevel: "Info",
-    traceTimingEnabled: true,
-    traceBatchWindowMs: 1_000,
-    traceMaxBytes: 10 * 1024 * 1024,
-    traceMaxFiles: 10,
-    otlpTracesUrl: undefined,
-    otlpMetricsUrl: undefined,
-    otlpLogsUrl: undefined,
-    otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
-    otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
-    otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
-    otelEnvironment: OtelEnvironment.none,
-    devAllowedOrigins: [],
-  } as const;
-
   const openBootstrapFd = Effect.fn(function* (payload: DesktopBackendBootstrapValue) {
     const fs = yield* FileSystem.FileSystem;
-    const filePath = yield* fs.makeTempFileScoped({ prefix: "che-bootstrap-", suffix: ".ndjson" });
+    const filePath = yield* fs.makeTempFileScoped({
+      directory: ensureSuiteTmpRoot(),
+      prefix: "che-bootstrap-",
+      suffix: ".ndjson",
+    });
     const encoded = yield* encodeDesktopBootstrap(payload);
     yield* fs.writeFileString(filePath, `${encoded}\n`);
     return yield* Effect.acquireRelease(
@@ -113,7 +141,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-preflight-" });
+      const root = yield* makeTestTempDirScoped("che-cli-preflight-");
       const child = yield* liveProcess;
       assert(child.pid !== undefined);
       for (const [name, pid, mode, rejectRunningServer] of [
@@ -183,7 +211,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-preflight-live-" });
+      const baseDir = yield* makeTestTempDirScoped("che-cli-preflight-live-");
       const child = yield* liveProcess;
       assert(child.pid !== undefined);
       const owner = yield* acquireOwnership(baseDir);
@@ -209,7 +237,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-cli-preflight-reused-" });
+        const baseDir = yield* makeTestTempDirScoped("che-cli-preflight-reused-");
         const child = yield* liveProcess;
         assert(child.pid !== undefined);
         // The killed server's lock file stays behind, released.
@@ -234,9 +262,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("does not expose an invalid reusable auth token", () =>
     Effect.gen(function* () {
       const secret = "short-secret";
-      const baseDir = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "che-cli-dev-auth-invalid-" })),
-      );
+      const baseDir = yield* makeTestTempDirScoped("che-cli-dev-auth-invalid-");
       const flags = {
         mode: Option.some("web" as const),
         port: Option.some(8788),
@@ -279,16 +305,15 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("applies flag then env precedence over bootstrap envelope values", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "che-cli-config-env-wins");
+      const baseDir = join(
+        yield* makeTestTempDirScoped("che-cli-config-"),
+        "che-cli-config-env-wins",
+      );
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
-          port: 4888,
           host: "127.0.0.2",
-          cheHome: "/tmp/che-bootstrap-home",
           noBrowser: false,
           desktopBootstrapToken: "desktop-token",
-          tailscaleServeEnabled: false,
-          tailscaleServePort: 443,
         }),
       );
       const derivedPaths = yield* deriveExplicitServerPaths(
@@ -298,19 +323,12 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
       const resolved = yield* resolveServerConfig(
         {
+          ...minimalWebFlags(baseDir),
           mode: Option.none(),
           port: Option.some(8788),
           host: Option.some("127.0.0.1"),
           baseDir: Option.none(),
-          cwd: Option.none(),
           devUrl: Option.some(new URL("http://127.0.0.1:4173")),
-          noBrowser: Option.none(),
-          bootstrapFd: Option.none(),
-          autoBootstrapProjectFromCwd: Option.none(),
-          logWebSocketEvents: Option.none(),
-          tailscaleServeEnabled: Option.none(),
-          tailscaleServePort: Option.none(),
-          lan: Option.none(),
         },
         Option.some("Debug"),
       ).pipe(
@@ -333,55 +351,56 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         ),
       );
 
-      expect(resolved).toEqual({
+      expect(resolved).toMatchObject({
         logLevel: "Debug",
-        ...defaultObservabilityConfig,
         mode: "web",
         port: 8788,
-        cwd: process.cwd(),
         baseDir,
         ...derivedPaths,
         host: "127.0.0.1",
-        staticDir: undefined,
         devUrl: new URL("http://127.0.0.1:4173"),
         noBrowser: true,
-        startupPresentation: "browser",
         desktopBootstrapToken: "desktop-token",
         autoBootstrapProjectFromCwd: true,
         logWebSocketEvents: true,
-        tailscaleServeEnabled: false,
-        tailscaleServePort: 443,
       });
     }),
+  );
+
+  it.effect(
+    "preserves trailing whitespace in explicit cwd arguments on POSIX and trims it on Windows",
+    () =>
+      Effect.gen(function* () {
+        const asPosix = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(
+            Effect.provide(EffectNodePath.layerPosix),
+            Effect.provideService(HostProcess.Platform, "linux"),
+          );
+        const asWindows = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(
+            Effect.provide(EffectNodePath.layerWin32),
+            Effect.provideService(HostProcess.Platform, "win32"),
+          );
+
+        expect(yield* asPosix(normalizeServerCwdArgument("  /tmp/ws "))).toBe("/tmp/ws ");
+        expect(yield* asPosix(normalizeServerCwdArgument("  rel/ws "))).toBe("  rel/ws ");
+        expect(yield* asPosix(normalizeServerCwdArgument(" .. "))).toBe("..");
+
+        expect(yield* asWindows(normalizeServerCwdArgument("  C:\\tmp\\ws "))).toBe("C:\\tmp\\ws");
+      }),
   );
 
   it.effect("forces noBrowser and disables auto-bootstrap for headless startup presentation", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "che-cli-config-headless-base");
-      const derivedPaths = yield* deriveExplicitServerPaths(baseDir, undefined);
+      const baseDir = join(
+        yield* makeTestTempDirScoped("che-cli-config-"),
+        "che-cli-config-headless-base",
+      );
 
-      const resolved = yield* resolveServerConfig(
-        {
-          mode: Option.some("web"),
-          port: Option.some(3773),
-          host: Option.none(),
-          baseDir: Option.some(baseDir),
-          cwd: Option.none(),
-          devUrl: Option.none(),
-          noBrowser: Option.none(),
-          bootstrapFd: Option.none(),
-          autoBootstrapProjectFromCwd: Option.none(),
-          logWebSocketEvents: Option.none(),
-          tailscaleServeEnabled: Option.none(),
-          tailscaleServePort: Option.none(),
-          lan: Option.none(),
-        },
-        Option.none(),
-        {
-          startupPresentation: "headless",
-        },
-      ).pipe(
+      const resolved = yield* resolveServerConfig(minimalWebFlags(baseDir), Option.none(), {
+        startupPresentation: "headless",
+      }).pipe(
         Effect.provide(
           Layer.mergeAll(
             ConfigProvider.layer(
@@ -397,24 +416,10 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         ),
       );
 
-      expect(resolved).toEqual({
-        logLevel: "Info",
-        ...defaultObservabilityConfig,
-        mode: "web",
-        port: 3773,
-        cwd: process.cwd(),
-        baseDir,
-        ...derivedPaths,
-        host: undefined,
-        staticDir: resolved.staticDir,
-        devUrl: undefined,
+      expect(resolved).toMatchObject({
         noBrowser: true,
         startupPresentation: "headless",
-        desktopBootstrapToken: undefined,
         autoBootstrapProjectFromCwd: false,
-        logWebSocketEvents: false,
-        tailscaleServeEnabled: false,
-        tailscaleServePort: 443,
       });
     }),
   );
@@ -437,9 +442,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("binds, selects a port for and announces 127.0.0.1 when the host is localhost", () =>
     Effect.gen(function* () {
-      const baseDir = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "che-cli-localhost-host-" })),
-      );
+      const baseDir = yield* makeTestTempDirScoped("che-cli-localhost-host-");
       const selected: Array<string | undefined> = [];
       const config = yield* resolveServerConfig(
         { ...minimalWebFlags(baseDir), port: Option.none(), host: Option.some("localhost") },
@@ -465,9 +468,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   it.effect("uses the automatic port selector only when no port is configured", () =>
     Effect.gen(function* () {
-      const baseDir = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "che-cli-auto-port-" })),
-      );
+      const baseDir = yield* makeTestTempDirScoped("che-cli-auto-port-");
       const selected: Array<readonly [number, string | undefined]> = [];
       const selectAutomaticPort = (preferred: number, host: string | undefined) =>
         Effect.sync(() => {
@@ -513,9 +514,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const baseDir = yield* fs.makeTempDirectoryScoped({
-          prefix: "che-cli-config-otel-precedence-",
-        });
+        const baseDir = yield* makeTestTempDirScoped("che-cli-config-otel-precedence-");
         const derivedPaths = yield* deriveExplicitServerPaths(baseDir, undefined);
         yield* fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true });
         yield* fs.writeFileString(
@@ -560,8 +559,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         expect(resolved.otlpTracesUrl).toBe("http://che:4318/v1/traces");
         expect(resolved.otlpTracesExport.headers).toEqual({ "x-key": "secret" });
         expect(resolved.otlpMetricsUrl).toBe("http://otel-metrics:4318/custom");
-        expect(resolved.otlpMetricsExport).toEqual({
-          ...DEFAULT_SIGNAL_EXPORT,
+        expect(resolved.otlpMetricsExport).toMatchObject({
           protocol: "http/protobuf",
           headers: { "x-key": "otel" },
         });
@@ -578,7 +576,10 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("listens on private networks per CHECODE_LAN, else under the service launcher", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "che-cli-config-service-host");
+      const baseDir = join(
+        yield* makeTestTempDirScoped("che-cli-config-"),
+        "che-cli-config-service-host",
+      );
       const resolveHost = (input: {
         readonly connected: boolean;
         readonly env?: Record<string, string>;

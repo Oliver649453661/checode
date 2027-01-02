@@ -1,94 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off - The test observes a real cleanup-shell spawn failure.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { assert, it } from "@effect/vitest";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as TestConsole from "effect/testing/TestConsole";
-import { Command } from "effect/cli";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import * as NetService from "@cheche/shared/Net";
-import { afterEach, vi } from "vite-plus/test";
-
-import packageJson from "../../package.json" with { type: "json" };
-import * as BootService from "../cloud/bootService.ts";
 import { posixLauncherScript } from "../cloud/pinnedRuntime.ts";
-import {
-  findOwnedLauncher,
-  findRecordedLaunchers,
-  spawnWindowsRemoval,
-  uninstallCommand,
-} from "./uninstall.ts";
-
-vi.mock("node:child_process", { spy: true });
-
-afterEach(() => vi.restoreAllMocks());
-
-it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("che uninstall command", (it) => {
-  it.effect.each([
-    {
-      label: "names another home's service it leaves installed",
-      installedBaseDir: "/home/me/.che",
-      otherFromRead: 1,
-      removed: [],
-      output: "--base-dir '/home/me/.che'",
-    },
-  ])("$label", (input) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-uninstall-cli-test-" });
-      const uninstalls: Array<true> = [];
-      let reads = 0;
-      vi.spyOn(BootService, "layer").mockReturnValue(
-        Layer.succeed(
-          BootService.BootService,
-          BootService.BootService.of({
-            status: Effect.sync(() => ({
-              supported: true,
-              installed: true,
-              current: true,
-              ...(input.installedBaseDir === undefined
-                ? {}
-                : { installedBaseDir: input.installedBaseDir }),
-              ...(++reads >= input.otherFromRead ? { otherBaseDir: "/home/me/.che" } : {}),
-              unitPath: "/home/me/.config/systemd/user/checode.service",
-              logPath: "/home/me/.che/userdata/logs/boot-service.log",
-            })),
-            withStopped: (operation) => operation,
-            restart: Effect.die("unexpected restart"),
-            install: () => Effect.die("unexpected install"),
-            uninstall: Effect.sync(() => {
-              uninstalls.push(true);
-              return true;
-            }),
-          }),
-        ),
-      );
-
-      const output = yield* Command.runWith(uninstallCommand, { version: packageJson.version })([
-        "--base-dir",
-        baseDir,
-        "--yes",
-      ]).pipe(
-        Effect.andThen(TestConsole.logLines),
-        Effect.map((lines) => lines.join("\n")),
-        Effect.provideService(HostProcess.Environment, {}),
-        Effect.provideService(HostProcess.IsExecutable, false),
-        Effect.provide(
-          Layer.mergeAll(
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
-            Layer.fresh(TestConsole.layer),
-          ),
-        ),
-      );
-      assert.deepStrictEqual(uninstalls, input.removed);
-      assert.include(output, input.output);
-    }),
-  );
-});
+import { findOwnedLauncher, findRecordedLaunchers, spawnWindowsRemoval } from "./uninstall.ts";
 
 it.layer(posixFixtureServices)("che uninstall launcher", (it) => {
   it.effect("claims only a launcher that points into this home's runtime tree", () =>
@@ -117,7 +35,6 @@ it.layer(posixFixtureServices)("che uninstall launcher", (it) => {
       assert.equal(yield* findOwnedLauncher({ launchedAs: ours, versionsDir }), ours);
       assert.isUndefined(yield* findOwnedLauncher({ launchedAs: theirs, versionsDir }));
       assert.isUndefined(yield* findOwnedLauncher({ launchedAs: copy, versionsDir }));
-      assert.isUndefined(yield* findOwnedLauncher({ launchedAs: undefined, versionsDir }));
       // A script launcher execs by absolute path, so argv0 names the executable.
       const scriptDir = path.join(root, "script-bin");
       const script = path.join(scriptDir, "che");

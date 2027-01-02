@@ -3,15 +3,14 @@ import * as Effect from "effect/Effect";
 import * as Socket from "effect/socket/Socket";
 import { vi } from "vite-plus/test";
 
-vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
+import * as NativeWebSocket from "./nativeWebSocketClient";
 
-import * as NativeWebSocket from "./nativeWebSocket.ios";
-
-function setup() {
+function setup(headers?: Record<string, string>) {
   const listeners = new Map<string, (event: never) => void>();
   let nextId = 7;
   const native = {
     connect: vi.fn(() => nextId++),
+    ...(headers ? { connectWithHeaders: vi.fn(() => nextId++) } : {}),
     sendText: vi.fn(),
     sendBinary: vi.fn(),
     close: vi.fn(),
@@ -24,7 +23,7 @@ function setup() {
     listeners.get(event)?.(payload as never);
   const sockets = new NativeWebSocket.Sockets(native);
   const events: Array<Record<string, unknown>> = [];
-  const socket = new NativeWebSocket.Connection(sockets, "ws://host/ws", ["che"]);
+  const socket = new NativeWebSocket.Connection(sockets, "ws://host/ws", ["che"], headers);
   for (const type of ["open", "message", "error", "close"] as const) {
     socket.addEventListener(type, (event) => events.push({ ...event }));
   }
@@ -32,6 +31,18 @@ function setup() {
 }
 
 describe("NativeWebSocket", () => {
+  it("cancels the opening Android dial and ignores a late native open", () => {
+    const headers = { "x-che-network": "test" };
+    const { native, emit, socket, events, id } = setup(headers);
+    expect(native.connectWithHeaders).toHaveBeenCalledWith("ws://host/ws", headers);
+    socket.close();
+    expect(native.close).toHaveBeenCalledWith(id, 0, "");
+    emit("open", { id });
+    expect(events).toEqual([]);
+    emit("close", { id, code: 1006, reason: "", wasClean: false });
+    expect(socket.readyState).toBe(NativeWebSocket.Connection.CLOSED);
+  });
+
   it("opens, then delivers text and binary frames as string and ArrayBuffer", () => {
     const { native, emit, socket, events, id } = setup();
     expect(native.connect).toHaveBeenCalledWith("ws://host/ws", ["che"]);

@@ -120,6 +120,18 @@ const policies = (): ReadonlyArray<Policy> => [
     toggle: "BrowserCookieImport",
   },
   {
+    id: "BrowserPasswordImport",
+    title: "Allow importing browser passwords",
+    help: "Disabled blocks password imports through host browser profiles.",
+    toggle: "BrowserPasswordImport",
+  },
+  {
+    id: "BrowserAgentCookieAccess",
+    title: "Allow agents to access browser cookies and evaluate page scripts",
+    help: "Disabled blocks agent cookie operations and page scripts on desktop and server browser hosts.",
+    toggle: "BrowserAgentCookieAccess",
+  },
+  {
     id: "PreviewTunnel",
     title: "Allow the preview tunnel",
     help: "Disabled stops other devices from opening this machine's local servers through CheCode: no in-app browser tabs loaded on the device, no Open on this device, no port forwarding. Browser tabs still stream from this machine.",

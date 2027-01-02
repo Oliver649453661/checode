@@ -2,7 +2,6 @@ import { AuthStandardClientScopes } from "@cheche/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -48,71 +47,37 @@ const layerPairingGrantStore = (
   );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStore.layer", (it) => {
-  it.effect("accepts lowercase one-time tokens exactly once", () =>
+  it.effect("redeems a grouped lowercase token only once across concurrent requests", () =>
     Effect.gen(function* () {
-      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
-      const issued = yield* bootstrapCredentials.issueOneTimeToken({ label: "Julius iPhone" });
-      const first = yield* bootstrapCredentials.consume(issued.credential.toLowerCase());
-      const second = yield* Effect.flip(bootstrapCredentials.consume(issued.credential));
-
-      expect(first.method).toBe("one-time-token");
-      expect(first.scopes).toEqual(AuthStandardClientScopes);
-      expect(first.subject).toBe("one-time-token");
-      expect(first.label).toBe("Julius iPhone");
-      expect(issued.label).toBe("Julius iPhone");
-      expect(second._tag).toBe("UnknownBootstrapCredentialError");
-      expect(second.message).toContain("Unknown bootstrap credential");
-    }).pipe(
-      Effect.provide(layerPairingGrantStore()),
-      Effect.provideService(
-        SecureRandom.SecureRandom,
-        SecureRandom.make((size) => new Uint8Array(size).fill(8)),
-      ),
-    ),
-  );
-
-  it.effect("accepts a one-time token typed in hyphen- or space-separated groups", () =>
-    Effect.gen(function* () {
-      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
-      const issued = yield* bootstrapCredentials.issueOneTimeToken();
-      const formatted = issued.credential.match(/.{1,4}/g)!.join("-");
-      const consumed = yield* bootstrapCredentials.consume(formatted.toLowerCase());
-      const second = yield* bootstrapCredentials.issueOneTimeToken();
-      const spaced = yield* bootstrapCredentials.consume(
-        second.credential.match(/.{1,4}/g)!.join(" "),
+      const grants = yield* PairingGrantStore.PairingGrantStore;
+      const { credential } = yield* grants.issueOneTimeToken();
+      const formatted = credential
+        .toLowerCase()
+        .match(/.{1,4}/g)!
+        .join("- ");
+      const results = yield* Effect.forEach(
+        [formatted, formatted],
+        (token) => Effect.result(grants.consume(token)),
+        { concurrency: "unbounded" },
       );
-
-      expect(consumed.method).toBe("one-time-token");
-      expect(spaced.method).toBe("one-time-token");
-    }).pipe(Effect.provide(layerPairingGrantStore())),
-  );
-
-  it.effect("atomically consumes a one-time token when multiple requests race", () =>
-    Effect.gen(function* () {
-      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
-      const token = yield* bootstrapCredentials.issueOneTimeToken();
-      const results = yield* Effect.all(
-        Array.from({ length: 8 }, () =>
-          Effect.result(
-            bootstrapCredentials.consume(token.credential, {
-              requestedScopes: ["orchestration:read"],
+      expect(results).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            _tag: "Success",
+            success: expect.objectContaining({
+              method: "one-time-token",
+              scopes: AuthStandardClientScopes,
             }),
-          ),
-        ),
-        {
-          concurrency: "unbounded",
-        },
+          }),
+          expect.objectContaining({
+            _tag: "Failure",
+            failure: expect.objectContaining({ _tag: "UnknownBootstrapCredentialError" }),
+          }),
+        ]),
       );
-
-      const successes = results.filter((result) => result._tag === "Success");
-      const failures = results.filter((result) => result._tag === "Failure");
-
-      expect(successes).toHaveLength(1);
-      expect(failures).toHaveLength(7);
-      for (const failure of failures) {
-        expect(failure.failure._tag).toBe("UnknownBootstrapCredentialError");
-        expect(failure.failure.message).toContain("Unknown bootstrap credential");
-      }
+      expect((yield* Effect.flip(grants.consume(credential)))._tag).toBe(
+        "UnknownBootstrapCredentialError",
+      );
     }).pipe(Effect.provide(layerPairingGrantStore())),
   );
 

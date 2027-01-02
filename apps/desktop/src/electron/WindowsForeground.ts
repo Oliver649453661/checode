@@ -31,7 +31,7 @@ function nativeWindowHandle(buffer: Buffer): bigint {
   throw new Error(`Unsupported Windows window handle size: ${String(buffer.length)} bytes.`);
 }
 
-export function activateWindowsForegroundWithApi(
+function activateWindowsForegroundWithApi(
   handleBuffer: Buffer,
   api: WindowsForegroundApi,
 ): boolean {
@@ -67,7 +67,8 @@ let windowsForegroundApiPromise: Promise<WindowsForegroundApi> | undefined;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
 export function loadWindowsForegroundApi(): Promise<WindowsForegroundApi> {
-  windowsForegroundApiPromise ??= import("ffi-rs").then(({ DataType, load, open }) => {
+  if (windowsForegroundApiPromise) return windowsForegroundApiPromise;
+  const promise = import("ffi-rs").then(({ DataType, load, open }) => {
     const kernel32 = "che-kernel32";
     const user32 = "che-user32";
     open({ library: kernel32, path: "kernel32.dll" });
@@ -209,7 +210,12 @@ export function loadWindowsForegroundApi(): Promise<WindowsForegroundApi> {
         }),
     } satisfies WindowsForegroundApi;
   });
-  return windowsForegroundApiPromise;
+  const cached = promise.catch((error: unknown) => {
+    if (windowsForegroundApiPromise === cached) windowsForegroundApiPromise = undefined;
+    throw error;
+  });
+  windowsForegroundApiPromise = cached;
+  return cached;
 }
 
 export async function activateWindowsForeground(handleBuffer: Buffer): Promise<void> {

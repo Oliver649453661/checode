@@ -158,13 +158,9 @@ describe("fileReadExcerpt", () => {
       ],
     },
   ])("shows a whole $name read without line numbers", ({ output, input, toolName }) => {
-    expect(
-      fileReadExcerpt({
-        ...toolItem(output),
-        toolName: toolName ?? "Read",
-        input: input ?? { path },
-      }),
-    ).toEqual({ path, startLine: null, lines: excerpt.lines });
+    const item = { ...toolItem(output), toolName: toolName ?? "Read", input: input ?? { path } };
+    expect(fileReadExcerpt(item)).toEqual({ path, startLine: null, lines: excerpt.lines });
+    expect(fileReadExcerpt(item, 2)).toBeNull();
   });
 
   it("keeps a Pi continuation note separate from the numbered file content", () => {
@@ -261,7 +257,7 @@ describe("tool image output parsing", () => {
         expect(turnItemOutputText(item)).toBe(JSON.stringify(structuredContent, null, 2));
         expect(turnItemOutputImages(item)).toHaveLength(1);
       }
-      for (const structuredContent of [null, {}, [], "", undefined]) {
+      for (const structuredContent of [null, {}, undefined]) {
         expect(turnItemOutputText(toolItem({ structuredContent, content }))).toBe(
           shape === "image-only" ? null : shape === "summary" ? "Sunny" : '{\n  "temp": 21\n}',
         );
@@ -319,6 +315,19 @@ describe("ACP tool call content output", () => {
     expect(turnItemOutputText(toolItem(output))).toBe(
       "Cloud config is up to date.\n2 profiles loaded.",
     );
+  });
+
+  it("keeps long structured file reads as plain text beyond the preview limit", () => {
+    const filePath = "/repo/src/main.ts";
+    const content = Array.from({ length: 2_001 }, (_, index) => `line ${index + 1}`).join("\n");
+    for (const output of [
+      { type: "text", file: { filePath, content, startLine: 1, numLines: 2_001 } },
+      { message: `<file name="${filePath}">\r\n<content>\r\n${content}\r\n</content>\r\n</file>` },
+    ]) {
+      const item = { ...toolItem(output), toolName: "Read", input: { file_path: filePath } };
+      expect(fileReadExcerpt(item)).toBeNull();
+      expect(turnItemOutputText(item)).toBe(content);
+    }
   });
 });
 
@@ -388,6 +397,23 @@ describe("compacted item detail fetch predicates", () => {
     updatedAt: DateTime.makeUnsafe("2026-06-20T00:00:00.000Z"),
   };
 
+  const subagentItem = (
+    id: string,
+    overrides: Partial<Extract<OrchestrationV2TurnItem, { type: "subagent" }>> = {},
+  ): Extract<OrchestrationV2TurnItem, { type: "subagent" }> => ({
+    ...baseFields,
+    id: TurnItemId.make(id),
+    type: "subagent",
+    subagentId: NodeId.make(`node:${id}`),
+    origin: "app_owned",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    childThreadId: null,
+    prompt: "Do the task",
+    result: "Done",
+    ...overrides,
+  });
+
   it("triggers detail fetch for omitted reasoning, subagent, and checkpoint items", () => {
     const compactedReasoning: OrchestrationV2TurnItem = {
       ...baseFields,
@@ -404,32 +430,13 @@ describe("compacted item detail fetch predicates", () => {
       text: "Full reasoning",
       streaming: false,
     };
-    const omittedSubagent: OrchestrationV2TurnItem = {
-      ...baseFields,
-      id: TurnItemId.make("subagent-omitted"),
-      type: "subagent",
-      subagentId: NodeId.make("node:sub"),
-      origin: "app_owned",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      childThreadId: null,
+    const omittedSubagent = subagentItem("subagent-omitted", {
       prompt: "",
       promptOmitted: true,
       result: "Preview…",
       resultOmitted: true,
-    };
-    const fullSubagent: OrchestrationV2TurnItem = {
-      ...baseFields,
-      id: TurnItemId.make("subagent-full"),
-      type: "subagent",
-      subagentId: NodeId.make("node:sub-full"),
-      origin: "app_owned",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      childThreadId: null,
-      prompt: "Do the task",
-      result: "Done",
-    };
+    });
+    const fullSubagent = subagentItem("subagent-full");
     const omittedCheckpoint: OrchestrationV2TurnItem = {
       ...baseFields,
       id: TurnItemId.make("checkpoint-omitted"),
@@ -462,18 +469,7 @@ describe("compacted item detail fetch predicates", () => {
   });
 
   it("marks childless subagents with omitted prompt or result as expandable", () => {
-    const childlessSubagent: Extract<OrchestrationV2TurnItem, { type: "subagent" }> = {
-      ...baseFields,
-      id: TurnItemId.make("subagent-childless"),
-      type: "subagent",
-      subagentId: NodeId.make("node:sub-childless"),
-      origin: "app_owned",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      childThreadId: null,
-      prompt: "Do the task",
-      result: "Done",
-    };
+    const childlessSubagent = subagentItem("subagent-childless");
 
     expect(turnItemHasDetail(childlessSubagent)).toBe(false);
     expect(turnItemHasDetail({ ...childlessSubagent, prompt: "", promptOmitted: true })).toBe(true);

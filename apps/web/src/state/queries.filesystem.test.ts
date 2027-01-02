@@ -28,7 +28,8 @@ vi.mock("react", async (importOriginal) => ({
 vi.mock("./session", () => ({
   environmentSession: { sessionStateAtom: () => state.sessionAtom },
 }));
-vi.mock("./presentation", () => ({
+vi.mock("./presentation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./presentation")>()),
   useEnvironmentPresentation: () => ({
     isReady: true,
     presentation: { connection: { phase: state.phase, error: null } },
@@ -46,10 +47,6 @@ vi.mock("./projects", () => ({
     return state.contentAtom;
   },
 }));
-vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
-vi.mock("./orchestration", () => ({ orchestrationEnvironment: {} }));
-vi.mock("./threads", () => ({ useEnvironmentThread: vi.fn() }));
-vi.mock("./vcs", () => ({ vcsEnvironment: {} }));
 vi.mock("./query", () => ({
   useEnvironmentQuery: (atom: unknown) => ({
     data:
@@ -99,21 +96,18 @@ const contentTarget = {
   useRegex: false,
 };
 
-it.each([{ query: "src", expected: "src" }])(
-  "bounds the path search request while preserving query identity: $query",
-  ({ query, expected }) => {
-    state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
-    const result = useComposerPathSearch({ ...target, query: ` ${query} ` });
+it("bounds the path search request while preserving query identity", () => {
+  state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
+  const result = useComposerPathSearch({ ...target, query: " src " });
 
-    expect(state.searchRequests).toHaveBeenCalledExactlyOnceWith({
-      environmentId: target.environmentId,
-      input: { cwd: target.cwd, query: expected, limit: 80 },
-    });
-    expect(result.searchedTarget).toMatchObject({ ...target, query });
-    expect(result.searchedQuery).toBe(query);
-    expect(result.isPending).toBe(false);
-  },
-);
+  expect(state.searchRequests).toHaveBeenCalledExactlyOnceWith({
+    environmentId: target.environmentId,
+    input: { cwd: target.cwd, query: "src", limit: 80 },
+  });
+  expect(result.searchedTarget).toMatchObject({ ...target, query: "src" });
+  expect(result.searchedQuery).toBe("src");
+  expect(result.isPending).toBe(false);
+});
 
 it("shows content-search denial before typing and never issues an unauthorized request", () => {
   state.session = { authenticated: true, scopes: [] };

@@ -1,3 +1,4 @@
+import { omitEnvironmentKeys } from "@cheche/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
 // One OpenCode 2 process serves all directories; share it across instance threads.
 import type { OpenCodeClient } from "@opencode/client/effect";
@@ -11,8 +12,10 @@ import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 import * as HttpClientError from "effect/http/HttpClientError";
 
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import * as OpenCodeServerOwner from "../OpenCodeServerOwner.ts";
+import { openCodeBackgroundCompactionConfig } from "../backgroundCompaction.ts";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 
 const INFO_TIMEOUT_MS = 5_000;
@@ -21,8 +24,12 @@ export interface OpenCode2Connection extends OpenCode2Client.OpenCode2Api {
   readonly url: string;
   readonly version: string;
   readonly external: boolean;
+  /** Sanitized base shell environment for managed local servers (omitted for external servers). */
+  readonly environment?: Readonly<Record<string, string>>;
   /** Only owned processes have an authoritative lifetime signal. */
   readonly processExit?: Effect.Effect<void>;
+  /** Ends an owned process once its borrowers let go, and lends it to no one else. */
+  readonly retire?: Effect.Effect<void>;
 }
 
 export class OpenCode2Server extends Context.Service<
@@ -48,13 +55,38 @@ const generatePassword = Effect.gen(function* () {
   return Redacted.make(Base64Url.encode(bytes), { label: "OPENCODE_PASSWORD" });
 });
 
-/** OPENCODE_PASSWORD overrides OPENCODE_SERVER_PASSWORD; drop the inherited 1.x variable. */
+const WINDOWS_OPENCODE_PASSWORD_KEYS = new Set(["opencode_server_password", "opencode_password"]);
+const OPENCODE_SHELL_OMITTED_KEYS = new Set([
+  "OPENCODE_PASSWORD",
+  "OPENCODE_SERVER_PASSWORD",
+  "OPENCODE_CONFIG_CONTENT",
+  "ELECTRON_RUN_AS_NODE",
+]);
+
+/** Clean base process environment for local OpenCode 2 shell sessions. */
+const shellBaseEnvironment = (
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Readonly<Record<string, string>> =>
+  omitEnvironmentKeys(environment, OPENCODE_SHELL_OMITTED_KEYS, platform) as Record<string, string>;
+
+/** OPENCODE_PASSWORD overrides OPENCODE_SERVER_PASSWORD; drop inherited password variables. */
 const serverEnvironment = (
   environment: NodeJS.ProcessEnv,
   password: Redacted.Redacted,
+  platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv => {
-  const { OPENCODE_SERVER_PASSWORD: _inherited, ...rest } = environment;
-  return { ...rest, OPENCODE_PASSWORD: Redacted.value(password) };
+  const base =
+    platform === "win32"
+      ? Object.fromEntries(
+          Object.entries(environment).filter(
+            ([key]) => !WINDOWS_OPENCODE_PASSWORD_KEYS.has(key.toLowerCase()),
+          ),
+        )
+      : (({ OPENCODE_SERVER_PASSWORD: _inherited, OPENCODE_PASSWORD: _password, ...rest }) => rest)(
+          environment,
+        );
+  return { ...base, OPENCODE_PASSWORD: Redacted.value(password) };
 };
 
 export const httpFailureOf = (cause: unknown): HttpClientError.HttpClientError | undefined => {
@@ -124,16 +156,30 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
   readonly serverPassword: string;
   readonly directory: string;
   readonly environment: NodeJS.ProcessEnv;
+  readonly backgroundCompaction?: {
+    readonly current: Effect.Effect<{
+      readonly enabled: boolean;
+      readonly version: string | undefined;
+    }>;
+    readonly changes: Stream.Stream<boolean>;
+  };
 }) {
   const opencode = yield* OpenCode2Client.OpenCode2Client;
   const connectTo = Effect.fn("OpenCode2Server.connectTo")(function* (
     url: string,
     password: Redacted.Redacted,
     external: boolean,
+    baseShellEnv?: Readonly<Record<string, string>>,
   ) {
     const api = yield* opencode.connect({ baseUrl: url, password });
     const version = yield* verifyServer(api.client, input.environment);
-    return { ...api, url, version, external } satisfies OpenCode2Connection;
+    return {
+      ...api,
+      url,
+      version,
+      external,
+      ...(baseShellEnv !== undefined ? { environment: baseShellEnv } : {}),
+    } satisfies OpenCode2Connection;
   });
   let latest: OpenCode2Connection | undefined;
   const verified = yield* Effect.acquireRelease(
@@ -152,7 +198,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
     const connect = connectTo(serverUrl, Redacted.make(input.serverPassword), true).pipe(
       Effect.tap(remember),
     );
-    return OpenCode2Server.of({
+    const service = OpenCode2Server.of({
       withConnection: Effect.fn("OpenCode2Server.withConnection")(function (use) {
         return Effect.suspend(() => (latest === undefined ? connect : Effect.succeed(latest))).pipe(
           Effect.flatMap(use),
@@ -163,25 +209,70 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
       }),
       connections,
     });
+    return {
+      ...service,
+      withRunningConnection: service.withConnection,
+      closeIdle: Effect.void,
+      retireWhenIdle: Effect.void,
+    };
   }
 
+  const platform = yield* HostProcess.Platform;
   const password = yield* generatePassword;
+  const baseShellEnv = shellBaseEnvironment(input.environment, platform);
+  const environment = serverEnvironment(input.environment, password, platform);
+  let applied: boolean | undefined;
   const owner = yield* OpenCodeServerOwner.make({
     binaryPath: input.binaryPath,
     directory: input.directory,
-    environment: serverEnvironment(input.environment, password),
-    verify: (url) => connectTo(url, password, false).pipe(Effect.flatMap(remember)),
+    environmentAtLaunch: Effect.gen(function* () {
+      if (!input.backgroundCompaction) return environment;
+      const settings = yield* input.backgroundCompaction.current;
+      const disabled = openCodeBackgroundCompactionConfig({
+        version: settings.version,
+        enabled: false,
+        content: environment.OPENCODE_CONFIG_CONTENT,
+      });
+      applied = disabled === undefined ? undefined : settings.enabled;
+      return settings.enabled || disabled === undefined
+        ? environment
+        : { ...environment, OPENCODE_CONFIG_CONTENT: disabled };
+    }),
+    verify: (url) => connectTo(url, password, false, baseShellEnv).pipe(Effect.flatMap(remember)),
   });
-  return OpenCode2Server.of({
+  if (input.backgroundCompaction) {
+    yield* input.backgroundCompaction.changes.pipe(
+      Stream.changes,
+      Stream.runForEach((enabled) =>
+        applied !== undefined && applied !== enabled ? owner.retireWhenIdle : Effect.void,
+      ),
+      Effect.forkScoped,
+    );
+  }
+  const useVerified =
+    <A, E, R>(use: (connection: OpenCode2Connection) => Effect.Effect<A, E, R>) =>
+    (server: OpenCodeRuntime.OpenCodeServerProcess) =>
+      latest?.url === server.url
+        ? use({
+            ...latest,
+            processExit: server.exitCode.pipe(Effect.asVoid),
+            retire: owner.retire(server),
+          })
+        : Effect.die(new Error("OpenCode 2 server was lent before verification."));
+  const service = OpenCode2Server.of({
     withConnection: Effect.fn("OpenCode2Server.withConnection")(function (use) {
-      return owner.withServer((server) =>
-        latest?.url === server.url
-          ? use({ ...latest, processExit: server.exitCode.pipe(Effect.asVoid) })
-          : Effect.die(new Error("OpenCode 2 server was lent before verification.")),
-      );
+      return owner.withServer(useVerified(use));
     }),
     // Keep `latest` while a borrowed server stays alive; when closeIdle stops it, the next start re-verifies.
     forget: owner.closeIdle ?? Effect.void,
     connections,
   });
+  return {
+    ...service,
+    withRunningConnection: <A, E, R>(
+      use: (connection: OpenCode2Connection) => Effect.Effect<A, E, R>,
+    ) => owner.withRunningServer(useVerified(use)),
+    closeIdle: owner.closeIdle ?? Effect.void,
+    retireWhenIdle: owner.retireWhenIdle,
+  };
 });

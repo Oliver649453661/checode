@@ -53,25 +53,47 @@ const isCommand = (value: unknown): value is CdpCommand =>
   typeof (value as { id?: unknown }).id === "number" &&
   typeof (value as { method?: unknown }).method === "string";
 
-// CDP values are plain JSON data, so their serialized size can be bounded before
-// JSON.stringify allocates it. A string counts at its length unless it holds a
-// character JSON may escape, which can take six code units.
+// Bounds JSON size before stringify allocates it: a string costs its length, or six
+// code units per char if JSON may escape it. Strings are charged the worst case and
+// scanned only once that overflows, so multi-MB screencast frames skip the scan.
 const MAX_CDP_PAYLOAD_SIZE = 64 * 1024 * 1024;
 const MAY_ESCAPE = /[^\x20\x21\x23-\x5b\x5d-\ud7ff\ue000-\uffff]/;
-const serializedSize = (text: string) =>
-  (MAY_ESCAPE.test(text) ? text.length * 6 : text.length) + 3;
 
 const fitsPayloadBudget = (message: unknown) => {
   let remaining = MAX_CDP_PAYLOAD_SIZE;
+  const unscanned: Array<string> = [];
+  const charge = (size: number) => {
+    remaining -= size;
+    while (remaining < 0 && unscanned.length > 0) {
+      const text = unscanned.pop()!;
+      if (!MAY_ESCAPE.test(text)) remaining += text.length * 5;
+    }
+    return remaining >= 0;
+  };
+  const chargeString = (text: string) => {
+    if (text.length === 0) return charge(3);
+    if (text.length < 16) {
+      return charge(MAY_ESCAPE.test(text) ? text.length * 6 + 3 : text.length + 3);
+    }
+    unscanned.push(text);
+    return charge(text.length * 6 + 3);
+  };
   const visit = (value: unknown): boolean => {
-    remaining -= typeof value === "string" ? serializedSize(value) : 26;
-    if (remaining < 0) return false;
+    if (!(typeof value === "string" ? chargeString(value) : charge(26))) return false;
     if (typeof value !== "object" || value === null) return true;
-    if (Array.isArray(value)) return value.every(visit);
-    return Object.entries(value).every(([key, item]) => {
-      remaining -= serializedSize(key);
-      return visit(item);
-    });
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!visit(value[i])) return false;
+      }
+      return true;
+    }
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.hasOwn(record, key) && (!chargeString(key) || !visit(record[key]))) {
+        return false;
+      }
+    }
+    return true;
   };
   return visit(message);
 };

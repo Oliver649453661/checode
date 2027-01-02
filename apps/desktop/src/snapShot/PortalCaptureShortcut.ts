@@ -1,20 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Stable shortcut IDs and unique portal request tokens.
 // @effect-diagnostics globalTimers:off -- Bounded D-Bus calls and user-consent requests at the native boundary.
 import * as NodeCrypto from "node:crypto";
-import {
-  DBusError,
-  Message,
-  MessageFlag,
-  MessageType,
-  Variant,
-  sessionBus,
-  type MessageBus,
-  type MessageLike,
-} from "dbus-next";
+import type { Message, MessageBus, MessageLike, Variant } from "dbus-next";
 import * as Schema from "effect/Schema";
 import type { SnapShotKeyChord } from "@cheche/contracts";
 import { HYPRLAND_CAPTURE_ACTION, portalShortcutTrigger } from "./linuxCaptureSession.ts";
-export { portalShortcutTrigger } from "./linuxCaptureSession.ts";
 
 const PORTAL = "org.freedesktop.portal.Desktop";
 const PATH = "/org/freedesktop/portal/desktop";
@@ -59,6 +49,8 @@ export interface PortalShortcutState {
   readonly shortcutMessage: string | null;
 }
 
+type DbusNextModule = typeof import("dbus-next");
+
 export class PortalCaptureShortcut {
   state: PortalShortcutState = {
     shortcutRegistered: false,
@@ -81,7 +73,8 @@ export class PortalCaptureShortcut {
   private readonly trigger: string;
   private readonly onCapture: () => void;
   private readonly onStateChanged: () => void;
-  private readonly bus: MessageBus;
+  private bus: MessageBus | undefined;
+  private dbus: DbusNextModule | undefined;
   private readonly managedByHyprland: boolean;
 
   constructor(
@@ -89,14 +82,13 @@ export class PortalCaptureShortcut {
     shortcut: SnapShotKeyChord,
     onCapture: () => void,
     onStateChanged: () => void,
-    bus: MessageBus = sessionBus(),
+    bus?: MessageBus,
     managedByHyprland = false,
   ) {
     this.appId = appId;
     this.trigger = portalShortcutTrigger(shortcut);
     this.onCapture = onCapture;
     this.onStateChanged = onStateChanged;
-    this.bus = bus;
     this.managedByHyprland = managedByHyprland;
     if (managedByHyprland)
       this.state = {
@@ -105,9 +97,14 @@ export class PortalCaptureShortcut {
         shortcutMessage: "Connecting to Hyprland shortcuts…",
       };
     this.resetStopped();
+    if (bus) this.attachBus(bus);
+    this.ready = this.connect(true);
+  }
+
+  private attachBus(bus: MessageBus) {
+    this.bus = bus;
     bus.on("error", this.failed);
     bus.on("message", this.message);
-    this.ready = this.connect(true);
   }
 
   private resetStopped() {
@@ -145,13 +142,17 @@ export class PortalCaptureShortcut {
     if (this.closed) return;
     this.closed = true;
     this.rejectStopped(new Error("Capture shortcut registration closed."));
-    try {
-      if (this.pending) this.closeObject(this.pending.path, REQUEST);
-      if (this.session) this.closeObject(this.session, SESSION);
-    } catch {}
-    this.bus.removeListener("message", this.message);
+    if (this.bus) {
+      if (this.dbus) {
+        try {
+          if (this.pending) this.closeObject(this.pending.path, REQUEST);
+          if (this.session) this.closeObject(this.session, SESSION);
+        } catch {}
+      }
+      this.bus.removeListener("message", this.message);
+      this.bus.disconnect();
+    }
     this.responses.clear();
-    this.bus.disconnect();
   };
 
   get hasSession() {
@@ -218,26 +219,29 @@ export class PortalCaptureShortcut {
   }
 
   private async call(message: MessageLike) {
-    if (this.closed) throw new Error("Capture shortcut registration closed.");
-    const reply = await this.wait(this.bus.call(new Message(message)));
+    if (this.closed || !this.bus || !this.dbus) {
+      throw new Error("Capture shortcut registration closed.");
+    }
+    const reply = await this.wait(this.bus.call(new this.dbus.Message(message)));
     if (!reply) throw new Error("Missing shortcut portal reply.");
     return reply;
   }
 
   private closeObject(path: string, iface: string) {
+    if (!this.bus || !this.dbus) return;
     this.bus.send(
-      new Message({
+      new this.dbus.Message({
         destination: this.owner,
         path,
         interface: iface,
         member: "Close",
-        flags: MessageFlag.NO_REPLY_EXPECTED,
+        flags: this.dbus.MessageFlag.NO_REPLY_EXPECTED,
       }),
     );
   }
 
   private message = (message: Message) => {
-    if (this.closed || message.type !== MessageType.SIGNAL) return;
+    if (this.closed || !this.dbus || message.type !== this.dbus.MessageType.SIGNAL) return;
     if (
       message.sender === "org.freedesktop.DBus" &&
       message.interface === DBUS &&
@@ -313,7 +317,7 @@ export class PortalCaptureShortcut {
         interface: SHORTCUTS,
         member,
         signature: signature + "a{sv}",
-        body: [...body, { ...options, handle_token: new Variant("s", token) }],
+        body: [...body, { ...options, handle_token: new this.dbus!.Variant("s", token) }],
       });
       const handle = string(reply.body[0]);
       if (!handle.startsWith(this.namespace)) throw new Error("Invalid shortcut request handle.");
@@ -374,6 +378,12 @@ export class PortalCaptureShortcut {
   }
 
   private async initialize(first: boolean) {
+    this.dbus ??= await import("dbus-next");
+    if (this.closed) return;
+    if (!this.bus) {
+      this.attachBus(this.dbus.sessionBus());
+    }
+    const { DBusError, Variant } = this.dbus;
     const trigger = this.trigger;
     if (!process.env.FLATPAK_ID && !process.env.SNAP) {
       await this.call({

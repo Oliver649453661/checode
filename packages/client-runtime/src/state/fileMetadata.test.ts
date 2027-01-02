@@ -30,7 +30,6 @@ const makeHarness = Effect.fnUntraced(function* () {
   const batches: string[][] = [];
   const values = new Map<string, FilesystemEntryMetadata | null>();
   const failure = { denied: false };
-  const response = { wait: Effect.void as Effect.Effect<void> };
   const makeSession = () =>
     ({
       client: {
@@ -42,9 +41,7 @@ const makeHarness = Effect.fnUntraced(function* () {
                 requiredScope: AuthFilesystemReadScope,
                 message: "File access is not granted.",
               });
-            const entries = input.paths.map((path) => values.get(path) ?? null);
-            yield* response.wait;
-            return { entries };
+            return { entries: input.paths.map((path) => values.get(path) ?? null) };
           }),
       },
     }) as unknown as RpcSession;
@@ -107,20 +104,7 @@ const makeHarness = Effect.fnUntraced(function* () {
     atoms
       .rememberEntries("/workspace", [{ path, kind }])
       .pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
-  return {
-    batches,
-    values,
-    registry,
-    atom,
-    read,
-    seed,
-    session,
-    makeSession,
-    atoms,
-    supervisor,
-    failure,
-    response,
-  };
+  return { batches, values, registry, atom, read, seed, failure };
 });
 
 describe("file metadata", () => {

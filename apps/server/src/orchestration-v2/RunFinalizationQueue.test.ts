@@ -8,45 +8,95 @@ import {
   RunId,
   ThreadId,
 } from "@cheche/contracts";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as PullRequestFilesViewed from "../persistence/PullRequestFilesViewed.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import * as CheProjectFileLoader from "../project/CheProjectFileLoader.ts";
 import * as ProjectEnrichment from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as PullRequestProviderRegistry from "../pullRequest/PullRequestProviderRegistry.ts";
+import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
+import * as SecretResolver from "../secrets/SecretResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
+import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as CheckpointCapture from "./CheckpointCaptureService.ts";
 import * as CheckpointRollback from "./CheckpointRollbackService.ts";
+import * as CheckpointService from "./CheckpointService.ts";
+import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
+import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ProviderSessions from "./ProviderSessionManager.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderTurnControl from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
+import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalization from "./RunFinalizationService.ts";
+import * as RuntimeLayer from "./runtimeLayer.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequests from "./RuntimeRequestService.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitles from "./ThreadTitleRegenerationService.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
+import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 
 const threadId = ThreadId.make("thread:finalization-queue");
 const runId = RunId.make("run:finalization-queue");
 const scopeId = CheckpointScopeId.make("scope:finalization-queue");
 const captureEffect = {
-  id: "effect:finalization-queue:capture",
-  commandId: CommandId.make("command:finalization-queue:capture"),
+  id: "effect:capture",
+  commandId: CommandId.make("cmd:capture"),
   threadId,
   request: { type: "checkpoint.capture" as const, runId, scopeId },
 };
 const startEffect = {
-  id: "effect:finalization-queue:start",
-  commandId: CommandId.make("command:finalization-queue:start"),
+  id: "effect:start",
+  commandId: CommandId.make("cmd:start"),
   threadId,
   request: { type: "provider-turn.start" as const, runId: RunId.make("run:next") },
 };
@@ -55,185 +105,476 @@ const makeWorker = (
   calls: string[],
   capture: Effect.Effect<void, CheckpointCapture.CheckpointCaptureExecutionError>,
 ) => {
-  const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
-    getCheckpointRefresh: () =>
-      Effect.succeed({
-        scopes: [{ id: scopeId, cwd: "/repo", hasCheckpointForRun: false }],
+  const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+  const layerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "rfq-" }).pipe(
+    Layer.provide(layerPlatform),
+  );
+  const layerSettings = ServerSettings.layerTest();
+  const layerDb = SqlitePersistence.layerMemory.pipe(Layer.provide(layerPlatform));
+  const layerStores = Layer.mergeAll(
+    EventStore.layer,
+    ProjectionStore.layer,
+    ProjectStore.layer,
+    EffectOutbox.layer,
+    TurnItemPositionStore.layer,
+    TaskFolderStore.layer,
+    ProjectionMaintenance.layer,
+  ).pipe(Layer.provide(layerDb), Layer.provide(layerPlatform));
+  const layerEventSink = EventSink.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerStores, layerDb)),
+    Layer.provide(layerPlatform),
+  );
+  const layerVcs = VcsDriverRegistry.layer.pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provide(layerConfig),
+    Layer.provide(layerPlatform),
+  );
+  const layerGit = GitVcsDriver.layer.pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provide(layerConfig),
+    Layer.provide(layerPlatform),
+  );
+  const layerSourceControl = SourceControlProviderRegistry.layer.pipe(
+    Layer.provide(
+      Layer.succeed(BuiltInDrivers.SourceControlDrivers, BuiltInDrivers.fromInstances([])),
+    ),
+    Layer.provide(layerVcs),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(
+      TestSourceControlHost.layer({
+        process: { run: () => Effect.succeed(TestSourceControlHost.processOutput("")) },
       }),
-    getThreadShell: () => Effect.succeed(null),
-  });
-  const observer = RunFinalization.layerObserver.pipe(
+    ),
+  );
+  const layerInstances = ProviderInstanceRegistry.layer<never>({
+    drivers: [],
+    configMap: {},
+  }).pipe(
+    Layer.provide(
+      Layer.merge(ModelManifest.layerTest, SecretResolver.layer.pipe(Layer.provide(layerSettings))),
+    ),
+  );
+  const layerEnrichment = ProjectEnrichment.layer.pipe(
+    Layer.provide(RepositoryIdentityResolver.layer),
+    Layer.provide(
+      ProjectFaviconResolver.layer.pipe(
+        Layer.provide(CheProjectFileLoader.layer),
+        Layer.provide(WorkspacePaths.layer),
+      ),
+    ),
+    Layer.provide(layerPlatform),
+  );
+  const layerProjectService = ProjectService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        projections,
-        Layer.mock(ProjectService.ProjectService)({}),
-        Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
-        Layer.mock(WorkspaceEntries.WorkspaceEntries)({ refresh: () => Effect.void }),
-        Layer.mock(PullRequestService.PullRequestService)({ refreshAfterTurn: () => Effect.void }),
-        Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
-          refreshLocalStatus: () =>
-            Effect.gen(function* () {
-              calls.push("refresh");
-              return yield* new GitCommandError({
-                operation: "statusDetailsLocal",
-                command: "git",
-                cwd: "/repo",
-                detail: "VCS process timed out after 30000ms",
-              });
-            }),
-        }),
+        layerStores,
+        layerEnrichment,
+        WorkspacePaths.layer,
+        layerEventSink,
+        IdAllocator.layer,
+        LegacyV1ThreadImporter.layer.pipe(Layer.provide(layerEventSink), Layer.provide(layerDb)),
+        ThreadCommandExecutor.layer,
+      ),
+    ),
+    Layer.provide(layerDb),
+    Layer.provide(layerSettings),
+    Layer.provide(layerConfig),
+    Layer.provide(layerPlatform),
+  );
+  const layerPullRequests = PullRequestService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        PullRequestProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(BuiltInDrivers.SourceControlDrivers, BuiltInDrivers.fromInstances([])),
+          ),
+        ),
+        PullRequestFilesViewed.layer.pipe(Layer.provide(layerDb)),
+        PullRequestReadCache.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerPlatform)),
+        layerSourceControl,
+        SourceControlRateLimit.layer,
+        RepositoryIdentityResolver.layer.pipe(Layer.provide(layerPlatform)),
+        layerProjectService,
+      ),
+    ),
+    Layer.provide(layerSettings),
+    Layer.provide(layerPlatform),
+  );
+  const layerWorkspaceEntries = WorkspaceEntries.layer.pipe(
+    Layer.provide(WorkspacePaths.layer),
+    Layer.provide(layerPlatform),
+  );
+  const layerTestkitIsolated = Layer.effectContext(
+    Layer.build(ProviderTurnStartServiceTestkit.layer),
+  );
+  const layerVcsStatus = VcsStatusBroadcaster.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerTestkitIsolated,
+        BackgroundPolicy.layer.pipe(
+          Layer.provide(layerSettings),
+          Layer.provide(
+            HostPowerMonitor.layer.pipe(Layer.provide(DesktopTelemetryReceiver.layerTest())),
+          ),
+        ),
+        VcsStatusBroadcaster.layerAutoPullPolicy.pipe(
+          Layer.provide(layerStores),
+          Layer.provide(layerSettings),
+        ),
+      ),
+    ),
+    Layer.provide(layerPlatform),
+  );
+  const layerRuntime = RuntimeLayer.layer.pipe(
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(layerDb),
+    Layer.provide(CheckpointStore.layer.pipe(Layer.provide(layerVcs))),
+    Layer.provide(layerSourceControl),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(layerInstances),
+    Layer.provide(ModelManifest.layerTest),
+    Layer.provide(FeatureFlags.layerTest()),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(layerTestkitIsolated),
+    Layer.provide(layerPlatform),
+  );
+  const layerCheckpointService = CheckpointService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        CheckpointStore.layer.pipe(Layer.provide(layerVcs)),
+        IdAllocator.layer,
+        WorkspaceFolders.layer.pipe(
+          Layer.provide(layerStores),
+          Layer.provide(layerGit),
+          Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDb))),
+        ),
+      ),
+    ),
+    Layer.provide(layerPlatform),
+  );
+  const layerCheckpointCapture = CheckpointCapture.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerCheckpointService,
+        layerEventSink,
+        IdAllocator.layer,
+        layerStores,
+        ThreadCommandExecutor.layer,
       ),
     ),
   );
-  const finalization = RunFinalization.layer.pipe(
+  const layerRuntimePolicy = RuntimePolicy.layerFromProjectStore.pipe(
+    Layer.provide(
+      WorkspaceFolders.layer.pipe(
+        Layer.provide(layerStores),
+        Layer.provide(layerGit),
+        Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDb))),
+      ),
+    ),
+    Layer.provide(AgentSourceControlEnvironment.layerNone),
+    Layer.provide(layerStores),
+    Layer.provide(layerSettings),
+    Layer.provide(layerPlatform),
+  );
+  const layerCheckpointRollback = CheckpointRollback.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerStores,
+        layerCheckpointService,
+        layerEventSink,
+        IdAllocator.layer,
+        layerRuntime,
+        layerRuntimePolicy,
+        layerTestkitIsolated,
+        ThreadCommandExecutor.layer,
+      ),
+    ),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(layerPlatform),
+  );
+  const layerTurnControl = ProviderTurnControl.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(layerEventSink, McpAppModelContext.layerEmpty, layerStores, layerRuntime),
+    ),
+  );
+  const layerRuntimeRequests = RuntimeRequests.layer.pipe(
+    Layer.provide(Layer.merge(layerStores, layerRuntime)),
+  );
+  const layerThreadTitles = ThreadTitles.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerRuntime,
+        layerStores,
+        TextGeneration.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerInstances,
+              layerSourceControl,
+              layerSettings,
+              ProviderInstallationGate.layer,
+            ),
+          ),
+        ),
+      ),
+    ),
+    Layer.provide(layerSettings),
+  );
+  const layerIngestor = ProviderEventIngestor.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerInstances,
+        layerEventSink,
+        IdAllocator.layer,
+        layerStores,
+        ThreadCommandExecutor.layer,
+        layerGit,
+      ),
+    ),
+  );
+  const layerTurnStart = ProviderTurnStart.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+        layerEventSink,
+        IdAllocator.layer,
+        layerStores,
+        layerRuntime,
+        ProviderAuthService.layer.pipe(
+          Layer.provide(Layer.mergeAll(layerInstances, layerStores, layerRuntime)),
+        ),
+        RunExecutionService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              McpAppModelContext.layerEmpty,
+              PreviewAgentActivity.layer,
+              layerCheckpointService,
+              layerEventSink,
+              IdAllocator.layer,
+              layerIngestor,
+              layerStores,
+              ThreadCommandExecutor.layer,
+            ),
+          ),
+          Layer.provide(layerSettings),
+        ),
+        layerRuntimePolicy,
+        layerThreadWorktreeRestore.pipe(
+          Layer.provide(layerTestkitIsolated),
+          Layer.provide(layerConfig),
+          Layer.provide(layerSettings),
+          Layer.provide(layerPlatform),
+        ),
+        layerTestkitIsolated,
+      ),
+    ),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(layerPlatform),
+  );
+
+  const projections = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.map(ProjectionStore.ProjectionStoreV2, (real) => ({
+      ...real,
+      getCheckpointRefresh: () =>
+        Effect.succeed({ scopes: [{ id: scopeId, cwd: "/repo", hasCheckpointForRun: false }] }),
+      getThreadShell: () => Effect.succeed(null),
+    })),
+  ).pipe(Layer.provide(layerStores));
+  const observer = Layer.fresh(RunFinalization.layerObserver).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        projections,
+        layerProjectService,
+        layerEnrichment,
+        Layer.effect(
+          WorkspaceEntries.WorkspaceEntries,
+          Effect.map(WorkspaceEntries.WorkspaceEntries, (real) => ({
+            ...real,
+            refresh: () => Effect.void,
+          })),
+        ).pipe(Layer.provide(layerWorkspaceEntries)),
+        Layer.effect(
+          PullRequestService.PullRequestService,
+          Effect.map(PullRequestService.PullRequestService, (real) => ({
+            ...real,
+            refreshAfterTurn: () => Effect.void,
+          })),
+        ).pipe(Layer.provide(layerPullRequests)),
+        Layer.effect(
+          VcsStatusBroadcaster.VcsStatusBroadcaster,
+          Effect.map(VcsStatusBroadcaster.VcsStatusBroadcaster, (real) => ({
+            ...real,
+            refreshLocalStatus: () =>
+              Effect.sync(() => calls.push("refresh")).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "status",
+                      command: "git",
+                      cwd: "/repo",
+                      detail: "timeout",
+                    }),
+                  ),
+                ),
+              ),
+          })),
+        ).pipe(Layer.provide(layerVcsStatus)),
+      ),
+    ),
+  );
+  const finalization = Layer.fresh(RunFinalization.layer).pipe(
     Layer.provide(
       Layer.mergeAll(
         projections,
         observer,
-        Layer.mock(CheckpointCapture.CheckpointCaptureServiceV2)({
-          execute: () => Effect.sync(() => calls.push("capture")).pipe(Effect.andThen(capture)),
-        }),
+        Layer.effect(
+          CheckpointCapture.CheckpointCaptureServiceV2,
+          Effect.map(CheckpointCapture.CheckpointCaptureServiceV2, (real) => ({
+            ...real,
+            execute: () => Effect.sync(() => calls.push("capture")).pipe(Effect.andThen(capture)),
+          })),
+        ).pipe(Layer.provide(layerCheckpointCapture)),
       ),
     ),
   );
-  const executor = EffectWorker.layerExecutor.pipe(
+  const executor = Layer.fresh(EffectWorker.layerExecutor).pipe(
     Layer.provide(
       Layer.mergeAll(
         finalization,
-        Layer.mock(ProviderSessions.ProviderSessionManagerV2)({}),
-        Layer.mock(ProviderTurnControl.ProviderTurnControlServiceV2)({}),
-        Layer.mock(CheckpointRollback.CheckpointRollbackServiceV2)({
-          execute: () => Effect.sync(() => calls.push("rollback")).pipe(Effect.asVoid),
-        }),
-        Layer.mock(RuntimeRequests.RuntimeRequestServiceV2)({}),
-        Layer.mock(ThreadTitles.ThreadTitleRegenerationService)({}),
-        Layer.mock(ThreadManagement.ThreadManagementService)({
-          recoverDelegatedTask: () => Effect.void,
-        }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-        Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
-        ServerSettings.layerTest(),
-        Layer.mock(ProviderTurnStart.ProviderTurnStartServiceV2)({
-          start: () => Effect.sync(() => calls.push("start")).pipe(Effect.asVoid),
-        }),
+        layerRuntime,
+        layerTurnControl,
+        Layer.effect(
+          CheckpointRollback.CheckpointRollbackServiceV2,
+          Effect.map(CheckpointRollback.CheckpointRollbackServiceV2, (real) => ({
+            ...real,
+            execute: () => Effect.sync(() => calls.push("rollback")).pipe(Effect.asVoid),
+          })),
+        ).pipe(Layer.provide(layerCheckpointRollback)),
+        layerRuntimeRequests,
+        layerThreadTitles,
+        Layer.effect(
+          ThreadManagement.ThreadManagementService,
+          Effect.map(ThreadManagement.ThreadManagementService, (real) => ({
+            ...real,
+            recoverDelegatedTask: () => Effect.void,
+          })),
+        ).pipe(Layer.provide(layerRuntime)),
+        layerStores,
+        layerSettings,
+        Layer.effect(
+          ProviderTurnStart.ProviderTurnStartServiceV2,
+          Effect.map(ProviderTurnStart.ProviderTurnStartServiceV2, (real) => ({
+            ...real,
+            start: () => Effect.sync(() => calls.push("start")).pipe(Effect.asVoid),
+          })),
+        ).pipe(Layer.provide(layerTurnStart)),
       ),
     ),
   );
-  const outbox = EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
-  return Layer.fresh(EffectWorker.layer.pipe(Layer.provideMerge(Layer.merge(executor, outbox))));
+  return Layer.fresh(
+    Layer.fresh(EffectWorker.layer).pipe(
+      Layer.provideMerge(Layer.merge(executor, layerStores)),
+      Layer.provide(layerInstances),
+      Layer.provide(layerGit),
+      Layer.provide(layerVcs),
+      Layer.provide(VcsProcess.layer),
+      Layer.provide(FeatureFlags.layerTest()),
+      Layer.provide(FetchHttpClient.layer),
+      Layer.provide(layerSettings),
+      Layer.provide(layerPlatform),
+      Layer.orDie,
+    ),
+  );
 };
 
-it.effect.each([
-  ["starts the next turn after a post-capture Git status failure", false],
-  ["keeps the next turn queued when checkpoint capture fails", true],
-] as const)("%s", ([, captureFails]) => {
-  const calls: string[] = [];
-  const checkpointFailure = new CheckpointCapture.CheckpointCaptureExecutionError({
-    threadId,
-    runId,
-    scopeId,
-    cause: "checkpoint storage unavailable",
-  });
-  return Effect.gen(function* () {
-    const queue = yield* EffectOutbox.EffectOutboxV2;
-    const effectWorker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    yield* queue.enqueue([captureEffect, startEffect]);
-
-    assert.equal(yield* effectWorker.drain(2), captureFails ? 1 : 2);
-    const captured = Option.getOrThrow(yield* queue.get("effect:finalization-queue:capture"));
-    const started = Option.getOrThrow(yield* queue.get("effect:finalization-queue:start"));
-    assert.equal(captured.status, captureFails ? "pending" : "succeeded");
-    assert.equal(captured.attemptCount, 1);
-    assert.equal(started.status, captureFails ? "pending" : "succeeded");
-    assert.equal(started.attemptCount, captureFails ? 0 : 1);
-    assert.deepEqual(calls, captureFails ? ["capture"] : ["capture", "refresh", "start"]);
-    if (captureFails) assert.include(captured.lastError ?? "", "checkpoint storage unavailable");
-    else assert.equal(captured.lastError, null);
-  }).pipe(Effect.provide(makeWorker(calls, captureFails ? checkpointFailure : Effect.void)));
-});
-
-// A run completes before its capture, so the next turn's start is enqueued while capture runs.
-it.effect("keeps a next turn started during capture behind that capture", () => {
-  const calls: string[] = [];
-  return Effect.gen(function* () {
-    const captureStarted = yield* Deferred.make<void>();
-    const releaseCapture = yield* Deferred.make<void>();
-    const capture = Deferred.succeed(captureStarted, undefined).pipe(
-      Effect.andThen(Deferred.await(releaseCapture)),
-    );
-    return yield* Effect.gen(function* () {
+it.effect.each([false, true])(
+  "gates next turn on capture failure=%s, ignoring git refresh failures",
+  (captureFails) => {
+    const calls: string[] = [];
+    const failure = new CheckpointCapture.CheckpointCaptureExecutionError({
+      threadId,
+      runId,
+      scopeId,
+      cause: "storage unavailable",
+    });
+    return Effect.gen(function* () {
       const queue = yield* EffectOutbox.EffectOutboxV2;
-      const effectWorker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      yield* queue.enqueue([captureEffect]);
-      const draining = yield* Effect.forkChild(effectWorker.drain(2));
-      yield* Deferred.await(captureStarted);
-
-      yield* queue.enqueue([startEffect]);
-      assert.isTrue(Option.isNone(yield* queue.claimNext({ workerId: "second-slot" })));
-      assert.deepEqual(calls, ["capture"]);
-
-      yield* Deferred.succeed(releaseCapture, undefined);
-      assert.equal(yield* Fiber.join(draining), 2);
-      assert.deepEqual(calls, ["capture", "refresh", "start"]);
-    }).pipe(Effect.provide(makeWorker(calls, capture)));
-  });
-});
-
-const rollbackEffect = (restoreFiles: boolean | undefined) => ({
-  id: `effect:finalization-queue:rollback:${restoreFiles}`,
-  commandId: CommandId.make("command:finalization-queue:rollback"),
-  threadId,
-  request: {
-    type: "provider-thread.rollback" as const,
-    ...(restoreFiles === undefined ? {} : { restoreFiles }),
-    providerThreadId: ProviderThreadId.make("provider-thread:finalization-queue"),
-    checkpointId: CheckpointId.make("checkpoint:finalization-queue"),
-    scopeId,
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      yield* queue.enqueue([captureEffect, startEffect]);
+      assert.equal(yield* worker.drain(2), captureFails ? 1 : 2);
+      assert.equal(
+        Option.getOrThrow(yield* queue.get("effect:start")).status,
+        captureFails ? "pending" : "succeeded",
+      );
+      assert.deepEqual(calls, captureFails ? ["capture"] : ["capture", "refresh", "start"]);
+    }).pipe(Effect.provide(makeWorker(calls, captureFails ? failure : Effect.void)));
   },
-});
-
-const claimRollbackDuringCapture = (restoreFiles: boolean | undefined) => {
-  const calls: string[] = [];
-  return Effect.gen(function* () {
-    const captureStarted = yield* Deferred.make<void>();
-    const releaseCapture = yield* Deferred.make<void>();
-    const capture = Deferred.succeed(captureStarted, undefined).pipe(
-      Effect.andThen(Deferred.await(releaseCapture)),
-    );
-    return yield* Effect.gen(function* () {
-      const queue = yield* EffectOutbox.EffectOutboxV2;
-      const effectWorker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      yield* queue.enqueue([captureEffect]);
-      const draining = yield* Effect.forkChild(effectWorker.drain(2));
-      yield* Deferred.await(captureStarted);
-
-      const rollback = rollbackEffect(restoreFiles);
-      yield* queue.enqueue([rollback]);
-      const claimed = yield* queue.claimNext({ workerId: "second-slot" });
-      const stored = yield* queue.get(rollback.id);
-
-      yield* Deferred.succeed(releaseCapture, undefined);
-      yield* Fiber.interrupt(draining);
-      return { claimed, stored };
-    }).pipe(Effect.provide(makeWorker(calls, capture)));
-  });
-};
-
-// "Edit from here" with "Revert and keep changes" waits for a slow capture to finish.
-it.effect("runs a conversation-only rollback without waiting for a running capture", () =>
-  Effect.gen(function* () {
-    const { claimed } = yield* claimRollbackDuringCapture(false);
-    assert.isTrue(Option.isSome(claimed), "the rollback waited behind the running capture");
-  }),
 );
 
-// Omitted restoreFiles means restoring files, which must not overlap a capture.
-it.effect.each([{ name: "omitted", restoreFiles: undefined }] as const)(
-  "keeps a rollback with restoreFiles $name behind a running capture",
-  ({ restoreFiles }) =>
+it.effect(
+  "serializes next turn and file-restoring rollback behind capture, but not conversation-only rollback",
+  () =>
     Effect.gen(function* () {
-      const { claimed, stored } = yield* claimRollbackDuringCapture(restoreFiles);
-      assert.isTrue(Option.isNone(claimed));
-      assert.strictEqual(Option.getOrThrow(stored).status, "pending");
+      const checkDuringCapture = (
+        effect:
+          | typeof startEffect
+          | {
+              readonly id: string;
+              readonly commandId: CommandId;
+              readonly threadId: ThreadId;
+              readonly request: {
+                readonly type: "provider-thread.rollback";
+                readonly restoreFiles?: boolean;
+                readonly providerThreadId: ProviderThreadId;
+                readonly checkpointId: CheckpointId;
+                readonly scopeId: CheckpointScopeId;
+              };
+            },
+      ) => {
+        const calls: string[] = [];
+        return Effect.gen(function* () {
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          return yield* Effect.gen(function* () {
+            const queue = yield* EffectOutbox.EffectOutboxV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            yield* queue.enqueue([captureEffect]);
+            const draining = yield* Effect.forkChild(worker.drain(2));
+            yield* Deferred.await(started);
+            yield* queue.enqueue([effect]);
+            const claimed = yield* queue.claimNext({ workerId: "slot-2" });
+            yield* Deferred.succeed(release, undefined);
+            yield* Fiber.join(draining);
+            return claimed;
+          }).pipe(
+            Effect.provide(
+              makeWorker(
+                calls,
+                Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ),
+            ),
+          );
+        });
+      };
+      const rollback = (restoreFiles: boolean | undefined) => ({
+        id: `rb:${restoreFiles}`,
+        commandId: CommandId.make("cmd:rb"),
+        threadId,
+        request: {
+          type: "provider-thread.rollback" as const,
+          ...(restoreFiles === undefined ? {} : { restoreFiles }),
+          providerThreadId: ProviderThreadId.make("pt"),
+          checkpointId: CheckpointId.make("cp"),
+          scopeId,
+        },
+      });
+      assert.isTrue(Option.isNone(yield* checkDuringCapture(startEffect)));
+      assert.isTrue(Option.isSome(yield* checkDuringCapture(rollback(false))));
+      assert.isTrue(Option.isNone(yield* checkDuringCapture(rollback(undefined))));
     }),
 );

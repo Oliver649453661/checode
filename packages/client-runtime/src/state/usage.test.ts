@@ -1,5 +1,9 @@
 import {
   EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  type ServerConfig,
   UsageDay,
   USAGE_CONTRACT_VERSION,
   type UsageModelFilter,
@@ -11,7 +15,52 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { EnvironmentPresentation } from "../connection/presentation.ts";
-import { refreshUsage, refreshUsageLimits } from "./usage.ts";
+import { refreshUsage, refreshUsageLimits, usageAccountSwitch } from "./usage.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
+
+it("keeps compatible accounts on the same model and releases their usage limit at reset", () => {
+  const runId = RunId.make("limited");
+  const selection = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "test" });
+  const thread = {
+    modelSelection: selection("current"),
+    projectId: ProjectId.make("project"),
+    runtimeMode: "full-access",
+    latestRun: { runId },
+    runtime: { status: "failed" },
+  } as EnvironmentThreadShell;
+  const ids = ["current", "work", "blocked", "restricted", "unrelated"];
+  const config = {
+    providers: ids.map((instanceId) => ({
+      instanceId,
+      driver: instanceId === "unrelated" ? "claudeAgent" : "codex",
+      models: [{ slug: "test", name: "Test" }],
+      usageLimits: { windows: [{ usedPercent: 100, resetsAt: "2026-12-20T10:00:00Z" }] },
+    })),
+  } as unknown as ServerConfig;
+  const choices = (now: string, editing = false) =>
+    usageAccountSwitch({
+      thread,
+      runId,
+      config,
+      canSwitch: true,
+      editing,
+      pending: null,
+      now: Date.parse(now),
+      options: ids.slice(1).map((id) => ({
+        selection: selection(id),
+        supportedRuntimeModes: id === "restricted" ? [] : undefined,
+      })),
+      isModelSelectionUnavailable: (_, model) => model.instanceId === "blocked",
+    });
+  const before = choices("2026-12-20T09:59:00Z");
+  expect(before.allowed).toBe(true);
+  expect(before.accounts).toMatchObject([
+    { current: true, selection: selection("current") },
+    { current: false, selection: selection("work"), limited: true },
+  ]);
+  expect(choices("2026-12-20T10:00:00Z").accounts[1]?.limited).toBe(false);
+  expect(choices("2026-12-20T10:00:00Z", true).allowed).toBe(false);
+});
 
 const input = {
   sinceDay: UsageDay.make("2026-09-05"),

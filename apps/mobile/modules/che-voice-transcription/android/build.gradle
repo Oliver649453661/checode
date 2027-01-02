@@ -1,5 +1,8 @@
-apply plugin: 'com.android.library'
-apply plugin: 'org.jetbrains.kotlin.android'
+plugins {
+  id 'com.android.library'
+  // Expo's Pika compiler resolves the live recorder's return types during compilation.
+  id 'expo-module-gradle-plugin'
+}
 
 group = 'com.cheche.voicetranscription'
 version = '0.0.0'

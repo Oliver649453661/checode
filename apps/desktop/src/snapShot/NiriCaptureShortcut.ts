@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off -- Bound session-bus registration at a native callback boundary.
-import { Message, MessageType, NameFlag, RequestNameReply, sessionBus } from "dbus-next";
+import type { Message, MessageBus } from "dbus-next";
 
 import {
   NIRI_CAPTURE_INTERFACE as INTERFACE,
@@ -10,9 +10,13 @@ export async function startNiriCaptureShortcut(
   appId: string,
   onCapture: () => void,
   onFailure: () => void,
-  bus = sessionBus(),
+  providedBus?: MessageBus,
 ): Promise<() => void> {
+  const { Message, MessageType, NameFlag, RequestNameReply, sessionBus } =
+    await import("dbus-next");
+  const bus = providedBus ?? sessionBus();
   let closed = false;
+  let started = false;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -21,7 +25,7 @@ export async function startNiriCaptureShortcut(
   const failure = new Promise<never>((_, reject) => {
     bus.on("error", (error: Error) => {
       reject(error);
-      if (!closed) onFailure();
+      if (started && !closed) onFailure();
       close();
     });
   });
@@ -55,6 +59,7 @@ export async function startNiriCaptureShortcut(
     ]);
     if (result !== RequestNameReply.PRIMARY_OWNER)
       throw new Error("Another CheCode instance already owns the capture shortcut.");
+    started = true;
     return close;
   } catch (error) {
     close();

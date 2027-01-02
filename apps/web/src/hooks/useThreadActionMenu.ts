@@ -17,6 +17,7 @@ import {
 import { canSnooze, effectiveSnoozed } from "@cheche/client-runtime/state/thread-settled";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   type ScopedThreadRef,
   type ThreadId,
   type ContextMenuSource,
@@ -35,13 +36,14 @@ import {
 import { titleRegenerationToast } from "../components/threadTitleRegenerationToast";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { copyThreadReference } from "../lib/copyThreadReference";
+import { exportThreadMarkdown } from "../lib/exportThreadMarkdown";
 import { popOutThread } from "../threadPopoutActions";
 import { closeThreadPopout, isThreadPoppedOut, threadPopoutsSupported } from "../threadPopoutStore";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { m } from "../i18n/messages";
 import { threadChipCopyTarget } from "@cheche/client-runtime/thread-reference";
 import { threadCanStartHandoff } from "@cheche/client-runtime/state/peerLinks";
-import { openThreadWorkspaceDialog, readCanMoveThreadWorkspace } from "../state/threadWorkspace";
+import { canMoveThreadWorkspace, openThreadWorkspaceDialog } from "../state/threadWorkspace";
 import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHandoff";
 import { threadEnvironment } from "../state/threads";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -172,11 +174,9 @@ export function useThreadActionMenu(input: {
       hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
       supports,
       snoozePresets,
+      canExportMarkdown: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationReadScope),
       canShareWithGuest,
-      canMoveWorkspace:
-        thread.lineage.relationshipToParent !== "subagent" &&
-        threadCanStartHandoff(thread.handoff) &&
-        readCanMoveThreadWorkspace(threadRef.environmentId),
+      canMoveWorkspace: canMoveThreadWorkspace(thread),
       canContinueElsewhere:
         threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
@@ -329,6 +329,10 @@ export function useThreadActionMenu(input: {
         case "continue-elsewhere":
           openThreadHandoffDialog(threadRef);
           return;
+        case "export-markdown": {
+          await exportThreadMarkdown(threadRef, thread.title);
+          return;
+        }
         case "share-guest":
           openGuestShareDialog(threadRef);
           return;

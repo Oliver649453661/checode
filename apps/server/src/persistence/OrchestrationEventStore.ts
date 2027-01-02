@@ -188,6 +188,11 @@ interface ApplicationEventRow {
 
 const decodeV2EventJson = Schema.decodeUnknownEffect(OrchestrationV2DomainEventJson);
 const encodeV2EventJson = Schema.encodeEffect(OrchestrationV2DomainEventJson);
+// Reused by ProjectionStore.apply so committed events are not schema-encoded and stringified twice.
+const encodedEventPayloadJson = new WeakMap<OrchestrationV2DomainEvent, string>();
+
+export const getEncodedEventPayloadJson = (event: OrchestrationV2DomainEvent): string | undefined =>
+  encodedEventPayloadJson.get(event);
 // decodeV2EventJson / encodeV2EventJson already validated the event; decoding it again is hot.
 const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
   OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
@@ -445,11 +450,13 @@ const makeEventStore = Effect.gen(function* () {
         correlation_id
       FROM orchestration_events
       ${
-        // Otherwise the sequence index wins and command lookups scan every V2 event.
+        // Otherwise the sequence index wins, and command and thread lookups scan every V2 event.
         input.commandId !== undefined
           ? sql`INDEXED BY idx_orch_events_command_id`
           : input.onlyAgentEvents === true
-            ? sql``
+            ? input.threadId === undefined
+              ? sql``
+              : sql`INDEXED BY idx_orchestration_events_agent_stream_sequence`
             : sql`INDEXED BY idx_orchestration_events_application_high_water`
       }
       WHERE sequence > ${input.afterSequence}
@@ -471,10 +478,12 @@ const makeEventStore = Effect.gen(function* () {
       LIMIT ${input.limit}
     `.pipe(NodeSqliteClient.readOnly);
 
-  const appendAgentEvents: OrchestrationEventStore["Service"]["appendAgentEvents"] = (input) =>
-    Effect.forEach(
-      input.events,
-      (event) =>
+  const appendAgentEvents: OrchestrationEventStore["Service"]["appendAgentEvents"] = Effect.fn(
+    "OrchestrationEventStore.appendAgentEvents",
+  )(
+    function* (input) {
+      if (input.events.length === 0) return [] as ReadonlyArray<OrchestrationV2StoredEvent>;
+      const prepared = yield* Effect.forEach(input.events, (event) =>
         Effect.gen(function* () {
           const encoded = yield* encodeV2EventJson(event);
           const subagent =
@@ -484,20 +493,48 @@ const makeEventStore = Effect.gen(function* () {
                 ? encoded.payload
                 : undefined;
           const promptKey = subagent === undefined ? undefined : `${event.type}:${subagent.id}`;
-          const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
           const payloadJson = yield* stringifyJson(encoded.payload);
+          encodedEventPayloadJson.set(event, payloadJson);
+          const metadataJson = yield* stringifyJson(metadataForV2Event(event));
+          return { event, encoded, subagent, promptKey, payloadJson, metadataJson };
+        }),
+      );
+
+      // Flush before a repeated promptKey in the same batch so the later row borrows the earlier anchor.
+      const chunks: Array<Array<(typeof prepared)[number]>> = [];
+      let currentChunk: Array<(typeof prepared)[number]> = [];
+      let chunkPromptKeys = new Set<string>();
+      for (const entry of prepared) {
+        if (entry.promptKey !== undefined && chunkPromptKeys.has(entry.promptKey)) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          chunkPromptKeys = new Set();
+        }
+        currentChunk.push(entry);
+        if (entry.promptKey !== undefined) chunkPromptKeys.add(entry.promptKey);
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      const commandId = input.commandId ?? null;
+      const results: Array<OrchestrationV2StoredEvent> = [];
+      for (const chunk of chunks) {
+        const chunkHints = chunk.map((entry) =>
+          entry.promptKey === undefined ? undefined : promptHints.get(entry.promptKey),
+        );
+        const statements = chunk.map((entry, index) => {
+          const hint = chunkHints[index];
           // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.
           const storedPayload =
-            hint !== undefined && subagent !== undefined
+            hint !== undefined && entry.subagent !== undefined
               ? sql`CASE WHEN EXISTS (
                   SELECT 1 FROM orchestration_events
                   WHERE sequence = ${hint}
                     AND json_type(payload_json, '$.promptSequence') IS NULL
-                    AND json_extract(payload_json, '$.prompt') = ${subagent.prompt}
-                ) THEN json_set(${payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER))
-                ELSE ${payloadJson} END`
-              : sql`${payloadJson}`;
-          const rows = yield* sql<{
+                    AND json_extract(payload_json, '$.prompt') = ${entry.subagent.prompt}
+                ) THEN json_set(${entry.payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER))
+                ELSE ${entry.payloadJson} END`
+              : sql`${entry.payloadJson}`;
+          return sql<{
             readonly sequence: number;
             readonly stores_full_prompt?: number;
           }>`
@@ -517,25 +554,25 @@ const makeEventStore = Effect.gen(function* () {
               application_event_version
             )
             VALUES (
-              ${event.id},
+              ${entry.event.id},
               'thread',
-              ${event.threadId},
+              ${entry.event.threadId},
               COALESCE(
                 (
                   SELECT MAX(stream_version) + 1
                   FROM orchestration_events
-                  WHERE aggregate_kind = 'thread' AND stream_id = ${event.threadId}
+                  WHERE aggregate_kind = 'thread' AND stream_id = ${entry.event.threadId}
                 ),
                 0
               ),
-              ${event.type},
-              ${encoded.occurredAt},
-              ${input.commandId ?? null},
+              ${entry.event.type},
+              ${entry.encoded.occurredAt},
+              ${commandId},
               NULL,
-              ${input.commandId ?? null},
-              ${event.rawEventId === undefined ? "server" : "provider"},
+              ${commandId},
+              ${entry.event.rawEventId === undefined ? "server" : "provider"},
               ${storedPayload},
-              ${yield* stringifyJson(metadataForV2Event(event))},
+              ${entry.metadataJson},
               2
             )
             RETURNING sequence${
@@ -544,11 +581,17 @@ const makeEventStore = Effect.gen(function* () {
                 : sql`, json_type(payload_json, '$.promptSequence') IS NULL AS stores_full_prompt`
             }
           `;
-          const row = rows[0];
-          if (promptKey !== undefined && row !== undefined) {
-            promptHints.delete(promptKey);
+        });
+        const batchRows =
+          statements.length === 1 ? [yield* statements[0]!] : yield* sql.batch(statements);
+        for (let index = 0; index < chunk.length; index++) {
+          const entry = chunk[index]!;
+          const hint = chunkHints[index];
+          const row = batchRows[index]?.[0];
+          if (entry.promptKey !== undefined && row !== undefined) {
+            promptHints.delete(entry.promptKey);
             promptHints.set(
-              promptKey,
+              entry.promptKey,
               hint === undefined || row.stores_full_prompt === 1 ? row.sequence : hint,
             );
             if (promptHints.size > 4096) {
@@ -557,7 +600,6 @@ const makeEventStore = Effect.gen(function* () {
             }
           }
           const sequence = row?.sequence;
-          const commandId = input.commandId ?? null;
           const header =
             typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0
               ? { sequence, commandId }
@@ -565,20 +607,21 @@ const makeEventStore = Effect.gen(function* () {
                   sequence,
                   commandId,
                 });
-          return {
+          results.push({
             ...header,
-            event,
-          } satisfies OrchestrationV2StoredEvent;
-        }),
-      { concurrency: 1 },
-    ).pipe(
-      Effect.mapError(
-        toPersistenceSqlOrDecodeError(
-          "OrchestrationEventStore.appendAgentEvents:insert",
-          "OrchestrationEventStore.appendAgentEvents:decode",
-        ),
+            event: entry.event,
+          } satisfies OrchestrationV2StoredEvent);
+        }
+      }
+      return results;
+    },
+    Effect.mapError(
+      toPersistenceSqlOrDecodeError(
+        "OrchestrationEventStore.appendAgentEvents:insert",
+        "OrchestrationEventStore.appendAgentEvents:decode",
       ),
-    );
+    ),
+  );
 
   const readAgentEvents: OrchestrationEventStore["Service"]["readAgentEvents"] = (input) => {
     const totalLimit =

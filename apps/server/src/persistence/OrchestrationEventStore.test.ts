@@ -90,7 +90,7 @@ layer("OrchestrationEventStore", (it) => {
     }),
   );
 
-  it.effect("stores an unchanged subagent prompt once and replays it on every update", () =>
+  it.effect("deduplicates prompts after rollback and restores them on replay", () =>
     Effect.gen(function* () {
       const store = yield* OrchestrationEventStore.OrchestrationEventStore;
       const sql = yield* SqlClient.SqlClient;
@@ -162,83 +162,7 @@ layer("OrchestrationEventStore", (it) => {
             updatedAt: now,
           },
         }) satisfies OrchestrationV2DomainEvent;
-      const events = [
-        subagent(0, "Reading files"),
-        item(0, "Reading files"),
-        subagent(1, "Running tests"),
-        item(1, "Running tests"),
-        subagent(2, "Writing report"),
-        item(2, "Writing report"),
-        subagent(3, "Retrying", "Audit again."),
-        item(3, "Retrying", "Audit again."),
-      ];
-      yield* store.appendAgentEvents({ events });
-
-      const stored = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_events
-        WHERE stream_id = ${threadId} ORDER BY sequence ASC
-      `;
-      assert.deepEqual(
-        stored.map((row) => row.payload_json.includes(prompt)),
-        [true, true, false, false, false, false, false, false],
-      );
-      const replayed = yield* store
-        .readAgentEvents({ threadId, afterSequence })
-        .pipe(Stream.runCollect);
-      assert.deepEqual(
-        replayed.map((entry) => entry.event),
-        events,
-      );
-      const stats = yield* store.getAgentReplayStats({
-        threadId,
-        afterSequence,
-        throughSequence: yield* store.latestApplicationSequence,
-        maxEvents: events.length,
-      });
-      assert.isAbove(stats.rawPayloadBytes, prompt.length * 6);
-      const applicationStats = yield* store.getReplayStats({
-        afterSequence,
-        throughSequence: yield* store.latestApplicationSequence,
-      });
-      assert.isAbove(applicationStats.rawPayloadBytes, prompt.length * 6);
-    }),
-  );
-
-  it.effect("stores the full subagent prompt when its hint row was rolled back", () =>
-    Effect.gen(function* () {
-      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
-      const sql = yield* SqlClient.SqlClient;
-      const afterSequence = yield* store.latestApplicationSequence;
-      const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread:subagent-rollback");
-      const event = {
-        id: EventId.make("event:subagent-rollback"),
-        type: "subagent.updated",
-        threadId,
-        occurredAt: now,
-        payload: {
-          id: NodeId.make("node:subagent-rollback"),
-          threadId,
-          runId: null,
-          parentNodeId: NodeId.make("node:subagent-rollback-parent"),
-          origin: "provider_native",
-          createdBy: "agent",
-          driver: ProviderDriverKind.make("claudeAgent"),
-          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
-          providerThreadId: null,
-          childThreadId: null,
-          nativeTaskRef: null,
-          prompt: "Audit the repository. ".repeat(200),
-          progress: "Reading files",
-          title: "Audit",
-          model: null,
-          status: "running",
-          result: null,
-          startedAt: now,
-          completedAt: null,
-          updatedAt: now,
-        },
-      } satisfies OrchestrationV2DomainEvent;
+      const event = subagent(0, "Reading files");
       const rolledBack = yield* sql
         .withTransaction(
           store
@@ -252,33 +176,50 @@ layer("OrchestrationEventStore", (it) => {
       `;
       assert.deepEqual(rowsAfterRollback, []);
 
-      const events = [event, { ...event, id: EventId.make("event:subagent-after-rollback") }];
+      const events = [
+        event,
+        item(0, "Reading files"),
+        subagent(1, "Running tests"),
+        item(1, "Running tests"),
+        subagent(2, "Writing report"),
+        item(2, "Writing report"),
+        subagent(3, "Retrying", "Audit again."),
+        item(3, "Retrying", "Audit again."),
+      ];
       const appended = yield* store.appendAgentEvents({ events });
       assert.deepEqual(
         appended.map((entry) => entry.event),
         events,
       );
-      const stored = yield* sql<{
-        readonly prompt: string | null;
-        readonly prompt_sequence: number | null;
-      }>`
-        SELECT json_extract(payload_json, '$.prompt') AS prompt,
-          json_extract(payload_json, '$.promptSequence') AS prompt_sequence
-        FROM orchestration_events WHERE stream_id = ${threadId} ORDER BY sequence
+
+      const stored = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events
+        WHERE stream_id = ${threadId} ORDER BY sequence ASC
       `;
-      assert.deepEqual(stored, [
-        { prompt: event.payload.prompt, prompt_sequence: null },
-        { prompt: "", prompt_sequence: appended[0]!.sequence },
-      ]);
-      const replayed = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect);
-      assert.deepEqual(replayed, appended);
+      assert.deepEqual(
+        stored.map((row) => row.payload_json.includes(prompt)),
+        [true, true, false, false, false, false, false, false],
+      );
+      const replayed = yield* store
+        .readAgentEvents({ threadId, afterSequence })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(replayed, [...appended]);
       const applicationEvents = yield* store
-        .readApplicationEvents({
-          afterSequence,
-          throughSequence: appended[1]!.sequence,
-        })
+        .readApplicationEvents({ afterSequence, throughSequence: appended.at(-1)!.sequence })
         .pipe(Stream.runCollect);
       assert.deepEqual(applicationEvents, [...appended]);
+      const stats = yield* store.getAgentReplayStats({
+        threadId,
+        afterSequence,
+        throughSequence: yield* store.latestApplicationSequence,
+        maxEvents: events.length,
+      });
+      assert.isAbove(stats.rawPayloadBytes, prompt.length * 6);
+      const applicationStats = yield* store.getReplayStats({
+        afterSequence,
+        throughSequence: yield* store.latestApplicationSequence,
+      });
+      assert.isAbove(applicationStats.rawPayloadBytes, prompt.length * 6);
     }),
   );
   it.effect("measures only a bounded thread replay before decoding its payloads", () =>

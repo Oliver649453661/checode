@@ -72,6 +72,7 @@ describe("OpenCode2Client events", () => {
             type: "unreadable.execution.ended",
             executionType: "session.execution.interrupted",
             sessionID: "ses_x",
+            eventID: "evt_2" as OpenCode2Client.OpenCode2UnreadableTerminal["eventID"],
           },
         ]);
       }),

@@ -1,4 +1,5 @@
 import { OrchestrationV2ThreadShellJson } from "@cheche/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -6,6 +7,7 @@ import { yieldToHostTimer } from "./hostYield.ts";
 import { StoredOrchestrationShellSnapshot } from "./orchestrationCache.ts";
 
 const ROWS_PER_CHUNK = 32;
+const WORK_SLICE_MS = 2;
 
 const encodeThreadChunk = Schema.encodeEffect(Schema.Array(OrchestrationV2ThreadShellJson));
 const EncodedRows = Schema.Array(Schema.Unknown);
@@ -24,10 +26,8 @@ const encodeEnvelope = Schema.encodeEffect(
 
 /**
  * Shell rows are immutable and the shell reducer keeps unchanged rows by
- * reference, so each encoder remembers the canonical encoding of rows it has
- * already encoded successfully and only runs the row codec for new rows.
- *
- * `yieldToHost` defaults to a zero-delay timer.
+ * reference, so each encoder caches encoded rows and checks the time slice
+ * budget before yielding to the host between chunks.
  */
 export function makeStoredShellSnapshotEncoder(
   options: {
@@ -41,15 +41,16 @@ export function makeStoredShellSnapshotEncoder(
 
   return Effect.fnUntraced(function* (stored: typeof StoredOrchestrationShellSnapshot.Type) {
     let hasWorked = false;
-    const yieldBetweenChunks = Effect.suspend(() => {
-      if (hasWorked) return yieldToHost;
-      hasWorked = true;
-      return Effect.void;
-    });
+    let sliceStartedMs = yield* Clock.currentTimeMillis;
     const encodeMisses =
       /* Cache encoding runs for shell update batches; avoid tracing each batch. */
       Effect.fnUntraced(function* (misses: ReadonlyArray<OrchestrationV2ThreadShellJson>) {
-        yield* yieldBetweenChunks;
+        // A host timer per 32 cheap rows can cost more than encoding them; batch within a 2 ms slice.
+        if (hasWorked && (yield* Clock.currentTimeMillis) - sliceStartedMs >= WORK_SLICE_MS) {
+          yield* yieldToHost;
+          sliceStartedMs = yield* Clock.currentTimeMillis;
+        }
+        hasWorked = true;
         const chunk = yield* encodeThreadChunk(misses);
         chunk.forEach((row, index) => encodedRows.set(misses[index]!, row));
       });

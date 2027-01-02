@@ -12,13 +12,55 @@ import { fileBasename } from "./path.ts";
 
 const parser = unified().use(remarkParse).use(remarkGfm);
 
-// Already ends a sentence, allowing closing quotes or brackets after the punctuation.
-const SENTENCE_END = /[.!?…:;。！？：；]["'”’)\]]*$/u;
+// Keep one small tree per parser; the same reply is parsed for playback and highlights.
+const MAX_CACHED_CHARS = 100_000;
+const lastParsed = new Map<boolean, { markdown: string; tree: Root }>();
+
+function parsedReply(markdown: string, math: boolean): Root {
+  const cached = lastParsed.get(math);
+  if (cached?.markdown === markdown) return cached.tree;
+  const tree = math ? parseMarkdownWithMath(markdown) : parser.parse(markdown);
+  if (markdown.length <= MAX_CACHED_CHARS) lastParsed.set(math, { markdown, tree });
+  return tree;
+}
+
+const CLOSING_GUILLEMET = /(?:[ \u00a0\u202f]*»["'”’)\]]*)?/u.source;
+const CLOSING_MARKS = /["'”’“)\]）」』]*/u.source + CLOSING_GUILLEMET;
+const SENTENCE_END = new RegExp(`[.!?؟۔।॥…:;。！？：；]${CLOSING_MARKS}$`, "u");
+const SPACED_END = `[.!?۔।॥]${CLOSING_MARKS}`;
+const CJK_END = /[。！？]["'”’）」』]?[”’）」』]*/u.source;
+const ARABIC_QUESTION = /؟["'”’)\]]?[”’)\]]*/u.source + CLOSING_GUILLEMET;
+// Playback can restart after an Arabic question mark without a space. Audio chunks
+// need a word boundary there so alignment can still find the whole word.
+const CHUNK_END = new RegExp(
+  String.raw`(?:${SPACED_END}|${ARABIC_QUESTION})(?=\s)|${CJK_END}`,
+  "gu",
+);
+const RESTART_END = new RegExp(
+  String.raw`${SPACED_END}\s+|(?:${ARABIC_QUESTION}|${CJK_END})\s*|\n`,
+  "gu",
+);
 const SPACE = /\s/;
+// Words split at spaces and after a CJK or Arabic sentence end, which no space may follow.
+const WORD = /[^\s。！？؟]*[。！？؟]+["'”’)\]）」』]?[”’)\]）」』]*|[^\s。！？؟]+/gu;
 const PAUSE = /[,.;:!?…]/;
+// A raw `<br>` (or `</br>`) renders as a line break, matching markdown hard breaks.
+const HTML_BREAK = /^<\/?br[\s/>]/i;
 
 /** Marks a spoken character that the markdown does not contain, such as an added full stop. */
 const ADDED = -1;
+
+// A single token (such as base64 in a code block) can exceed the engine's argument limit.
+function sourceRange(sources: readonly number[]) {
+  let start = Infinity;
+  let end = -Infinity;
+  for (const source of sources) {
+    if (source === ADDED) continue;
+    if (source < start) start = source;
+    if (source + 1 > end) end = source + 1;
+  }
+  return { start, end };
+}
 
 /** A spoken block: its range in the spoken text and the markdown range it was read from. */
 export interface ReadAloudBlock {
@@ -46,6 +88,9 @@ type Run = { text: string; sources: number[] };
 type Positioned = Pick<Node, "position">;
 
 const added = (text: string): Run => ({ text, sources: Array.from(text, () => ADDED) });
+
+/** Words put in for something the reply shows otherwise, set apart by spaces it does not have. */
+const padded = (run: Run) => concat([added(" "), run, added(" ")]);
 
 function concat(runs: ReadonlyArray<Run>): Run {
   return {
@@ -155,19 +200,18 @@ function sayAs(
   for (const match of run.text.matchAll(pattern)) {
     const said = wordsFor(match[0]);
     if (!said) continue;
-    const words = ` ${said} `;
     const sources = run.sources.slice(match.index, match.index + match[0].length);
-    const shown = sources.filter((source) => source !== ADDED);
-    if (shown.length) named.push({ start: Math.min(...shown), end: Math.max(...shown) + 1 });
+    const shown = sourceRange(sources);
+    if (shown.start < shown.end) named.push(shown);
     parts.push(
       { text: run.text.slice(from, match.index), sources: run.sources.slice(from, match.index) },
-      {
-        text: words,
+      padded({
+        text: said,
         sources: Array.from(
-          words,
-          (_, index) => sources[Math.floor((index * sources.length) / words.length)] ?? ADDED,
+          said,
+          (_, index) => sources[Math.floor((index * sources.length) / said.length)] ?? ADDED,
         ),
-      },
+      }),
     );
     from = match.index + match[0].length;
   }
@@ -185,16 +229,21 @@ const KEY_NAMES: Record<string, string> = {
   "⎋": "Escape",
   "⏎": "Return",
   "↵": "Return",
+  "↩": "Return",
+  "⌤": "Enter",
   "⌫": "Delete",
   "⌦": "Forward Delete",
   "⇥": "Tab",
+  "⇪": "Caps Lock",
+  "⇞": "Page Up",
+  "⇟": "Page Down",
   "↑": "Up",
   "↓": "Down",
   "←": "Left",
   "→": "Right",
 };
 // An arrow is a key only after a modifier; elsewhere, as in "a → b", the voice reads it.
-const KEYS = /[⌘⌥⇧⌃]+[↑↓←→]?|[⎋⏎↵⌫⌦⇥]/gu;
+const KEYS = /[⌘⌥⇧⌃]+[↑↓←→]?|[⎋⏎↵⌤⌫⌦⇥⇪⇞⇟]|↩(?!\uFE0F)/gu;
 const sayKeys = (keys: string) => Array.from(keys, (key) => KEY_NAMES[key]).join(" ");
 
 /** A file as it is said: its name, then the lines a chip shows after it. */
@@ -310,7 +359,7 @@ export function readAloudSpeech(
   };
   const push = (run: Run) => {
     text += run.text;
-    sources.push(...run.sources);
+    for (const source of run.sources) sources.push(source);
   };
   const speak = (run: Run, node: Positioned) => {
     let spokenStart: number | null = null;
@@ -322,10 +371,17 @@ export function readAloudSpeech(
       for (let index = lineStart; index < lineEnd; index++) {
         const character = run.text.charAt(index);
         const space = SPACE.test(character);
-        if (space && line.text.endsWith(" ")) continue;
+        if (space && line.text.endsWith(" ")) {
+          // A space the reply has after padding is its own, so it keeps the place.
+          const source = run.sources[index] ?? ADDED;
+          if (source !== ADDED) line.sources[line.sources.length - 1] = source;
+          continue;
+        }
         // Words put in for an emoji or address are padded with spaces; none goes before a comma.
         const next = index + 1 < lineEnd ? run.text.charAt(index + 1) : " ";
-        if (PAUSE.test(character) && SPACE.test(next) && line.text.endsWith(" ")) {
+        // A space after a mark, as between table cells, is no padding.
+        const ownSpace = line.sources.at(-1) !== ADDED || PAUSE.test(line.text.at(-2) ?? "");
+        if (PAUSE.test(character) && SPACE.test(next) && line.text.endsWith(" ") && !ownSpace) {
           line.text = line.text.slice(0, -1);
           line.sources.pop();
         }
@@ -371,10 +427,11 @@ export function readAloudSpeech(
     return run;
   };
   const inline = (node: RootContent): Run => {
-    if (node.type === "break") return added("\n");
+    if (node.type === "break" || (node.type === "html" && HTML_BREAK.test(node.value)))
+      return added("\n");
     if (node.type === "html" || node.type === "image" || node.type === "imageReference")
       return added("");
-    if (node.type === "inlineMath") return spread(` ${formula(node.value, node)} `, node);
+    if (node.type === "inlineMath") return padded(spread(formula(node.value, node), node));
     // Files show as chips and bare addresses in full; both are read the way a person would say them.
     if (node.type === "inlineCode") {
       const path = inlineCodeFilePathCandidate(node.value);
@@ -387,7 +444,7 @@ export function readAloudSpeech(
       if (file) return sayFile(file, node);
       const bare =
         WEB_URL.test(node.url) && [label, `http://${label}`, `https://${label}`].includes(node.url);
-      if (bare) return spread(` ${spokenUrl(node.url)} `, node);
+      if (bare) return padded(spread(spokenUrl(node.url), node));
     }
     if ("children" in node) return concat(node.children.map(inline));
     if (node.type === "text" || node.type === "inlineCode") {
@@ -418,11 +475,7 @@ export function readAloudSpeech(
     } else if (node.type !== "html" && node.type !== "definition" && "children" in node)
       for (const child of node.children) block(child);
   };
-  block(
-    speakMath && mayContainMath(markdown)
-      ? parseMarkdownWithMath(markdown)
-      : parser.parse(markdown),
-  );
+  block(parsedReply(markdown, Boolean(speakMath) && mayContainMath(markdown)));
   return { text, sources, blocks, formulas, named };
 }
 
@@ -437,8 +490,12 @@ export function splitReadAloudSpans(text: string, limit = 3500) {
   let offset = text.length - text.trimStart().length;
   while (rest.length > limit) {
     const part = rest.slice(0, limit);
-    const sentence = [...part.matchAll(/[.!?。！？](?:\s|$)/gu)].at(-1);
-    let at = sentence ? sentence.index + sentence[0].length : part.lastIndexOf(" ");
+    let at = 0;
+    for (const match of rest.slice(0, limit + 1).matchAll(CHUNK_END)) {
+      const end = match.index + match[0].length;
+      if (end <= limit) at = end;
+    }
+    if (!at) at = part.lastIndexOf(" ");
     if (at <= 0) at = limit;
     if (/[\uD800-\uDBFF]/.test(rest[at - 1] ?? "")) at--;
     spans.push({ start: offset, text: rest.slice(0, at).trim() });
@@ -458,9 +515,10 @@ const MAX_LEAD_IN = 400;
  * voice reads the word in context, unless that sentence runs too long before it.
  */
 export function readAloudSentenceStart(text: string, at: number) {
-  const ends = [...text.slice(0, at).matchAll(/[.!?。！？]\s+|\n/gu)];
-  const end = ends.at(-1);
-  const start = end ? end.index + end[0].length : 0;
+  const prefix = text.slice(0, at);
+  let start = 0;
+  RESTART_END.lastIndex = 0;
+  while (RESTART_END.test(prefix)) start = RESTART_END.lastIndex;
   return at - start > MAX_LEAD_IN ? at : start;
 }
 
@@ -468,13 +526,17 @@ export function splitReadAloudText(text: string, limit = 3500) {
   return splitReadAloudSpans(text, limit).map((span) => span.text);
 }
 
-/** The whitespace-delimited word of `text` that holds `index`, such as a speech boundary. */
+/** The word of `text` that holds `index`, such as a speech boundary. */
 export function spokenWordAt(text: string, index: number) {
-  let start = Math.max(0, Math.min(index, text.length));
-  while (start < text.length && SPACE.test(text.charAt(start))) start++;
-  let end = start;
+  let at = Math.max(0, Math.min(index, text.length));
+  while (at < text.length && SPACE.test(text.charAt(at))) at++;
+  let start = at;
+  let end = at;
   while (start > 0 && !SPACE.test(text.charAt(start - 1))) start--;
   while (end < text.length && !SPACE.test(text.charAt(end))) end++;
+  for (const word of text.slice(start, end).matchAll(WORD))
+    if (start + word.index + word[0].length > at)
+      return { start: start + word.index, end: start + word.index + word[0].length };
   return { start, end };
 }
 
@@ -504,11 +566,64 @@ export interface ReadAloudPosition {
   };
 }
 
-const occurrences = (text: string, find: string) => {
+const occurrences = (text: string, find: string, limit: number) => {
   let count = 0;
-  for (let at = text.indexOf(find); at !== -1; at = text.indexOf(find, at + find.length)) count++;
+  for (
+    let at = text.indexOf(find);
+    at !== -1 && at + find.length <= limit;
+    at = text.indexOf(find, at + find.length)
+  ) {
+    count++;
+  }
   return count;
 };
+
+interface BlockCues {
+  readonly edges: ReadAloudPosition["block"];
+  /** The block's shown text, and how much of it comes before each spoken offset in the block. */
+  readonly shown: string;
+  readonly shownBefore: ReadonlyArray<number>;
+}
+
+const blockCues = new WeakMap<ReadAloudBlock, BlockCues>();
+const speechHiddenRanges = new WeakMap<ReadAloudSpeech, ReadonlyArray<ReadAloudTextRange>>();
+
+function hiddenRangesOf(speech: ReadAloudSpeech): ReadonlyArray<ReadAloudTextRange> {
+  const cached = speechHiddenRanges.get(speech);
+  if (cached) return cached;
+  const ranges = [...speech.formulas, ...speech.named];
+  if (ranges.length > 1) {
+    ranges.sort((left, right) => left.start - right.start);
+    let write = 0;
+    for (const range of ranges) {
+      const prev = write > 0 ? ranges[write - 1] : undefined;
+      if (prev && range.start <= prev.end) {
+        if (range.end > prev.end) ranges[write - 1] = { start: prev.start, end: range.end };
+      } else {
+        ranges[write++] = range;
+      }
+    }
+    ranges.length = write;
+  }
+  speechHiddenRanges.set(speech, ranges);
+  return ranges;
+}
+
+function findSpokenBlock(
+  blocks: ReadonlyArray<ReadAloudBlock>,
+  spokenStart: number,
+): ReadAloudBlock | undefined {
+  let low = 0;
+  let high = blocks.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const entry = blocks[mid]!;
+    if (spokenStart < entry.spokenStart) high = mid - 1;
+    else if (spokenStart >= entry.spokenEnd) low = mid + 1;
+    else return entry;
+  }
+  return undefined;
+}
 
 /** The block and word at a spoken range, or null when the range has no markdown source. */
 export function readAloudPosition(
@@ -516,47 +631,86 @@ export function readAloudPosition(
   spokenStart: number,
   spokenEnd: number,
 ): ReadAloudPosition | null {
-  const block = speech.blocks.find(
-    (entry) => spokenStart >= entry.spokenStart && spokenStart < entry.spokenEnd,
-  );
+  const block = findSpokenBlock(speech.blocks, spokenStart);
   if (!block) return null;
   // A rendered formula or a named symbol is no text a renderer can search, so cues leave it out.
-  const hidden = [...speech.formulas, ...speech.named];
-  const shownAt = (index: number) => {
-    const source = speech.sources[index] ?? ADDED;
-    return source !== ADDED && !hidden.some((range) => source >= range.start && source < range.end);
+  const hidden = hiddenRangesOf(speech);
+  const makeShownCheck = () => {
+    let cursor = 0;
+    return (index: number) => {
+      const source = speech.sources[index] ?? ADDED;
+      if (source === ADDED) return false;
+      if (hidden.length === 0) return true;
+      while (cursor > 0 && hidden[cursor - 1]!.end > source) cursor--;
+      while (cursor < hidden.length && hidden[cursor]!.end <= source) cursor++;
+      return cursor >= hidden.length || source < hidden[cursor]!.start;
+    };
   };
   const shown = (start: number, end: number) => {
+    const isShown = makeShownCheck();
     let result = "";
-    for (let index = start; index < end; index++) if (shownAt(index)) result += speech.text[index];
+    for (let index = start; index < end; index++) if (isShown(index)) result += speech.text[index];
     return result;
   };
+  let cached = blockCues.get(block);
+  // Built once per block so a word's occurrence count does not rebuild the block's prefix.
+  let blockShown = cached?.shown ?? "";
+  let shownBefore = cached?.shownBefore;
+  if (!shownBefore) {
+    const isShown = makeShownCheck();
+    const before: number[] = [];
+    for (let index = block.spokenStart; index < block.spokenEnd; index++) {
+      before.push(blockShown.length);
+      if (isShown(index)) blockShown += speech.text[index];
+      // Renderers break their text between cells and lines, said as an added comma or newline.
+      else if (speech.sources[index] === ADDED && /[,\n]/.test(speech.text.charAt(index)))
+        blockShown += "\n";
+    }
+    shownBefore = before;
+  }
   const cue = (start: number, end: number) => {
     const text = shown(start, end);
-    return text
-      ? { text, occurrence: occurrences(shown(block.spokenStart, start), text) }
-      : undefined;
+    const limit = shownBefore[start - block.spokenStart] ?? blockShown.length;
+    return text ? { text, occurrence: occurrences(blockShown, text, limit) } : undefined;
   };
-  // The block's outermost words with shown text, past any formula at either end.
-  const cues = [...speech.text.slice(block.spokenStart, block.spokenEnd).matchAll(/\S+/g)]
-    .map((word) =>
-      cue(block.spokenStart + word.index, block.spokenStart + word.index + word[0].length),
-    )
-    .filter((entry) => entry !== undefined);
-  const wordSources = speech.sources
-    .slice(spokenStart, spokenEnd)
-    .filter((source) => source !== ADDED);
-  if (wordSources.length === 0) return null;
-  return {
-    block: {
+  // The block's outermost words with shown text, past any formula at either end. A mark the reply
+  // sets apart at the end, as in "prêt ?", is in many blocks; the word before it finds this one.
+  if (!cached) {
+    const spoken = speech.text.slice(block.spokenStart, block.spokenEnd);
+    const words = [...spoken.replace(/(?:\s[,.;:!?…]+)+$/, "").matchAll(/\S+/g)];
+    const edge = (ordered: typeof words) => {
+      for (const word of ordered) {
+        const start = block.spokenStart + word.index;
+        const found = cue(start, start + word[0].length);
+        if (found) return found;
+      }
+      return null;
+    };
+    const edges = {
       start: block.sourceStart,
       end: block.sourceEnd,
-      first: cues[0] ?? null,
-      last: cues.at(-1) ?? null,
-    },
+      first: edge(words),
+      last: edge([...words].reverse()),
+    };
+    cached = { edges, shown: blockShown, shownBefore };
+    blockCues.set(block, cached);
+  }
+  let wordStart = Infinity;
+  let wordEnd = -Infinity;
+  const sourceLimit = Math.min(speech.sources.length, spokenEnd);
+  for (let index = Math.max(0, spokenStart); index < sourceLimit; index++) {
+    const source = speech.sources[index]!;
+    if (source !== ADDED) {
+      if (source < wordStart) wordStart = source;
+      if (source > wordEnd) wordEnd = source;
+    }
+  }
+  if (wordStart === Infinity) return null;
+  return {
+    block: cached.edges,
     word: {
-      start: Math.min(...wordSources),
-      end: Math.max(...wordSources) + 1,
+      start: wordStart,
+      end: wordEnd + 1,
       cue: cue(spokenStart, spokenEnd) ?? null,
     },
   };
@@ -577,7 +731,7 @@ const RESYNC_RUN = 3;
 /** Words of `text` compared by letters and digits only, so markup and punctuation do not count. */
 function comparedWords(text: string): ComparedWord[] {
   const words: ComparedWord[] = [];
-  for (const match of text.matchAll(/\S+/g)) {
+  for (const match of text.matchAll(WORD)) {
     const key = match[0].toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
     if (key) words.push({ key, start: match.index, end: match.index + match[0].length });
   }
@@ -603,15 +757,44 @@ function alignWords(spoken: ReadonlyArray<ComparedWord>, shown: ReadonlyArray<Co
   let j = 0;
   // A lone equal word is trusted only right after a match; elsewhere "the" would match anywhere.
   let synced = false;
+  let shownByKey: Map<string, number[]> | undefined;
   while (i < spoken.length && j < shown.length) {
     let next: { i: number; j: number } | null = null;
     for (let distance = 0; distance <= ALIGN_WINDOW && !next; distance++)
       for (let skip = 0; skip <= distance && !next; skip++)
         if (agrees(i + skip, j + distance - skip, distance === 0 && synced ? 1 : 2))
           next = { i: i + skip, j: j + distance - skip };
-    if (!next)
-      for (let at = j + 1; at < shown.length && !next; at++)
-        if (agrees(i, at, RESYNC_RUN)) next = { i, j: at };
+    if (!next) {
+      if (!shownByKey) {
+        shownByKey = new Map();
+        for (let at = 0; at < shown.length; at++) {
+          const key = shown[at]!.key;
+          let list = shownByKey.get(key);
+          if (!list) {
+            list = [];
+            shownByKey.set(key, list);
+          }
+          list.push(at);
+        }
+      }
+      const candidates = shownByKey.get(spoken[i]!.key);
+      if (candidates) {
+        let low = 0;
+        let high = candidates.length;
+        while (low < high) {
+          const mid = (low + high) >>> 1;
+          if (candidates[mid]! <= j) low = mid + 1;
+          else high = mid;
+        }
+        for (; low < candidates.length; low++) {
+          const at = candidates[low]!;
+          if (agrees(i, at, RESYNC_RUN)) {
+            next = { i, j: at };
+            break;
+          }
+        }
+      }
+    }
     synced = next !== null;
     if (!next) {
       i++;
@@ -631,20 +814,48 @@ export interface ReadAloudShownOptions {
 
 /**
  * The reply's spoken words, the words `shown` holds, and the shown word each spoken one matched.
- * Formulas drawn as math show no words, so their TeX is left out of the match.
+ * Formulas drawn as math and symbols read as names show no words, so both are left out of the match.
  */
-function alignShown(markdown: string, shown: string, options: ReadAloudShownOptions) {
+function matchShown(markdown: string, shown: string, math: boolean) {
   const speech = readAloudSpeech(markdown, false);
-  const formulas = options.math ? markdownMathRanges(markdown) : [];
+  const formulas =
+    math && mayContainMath(markdown)
+      ? markdownMathRanges(markdown, parsedReply(markdown, true))
+      : [];
+  const named = new Set<number>();
+  for (const range of speech.named) for (let at = range.start; at < range.end; at++) named.add(at);
+  // Punctuation can sit in the same word as a name, as in "(↩)", so only what is compared counts.
+  const isNamed = (word: ComparedWord) => {
+    for (let at = word.start; at < word.end; at++)
+      if (/[\p{L}\p{N}]/u.test(speech.text.charAt(at)))
+        return named.has(speech.sources[at] ?? ADDED);
+    return false;
+  };
+  let formulaIndex = 0;
   const spoken = comparedWords(speech.text).map((word) => {
-    const sources = speech.sources.slice(word.start, word.end).filter((at) => at !== ADDED);
-    const sourceStart = Math.min(...sources);
-    const sourceEnd = Math.max(...sources) + 1;
-    const drawn = formulas.some((range) => sourceStart < range.end && sourceEnd > range.start);
-    return { ...word, sourceStart, sourceEnd, drawn };
+    let sourceStart = Infinity;
+    let sourceEnd = -Infinity;
+    for (let at = word.start; at < word.end; at++) {
+      const source = speech.sources[at]!;
+      if (source !== ADDED) {
+        if (source < sourceStart) sourceStart = source;
+        if (source > sourceEnd) sourceEnd = source;
+      }
+    }
+    sourceEnd += 1;
+    let drawn = false;
+    if (sourceStart <= sourceEnd && formulas.length > 0) {
+      while (formulaIndex > 0 && formulas[formulaIndex - 1]!.end > sourceStart) formulaIndex--;
+      while (formulaIndex < formulas.length && formulas[formulaIndex]!.end <= sourceStart) {
+        formulaIndex++;
+      }
+      drawn = formulaIndex < formulas.length && formulas[formulaIndex]!.start < sourceEnd;
+    }
+    const unshown = drawn || (named.size > 0 && isNamed(word));
+    return { ...word, sourceStart, sourceEnd, unshown };
   });
   const shownWords = comparedWords(shown);
-  const matchable = spoken.flatMap((word, index) => (word.drawn ? [] : [index]));
+  const matchable = spoken.flatMap((word, index) => (word.unshown ? [] : [index]));
   const matched = alignWords(
     matchable.map((index) => spoken[index]!),
     shownWords,
@@ -653,7 +864,41 @@ function alignShown(markdown: string, shown: string, options: ReadAloudShownOpti
   matchable.forEach((index, at) => {
     anchors[index] = matched[at] ?? -1;
   });
-  return { spoken, shownWords, anchors };
+  let monotonic = true;
+  let prevStart = -Infinity;
+  let prevEnd = -Infinity;
+  for (const word of spoken) {
+    if (
+      word.sourceStart === Infinity ||
+      word.sourceStart > word.sourceEnd ||
+      word.sourceStart < prevStart ||
+      word.sourceEnd < prevEnd
+    ) {
+      monotonic = false;
+      break;
+    }
+    prevStart = word.sourceStart;
+    prevEnd = word.sourceEnd;
+  }
+  return { spoken, shownWords, anchors, monotonic };
+}
+
+let lastAlignment:
+  | { markdown: string; shown: string; math: boolean; value: ReturnType<typeof matchShown> }
+  | undefined;
+
+/** `matchShown`, keeping the last match for the next highlight, tap, or selection. */
+function alignShown(markdown: string, shown: string, { math = false }: ReadAloudShownOptions) {
+  if (
+    lastAlignment?.markdown === markdown &&
+    lastAlignment.shown === shown &&
+    lastAlignment.math === math
+  )
+    return lastAlignment.value;
+  const value = matchShown(markdown, shown, math);
+  if (markdown.length <= MAX_CACHED_CHARS && shown.length <= MAX_CACHED_CHARS)
+    lastAlignment = { markdown, shown, math, value };
+  return value;
 }
 
 /** The line of `text` around `range`: where renderers put each paragraph, item, and row. */
@@ -676,22 +921,27 @@ export function readAloudShownText(
   shown: string,
   options: ReadAloudShownOptions = {},
 ) {
-  const { spoken, shownWords, anchors } = alignShown(markdown, shown, options);
+  const { spoken, shownWords, anchors, monotonic } = alignShown(markdown, shown, options);
   const matched = (index: number) => shownWords[anchors[index] ?? -1];
-  const span = (inside: (word: (typeof spoken)[number]) => boolean): ReadAloudTextRange | null => {
+  const spanInRange = (
+    fromIndex: number,
+    toIndex: number,
+    inside: (word: (typeof spoken)[number]) => boolean,
+  ): ReadAloudTextRange | null => {
     let start = Infinity;
     let end = -Infinity;
     let first = -1;
     let last = -1;
-    spoken.forEach((word, index) => {
-      if (!inside(word)) return;
+    for (let index = fromIndex; index < toIndex; index++) {
+      const word = spoken[index]!;
+      if (!inside(word)) continue;
       if (first === -1) first = index;
       last = index;
       const match = matched(index);
-      if (!match) return;
-      start = Math.min(start, match.start);
-      end = Math.max(end, match.end);
-    });
+      if (!match) continue;
+      if (match.start < start) start = match.start;
+      if (match.end > end) end = match.end;
+    }
     if (start < end) return { start, end };
     if (first === -1) return null;
     // None of them matched: what shows between the matched words around them, on one line.
@@ -707,15 +957,64 @@ export function readAloudShownText(
       ? { start: before + lead, end: before + lead + text.length }
       : null;
   };
+  const firstSourceEndAfter = (target: number) => {
+    let low = 0;
+    let high = spoken.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (spoken[mid]!.sourceEnd <= target) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  const firstSourceStartAtLeast = (target: number) => {
+    let low = 0;
+    let high = spoken.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (spoken[mid]!.sourceStart < target) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  const firstSourceStartAfter = (target: number) => {
+    let low = 0;
+    let high = spoken.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (spoken[mid]!.sourceStart <= target) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  let lastBlockStart = -1;
+  let lastBlockEnd = -1;
+  let lastBlockSpan: ReadAloudTextRange | null = null;
   return (position: ReadAloudPosition) => {
-    const word = span(
+    const wordFrom = monotonic ? firstSourceEndAfter(position.word.start) : 0;
+    const wordTo = monotonic ? firstSourceStartAtLeast(position.word.end) : spoken.length;
+    const word = spanInRange(
+      wordFrom,
+      wordTo,
       (entry) => entry.sourceStart < position.word.end && entry.sourceEnd > position.word.start,
     );
-    const block =
-      span(
+    let blockSpan: ReadAloudTextRange | null;
+    if (position.block.start === lastBlockStart && position.block.end === lastBlockEnd) {
+      blockSpan = lastBlockSpan;
+    } else {
+      const blockFrom = monotonic ? firstSourceStartAtLeast(position.block.start) : 0;
+      const blockTo = monotonic ? firstSourceStartAfter(position.block.end) : spoken.length;
+      blockSpan = spanInRange(
+        blockFrom,
+        blockTo,
         (entry) =>
           entry.sourceStart >= position.block.start && entry.sourceEnd <= position.block.end,
-      ) ?? word;
+      );
+      lastBlockStart = position.block.start;
+      lastBlockEnd = position.block.end;
+      lastBlockSpan = blockSpan;
+    }
+    const block = blockSpan ?? word;
     return { block: block && shownLine(shown, block), word };
   };
 }

@@ -5,6 +5,28 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
+import { windowsSystem32Path } from "./windowsSystem.ts";
+
+function readWindowsEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper && env[key] !== undefined) {
+      return env[key];
+    }
+  }
+  return undefined;
+}
+
+function windowsPathExts(env: NodeJS.ProcessEnv): readonly string[] {
+  const raw = readWindowsEnvValue(env, "PATHEXT")?.trim();
+  if (!raw) return [".exe", ".cmd", ".bat", ".com"];
+  const exts = raw
+    .split(";")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.startsWith(".") && entry.length > 1);
+  return exts.length > 0 ? exts : [".exe", ".cmd", ".bat", ".com"];
+}
 
 export interface ResolvedCliCommand {
   readonly file: string;
@@ -51,18 +73,18 @@ const isExistingFile = (candidate: string): boolean => {
 function locateOnWindowsPath(command: string, env: NodeJS.ProcessEnv): string | undefined {
   const hasPathSeparator = command.includes("\\") || command.includes("/") || command.includes(":");
   const hasExt = NodePath.win32.extname(command) !== "";
+  const exts = windowsPathExts(env);
   if (hasPathSeparator) {
     if (isExistingFile(command)) return command;
     if (!hasExt) {
-      for (const ext of [".exe", ".cmd", ".bat", ".com"]) {
+      for (const ext of exts) {
         if (isExistingFile(`${command}${ext}`)) return `${command}${ext}`;
       }
     }
     return undefined;
   }
-  const rawPath = env["PATH"] ?? env["Path"] ?? "";
+  const rawPath = readWindowsEnvValue(env, "PATH") ?? "";
   const dirs = rawPath.split(";").filter((entry) => entry.trim().length > 0);
-  const exts = [".exe", ".cmd", ".bat", ".com"];
   for (const dir of dirs) {
     const cleanDir = dir.replace(/^"(.*)"$/, "$1");
     if (hasExt) {
@@ -104,7 +126,7 @@ export function parseCmdShimJsEntry(cmdFilePath: string): string | undefined {
 }
 
 function resolveNodeExecutable(env: NodeJS.ProcessEnv): string {
-  const explicit = env["CHECODE_NODE_EXE"];
+  const explicit = readWindowsEnvValue(env, "CHECODE_NODE_EXE");
   if (explicit !== undefined && isExistingFile(explicit)) return explicit;
   return NodeProcess.execPath;
 }
@@ -130,7 +152,7 @@ export function resolveCliLaunch(
         shell: false,
       };
     }
-    const comspec = env["ComSpec"] ?? "cmd.exe";
+    const comspec = readWindowsEnvValue(env, "ComSpec") ?? windowsSystem32Path(env, "cmd.exe");
     const commandLine = [quoteCmdArg(located), ...args.map(quoteCmdArg)].join(" ");
     return {
       file: comspec,
@@ -174,21 +196,33 @@ export function spawnCli(
   });
 }
 
-/** Synchronously reaps a process and all of its descendants by captured PID. */
+/** Reaps a process and all of its descendants by captured PID without blocking the event loop. */
 export function killProcessTreeSync(
   pid: number | undefined,
   platform: NodeJS.Platform = defaultPlatform(),
 ): void {
   if (pid === undefined || pid <= 0) return;
   if (platform === "win32") {
+    const killDirect = () => {
+      try {
+        NodeProcess.kill(pid, "SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    };
     try {
-      NodeChildProcess.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-        windowsHide: true,
-        stdio: "ignore",
-        timeout: 5_000,
-      });
+      const killer = NodeChildProcess.spawn(
+        windowsSystem32Path(NodeProcess.env, "taskkill.exe"),
+        ["/pid", String(pid), "/T", "/F"],
+        {
+          windowsHide: true,
+          stdio: "ignore",
+        },
+      );
+      killer.once("error", killDirect);
+      killer.unref();
     } catch {
-      // Process already exited.
+      killDirect();
     }
     return;
   }

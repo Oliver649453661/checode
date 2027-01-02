@@ -10,9 +10,14 @@ import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSid
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import { scopeThreadRef, scopeProjectRef } from "@cheche/client-runtime/environment";
 import { environmentThreadDetails } from "../../state/threads";
-import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import {
+  EMPTY_SERVER_PROVIDERS,
+  providersIgnoringCheckedAtAtom,
+  serverEnvironment,
+} from "../../state/server";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import * as DateTime from "effect/DateTime";
 import { WorkLogRow } from "./WorkLog";
@@ -30,6 +35,7 @@ import {
   ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2ModelSwitch,
+  type OrchestrationV2CreationSource,
   type OrchestrationV2Notification,
   type OrchestrationV2TurnItem,
   type OrchestrationV2RemoteTaskChild,
@@ -43,7 +49,7 @@ import {
 } from "@cheche/contracts";
 import type { TimestampFormat } from "@cheche/contracts/settings";
 import {
-  BotIcon,
+  WorkflowIcon,
   ChevronRightIcon,
   CircleStopIcon,
   ArrowRightLeftIcon,
@@ -68,6 +74,7 @@ import { getTriggerDisplayModelName } from "./providerIconUtils";
 import { ProviderInstanceIcon, providerTextColor } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
+import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { subagentResumedSince } from "./V2LifecycleRow.logic";
 import { Button, InlineButton } from "../ui/button";
 import { WorkActivityIcon } from "./ActivityIcons";
@@ -78,6 +85,7 @@ export function V2LifecycleRow(props: {
   readonly item: OrchestrationV2TurnItem;
   readonly environmentId: EnvironmentId;
   readonly resourceSummary?: boolean | undefined;
+  readonly timestampFormat?: TimestampFormat;
   readonly runs: ReadonlyArray<HandoffTimelineRun>;
   readonly onRetryWorkspacePreparation?: (() => void) | undefined;
   readonly onOpenThread: (
@@ -113,6 +121,8 @@ export function V2LifecycleRow(props: {
       <EnvironmentHandoffRow
         environmentId={props.environmentId}
         endpoints={resolveHandoffEndpoints(item, props.runs)}
+        item={item}
+        timestampFormat={props.timestampFormat ?? "locale"}
         failed={item.status === "failed"}
       />
     );
@@ -157,7 +167,7 @@ export function V2LifecycleRow(props: {
     return (
       <WorkLogRow
         data-v2-item-type={item.type}
-        icon={<WorkActivityIcon name="che-code" className="size-4 text-primary/65" />}
+        icon={<WorkActivityIcon name="che-code" className="size-4.5 text-primary/65" />}
         label={
           item.title ? (
             <T>
@@ -284,7 +294,7 @@ function SubagentAvatar({
           iconClassName="size-3.5"
         />
       ) : (
-        <BotIcon className="size-3.5 text-muted-foreground" />
+        <WorkflowIcon className="size-4 text-muted-foreground" />
       )}
       {status ? (
         <span
@@ -298,6 +308,16 @@ function SubagentAvatar({
     </span>
   );
 }
+
+const subagentAvatarsAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => {
+    const providers = get(providersIgnoringCheckedAtAtom(environmentId));
+    const settings = get(serverEnvironment.settingsValueAtom(environmentId));
+    const derived = deriveProviderInstanceEntries(providers);
+    const entries = settings ? brandProviderInstanceEntries(derived, settings) : derived;
+    return { entries, anyInstanceBadge: hasInstanceBadge(entries) };
+  }),
+);
 
 // Select strings; status pushes replace providers even when avatar fields are unchanged.
 export function EnvironmentSubagentAvatar({
@@ -314,41 +334,17 @@ export function EnvironmentSubagentAvatar({
   remote?: OrchestrationV2RemoteTaskChild | undefined;
   status?: OrchestrationV2TurnItem["status"] | undefined;
 }) {
-  const providerEnvironmentId = remote?.environmentId ?? environmentId;
-  const providersAtom = serverEnvironment.providersValueAtom(providerEnvironmentId);
-  const settings = useAtomValue(serverEnvironment.settingsValueAtom(providerEnvironmentId));
-  const entries = (providers: ReadonlyArray<ServerProvider> | null | undefined) => {
-    const derived = deriveProviderInstanceEntries(providers ?? []);
-    return settings ? brandProviderInstanceEntries(derived, settings) : derived;
-  };
-  const providerDriver = useAtomValue(
-    providersAtom,
-    (providers) =>
-      providers?.find((provider) => provider.instanceId === providerInstanceId)?.driver,
-  );
-  const displayName = useAtomValue(
-    providersAtom,
-    (providers) =>
-      entries(providers).find((entry) => entry.instanceId === providerInstanceId)?.displayName,
-  );
-  const accentColor = useAtomValue(
-    providersAtom,
-    (providers) =>
-      entries(providers).find((entry) => entry.instanceId === providerInstanceId)?.accentColor,
-  );
-  const showBadge = useAtomValue(providersAtom, (providers) => {
-    const all = entries(providers);
-    const entry = all.find((candidate) => candidate.instanceId === providerInstanceId);
-    return entry !== undefined && shouldShowInstanceBadge(entry, all);
+  const avatars = subagentAvatarsAtom(remote?.environmentId ?? environmentId);
+  const matches = (entry: ProviderInstanceEntry) => entry.instanceId === providerInstanceId;
+  const providerDriver = useAtomValue(avatars, ({ entries }) => entries.find(matches)?.driverKind);
+  const displayName = useAtomValue(avatars, ({ entries }) => entries.find(matches)?.displayName);
+  const accentColor = useAtomValue(avatars, ({ entries }) => entries.find(matches)?.accentColor);
+  const iconUrl = useAtomValue(avatars, ({ entries }) => entries.find(matches)?.snapshot.iconUrl);
+  const showBadge = useAtomValue(avatars, ({ entries }) => {
+    const entry = entries.find(matches);
+    return entry !== undefined && shouldShowInstanceBadge(entry, entries);
   });
-  const anyInstanceBadge = useAtomValue(providersAtom, (providers) =>
-    hasInstanceBadge(entries(providers)),
-  );
-  const iconUrl = useAtomValue(
-    providersAtom,
-    (providers) =>
-      providers?.find((provider) => provider.instanceId === providerInstanceId)?.iconUrl,
-  );
+  const anyInstanceBadge = useAtomValue(avatars, (value) => value.anyInstanceBadge);
   return (
     <SubagentAvatar
       {...props}
@@ -399,9 +395,9 @@ export function SubagentNotificationLink(props: {
   const m = useMessages();
   // Follow-up tasks share a child conversation; this notice reports a particular task result.
   const agent = useAtomValue(
-    environmentThreadDetails.threadAtom(props.parentRef),
-    (thread) =>
-      thread?.projection.subagents.find((agent) =>
+    environmentThreadDetails.subagentsSourceAtom(props.parentRef),
+    (source) =>
+      source?.subagents.find((agent) =>
         props.taskIds === undefined
           ? agent.childThreadId === props.childThreadId
           : props.taskIds.includes(agent.id),
@@ -466,8 +462,8 @@ function SubagentTimelineLink(props: {
   };
 }) {
   const agent = useAtomValue(
-    environmentThreadDetails.threadAtom(props.parentRef),
-    (thread) => thread?.projection.subagents.find((agent) => agent.id === props.subagentId) ?? null,
+    environmentThreadDetails.subagentsSourceAtom(props.parentRef),
+    (source) => source?.subagents.find((agent) => agent.id === props.subagentId) ?? null,
   );
   const remote = props.remote ?? agent?.remoteChild;
   const gt = useGT();
@@ -643,17 +639,73 @@ function SubagentTimelineTooltip(
   );
 }
 
+interface SwitchStampProps {
+  readonly source: OrchestrationV2CreationSource | undefined;
+  readonly createdAt: string;
+  readonly timestampFormat: TimestampFormat;
+}
+
+function SwitchStamp({ source, createdAt, timestampFormat }: SwitchStampProps) {
+  const gt = useGT();
+  const origin =
+    source === "mobile"
+      ? gt`via mobile`
+      : source === "web"
+        ? gt`in chat`
+        : source === "mcp"
+          ? gt`via MCP`
+          : source === "provider"
+            ? gt`via provider`
+            : source === "server"
+              ? gt`via server`
+              : null;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
+      {origin}
+      <TimelineRowTimestamp createdAt={createdAt} timestampFormat={timestampFormat} alwaysVisible />
+    </span>
+  );
+}
+
 function EnvironmentHandoffRow({
   environmentId,
+  item,
+  timestampFormat,
   ...props
 }: {
   readonly environmentId: EnvironmentId;
   readonly endpoints: HandoffEndpoints;
+  readonly item: Extract<OrchestrationV2TurnItem, { type: "handoff" }>;
+  readonly timestampFormat: TimestampFormat;
   readonly failed: boolean;
 }) {
-  const providers =
-    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
-  return <HandoffRow {...props} environmentId={environmentId} providers={providers} />;
+  const providers = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const source = useAtomValue(
+    environmentThreadDetails.quietThreadAtom(scopeThreadRef(environmentId, item.threadId)),
+    (thread) => {
+      if (item.runId === null || !thread) return undefined;
+      const { runs, messages, turnItems } = thread.projection;
+      const messageId = runs.find((run) => run.id === item.runId)?.userMessageId;
+      const message = messageId && messages.find((candidate) => candidate.id === messageId);
+      if (message) return message.creationSource;
+      const prompt = turnItems.find(
+        (entry) => entry.type === "user_message" && entry.runId === item.runId,
+      );
+      return prompt?.type === "user_message" ? prompt.creationSource : undefined;
+    },
+  );
+  return (
+    <HandoffRow
+      {...props}
+      environmentId={environmentId}
+      providers={providers}
+      stamp={{
+        createdAt: DateTime.formatIso(item.startedAt ?? item.completedAt ?? item.updatedAt),
+        timestampFormat,
+        source,
+      }}
+    />
+  );
 }
 
 /** Marks where `/clear` or an automation started a new provider session in this thread. */
@@ -663,13 +715,13 @@ export function FreshSessionRow() {
 }
 
 /** A same-harness model or effort change. Shows only what changed. */
-export function ModelSwitchRow(props: {
-  readonly environmentId: EnvironmentId;
-  readonly modelSwitch: OrchestrationV2ModelSwitch;
-}) {
-  const providers =
-    useAtomValue(serverEnvironment.providersValueAtom(props.environmentId)) ??
-    EMPTY_SERVER_PROVIDERS;
+export function ModelSwitchRow(
+  props: SwitchStampProps & {
+    readonly environmentId: EnvironmentId;
+    readonly modelSwitch: OrchestrationV2ModelSwitch;
+  },
+) {
+  const providers = useAtomValue(providersIgnoringCheckedAtAtom(props.environmentId));
   const change = resolveModelSwitchChange(props.modelSwitch, providers);
   if (change === null) return null;
   const describe = (selection: ModelSelection, effort: string | undefined) => {
@@ -682,6 +734,7 @@ export function ModelSwitchRow(props: {
   return (
     <TimelineSystemDivider
       label={`${describe(from, change.effort?.from)} → ${describe(to, change.effort?.to)}`}
+      detail={<SwitchStamp {...props} />}
     />
   );
 }
@@ -691,6 +744,7 @@ export function HandoffRow(props: {
   readonly endpoints: HandoffEndpoints;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly pending?: boolean;
+  readonly stamp?: SwitchStampProps;
   readonly failed?: boolean;
 }) {
   const gt = useGT();
@@ -727,6 +781,7 @@ export function HandoffRow(props: {
             <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0" />
           ) : null}
           <HandoffEndpoint entries={entries} instanceId={to.instanceId} model={to.model} />
+          {props.stamp ? <SwitchStamp {...props.stamp} /> : null}
         </span>
       }
     />

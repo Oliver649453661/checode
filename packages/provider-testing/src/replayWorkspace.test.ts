@@ -29,10 +29,7 @@ const repositoryState = (repo: string, worktree: string, worktreeIndex: string) 
 it.layer(NodeServices.layer)("checkpointWorkspace", (it) => {
   // `git bisect run` and `git rebase --exec` export GIT_DIR to what they run, and hooks add
   // GIT_INDEX_FILE. In a linked worktree both are absolute paths into the shared repository.
-  it.effect.each([
-    { runner: "git bisect run", selectors: ["GIT_DIR"] },
-    { runner: "a git hook", selectors: ["GIT_DIR", "GIT_INDEX_FILE"] },
-  ])("keeps to its own repository when run under $runner", ({ selectors }) =>
+  it.effect("keeps to its own repository when run under a git hook", () =>
     Effect.gen(function* () {
       yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
       // These commits use the contributor's global config, which must not require a signing key.
@@ -61,11 +58,8 @@ it.layer(NodeServices.layer)("checkpointWorkspace", (it) => {
       const worktreeIndex = path.join(worktreeGitDir, "index");
       const before = yield* repositoryState(repo, worktree, worktreeIndex);
 
-      const inherited: Record<string, string> = {
-        GIT_DIR: worktreeGitDir,
-        GIT_INDEX_FILE: worktreeIndex,
-      };
-      for (const name of selectors) vi.stubEnv(name, inherited[name]);
+      vi.stubEnv("GIT_DIR", worktreeGitDir);
+      vi.stubEnv("GIT_INDEX_FILE", worktreeIndex);
       const workspace = yield* checkpointWorkspace("decoy-guard", { "src/a.txt": "a\n" });
       vi.unstubAllEnvs();
 

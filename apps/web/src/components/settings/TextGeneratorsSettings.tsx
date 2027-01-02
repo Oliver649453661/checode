@@ -11,11 +11,13 @@ import { pickModelSelection } from "@cheche/shared/model";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { CheckIcon, MoreVertical, PlusIcon, ServerIcon } from "lucide-react";
+import { MoreVertical, PlusIcon, ServerIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { serverEnvironment } from "../../state/server";
 import {
   checkTextGeneratorConfig,
   rereadTextGeneratorModels,
@@ -182,6 +184,7 @@ export function TextGeneratorsSettings({
         <TextGeneratorWizard
           environmentId={environmentId}
           editing={editing}
+          generators={settings.textGenerators}
           providers={providers}
           onClose={() => setEditing(null)}
           onSave={(id, config) =>
@@ -264,6 +267,7 @@ const TASKS = [
 function TextGeneratorWizard({
   environmentId,
   editing,
+  generators,
   providers,
   onClose,
   onSave,
@@ -271,6 +275,7 @@ function TextGeneratorWizard({
 }: {
   readonly environmentId: EnvironmentId;
   readonly editing: Editing;
+  readonly generators: Readonly<Record<ProviderInstanceId, TextGeneratorConfig>>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly onClose: () => void;
   readonly onSave: (id: ProviderInstanceId, config: TextGeneratorConfig) => void;
@@ -319,8 +324,11 @@ function TextGeneratorWizard({
     ? textGeneratorDisplayName(config.value, messages)
     : messages(preset.label);
 
+  // Another client or an agent removed the saved generator; saving would add it back.
+  const removed = savedId !== null && !Object.hasOwn(generators, savedId);
+
   const connect = async () => {
-    if (!canConnect || checking) return;
+    if (!canConnect || checking || removed) return;
     const id = savedId ?? newId(preset);
     setChecking(true);
     setCheckError(null);
@@ -329,6 +337,11 @@ function TextGeneratorWizard({
     setChecking(false);
     if ("error" in result) {
       setCheckError(result.error);
+      return;
+    }
+    // A removal can land during the check, after this render read `generators`.
+    const latest = appAtomRegistry.get(serverEnvironment.settingsValueAtom(environmentId));
+    if (savedId !== null && latest !== null && !Object.hasOwn(latest.textGenerators, savedId)) {
       return;
     }
     onSave(id, config.value);
@@ -391,8 +404,8 @@ function TextGeneratorWizard({
                             aria-checked={selected}
                             className={
                               selected
-                                ? "flex flex-col items-center gap-2 rounded-lg border border-primary bg-primary/5 px-2 py-3 text-sm font-medium text-foreground ring-1 ring-primary ring-inset outline-none focus-visible:ring-2 focus-visible:ring-inset"
-                                : "flex flex-col items-center gap-2 rounded-lg border bg-background px-2 py-3 text-sm text-muted-foreground outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                                ? "flex flex-col items-center gap-2 rounded-lg border border-primary bg-primary/5 px-2 py-3 text-sm font-medium text-foreground ring-1 ring-primary ring-inset outline-none focus-visible:ring-2 focus-visible:ring-inset forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2 forced-colors:focus-visible:outline-4 forced-colors:focus-visible:outline-double forced-colors:focus-visible:-outline-offset-4"
+                                : "flex flex-col items-center gap-2 rounded-lg border bg-background px-2 py-3 text-sm text-muted-foreground outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset forced-colors:focus-visible:outline-2 forced-colors:focus-visible:outline-dashed forced-colors:focus-visible:-outline-offset-2"
                             }
                             onClick={() => {
                               setPreset(candidate);
@@ -517,7 +530,7 @@ function TextGeneratorWizard({
               <Button variant="outline" onClick={onClose}>
                 <T>Cancel</T>
               </Button>
-              <Button type="submit" form={formId} disabled={!canConnect || checking}>
+              <Button type="submit" form={formId} disabled={!canConnect || checking || removed}>
                 {checking ? <Spinner /> : null}
                 {checking ? gt`Connecting` : existing ? gt`Save and continue` : gt`Connect`}
               </Button>
@@ -643,15 +656,11 @@ function TextGenerationTaskPicker({
   );
 }
 
-/** Searchable models; selectable when `onSelect` is given. */
+/** Searchable models. */
 function TextGeneratorModelList({
   models,
-  selected,
-  onSelect,
 }: {
   readonly models: ReadonlyArray<TextGeneratorModel>;
-  readonly selected?: string | null;
-  readonly onSelect?: (id: string) => void;
 }) {
   const gt = useGT();
   const [query, setQuery] = useState("");
@@ -691,11 +700,10 @@ function TextGeneratorModelList({
             <T>No models match.</T>
           </p>
         ) : (
-          <ul role={onSelect ? "listbox" : "list"} aria-label={gt`Models`}>
-            {shown.map((model) => {
-              const isSelected = model.id === selected;
-              const label = (
-                <>
+          <ul role="list" aria-label={gt`Models`}>
+            {shown.map((model) => (
+              <li key={model.id}>
+                <div className="flex items-center gap-2 px-3 py-2 text-sm">
                   <span className="grid min-w-0 flex-1">
                     <span className="truncate">{model.name}</span>
                     {model.name !== model.id ? (
@@ -704,29 +712,9 @@ function TextGeneratorModelList({
                       </span>
                     ) : null}
                   </span>
-                  {isSelected ? <CheckIcon className="size-4 shrink-0 text-primary" /> : null}
-                </>
-              );
-              return (
-                <li
-                  key={model.id}
-                  role={onSelect ? "option" : undefined}
-                  aria-selected={onSelect ? isSelected : undefined}
-                >
-                  {onSelect ? (
-                    <button
-                      type="button"
-                      className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-                      onClick={() => onSelect(model.id)}
-                    >
-                      {label}
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-2 px-3 py-2 text-sm">{label}</div>
-                  )}
-                </li>
-              );
-            })}
+                </div>
+              </li>
+            ))}
           </ul>
         )}
       </div>

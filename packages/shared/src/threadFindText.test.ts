@@ -1,5 +1,9 @@
 import { expect, it } from "vite-plus/test";
-import { searchableMessageSegments, searchablePlanSegments } from "./threadFindText.ts";
+import {
+  searchableMessageSegments,
+  searchablePlanSegments,
+  threadFindSourceSelector,
+} from "./threadFindText.ts";
 
 it("excludes review attachments rendered as context chips", () => {
   const text = [
@@ -31,6 +35,51 @@ it("excludes structured context chips without joining text across them", () => {
 
 const assistantSegments = (text: string, cwd?: string) =>
   searchableMessageSegments({ role: "assistant", text, streaming: false }, cwd);
+
+it("keeps rendered matches across Markdown joins and generated labels", () => {
+  const cwd = "/workspace/项目";
+  const skills = [{ name: "ux", displayName: "设计手册" }];
+  for (const [text, query] of [
+    ["正向**验证**完成", "向验证完"],
+    ["`a`_b_`c`", "abc"],
+    ["[Re](https://example.org)**view**", "Review"],
+    ["[a](src/app.ts:8) [b](web/app.ts:9)", "项目/src"],
+    ["![result](/tmp/%E9%9B%AA.pdf)", "雪.pdf"],
+    ["&#x6587;件", "文件"],
+    ["Use ＄ux now", "设计手册"],
+    ["", "empty response"],
+  ] as const) {
+    const segments = searchableMessageSegments(
+      { role: "assistant", text, streaming: false },
+      cwd,
+      skills,
+    );
+    expect(
+      segments?.some((part) => part.includes(query)),
+      text,
+    ).toBe(true);
+    expect(threadFindSourceSelector(query, cwd, true)(text, true), text).toBeDefined();
+  }
+  // Sharing all letters with a rare query should not force a parse of every message.
+  expect(
+    threadFindSourceSelector("timeout", cwd, false)("**minute** output", true),
+  ).toBeUndefined();
+});
+
+it("isolates a matching paragraph only when other blocks cannot affect the result", () => {
+  const select = threadFindSourceSelector("summary", "/workspace", false);
+  const prose = "The **summary** is ready.";
+  const fence = "```text\nno match\n\n# Summary\n```";
+  const example = "```ts\nlet x = 1;\n```";
+  expect(select(`# Status\n\n${prose}\n\n${example}`, true)).toBe(prose);
+  expect(select(`# Status\n\n${fence}`, true)).toBe(fence);
+  for (const source of [
+    `# Summary\n\n${prose}`,
+    "[link][id]\n\n[id]: /tmp/summary.md",
+    "See `src/summary.ts`\n\nOther `lib/summary.ts`",
+  ])
+    expect(select(source, true)).toBe(source);
+});
 
 it("searches displayed prose and file-chip labels without hidden paths", () => {
   expect(
@@ -188,3 +237,49 @@ it("searches skill chip labels inside table cells as the chat renders them", () 
     ]),
   ).toEqual(["Design", "Use Design"]);
 });
+
+it.each([
+  ["Read `x` then\n`y_z` too", ["Read x then", " y_z too"], ["Read x then y_z too"]],
+  ["Use `a``b` here", ["Use a``b here"], ["Use a``b here"]],
+  ["`a`_b_`c`", ["abc"], ["abc"]],
+])("renders identifiers and code spans in %j as chat shows them", (text, user, assistant) => {
+  expect(searchableMessageSegments({ role: "user", text, streaming: false })).toEqual(user);
+  expect(searchableMessageSegments({ role: "assistant", text, streaming: false })).toEqual(
+    assistant,
+  );
+});
+
+it.each([
+  [
+    "[info] build [ok]\n[warn] slow",
+    ["[info] build [ok]", " [warn] slow"],
+    ["[info] build [ok] [warn] slow"],
+  ],
+  ["See [docs](x) now", ["See docs now"], ["See docs now"]],
+  ["See [docs] now\n\n[docs]: x", ["See docs now"], ["See docs now"]],
+])("keeps literal brackets in %j and still parses links", (text, user, assistant) => {
+  expect(searchableMessageSegments({ role: "user", text, streaming: false })).toEqual(user);
+  expect(searchableMessageSegments({ role: "assistant", text, streaming: false })).toEqual(
+    assistant,
+  );
+});
+
+it.each([
+  [
+    "err: a -> b\nwarn: c | d && e",
+    ["err: a -> b", " warn: c | d && e"],
+    ["err: a -> b warn: c | d && e"],
+  ],
+  ["a|b\n-|-\n1|2", ["a", "b", "1", "2"], ["a", "b", "1", "2"]],
+  ["a | b\n| --- | --- |\n| 1 | 2 |", ["a", "b", "1", "2"], ["a", "b", "1", "2"]],
+  ["a\n> quote", ["a", "quote"], ["a", "quote"]],
+  ["a &amp; b", ["a & b"], ["a & b"]],
+])(
+  "keeps shell operators in %j as text and still parses tables, quotes and entities",
+  (text, user, assistant) => {
+    expect(searchableMessageSegments({ role: "user", text, streaming: false })).toEqual(user);
+    expect(searchableMessageSegments({ role: "assistant", text, streaming: false })).toEqual(
+      assistant,
+    );
+  },
+);

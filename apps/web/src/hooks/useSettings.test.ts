@@ -7,10 +7,6 @@ const persistenceMocks = vi.hoisted(() => ({
   setClientSettings: vi.fn<(settings: ClientSettings) => Promise<void>>(),
 }));
 
-vi.mock("~/localApi", () => ({
-  ensureLocalApi: () => ({ persistence: persistenceMocks }),
-}));
-
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
@@ -23,13 +19,18 @@ import {
 } from "./useSettings";
 import { applyServerSettingsPatch } from "@cheche/shared/serverSettings";
 
+let testWindow: EventTarget;
+
 beforeEach(() => {
+  testWindow = Object.assign(new EventTarget(), { desktopBridge: persistenceMocks });
+  vi.stubGlobal("window", testWindow);
   persistenceMocks.getClientSettings.mockReset().mockResolvedValue(null);
   persistenceMocks.setClientSettings.mockReset().mockResolvedValue(undefined);
   __resetClientSettingsPersistenceForTests();
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -37,6 +38,8 @@ describe("client settings hydration", () => {
   const savedSettings = {
     ...DEFAULT_CLIENT_SETTINGS,
     timestampFormat: "12-hour" as const,
+    broadcastMode: true,
+    sharedPanelWidth: true,
     favorites: [{ provider: ProviderInstanceId.make("codex_work"), model: "gpt-5.6" }],
   };
   const onboardingCompletedAt = "2026-09-05T12:00:00.000Z";
@@ -144,24 +147,19 @@ describe("persistClientSettingsPatch", () => {
 
   // regression: #35010 a save in one tab reverted settings another tab saved after it loaded
   it("keeps a setting another tab saved after this tab loaded", async () => {
-    vi.stubGlobal("window", new EventTarget());
-    try {
-      await ensureClientSettingsHydrated();
-      const otherTabSettings = { ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" as const };
-      persistenceMocks.getClientSettings.mockResolvedValue(otherTabSettings);
-      window.dispatchEvent(
-        Object.assign(new Event("storage"), { key: "checode:client-settings:v1" }),
-      );
+    await ensureClientSettingsHydrated();
+    const otherTabSettings = { ...DEFAULT_CLIENT_SETTINGS, timestampFormat: "12-hour" as const };
+    persistenceMocks.getClientSettings.mockResolvedValue(otherTabSettings);
+    testWindow.dispatchEvent(
+      Object.assign(new Event("storage"), { key: "checode:client-settings:v1" }),
+    );
 
-      await persistClientSettingsPatch({ wordWrap: false });
+    await persistClientSettingsPatch({ wordWrap: false });
 
-      expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith({
-        ...otherTabSettings,
-        wordWrap: false,
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    expect(persistenceMocks.setClientSettings).toHaveBeenLastCalledWith({
+      ...otherTabSettings,
+      wordWrap: false,
+    });
   });
 });
 

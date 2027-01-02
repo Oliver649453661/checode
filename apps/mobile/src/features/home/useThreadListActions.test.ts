@@ -416,35 +416,27 @@ describe("thread action undo", () => {
     });
   });
 
-  it.each(["2099-01-01T09:00:00.000Z"])(
-    "restores an unpinned thread's previous position and unexpired snooze (%s)",
-    async (snoozedUntil) => {
-      const thread = makeThread({
-        pinnedAt: "2026-09-02T00:00:00.000Z",
-        pinOrderKey: "m",
-        snoozedUntil,
-      });
-      await useThreadListActions().unpinThread(thread);
-      expect(readThreadUndoNotice()?.action).toBe("Unpinned");
-      await readThreadUndoNotice()!.undo();
-      // 2099 is the unexpired case; 2000 has long passed.
-      const restoresSnooze = snoozedUntil === "2099-01-01T09:00:00.000Z";
-      expect(state.requests.map(({ action }) => action)).toEqual(
-        restoresSnooze ? ["unpin", "pin", "snooze"] : ["unpin", "pin"],
-      );
-      expect(state.requests[1]).toMatchObject({
-        action: "pin",
-        input: { threadId: thread.id, orderKey: "m" },
-      });
-      if (restoresSnooze) {
-        expect(state.requests[2]).toMatchObject({
-          action: "snooze",
-          environmentId: thread.environmentId,
-          input: { threadId: thread.id, snoozedUntil },
-        });
-      }
-    },
-  );
+  it("restores an unpinned thread's previous position and unexpired snooze", async () => {
+    const snoozedUntil = "2099-01-01T09:00:00.000Z";
+    const thread = makeThread({
+      pinnedAt: "2026-09-02T00:00:00.000Z",
+      pinOrderKey: "m",
+      snoozedUntil,
+    });
+    await useThreadListActions().unpinThread(thread);
+    expect(readThreadUndoNotice()?.action).toBe("Unpinned");
+    await readThreadUndoNotice()!.undo();
+    expect(state.requests.map(({ action }) => action)).toEqual(["unpin", "pin", "snooze"]);
+    expect(state.requests[1]).toMatchObject({
+      action: "pin",
+      input: { threadId: thread.id, orderKey: "m" },
+    });
+    expect(state.requests[2]).toMatchObject({
+      action: "snooze",
+      environmentId: thread.environmentId,
+      input: { threadId: thread.id, snoozedUntil },
+    });
+  });
 
   // regression: #21401 restore archive and thread action undo
   it("does not offer undo for a failed action", async () => {

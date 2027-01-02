@@ -1,4 +1,11 @@
-import { useAtomValue } from "@effect/atom-react";
+import { createDeferredListUpdate } from "../../ui/deferredListUpdate.ts";
+import {
+  pullRequestArtifactPage,
+  type PullRequestArtifactPage,
+  type PullRequestArtifactSelection,
+} from "@cheche/client-runtime/state/pull-requests";
+import { pullRequestArtifactDocument } from "@cheche/shared/pullRequestArtifact";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   DEFAULT_ACTIVITY_FILTER,
   filterPullRequestActivity,
@@ -14,7 +21,7 @@ import {
 } from "@cheche/client-runtime/pull-request-editing";
 import { reviewGuideState, stopFilePaths } from "@cheche/client-runtime/review-guide-tour";
 import { sourceControlClients } from "@cheche/client-runtime/source-control-clients";
-import { runAtomCommand } from "@cheche/client-runtime/state/runtime";
+import { executeAtomQuery, runAtomCommand } from "@cheche/client-runtime/state/runtime";
 import type {
   PullRequestActivity,
   PullRequestComment,
@@ -51,6 +58,8 @@ import {
 import { msg, plural, part, select } from "gt-i18n";
 
 import { type MessageResolver, m as mNow, useMessages } from "../../i18n/messages.ts";
+import { SegmentedControl } from "../../ui/SegmentedControl.tsx";
+import { WebView } from "../../ui/WebView.tsx";
 import {
   SplitInspector,
   type SplitInspectorConfig,
@@ -80,6 +89,7 @@ import {
 } from "../../ui/uikit.ts";
 import { ListMessage, TextButton } from "../forge/ForgeUI.tsx";
 import { prewarmMarkdown } from "../markdown/Markdown.tsx";
+import { markdownWithReadOnlyTasks } from "../markdown/markdownDocument.ts";
 import { useTimelineEmbedWidth } from "../thread/embedWidth.ts";
 import type { ReviewRenderableFile } from "../review/reviewModel.ts";
 import {
@@ -121,7 +131,8 @@ import {
 } from "./PullRequestTimeline.tsx";
 import { PullRequestAgentCard } from "./PullRequestAgentCard.tsx";
 import { PullRequestFilesScreen } from "./PullRequestFilesScreen.tsx";
-import { DiffStats, SectionHeading } from "./PullRequestUI.tsx";
+import { ForgeMarkdown } from "../forge/ForgeMarkdown.tsx";
+import { CardGroup, CardRow, DiffStats, PrimaryButton, SectionHeading } from "./PullRequestUI.tsx";
 import { WorkflowRunsAbout } from "../workflows/WorkflowRunsAbout.tsx";
 import {
   type GuideNotice,
@@ -158,6 +169,7 @@ type Rows = {
     readonly fresh: boolean;
   };
   description: { readonly pr: PullRequestDetail };
+  artifacts: PullRequestArtifactPage;
   workflowRuns: { readonly pr: PullRequestDetail };
   filesHeading: { readonly summary: string };
   file: { readonly file: ReviewRenderableFile; readonly viewed: boolean };
@@ -201,6 +213,7 @@ type ScreenActions = {
   readonly setFilter: (filter: ActivityFilter) => void;
   readonly openFile: (path: string) => void;
   readonly loadMoreFiles: () => void;
+  readonly selectArtifact: (selection: PullRequestArtifactSelection) => void;
   readonly guideNoticeAction: () => void;
   readonly openGuideStop: (position: number) => void;
   readonly rewriteGuide: () => void;
@@ -283,6 +296,170 @@ function FilesHeading(props: Rows["filesHeading"]) {
       <Text fontSize={12} color={theme.secondary} numberOfLines={0}>
         {props.summary}
       </Text>
+    </View>
+  );
+}
+
+// Sizing runs inside the opaque sandbox. The parent never reads or executes artifact content.
+const FIT_ARTIFACT = `<style>img,video,canvas,svg{max-width:100%;height:auto}</style>
+<script>(()=>{const fit=()=>{const root=document.documentElement,body=document.body;
+if(!body||!root.clientWidth)return;body.style.zoom="1";
+const width=Math.max(root.scrollWidth,body.scrollWidth);
+if(width>root.clientWidth)body.style.zoom=String(root.clientWidth/width)};
+addEventListener("load",fit);addEventListener("resize",fit);document.fonts?.ready.then(fit);fit()})()</script>`;
+const SOURCE_WRAP = "<style>pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>";
+
+function HtmlArtifact({
+  target,
+  number,
+  updatedAt,
+}: {
+  target: PullRequestArtifactPage["target"];
+  number: number;
+  updatedAt: string;
+}) {
+  const m = useMessages();
+  const [approved, setApproved] = useState<string | null>(null);
+  const result = useAtomValue(
+    pullRequests.artifacts({
+      ...target,
+      input: { ...target.input, html: { number, updatedAt } },
+    }),
+  );
+  const html = AsyncResult.getOrElse(result, () => null)?.html;
+  const preview = approved === html;
+  const source = useMemo(
+    () =>
+      html === undefined
+        ? null
+        : {
+            html:
+              pullRequestArtifactDocument(preview ? html + FIT_ARTIFACT : html, preview) +
+              SOURCE_WRAP,
+          },
+    [html, preview],
+  );
+  return (
+    <View layout={{ padding: 16, gap: 12 }}>
+      {html === undefined || source === null ? (
+        <Text>{result.waiting ? m(msg("Loading…")) : m(msg("Could not load artifacts"))}</Text>
+      ) : (
+        <>
+          <SegmentedControl
+            options={[
+              {
+                value: "source",
+                label: m(msg({ context: "file view mode, raw source text" })`Source`),
+              },
+              { value: "preview", label: m(msg({ context: "file view mode" })`Preview`) },
+            ]}
+            selected={preview ? "preview" : "source"}
+            onSelect={(mode) => setApproved(mode === "preview" ? html : null)}
+          />
+          <WebView
+            key={preview ? "preview" : "source"}
+            source={source}
+            allowedURLs={["about:blank", "about:srcdoc"]}
+            javaScriptEnabled={preview}
+            ephemeral
+            nested
+            layout={{ height: 384 }}
+          />
+        </>
+      )}
+    </View>
+  );
+}
+
+function Artifacts({ url, provider, revision, expanded, target }: PullRequestArtifactPage) {
+  const { selectArtifact } = useScreenActions();
+  const { page } = target.input;
+  const select = (page: number, expanded: number | null) =>
+    selectArtifact({ revision, page, expanded });
+  const atom = pullRequests.artifacts(target);
+  const result = useAtomValue(atom);
+  const refresh = useAtomRefresh(atom);
+  const data = AsyncResult.getOrElse(result, () => null);
+  const body = data?.items.find((item) => item.number === expanded)?.markdown;
+  const markdown = body ? markdownWithReadOnlyTasks(body) : body;
+  const error = result._tag === "Failure" ? formatQueryError(result.cause) : null;
+  const m = useMessages();
+  const theme = useTheme();
+  return (
+    <View layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 20, gap: 12 }}>
+      {error ? (
+        <CardGroup>
+          <CardRow
+            title={m(msg("Could not load artifacts"))}
+            detail={error}
+            value={m(msg("Retry"))}
+            icon="arrow.clockwise"
+            onPress={result.waiting ? undefined : refresh}
+          />
+        </CardGroup>
+      ) : !data || !data.items.length ? (
+        <Text color={theme.secondary} fontSize={14} textAlign="center" layout={{ paddingTop: 24 }}>
+          {data ? m(msg("No artifacts for this revision")) : m(msg("Loading…"))}
+        </Text>
+      ) : null}
+      {data?.items.map((item) => {
+        const expandable = item.markdown !== null || item.htmlUpdatedAt !== undefined;
+        const open = expandable && expanded === item.number;
+        const artifactUrl = `${url}/${item.number}`;
+        const openLink = () => openUrl(artifactUrl);
+        return (
+          <CardGroup key={item.number}>
+            <CardRow
+              title={item.name}
+              icon={expandable ? "doc.text" : "arrow.up.right"}
+              detail={
+                [item.author && `@${item.author}`, item.commitSha?.slice(0, 7)]
+                  .filter(Boolean)
+                  .join(" · ") || undefined
+              }
+              expanded={expandable ? open : undefined}
+              onPress={expandable ? () => select(page, open ? null : item.number) : openLink}
+            />
+            {open && item.htmlUpdatedAt !== undefined ? (
+              <HtmlArtifact
+                key={item.htmlUpdatedAt}
+                target={target}
+                number={item.number}
+                updatedAt={item.htmlUpdatedAt}
+              />
+            ) : open && markdown != null ? (
+              <View layout={{ padding: 16 }}>
+                <ForgeMarkdown text={markdown} artifactUrl={artifactUrl} />
+              </View>
+            ) : null}
+            {open ? (
+              <CardRow
+                icon="arrow.up.right"
+                title={m(msg`Open on ${{ provider: sourceControlClients.get(provider).label }}`)}
+                onPress={openLink}
+              />
+            ) : null}
+          </CardGroup>
+        );
+      })}
+      {page > 1 || data?.hasNextPage ? (
+        <View layout={{ flexDirection: "row", gap: 12 }}>
+          <View layout={{ flex: 1 }}>
+            <PrimaryButton
+              label={m(msg("Previous"))}
+              enabled={page > 1}
+              onPress={() => select(page - 1, null)}
+            />
+          </View>
+          <View layout={{ flex: 1 }}>
+            <PrimaryButton
+              label={m(msg("Next"))}
+              enabled={!!data?.hasNextPage}
+              onPress={() => select(page + 1, null)}
+            />
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -421,6 +598,7 @@ const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]
     left.data.stack === right.data.stack &&
     left.data.fresh === right.data.fresh,
   description: (left, right) => left.data.pr === right.data.pr,
+  artifacts: (left, right) => left.data === right.data,
   workflowRuns: (left, right) => left.data.pr === right.data.pr,
   filesHeading: (left, right) => left.data.summary === right.data.summary,
   file: (left, right) =>
@@ -475,6 +653,7 @@ const renderers: ListRenderers<Rows> = {
   agent: ({ item }) => <AgentRow pr={item.data.pr} />,
   stack: ({ item }) => <PullRequestStackCard number={item.data.number} />,
   description: ({ item }) => <PullRequestDescription pr={item.data.pr} />,
+  artifacts: ({ item }) => <Artifacts {...item.data} />,
   workflowRuns: ({ item }) => <WorkflowRunsRow pr={item.data.pr} />,
   filesHeading: ({ item }) => <FilesHeading summary={item.data.summary} />,
   file: ({ item }) => <FileRow {...item.data} />,
@@ -657,7 +836,15 @@ export function PullRequestScreen() {
   const maintainerEdits = useMaintainerEdits(params, pr, permissions.canEditMaintainerEdits);
   const [chosenSection, setSection] = useState<Section>("overview");
   const guidesEnabled = useReviewGuidesEnabled(params);
-  const section = chosenSection === "guide" && !guidesEnabled ? "overview" : chosenSection;
+  const [pickedArtifact, setPickedArtifact] = useState<PullRequestArtifactSelection | null>(null);
+  const artifacts = useMemo(
+    () => pullRequestArtifactPage(target, baseDetail, pickedArtifact),
+    [target, baseDetail, pickedArtifact],
+  );
+  const section =
+    (chosenSection === "guide" && !guidesEnabled) || (chosenSection === "artifacts" && !artifacts)
+      ? "overview"
+      : chosenSection;
   const guide = useReviewGuide(params, section === "guide");
   const stackState = usePullRequestStack(params, pr);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -709,6 +896,11 @@ export function PullRequestScreen() {
   );
 
   const [rows] = useState(() => createListDataSource<Rows>({ isContentEqualByType: rowContent }));
+  const [deferRows] = useState(() =>
+    createDeferredListUpdate(waitForScrollIdle, (items: Array<ListItem<Rows>>) =>
+      rows.replaceData(items),
+    ),
+  );
 
   // The native List owns its rows outside React; skip no-op snapshots and defer while scrolling.
   useEffect(() => {
@@ -718,15 +910,7 @@ export function PullRequestScreen() {
         rows.itemCount !== next.length ||
         next.some((item, index) => !sameListItem(rows.getItem(index), item));
       if (!changed) return;
-      if (rows.itemCount > 0 && isListScrolling()) {
-        let cancelled = false;
-        void waitForScrollIdle().then(() => {
-          if (!cancelled) rows.replaceData(next);
-        });
-        return () => {
-          cancelled = true;
-        };
-      }
+      if (rows.itemCount > 0 && isListScrolling()) return deferRows(next);
       rows.replaceData(next);
     };
     const appendChangedFiles = (
@@ -851,6 +1035,8 @@ export function PullRequestScreen() {
         { type: "workflowRuns", key: "workflow-runs", data: { pr } },
       );
       appendChangedFiles(items, pr.changedFiles);
+    } else if (section === "artifacts" && artifacts) {
+      items.push({ type: "artifacts", key: "artifacts", data: artifacts });
     } else if (section === "guide") {
       items.push(...guideRows);
     } else if (activity === null) {
@@ -910,6 +1096,7 @@ export function PullRequestScreen() {
   }, [
     activity,
     activityError,
+    artifacts,
     detailError,
     diff.error,
     diff.nextCursor,
@@ -921,6 +1108,7 @@ export function PullRequestScreen() {
     identity,
     m,
     pr,
+    deferRows,
     rows,
     stackState.stack,
     stackState.isFresh,
@@ -963,9 +1151,16 @@ export function PullRequestScreen() {
       pullRequests.invalidate,
       { environmentId: target.environmentId, input: { reference: target.input } },
       { reportFailure: false },
-    ).finally(() => {
+    ).finally(async () => {
       refreshPullRequest(params);
       diff.refresh();
+      if (section === "artifacts" && artifacts) {
+        const latest = await executeAtomQuery(appAtomRegistry, pullRequests.detail(target), {
+          reportFailure: false,
+        });
+        if (latest._tag === "Success" && latest.value.headSha === artifacts.target.input.headSha)
+          appAtomRegistry.refresh(pullRequests.artifacts(artifacts.target));
+      }
       setRefreshing(false);
     });
   };
@@ -1101,6 +1296,7 @@ export function PullRequestScreen() {
       }),
     [],
   );
+  const artifactsEnabled = !!artifacts;
   const overview: OverviewContextValue = useMemo(
     () => ({
       params,
@@ -1110,6 +1306,7 @@ export function PullRequestScreen() {
       action,
       section,
       selectSection: setSection,
+      artifactsEnabled,
       guidesEnabled,
       stack: stackState,
       expanded,
@@ -1119,6 +1316,7 @@ export function PullRequestScreen() {
       action,
       activity,
       expanded,
+      artifactsEnabled,
       guidesEnabled,
       params,
       permissions,
@@ -1141,6 +1339,7 @@ export function PullRequestScreen() {
       },
       openFile,
       loadMoreFiles: diff.loadMore,
+      selectArtifact: setPickedArtifact,
       guideNoticeAction: () => {
         if (guideNoticeState(guide, m).kind === "unavailable") guide.refresh();
         else void guide.write();

@@ -15,11 +15,37 @@ function foldThreadSearchCase(text: string): string {
   return folded;
 }
 
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// U+0130, U+212A, and curly quotes are the only non-ASCII code points that fold to ASCII under foldThreadSearchCase.
+const directAsciiPattern = (text: string) =>
+  escapeRegExp(text)
+    .replace(/i/g, "[i\\u0130]")
+    .replace(/k/g, "[k\\u212a]")
+    .replace(/'/g, "['\\u2018\\u2019]")
+    .replace(/"/g, '["\\u201c\\u201d]');
+let cachedAscii: { query: string; pattern: RegExp } | undefined;
+
 function scanThreadSearchOccurrences(text: string, query: string, offsets?: number[]): number {
   if (text.length === 0 || query.length === 0) return 0;
 
-  const foldedText = foldThreadSearchCase(text);
   const foldedQuery = foldThreadSearchCase(query);
+  if (/^[\x00-\x7f]{3,}$/.test(foldedQuery)) {
+    if (cachedAscii?.query !== foldedQuery) {
+      cachedAscii = {
+        query: foldedQuery,
+        pattern: new RegExp(directAsciiPattern(foldedQuery), "gi"),
+      };
+    }
+    const { pattern } = cachedAscii;
+    pattern.lastIndex = 0;
+    let count = 0;
+    for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+      offsets?.push(match.index);
+      count++;
+    }
+    return count;
+  }
+  const foldedText = foldThreadSearchCase(text);
   let count = 0;
   let cursor = 0;
 

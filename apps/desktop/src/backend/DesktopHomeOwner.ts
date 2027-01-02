@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { isProcessAlive } from "@cheche/shared/shell";
 import { msg } from "gt-i18n";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -24,25 +25,18 @@ export type HomeOwner = typeof HomeOwnerRuntimeState.Type;
 
 const decodeHomeOwner = Schema.decodeUnknownOption(Schema.fromJsonString(HomeOwnerRuntimeState));
 
-/** Signal 0 only probes existence; EPERM still means alive. */
-const isProcessAlive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM";
-  }
-};
-
 /**
  * Whether a server holds the Che home's ownership lock (an exclusive transaction on
  * `server-owner.sqlite`). A read-only read is refused with SQLITE_BUSY only while it is held.
  */
 const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
   const lockPath = path.join(stateDir, "server-owner.sqlite");
+  if (!(yield* fs.exists(lockPath).pipe(Effect.orElseSucceed(() => false)))) {
+    return false;
+  }
   return yield* Effect.sync(() => {
     try {
       const db = new NodeSqlite.DatabaseSync(lockPath, { readOnly: true });

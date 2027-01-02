@@ -32,7 +32,25 @@ const fallbackStorage: Storage = (() => {
 const getStorage = (): Storage =>
   typeof window !== "undefined" ? window.localStorage : fallbackStorage;
 
+// Values the browser refused to store for writers that opted in with `keepRejected`, so this
+// session still reads them back. A later write or another tab's change to the key supersedes them.
+const unsavedValues = new Map<string, string>();
+let watchingOtherTabs = false;
+// Install before the first subscriber. Window-targeted events can run listeners in registration order.
+function watchOtherTabs() {
+  if (watchingOtherTabs || typeof window === "undefined") return;
+  watchingOtherTabs = true;
+  window.addEventListener("storage", (event) => {
+    if (unsavedValues.size === 0 || (event.storageArea && event.storageArea !== getStorage()))
+      return;
+    if (event.key === null) unsavedValues.clear();
+    else unsavedValues.delete(event.key);
+  });
+}
+
 const read = (key: string) => {
+  const unsaved = unsavedValues.get(key);
+  if (unsaved !== undefined) return unsaved;
   try {
     return getStorage().getItem(key);
   } catch (cause) {
@@ -61,16 +79,24 @@ export const getLocalStorageItem = <T, E>(key: string, schema: Schema.Codec<T, E
   return item === null ? null : decode(key, schema, item);
 };
 
-export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) => {
-  const valueToSet = encode(key, schema, value);
+const writeItem = (key: string, value: string, keepRejected: boolean) => {
   try {
-    getStorage().setItem(key, valueToSet);
+    getStorage().setItem(key, value);
+    unsavedValues.delete(key);
   } catch (cause) {
+    if (keepRejected) {
+      watchOtherTabs();
+      unsavedValues.set(key, value);
+    } else unsavedValues.delete(key);
     throw new LocalStorageOperationError({ operation: "write", storageKey: key, cause });
   }
 };
 
+export const setLocalStorageItem = <T, E>(key: string, value: T, schema: Schema.Codec<T, E>) =>
+  writeItem(key, encode(key, schema, value), false);
+
 export const removeLocalStorageItem = (key: string) => {
+  unsavedValues.delete(key);
   try {
     getStorage().removeItem(key);
   } catch (cause) {
@@ -144,6 +170,7 @@ export function subscribeLocalStorageKey(key: string, onChange: () => void): () 
     }
   };
 
+  watchOtherTabs();
   window.addEventListener("storage", handleStorageChange);
   window.addEventListener(LOCAL_STORAGE_CHANGE_EVENT, handleLocalChange as EventListener);
   return () => {
@@ -157,7 +184,9 @@ export function writeLocalStorageValue<T, E>(
   value: T | ((val: T) => T),
   initialValue: T,
   schema: Schema.Codec<T, E>,
+  options?: { readonly keepRejected?: boolean },
 ): void {
+  const hadUnsaved = unsavedValues.has(key);
   try {
     let valueToStore: T;
     if (typeof value === "function") {
@@ -183,8 +212,14 @@ export function writeLocalStorageValue<T, E>(
     if (valueToStore === null) {
       removeLocalStorageItem(key);
     } else {
-      setLocalStorageItem(key, valueToStore, schema);
+      writeItem(key, encode(key, schema, valueToStore), options?.keepRejected ?? false);
     }
+  } catch (error) {
+    console.error("[LOCALSTORAGE] Could not update stored value.", error);
+    // Subscribers re-read only when the value this tab sees changed.
+    if (!hadUnsaved && !unsavedValues.has(key)) return;
+  }
+  try {
     dispatchLocalStorageChange(key);
   } catch (error) {
     console.error("[LOCALSTORAGE] Could not update stored value.", error);

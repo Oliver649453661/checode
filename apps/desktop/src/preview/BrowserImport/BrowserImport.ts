@@ -74,7 +74,7 @@ export class BrowserImportPolicyError extends Schema.TaggedError<BrowserImportPo
  * A policy that cannot be read or decoded denies the import: cookies are credentials, and the
  * server refuses to start on the same policy anyway.
  */
-export const checkBrowserImportPolicy = Effect.fn("BrowserImport.checkPolicy")(function* <R>(
+const checkBrowserImportPolicy = Effect.fn("BrowserImport.checkPolicy")(function* <R>(
   readPolicy: Effect.Effect<
     { readonly source: string; readonly document: ManagedPolicyDocument } | undefined,
     ManagedPolicyFileError,

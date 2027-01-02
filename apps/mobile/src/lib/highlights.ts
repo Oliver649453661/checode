@@ -40,9 +40,42 @@ export interface TokenizedCode {
   ) => ReadonlyArray<HighlightedToken> | undefined;
 }
 
-/** Keep native records compact; expand only lines a client will display. */
-export function tokenizeCode(code: string, language: string): TokenizedCode {
+// Cache compact, theme-independent records. Expanded line tokens stay owned by the row.
+const tokenCache = new Map<string, { id: number; value: TokenizedCode }>();
+const MAX_TOKEN_BYTES = 2 * 1024 * 1024;
+let tokenBytes = 0;
+
+export function tokenizeCode(
+  code: string,
+  language: string,
+  cache: "chat" | "diff" = "chat",
+): TokenizedCode {
   const id = highlightLanguageId(language);
+  // The diff viewport has its own eviction budget. Never retain its files twice.
+  if (cache === "diff" || code.length > 64_000) return tokenize(code, id);
+  const hit = tokenCache.get(code);
+  if (hit) {
+    tokenCache.delete(code);
+    if (hit.id === id) {
+      tokenCache.set(code, hit);
+      return hit.value;
+    }
+    tokenBytes -= hit.value.byteLength;
+  }
+  const value = tokenize(code, id);
+  if (value.byteLength <= MAX_TOKEN_BYTES / 4) {
+    tokenCache.set(code, { id, value });
+    tokenBytes += value.byteLength;
+    while (tokenCache.size > 128 || tokenBytes > MAX_TOKEN_BYTES) {
+      const oldest = tokenCache.keys().next().value!;
+      tokenBytes -= tokenCache.get(oldest)!.value.byteLength;
+      tokenCache.delete(oldest);
+    }
+  }
+  return value;
+}
+
+function tokenize(code: string, id: number): TokenizedCode {
   const buffer = id === 0 ? null : (nativeHighlights?.tokenize(code, id) ?? null);
   const records = buffer ? new Uint32Array(buffer) : null;
   const offsets = [0];
@@ -54,7 +87,9 @@ export function tokenizeCode(code: string, language: string): TokenizedCode {
     for (let at = code.indexOf("\n"); at !== -1; at = code.indexOf("\n", at + 1))
       offsets.push(at + 1);
   }
-  const lineStarts = Uint32Array.from(offsets);
+  // The final offset bounds every entry, including native token offsets (not source lines).
+  const lineStarts =
+    offsets[offsets.length - 1]! <= 0xffff ? Uint16Array.from(offsets) : Uint32Array.from(offsets);
   return {
     byteLength: code.length * 2 + (records?.byteLength ?? 0) + lineStarts.byteLength,
     lineCount: lineStarts.length,

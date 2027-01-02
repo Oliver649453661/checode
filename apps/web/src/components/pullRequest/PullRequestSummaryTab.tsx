@@ -47,6 +47,7 @@ import { useClientSettings } from "~/hooks/useSettings";
 import { formatFullTimestamp } from "~/timestampFormat";
 
 import { Button } from "../ui/button";
+import { PullRequestCheckDialog } from "./PullRequestCheckDialog";
 import { PullRequestEditButton } from "./PullRequestEditButton";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import {
@@ -513,8 +514,19 @@ interface SummaryView {
   readonly shown: number;
   readonly scrollTop: number;
 }
+const MAX_SUMMARY_VIEWS = 200;
 // Session-only: switching right-panel tabs unmounts the Summary, which comes back as it was left.
 const summaryViewByScopeKey = new Map<string, SummaryView>();
+
+function writeSummaryViewByScopeKey(scopeKey: string, view: SummaryView): void {
+  summaryViewByScopeKey.delete(scopeKey);
+  summaryViewByScopeKey.set(scopeKey, view);
+  while (summaryViewByScopeKey.size > MAX_SUMMARY_VIEWS) {
+    const oldest = summaryViewByScopeKey.keys().next().value;
+    if (oldest === undefined) break;
+    summaryViewByScopeKey.delete(oldest);
+  }
+}
 
 const COMMENT_FILTER_STORAGE_KEY = "checode:pull-request-comment-filter:v1";
 const CommentFilterSchema = Schema.Struct({ bots: Schema.Boolean, resolved: Schema.Boolean });
@@ -576,7 +588,7 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
       shown: COMMENT_PAGE,
       scrollTop: 0,
     };
-    summaryViewByScopeKey.set(viewKey, { ...view, ...patch });
+    writeSummaryViewByScopeKey(viewKey, { ...view, ...patch });
   };
   const [shown, setShownState] = useState(() => ({
     url: detail.url,
@@ -1214,6 +1226,17 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
                         {pullRequestCheckStatusLabel(check, resolve)}
                       </span>
                     </button>
+                    {detail.capabilities.checkLogs || detail.capabilities.rerunChecks ? (
+                      <PullRequestCheckDialog
+                        key={`${environmentId}:${detail.url}:${detail.headSha}`}
+                        environmentId={environmentId}
+                        reference={reference}
+                        check={check}
+                        logs={detail.capabilities.checkLogs === true}
+                        rerun={detail.capabilities.rerunChecks === true}
+                        onRefresh={onRefreshChecks}
+                      />
+                    ) : null}
                     {onFixFinding && failing ? (
                       <Button
                         size="xs"

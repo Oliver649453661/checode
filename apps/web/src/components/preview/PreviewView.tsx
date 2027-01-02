@@ -61,7 +61,7 @@ import {
   useEnvironmentHttpBaseUrl,
   usePrimaryEnvironmentId,
 } from "~/state/environments";
-import { previewEnvironment } from "~/state/preview";
+import { previewEnvironment, useHostDefaultProfile } from "~/state/preview";
 import { usePreviewStreamAccess } from "~/state/previewStream";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
@@ -224,6 +224,9 @@ export function PreviewView({
   const serverBrowser = useEnvironmentSupportsServerBrowser(threadRef.environmentId);
   const desktopLoadsLoopback = useDesktopLoadsLoopback(threadRef.environmentId);
   const adjust = useAtomCommand(previewEnvironment.adjust, "preview appearance or zoom");
+  const { canSetHostDefault, savingDefault, selectHostDefault } = useHostDefaultProfile(
+    threadRef.environmentId,
+  );
 
   usePreviewSession(threadRef);
 
@@ -278,8 +281,23 @@ export function PreviewView({
   const viewport = snapshot?.viewport ?? FILL_PREVIEW_VIEWPORT;
   const browserDefaults = useBrowserDefaults();
   // IPC interprets undefined profile ids as all profiles.
-  const activeProfileId = snapshot?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
-  const activeProfileName = previewProfileName(browserDefaults.profiles, activeProfileId, messages);
+  const activeProfileId =
+    snapshot?.profileId ?? snapshot?.authNotice?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
+  const activeProfileName =
+    snapshot?.profileLabel ??
+    snapshot?.authNotice?.profileLabel ??
+    previewProfileName(browserDefaults.profiles, activeProfileId, messages);
+  const loadedDocument =
+    serverOwnsRendering && navStatus._tag === "Success" && !loading ? snapshot : null;
+  const authNotice = loadedDocument?.authNotice;
+  const httpStatus = loadedDocument?.httpStatus;
+  const notice = !authNotice
+    ? null
+    : authNotice.kind === "sign-in-page"
+      ? gt`Sign-in page for profile ${{ profile: authNotice.profileLabel }}`
+      : authNotice.kind === "not-found-sign-in-prompt"
+        ? gt`Page not found. Try signing in with profile ${{ profile: authNotice.profileLabel }}.`
+        : gt`Access denied for profile ${{ profile: authNotice.profileLabel }}.`;
   const panelRect = useBrowserSurfaceStore((state) =>
     runtimeTabId ? (state.byTabId[runtimeTabId]?.rect ?? null) : null,
   );
@@ -1028,6 +1046,16 @@ export function PreviewView({
                 ? { move: { label: moveLabel, onMove: () => void handleMoveTab() } }
                 : {})}
               profileName={activeProfileName}
+              httpStatus={httpStatus}
+              hostProfiles={
+                (serverBrowser || serverOwnsRendering) && canSetHostDefault
+                  ? {
+                      profiles: browserDefaults.profiles,
+                      pending: savingDefault,
+                      select: (profileId) => void selectHostDefault(profileId),
+                    }
+                  : undefined
+              }
               findShortcutLabel={shortcutLabelForCommand(keybindings, "preview.find", {
                 context: { previewFocus: true },
               })}
@@ -1047,6 +1075,19 @@ export function PreviewView({
         }
       />
 
+      {notice || (httpStatus !== undefined && httpStatus >= 400) ? (
+        <div
+          role="status"
+          className="flex shrink-0 items-baseline gap-2 border-b border-border/60 bg-muted/30 px-3 py-1.5 text-xs"
+        >
+          {httpStatus !== undefined ? (
+            <span className="shrink-0 font-medium tabular-nums">{gt`HTTP ${{ status: httpStatus }}`}</span>
+          ) : null}
+          {notice ? (
+            <span className="min-w-0 break-words text-muted-foreground">{notice}</span>
+          ) : null}
+        </div>
+      ) : null}
       <div ref={serverBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && isServerTab ? (
           <>

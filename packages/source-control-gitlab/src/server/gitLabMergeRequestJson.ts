@@ -239,6 +239,8 @@ export interface GitLabMergeRequestDetail extends GitLabMergeRequestListItem {
   readonly reviewers: ReadonlyArray<PullRequestActor>;
   readonly checks: ReadonlyArray<ProviderCheck>;
   readonly viewerCanMerge: boolean;
+  /** GitLab is still working out whether this conflicts, so a later read can answer it. */
+  readonly mergeabilityPending?: boolean;
   /** Read only for a closed or merged merge request; absent on an open one. */
   readonly viewerCanDeleteBranch?: boolean;
   /** Set by the detail read, which asks GraphQL; REST carries no label permission. */
@@ -280,6 +282,13 @@ function toState(
       return "open";
   }
 }
+
+const PENDING_MERGE_STATUSES: ReadonlySet<string> = new Set([
+  "unchecked",
+  "checking",
+  "cannot_be_merged_recheck",
+  "cannot_be_merged_rechecking",
+]);
 
 function toMergeability(
   raw: Pick<Schema.Schema.Type<typeof RawMergeRequestSchema>, "has_conflicts" | "merge_status">,
@@ -570,6 +579,11 @@ function toDetail(raw: Schema.Schema.Type<typeof RawMergeRequestSchema>): GitLab
     }),
     checks: toChecks(raw),
     viewerCanMerge: raw.user?.can_merge !== false,
+    ...(listItem.state === "open" &&
+    listItem.mergeability === "unknown" &&
+    PENDING_MERGE_STATUSES.has(raw.merge_status?.trim().toLowerCase() ?? "")
+      ? { mergeabilityPending: true }
+      : {}),
     reviewerIds: (raw.reviewers ?? []).flatMap((reviewer) =>
       reviewer.id === undefined ? [] : [reviewer.id],
     ),
@@ -1051,12 +1065,16 @@ export interface GitLabMergeRequestPatch {
 
 export function decodeMergeRequestDiffsJson(
   raw: string,
+  skip = 0,
 ): Result.Result<GitLabMergeRequestPatch, DecodeFailure> {
   const decoded = decodeUnknownList(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
-  return Result.succeed(mergeRequestPatch(decoded.success));
+  return Result.succeed({
+    ...mergeRequestPatch(skip === 0 ? decoded.success : decoded.success.slice(skip)),
+    rawCount: decoded.success.length,
+  });
 }
 
 /** Older GitLab instances return all files in a non-paginated merge request wrapper. */
@@ -2208,6 +2226,7 @@ export const MERGE_REQUEST_WATCH_FINGERPRINT_GRAPHQL_QUERY = `query($fullPath: I
         }
       }
       userNotesCount
+      approvedBy(first: 100) { nodes { username } }
       notes(filter: ONLY_COMMENTS, last: 100) {
         nodes { lastEditedAt lastEditedBy { username } resolved }
       }
@@ -2256,6 +2275,15 @@ const decodeMergeRequestWatchFingerprint = decodeJsonResult(
                 }),
               ),
               userNotesCount: Schema.NullOr(Schema.Int),
+              approvedBy: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    nodes: Schema.NullOr(
+                      Schema.Array(Schema.NullOr(Schema.Struct({ username: Schema.String }))),
+                    ),
+                  }),
+                ),
+              ),
               notes: Schema.Struct({
                 nodes: Schema.Array(
                   Schema.NullOr(
@@ -2291,6 +2319,10 @@ export function decodeMergeRequestWatchFingerprintJson(
     const editedAt = textEditedAt(note);
     return editedAt !== null && editedAt > newest ? editedAt : newest;
   }, "");
+  // GitLab counts approvals and withdrawals as system notes, which the comment fields leave out.
+  const approvers = (mr.approvedBy?.nodes ?? [])
+    .flatMap((user) => (user === null ? [] : [user.username]))
+    .toSorted();
   const pipeline = mr.headPipeline;
   const jobCounts = [pipeline?.succeeded, pipeline?.failed, pipeline?.stopped].map(
     (jobs) => jobs?.count ?? null,
@@ -2323,7 +2355,7 @@ export function decodeMergeRequestWatchFingerprintJson(
       jobCounts.map((count) => count ?? "").join("/"),
       bridges,
     ].join(" "),
-    remarks: [mr.userNotesCount ?? "", newestEdit].join(" "),
+    remarks: [mr.userNotesCount ?? "", newestEdit, ...approvers].join(" "),
     // GraphQL never asks GitLab to recheck mergeability. The REST detail read does, but only for
     // viewers who can update the merge request, so only they keep detail reads going until it settles.
     coversDetail:

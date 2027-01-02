@@ -1,4 +1,5 @@
 import type { CodexSettings } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -13,7 +14,11 @@ import {
 import type { UsageTokenTotals } from "@cheche/contracts";
 
 import * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
-import { resolveCodexHomeLayout } from "./CodexHomeLayout.ts";
+import {
+  codexHomeConfig,
+  normalizeCodexEnvironment,
+  resolveCodexHomeLayout,
+} from "./CodexHomeLayout.ts";
 
 const TokenCount = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const CodexTokenUsage = Schema.Struct({
@@ -613,11 +618,8 @@ export const codexUsageReader: ProviderUsageReader<
   directories: Effect.fn("codexUsageReader.directories")(function* ({ config, environment }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;
-    const environmentHome = environment.CODEX_HOME?.trim();
     const layout = yield* resolveCodexHomeLayout(
-      config.setupMode !== "managed" && !config.homePath.trim() && environmentHome
-        ? { ...config, homePath: environmentHome }
-        : config,
+      codexHomeConfig(config, normalizeCodexEnvironment(environment, yield* HostProcess.Platform)),
     );
     return [{ dir: path.resolve(layout.sharedHomePath, "sessions") }];
   }),

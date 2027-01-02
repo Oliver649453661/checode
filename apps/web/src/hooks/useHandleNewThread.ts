@@ -21,6 +21,7 @@ import {
   type DraftThreadState,
   useComposerDraftStore,
 } from "../composerDraftStore";
+import { hasPendingKeys } from "../components/chat/pendingKeys";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import {
@@ -233,10 +234,12 @@ export function createNewThreadHandler(router: AnyRouter) {
       setModelSelection,
       setPrompt,
     } = useComposerDraftStore.getState();
+    const hasContent = (id: DraftId) =>
+      hasPendingKeys(id) || composerDraftHasUserContent(getComposerDraft(id));
     // Never over text the user wrote: a draft can gain some while this awaits.
     const seedPrompt = (draftId: DraftId) => {
       if (options?.prompt === undefined) return;
-      if (composerDraftHasUserContent(getComposerDraft(draftId))) return;
+      if (hasContent(draftId)) return;
       setPrompt(draftId, options.prompt);
     };
     const carrySourceShell =
@@ -383,8 +386,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       markPromotedDraftThreadByRef(storedDraftThreadRef);
     }
     const emptyStoredDraftThread =
-      reusableStoredDraftThread &&
-      !composerDraftHasUserContent(getComposerDraft(reusableStoredDraftThread.draftId))
+      reusableStoredDraftThread && !hasContent(reusableStoredDraftThread.draftId)
         ? reusableStoredDraftThread
         : null;
     const latestActiveDraftThread: DraftThreadState | null = currentRouteTarget
@@ -479,7 +481,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       // An open group draft stays that group's draft; an ordinary draft does not become one.
       latestActiveDraftThread.group?.id === group?.id &&
       latestActiveDraftThread.promotedTo == null &&
-      !composerDraftHasUserContent(getComposerDraft(currentRouteTarget.draftId))
+      !hasContent(currentRouteTarget.draftId)
     ) {
       if (
         hasBranchOption ||
@@ -587,14 +589,24 @@ export function useHandleNewThread() {
   const routeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : null;
   const routeDraftId = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const activeThread = useQuietThreadShell(routeThreadRef);
-  const getDraftThread = useComposerDraftStore((store) => store.getDraftThread);
-  const activeDraftThread = useComposerDraftStore(() =>
-    routeTarget
-      ? routeTarget.kind === "server"
-        ? getDraftThread(routeTarget.threadRef)
-        : useComposerDraftStore.getState().getDraftSession(routeTarget.draftId)
-      : null,
-  );
+  const activeDraftThread = useComposerDraftStore((store) => {
+    if (!routeTarget) return null;
+    if (routeTarget.kind === "draft") {
+      return store.draftThreadsByThreadKey[routeTarget.draftId] ?? null;
+    }
+    const { draftThreadsByThreadKey } = store;
+    for (const key in draftThreadsByThreadKey) {
+      if (!Object.hasOwn(draftThreadsByThreadKey, key)) continue;
+      const draftSession = draftThreadsByThreadKey[key]!;
+      if (
+        draftSession.environmentId === routeTarget.threadRef.environmentId &&
+        draftSession.threadId === routeTarget.threadRef.threadId
+      ) {
+        return draftSession;
+      }
+    }
+    return null;
+  });
   const projects = useProjects();
   const handleNewThread = useNewThreadHandler();
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);

@@ -1,11 +1,14 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
 import * as OtelEnvironment from "@cheche/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@cheche/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type {
-  ManagedPolicyDocument,
-  ProviderDriverKind,
-  ProviderReplayTranscript,
+import { FetchHttpClient } from "effect/http";
+import {
+  defaultInstanceIdForDriver,
+  type ManagedPolicyDocument,
+  type ProviderDriverKind,
+  type ProviderReplayTranscript,
 } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
@@ -71,7 +75,10 @@ import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as RuntimeRequestService from "../RuntimeRequestService.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as ThreadForkService from "../ThreadForkService.ts";
-import { ThreadWorktreeRestore } from "../../workspace/restoreMissingWorktree.ts";
+import {
+  ThreadWorktreeRestore,
+  layerThreadWorktreeRestore,
+} from "../../workspace/restoreMissingWorktree.ts";
 import {
   runOrchestratorV2Scenario,
   type OrchestratorV2ScenarioStepError,
@@ -277,7 +284,7 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
   );
-  return layerWithRegistry(scenario, layerRegistry, options);
+  return layerWithRegistry(scenario, layerRegistry, { ...options, replayDriver: harness.driver });
 }
 
 export function layerWithRegistry<Error>(
@@ -297,6 +304,7 @@ export function layerWithRegistry<Error>(
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
     readonly threadGroupsEnabled?: boolean;
+    readonly replayDriver?: ProviderDriverKind;
     /** Lets a test hold a projection read open to order concurrent dispatches. */
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
@@ -354,11 +362,20 @@ export function layerWithRegistry<Error>(
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
+  // Continuations go through the instance enablement check in ThreadManagementService.
+  const driver = options.runContinuationWorker ? options.replayDriver : undefined;
   const layerServerSettings = Layer.unwrap(
     Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
       ServerSettings.layerTest(
         {
           responseStreamingMode: "turn",
+          ...(driver === undefined
+            ? {}
+            : {
+                providerInstances: {
+                  [defaultInstanceIdForDriver(driver)]: { driver, enabled: true },
+                },
+              }),
           ...(options.continueThreadsAfterServerUpdate === undefined
             ? {}
             : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
@@ -398,20 +415,27 @@ export function layerWithRegistry<Error>(
   const layerCommandReceiptStoreProvided = CommandReceiptStore.layer.pipe(
     Layer.provide(layerDatabase),
   );
+  const layerInstanceRegistry = Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+    getInstance: () => Effect.undefined,
+    listInstances: Effect.succeed([]),
+    listUnavailable: Effect.succeed([]),
+    streamChanges: Stream.empty,
+    subscribeChanges: Effect.never,
+    ...options.providerInstances,
+  });
+  const layerGitVcsDriver = GitVcsDriver.layer.pipe(
+    Layer.provide(layerServerConfig),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
   const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)(
-          options.providerInstances ?? { getInstance: () => Effect.undefined },
-        ),
+        layerInstanceRegistry,
         layerStores,
         layerEventSinkProvided,
         IdAllocator.layer,
         ThreadCommandExecutor.layer,
-        GitVcsDriver.layer.pipe(
-          Layer.provide(layerServerConfig),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
+        layerGitVcsDriver,
       ),
     ),
   );
@@ -431,7 +455,7 @@ export function layerWithRegistry<Error>(
         IdAllocator.layer,
         WorkspaceFolders.layer.pipe(
           Layer.provide(layerStores),
-          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+          Layer.provide(layerGitVcsDriver),
           Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
         ),
       ),
@@ -494,19 +518,34 @@ export function layerWithRegistry<Error>(
         IdAllocator.layer,
         layerStores,
         layerProviderSessionManagerProvided,
-        Layer.mock(ProviderAuthService.ProviderAuthService)({
-          tryHandlePromptCommand: () => Effect.succeed(false),
-        }),
+        ProviderAuthService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(layerInstanceRegistry, layerStores, layerProviderSessionManagerProvided),
+          ),
+        ),
         layerRunExecutionServiceProvided,
         layerRuntime,
         layerServerConfig,
         layerServerSettings,
-        Layer.mock(ThreadWorktreeRestore)({
-          markSetupPending: () => Effect.void,
-          pendingSetup: () => Effect.undefined,
-          setupDone: () => Effect.void,
-          runSetupOnce: (_worktreePath, setup) => setup,
-        }),
+        Layer.effect(
+          ThreadWorktreeRestore,
+          Effect.map(ThreadWorktreeRestore, (real) => ({
+            ...real,
+            markSetupPending: () => Effect.void,
+            pendingSetup: () => Effect.undefined,
+            setupDone: () => Effect.void,
+            runSetupOnce: (_worktreePath, setup) => setup,
+          })),
+        ).pipe(
+          Layer.provide(
+            layerThreadWorktreeRestore.pipe(
+              Layer.provide(ProviderTurnStartServiceTestkit.layer),
+              Layer.provide(layerServerConfig),
+              Layer.provide(layerServerSettings),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        ),
       ),
     ),
   );
@@ -579,20 +618,16 @@ export function layerWithRegistry<Error>(
       ),
     ),
   );
-  const layerThreadManagementProvided = Layer.unwrap(
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      return Layer.mock(ThreadManagementService.ThreadManagementService)({
-        dispatch: orchestrator.dispatch,
-        getThreadRecords: orchestrator.getThreadRecords,
-        getThreadProjection: orchestrator.getThreadProjection,
-        recoverDelegatedTask: orchestrator.recoverDelegatedTask,
-        cancelDelegatedTask: orchestrator.cancelDelegatedTask,
-        delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
-        streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,
-      });
-    }),
-  ).pipe(Layer.provide(layerOrchestratorProvided));
+  const layerThreadManagementProvided = Layer.fresh(ThreadManagementService.layer).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerProviderSessionManagerProvided,
+        layerServerSettings,
+        layerCommandReceiptStoreProvided,
+      ),
+    ),
+  );
   const layerContinuationWorkerProvided =
     options.runContinuationWorker === true
       ? ProviderContinuationService.layer.pipe(
@@ -636,6 +671,10 @@ export function layerWithRegistry<Error>(
     ThreadCommandExecutor.layer,
   ).pipe(
     Layer.provide(ProviderTurnStartServiceTestkit.layer),
+    Layer.provide(layerServerSettings),
+    Layer.provide(layerDatabase),
+    Layer.provide(FeatureFlags.layerTest().pipe(Layer.orDie)),
+    Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 

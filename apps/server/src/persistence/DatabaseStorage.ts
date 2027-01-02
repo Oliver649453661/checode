@@ -1,7 +1,12 @@
-import { DatabaseReclaimError, type DatabaseStorageStatus } from "@cheche/contracts";
+import {
+  DATABASE_COMPACTION_RECOMMENDED_BYTES,
+  DatabaseReclaimError,
+  type DatabaseStorageStatus,
+} from "@cheche/contracts";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -17,14 +22,21 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
+import { WAL_SIZE_LIMIT_BYTES } from "./Sqlite.ts";
 import { forkParked } from "../serverActivation.ts";
 
-// Bound each reclaim pass to one minute of churn, reclaiming in small chunks so
-// foreground streaming writes are never starved while avoiding 1-page-per-IPC overhead.
+// Without a backlog, new writes soon reuse free pages, so return only a few each minute.
+// Reclaim in 64-page chunks to avoid 1-page-per-IPC overhead while bounding writer hold time.
 const RECLAIM_PAGES_PER_PASS = 1024;
 const RECLAIM_PAGES_PER_CHUNK = 64;
+// Resting 3x the measured hold time keeps background shrinking at <=25% writer duty.
+const RECLAIM_REST_FACTOR = 3;
 const COMPACTION_INTERVAL = Duration.hours(6);
+// Below this, old steps cost too little to delete.
+const MIN_BYTES_TO_PRUNE_STEPS = 1024 ** 3;
+const NO_STEPS_PRUNED = { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -49,15 +61,15 @@ const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+  const settings = yield* ServerSettings.ServerSettingsService;
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
   const restart = yield* ServerRestart;
-  const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
-  let reclaimFailure = Option.getOrUndefined(
-    yield* fs.readFileString(reclaimFiles.failure).pipe(Effect.option),
-  );
+  const pending = yield* DatabaseMaintenance.ReclaimOnExit;
+  const failure = DatabaseMaintenance.reclaimFailurePath(path, config.dbPath);
+  let reclaimFailure = Option.getOrUndefined(yield* fs.readFileString(failure).pipe(Effect.option));
 
   // The notice shows host-shell quoting verbatim; desktop needs its launcher because che is absent from PATH.
   const { command: compactCommand } = yield* resolveHostCliCommand("doctor", [
@@ -68,6 +80,10 @@ const make = Effect.gen(function* () {
   const doctorTargetsThisDatabase =
     path.resolve(config.dbPath) ===
     path.resolve(config.baseDir, "userdata", path.basename(config.dbPath));
+  const openedFile =
+    restart && pending && doctorTargetsThisDatabase
+      ? yield* fs.stat(config.dbPath).pipe(Effect.orElseSucceed(() => null))
+      : null;
   // Only VACUUM changes these, and doctor refuses to VACUUM while a server has the database open.
   let layout:
     | {
@@ -117,7 +133,8 @@ const make = Effect.gen(function* () {
       reclaimableBytes,
       incrementalVacuumEnabled: incrementalVacuum,
       compactCommand,
-      canReclaim: restart !== null,
+      canReclaim: openedFile !== null,
+      canReclaimIncremental: openedFile !== null,
       ...(reclaimFailure === undefined ? {} : { reclaimFailure }),
     };
     // Every set reaches each open Storage page; most passes change nothing.
@@ -128,23 +145,47 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
+  // SQLite keeps the WAL beside the resolved file, not beside a symlink to it.
+  const walPath = `${yield* fs.realPath(config.dbPath).pipe(Effect.orElseSucceed(() => config.dbPath))}-wal`;
+  const walOverLimit = fs.stat(walPath).pipe(
+    Effect.map((wal) => Number(wal.size) > WAL_SIZE_LIMIT_BYTES),
+    Effect.orElseSucceed(() => false),
+  );
+
   const reclaim = Effect.suspend(() => {
     let reclaimedPages = 0;
+    let heldMs = 0;
     return Effect.gen(function* () {
-      if (!(yield* readLayout).incrementalVacuum) return;
+      const { incrementalVacuum, pageSize } = yield* readLayout;
+      if (!incrementalVacuum) return;
       const initialFree =
         (yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
           NodeSqliteClient.readOnly,
         ))[0]?.freelist_count ?? 0;
-      const target = Math.min(RECLAIM_PAGES_PER_PASS, initialFree);
+      const backlog = initialFree * pageSize >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
+      const target = backlog ? initialFree : Math.min(RECLAIM_PAGES_PER_PASS, initialFree);
       if (target <= 0) return;
-      let remaining = target;
-      while (remaining > 0) {
-        const chunk = Math.min(RECLAIM_PAGES_PER_CHUNK, remaining);
+      let publishedAt = yield* Clock.monotonicTimeNanos;
+      let walCheckedAt: bigint | undefined;
+      while (reclaimedPages < target) {
+        if (reclaimedPages > 0) {
+          yield* Effect.sleep(Math.max(2, heldMs * RECLAIM_REST_FACTOR));
+        }
+        const now = yield* Clock.monotonicTimeNanos;
+        if (now - publishedAt >= 60_000_000_000n) {
+          yield* publishStatus;
+          publishedAt = now;
+        }
+        const chunk = Math.min(RECLAIM_PAGES_PER_CHUNK, target - reclaimedPages);
+        const startedAt = yield* Clock.monotonicTimeNanos;
         yield* sql`PRAGMA incremental_vacuum(${sql.literal(String(chunk))})`;
-        remaining -= chunk;
+        heldMs = Number((yield* Clock.monotonicTimeNanos) - startedAt) / 1_000_000;
         reclaimedPages += chunk;
-        if (remaining > 0) yield* Effect.yieldNow;
+        // Stop draining if a reader pins the WAL above its size limit; resume on the next pass.
+        if (walCheckedAt === undefined || now - walCheckedAt >= 1_000_000_000n) {
+          walCheckedAt = now;
+          if (yield* walOverLimit) break;
+        }
       }
       const afterFree =
         (yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
@@ -175,13 +216,41 @@ const make = Effect.gen(function* () {
       yield* Effect.sleep((Number(elapsed) / 1_000_000) * 9);
       sliceStarted = yield* Clock.monotonicTimeNanos;
     });
-    const result = yield* maintenance.pruneEventStore(betweenPages);
+    const events = yield* maintenance.pruneEventStore(betweenPages);
+    const { databaseBytes, reclaimableBytes } = yield* readPages;
+    const steps = yield* Effect.scoped(
+      Effect.gen(function* () {
+        // Subscribe inside withSettingsSnapshot so only writes after this snapshot are buffered.
+        const { changes, deleteOldToolCalls } = yield* settings.withSettingsSnapshot((current) =>
+          settings.subscribeChanges.pipe(
+            Effect.map((changes) => ({ changes, deleteOldToolCalls: current.deleteOldToolCalls })),
+          ),
+        );
+        if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
+          return NO_STEPS_PRUNED;
+        // A pass can take hours at this pace, so turning the setting off ends it.
+        return yield* maintenance.pruneSteps({ betweenPages }).pipe(
+          Effect.raceFirst(
+            changes.pipe(
+              Stream.filter((next) => !next.deleteOldToolCalls),
+              Stream.concat(Stream.never),
+              Stream.runHead,
+              Effect.as(NO_STEPS_PRUNED),
+            ),
+          ),
+        );
+      }),
+    );
+    const result = { ...events, ...steps };
     const completedAt = yield* Clock.currentTimeMillis;
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     if (
       result.deletedEventCount > 0 ||
       result.deletedReceiptCount > 0 ||
-      result.purgedRowCount > 0
+      result.purgedRowCount > 0 ||
+      result.deletedStepCount > 0 ||
+      result.expiredOutputCount > 0 ||
+      result.deletedNodeCount > 0
     ) {
       yield* Effect.logInfo("Compacted orchestration history", result);
     }
@@ -222,48 +291,50 @@ const make = Effect.gen(function* () {
   );
 
   const requestReclaim = Effect.gen(function* () {
-    if (restart === null || !doctorTargetsThisDatabase) {
+    if (restart === null || pending === null || openedFile === null) {
       return yield* new DatabaseReclaimError({
         reason: `Stop CheCode on this machine, then run: ${compactCommand}`,
       });
     }
-    // Only databases without automatic shrinking need it; a stale dialog can ask after another client's repair.
-    if ((yield* readLayout).autoVacuum !== 0) {
+    const { autoVacuum, databaseBytes, reclaimableBytes } =
+      yield* DatabaseMaintenance.readStorage.pipe(Effect.provideService(SqlClient.SqlClient, sql));
+    // A stale dialog can ask after another client's repair, or after automatic shrinking caught up.
+    if (autoVacuum !== 0 && reclaimableBytes < DATABASE_COMPACTION_RECOMMENDED_BYTES) {
       return yield* new DatabaseReclaimError({
-        reason: "This database already shrinks on its own. Nothing to reclaim.",
+        reason: "Less than 1 GiB is left to reclaim. This database shrinks on its own.",
       });
     }
-    const { databaseBytes, reclaimableBytes } = yield* readPages;
-    const shortfall = yield* DatabaseMaintenance.reclaimSpaceShortfall(
+    yield* DatabaseMaintenance.checkReclaimSpace(
       config.dbPath,
       databaseBytes - reclaimableBytes,
     ).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );
-    if (shortfall !== null) {
+    if (!DatabaseMaintenance.sameDatabase(openedFile, yield* fs.stat(config.dbPath))) {
       return yield* new DatabaseReclaimError({
-        reason: `Reclaiming needs ${formatGiB(shortfall.neededBytes)} of free disk space on this machine. ${formatGiB(shortfall.freeBytes)} is free.`,
+        reason: "The database changed. Restart CheCode and try again.",
       });
     }
-    yield* fs.remove(reclaimFiles.failure, { force: true });
+    yield* fs.remove(failure, { force: true });
     reclaimFailure = undefined;
     yield* publishStatus;
     const requestedAt = yield* Clock.currentTimeMillis;
-    // One step: a request interrupted between them would repair on some unrelated later exit.
-    yield* Effect.uninterruptible(
-      fs.writeFileString(reclaimFiles.request, String(requestedAt)).pipe(
-        // Reply before stopping: the restart closes this connection.
-        Effect.andThen(restart.pipe(Effect.delay("500 millis"), Effect.forkDetach)),
-      ),
-    );
+    yield* Deferred.succeed(pending, { file: openedFile, autoVacuum, requestedAt, restart });
     yield* Effect.logInfo("Restarting to reclaim database space");
   }).pipe(
-    Effect.mapError((cause) =>
-      cause._tag === "DatabaseReclaimError"
-        ? cause
-        : new DatabaseReclaimError({ reason: "Could not prepare the repair. Try again." }),
-    ),
+    Effect.mapError((cause) => {
+      if (cause._tag === "DatabaseReclaimError") return cause;
+      if (cause._tag === "DiskSpaceCheckError" || cause._tag === "DualDatabaseWalError") {
+        return new DatabaseReclaimError({ reason: cause.message });
+      }
+      if (cause._tag === "DatabaseInsufficientSpaceError") {
+        return new DatabaseReclaimError({
+          reason: `Reclaiming needs ${formatGiB(cause.neededBytes)} of free disk space on this machine. ${formatGiB(cause.freeBytes)} is free.`,
+        });
+      }
+      return new DatabaseReclaimError({ reason: "Could not prepare the repair. Try again." });
+    }),
     Effect.withSpan("DatabaseStorage.requestReclaim"),
   );
 

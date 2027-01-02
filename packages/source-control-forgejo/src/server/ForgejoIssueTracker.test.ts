@@ -1,14 +1,16 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
-import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as ForgejoCli from "./ForgejoCli.ts";
 import * as ForgejoIssueTracker from "./ForgejoIssueTracker.ts";
 
 const encode = (value: unknown) => JSON.stringify(value);
-const isForgejoCliError = Schema.is(ForgejoCli.ForgejoCliError);
 
 const ISSUE = {
   number: 42,
@@ -60,7 +62,7 @@ function answer(path: string): { readonly stdout: string; readonly stderr?: stri
       }
       if (!path.endsWith("page=1")) return { stdout: "[]" };
       return {
-        stderr: "HTTP/1.1 200\nx-total-count: 4\n",
+        stderr: "x-total-count: 4\n",
         stdout: encode([
           {
             id: 1,
@@ -138,30 +140,70 @@ function answer(path: string): { readonly stdout: string; readonly stderr?: stri
   }
 }
 
+interface ParsedApiCall {
+  readonly host: string;
+  readonly path: string;
+  readonly method: string;
+  readonly body: unknown;
+}
+
+const GT_LOGINS = encode([
+  { host: "https://forgejo.test:3000", user: "julius", active: true },
+  { host: "https://forgejo.test", user: "julius", active: true },
+]);
+
 function tracker(
-  onApi: (input: ForgejoCli.ForgejoApiInput) =>
-    | {
-        readonly stdout: string;
-        readonly stderr?: string;
-      }
-    | ForgejoCli.ForgejoCliError,
+  onApi: (input: ParsedApiCall) => {
+    readonly stdout: string;
+    readonly stderr?: string;
+    readonly httpStatus?: number;
+  },
 ) {
-  return ForgejoIssueTracker.make.pipe(
-    Effect.provide(
-      Layer.mock(ForgejoCli.ForgejoCli)({
-        api: (input) => {
-          const result = onApi(input);
-          return isForgejoCliError(result)
-            ? Effect.fail(result)
-            : Effect.succeed(
-                TestSourceControlHost.processOutput(result.stdout, {
-                  stderr: result.stderr ?? "",
+  const cliLayer = ForgejoCli.layer.pipe(
+    Layer.provide(
+      TestSourceControlHost.layer({
+        process: {
+          run: (input) => {
+            if (input.command === "git") {
+              return Effect.succeed(
+                TestSourceControlHost.processOutput("", {
+                  exitCode: ChildProcessSpawner.ExitCode(2),
                 }),
               );
+            }
+            if (input.args[0] === "auth") {
+              return Effect.succeed(TestSourceControlHost.processOutput(GT_LOGINS));
+            }
+            const url = new URL(input.args.at(-1)!);
+            const methodIndex = input.args.indexOf("--method");
+            const method = methodIndex === -1 ? "GET" : (input.args[methodIndex + 1] ?? "GET");
+            const path = `${url.pathname.replace(/^\/api\/v1\//u, "")}${url.search}`;
+            const body =
+              input.stdin === undefined ? undefined : (JSON.parse(input.stdin) as unknown);
+            const result = onApi({ host: url.host, path, method, body });
+            const status = result.httpStatus ?? 200;
+            const ok = status >= 200 && status < 300;
+            return Effect.succeed(
+              TestSourceControlHost.processOutput(result.stdout, {
+                stderr: `HTTP/1.1 ${status}\n${result.stderr ?? ""}`,
+                exitCode: ChildProcessSpawner.ExitCode(ok ? 0 : 1),
+              }),
+            );
+          },
         },
       }),
     ),
+    Layer.provide(FileSystem.layerNoop({ exists: () => Effect.succeed(false) })),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("unexpected http request")),
+      ),
+    ),
+    Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+    Layer.provide(Layer.succeed(HostProcess.HomeDirectory, "/home/julius")),
   );
+  return ForgejoIssueTracker.make.pipe(Effect.provide(cliLayer));
 }
 
 /** A comment as `/comments` answers it; ids are minutes apart unless a time is given. */
@@ -194,7 +236,6 @@ const TARGET = { cwd: "/w", host: "forgejo.test:3000", scope: "acme/web", key: "
  */
 function forge(rows: Array<ReturnType<typeof forgejoComment>>) {
   const reactionIds: string[] = [];
-  let reads = 0;
   return tracker((input) => {
     const [route = ""] = input.path.split("?");
     if (route === "repos/acme/web") {
@@ -211,7 +252,6 @@ function forge(rows: Array<ReturnType<typeof forgejoComment>>) {
         rows.push(comment);
         return { stdout: encode(comment) };
       }
-      reads += 1;
       return { stdout: encode(rows) };
     }
     const reaction = /^repos\/acme\/web\/issues\/comments\/(\d+)\/reactions$/.exec(route);
@@ -226,7 +266,6 @@ function forge(rows: Array<ReturnType<typeof forgejoComment>>) {
       /** The comments whose reactions were read since the last call, in id order. */
       takeReactionIds: () =>
         reactionIds.splice(0).sort((left, right) => Number(left) - Number(right)),
-      commentReads: () => reads,
     })),
   );
 }
@@ -234,7 +273,7 @@ function forge(rows: Array<ReturnType<typeof forgejoComment>>) {
 describe("ForgejoIssueTracker", () => {
   it.effect("joins the issue, timeline and conversation into the neutral issue shape", () =>
     Effect.gen(function* () {
-      const hosts = new Set<string | undefined>();
+      const hosts = new Set<string>();
       const api = yield* tracker((input) => {
         hosts.add(input.host);
         return answer(input.path);
@@ -308,6 +347,61 @@ describe("ForgejoIssueTracker", () => {
           closesIssue: false,
         },
       ]);
+    }),
+  );
+
+  // Forgejo computes a pull request's diff statistics on every read of it.
+  it.effect("takes linked pull requests from timeline rows that already describe them", () =>
+    Effect.gen(function* () {
+      const row = (
+        number: number,
+        title: string,
+        state: string,
+        merged: boolean,
+        draft: boolean,
+      ) => ({
+        id: number,
+        type: "pull_ref",
+        user: { login: "theo" },
+        created_at: "2026-07-02T01:00:00Z",
+        ref_issue: {
+          number,
+          title,
+          state,
+          html_url: `https://forgejo.test:3000/acme/web/pulls/${number}`,
+          repository: { full_name: "acme/web" },
+          pull_request: { merged, draft },
+        },
+      });
+      const rows = [
+        row(50, "fix: open", "open", false, false),
+        row(51, "WIP: fix: draft", "open", false, true),
+        row(52, "fix: closed", "closed", false, false),
+        row(53, "fix: merged", "closed", true, false),
+      ];
+      const pullReads: string[] = [];
+      const api = yield* tracker((input) => {
+        const pull = /^repos\/acme\/web\/pulls\/(\d+)$/.exec(input.path);
+        if (pull) {
+          pullReads.push(input.path);
+          const { ref_issue } = rows.find((entry) => entry.id === Number(pull[1]))!;
+          return { stdout: encode({ ...ref_issue, ...ref_issue.pull_request }) };
+        }
+        if (input.path.startsWith("repos/acme/web/issues/42/timeline?")) {
+          return { stdout: input.path.endsWith("page=1") ? encode(rows) : "[]" };
+        }
+        return answer(input.path);
+      });
+      const issue = yield* api.getIssue(TARGET);
+      expect(
+        issue.linkedPullRequests.map((pull) => [pull.number, pull.title, pull.state, pull.isDraft]),
+      ).toEqual([
+        [50, "fix: open", "open", false],
+        [51, "WIP: fix: draft", "open", true],
+        [52, "fix: closed", "closed", false],
+        [53, "fix: merged", "merged", false],
+      ]);
+      expect(pullReads).toEqual([]);
     }),
   );
 
@@ -434,15 +528,15 @@ describe("ForgejoIssueTracker", () => {
       const pagedApi = yield* tracker((input) => ({
         stdout: encode([ISSUE]),
         stderr: input.path.includes("page=2")
-          ? 'HTTP/1.1 200\nlink: <https://forgejo.test/api/v1/repos/acme/web/issues?page=1>; rel="prev", <https://forgejo.test/api/v1/repos/acme/web/issues?page=1>; rel="first"\nx-total-count: 51\n'
-          : 'HTTP/1.1 200\nlink: <https://forgejo.test/api/v1/repos/acme/web/issues?page=2>; rel="next"\nx-total-count: 51\n',
+          ? 'link: <https://forgejo.test/api/v1/repos/acme/web/issues?page=1>; rel="prev", <https://forgejo.test/api/v1/repos/acme/web/issues?page=1>; rel="first"\nx-total-count: 51\n'
+          : 'link: <https://forgejo.test/api/v1/repos/acme/web/issues?page=2>; rel="next"\nx-total-count: 51\n',
       }));
       const pagedBase = { ...mine, involvement: "all", viewer: "alice", sort: "updated" } as const;
       expect((yield* pagedApi.listIssues(pagedBase)).nextCursor).toBe("2:1");
       expect((yield* pagedApi.listIssues({ ...pagedBase, cursor: "2" })).nextCursor).toBeNull();
       const shortLastPage = yield* tracker(() => ({
         stdout: encode([ISSUE, { ...ISSUE, id: 2, number: 43 }]),
-        stderr: "HTTP/1.1 200\nx-total-count: 52\n",
+        stderr: "x-total-count: 52\n",
       }));
       expect(
         (yield* shortLastPage.listIssues({ ...pagedBase, cursor: "2" })).nextCursor,
@@ -479,7 +573,7 @@ describe("ForgejoIssueTracker", () => {
               }
             : { stdout: encode([{ id: 102, name: "org-b" }]), stderr: "x-total-count: 2\n" };
         }
-        writes.push([input.method ?? "GET", input.path, input.body]);
+        writes.push([input.method, input.path, input.body]);
         return { stdout: "{}" };
       });
       yield* api.update!({
@@ -497,20 +591,11 @@ describe("ForgejoIssueTracker", () => {
     "treats a personal owner (404) or a token without org scope (403) as no org labels",
     () =>
       Effect.gen(function* () {
-        for (const [reason, httpStatus] of [
-          ["not-found", 404],
-          ["forbidden", 403],
-        ] as const) {
+        for (const httpStatus of [404, 403] as const) {
           const api = yield* tracker((input) => {
             const [route] = input.path.split("?");
             if (route === "orgs/alice/labels") {
-              return new ForgejoCli.ForgejoCliError({
-                command: "fj",
-                cwd: "/w",
-                detail: String(httpStatus),
-                reason,
-                httpStatus,
-              });
+              return { stdout: String(httpStatus), httpStatus };
             }
             if (route === "repos/alice/web/labels") {
               return { stdout: encode([{ id: 3, name: "bug" }]), stderr: "x-total-count: 1\n" };

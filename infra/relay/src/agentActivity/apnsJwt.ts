@@ -119,11 +119,14 @@ export const makeApnsJwt = Effect.fn("relay.apns.make_jwt")(function* (input: Ap
   });
 });
 
+const MAX_SIGNING_SCALAR_CACHE_ENTRIES = 16;
 const signingScalarCache = new Map<string, Uint8Array>();
 
 function apnsSigningScalar(privateKeyPem: string): Uint8Array {
   const cached = signingScalarCache.get(privateKeyPem);
   if (cached) {
+    signingScalarCache.delete(privateKeyPem);
+    signingScalarCache.set(privateKeyPem, cached);
     return cached;
   }
   const jwk = NodeCrypto.createPrivateKey(privateKeyPem.replace(/\\n/g, "\n")).export({
@@ -136,8 +139,29 @@ function apnsSigningScalar(privateKeyPem: string): Uint8Array {
     Base64Url.decode(jwk.d),
     () => new Error("APNs signing key scalar is not valid base64url."),
   );
+  if (signingScalarCache.size >= MAX_SIGNING_SCALAR_CACHE_ENTRIES) {
+    const oldestKey = signingScalarCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      signingScalarCache.delete(oldestKey);
+    }
+  }
   signingScalarCache.set(privateKeyPem, scalar);
   return scalar;
+}
+
+const keyFingerprintCache = new WeakMap<ApnsCredentials["privateKey"], string>();
+
+function apnsPrivateKeyFingerprint(privateKey: ApnsCredentials["privateKey"]): string {
+  const cached = keyFingerprintCache.get(privateKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const fingerprint = NodeCrypto.createHash("sha256")
+    .update(Redacted.value(privateKey))
+    .digest("hex")
+    .slice(0, 16);
+  keyFingerprintCache.set(privateKey, fingerprint);
+  return fingerprint;
 }
 
 export function apnsProviderTokenCacheKey(input: {
@@ -145,9 +169,5 @@ export function apnsProviderTokenCacheKey(input: {
   readonly keyId: string;
   readonly privateKey: ApnsCredentials["privateKey"];
 }): string {
-  const keyFingerprint = NodeCrypto.createHash("sha256")
-    .update(Redacted.value(input.privateKey))
-    .digest("hex")
-    .slice(0, 16);
-  return `${input.teamId}:${input.keyId}:${keyFingerprint}`;
+  return `${input.teamId}:${input.keyId}:${apnsPrivateKeyFingerprint(input.privateKey)}`;
 }

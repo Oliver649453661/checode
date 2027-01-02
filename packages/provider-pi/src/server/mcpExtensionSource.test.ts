@@ -28,6 +28,18 @@ type InputHook = (
   ctx: { ui: { notify: (message: string, level: string) => void } },
 ) => Promise<{ action: string; text: string; images?: ReadonlyArray<unknown> } | undefined>;
 
+const stripExtensionSource = () =>
+  NodeModule.stripTypeScriptTypes(
+    PI_Che_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
+      "export default async function",
+      "async function",
+    ),
+  );
+
+async function runExtensionInVm(context: Record<string, unknown>) {
+  await NodeVM.runInNewContext(`${stripExtensionSource()}\ncheMcpExtension(pi)`, context);
+}
+
 async function loadHooks(
   commands: ReadonlyArray<SkillCommand> = [],
   argv: ReadonlyArray<string> = [],
@@ -47,13 +59,7 @@ async function loadHooks(
   },
 ) {
   const handlers = new Map<string, unknown>();
-  const source = NodeModule.stripTypeScriptTypes(
-    PI_Che_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
-      "export default async function",
-      "async function",
-    ),
-  );
-  await NodeVM.runInNewContext(`${source}\ncheMcpExtension(pi)`, {
+  await runExtensionInVm({
     process: {
       env: toolPolicy ? { Che_PI_RUNTIME_MODE: toolPolicy.mode } : {},
       argv,
@@ -75,19 +81,14 @@ async function loadHooks(
 }
 
 describe("Pi orchestration prompt section", () => {
-  it.each([
-    {
-      name: "on Pi builds without prompt sections",
-      events: [
-        { systemPrompt: "base" },
-        { systemPrompt: "base", systemPromptOptions: {} },
-        { systemPrompt: "base", systemPromptOptions: { sections: null } },
-      ],
-    },
-  ])("appends guidance $name", async ({ events }) => {
+  it("appends guidance on Pi builds without prompt sections", async () => {
     const bridge = await loadMcpBridge();
     const hook = bridge.handlers.get("before_agent_start")!;
-    for (const event of events) {
+    for (const event of [
+      { systemPrompt: "base" },
+      { systemPrompt: "base", systemPromptOptions: {} },
+      { systemPrompt: "base", systemPromptOptions: { sections: null } },
+    ]) {
       const result = await hook(event, { ui: { notify: assert.fail } });
       assert.isDefined(result);
       assert.isTrue(result!.systemPrompt.startsWith(`${event.systemPrompt}\n\n`));
@@ -179,15 +180,15 @@ describe("Pi MCP tool results", () => {
     });
   });
 
-  it.each([true])("preserves image-only results and error status, isError=%s", async (isError) => {
+  it("preserves image-only error results and error status", async () => {
     const image = { type: "image", data: "AAAA", mimeType: "image/png" };
-    const result = { content: [image], isError };
+    const result = { content: [image], isError: true };
     const bridge = await loadMcpBridge({ result });
     const output = await bridge.tools[0]!.execute("image", {});
     assert.deepEqual(output.content[0], image);
-    assert.equal(output.content.length, isError ? 2 : 1);
-    if (isError) assert.include(output.content[1]?.text ?? "", "returned an error");
-    assert.equal(output.isError, isError ? true : undefined);
+    assert.equal(output.content.length, 2);
+    assert.include(output.content[1]?.text ?? "", "returned an error");
+    assert.equal(output.isError, true);
     assert.deepEqual(output.structuredContent, result);
   });
 
@@ -402,16 +403,13 @@ describe("Pi MCP tool exposure", () => {
 });
 
 describe("Pi MCP tool schemas", () => {
-  it.each([{ type: "object" }])(
-    "declares empty properties on object schemas that omit them: %j",
-    async (inputSchema) => {
-      const bridge = await loadMcpBridge({ inputSchema });
-      assert.isAbove(bridge.tools.length, 0);
-      for (const tool of bridge.tools) {
-        assert.deepEqual(tool.parameters, { type: "object", properties: {} });
-      }
-    },
-  );
+  it("declares empty properties on object schemas that omit them", async () => {
+    const bridge = await loadMcpBridge({ inputSchema: { type: "object" } });
+    assert.isAbove(bridge.tools.length, 0);
+    for (const tool of bridge.tools) {
+      assert.deepEqual(tool.parameters, { type: "object", properties: {} });
+    }
+  });
 
   it("records each Che schema once on Pi, which keeps hidden alias declarations in the transcript", async () => {
     const inputSchema = {
@@ -564,13 +562,7 @@ describe("Pi tool discovery permissions", () => {
     ) => Promise<{ block: true; reason: string } | undefined>;
     let toolCall: ToolCallHook | undefined;
     let searchPath = "builtin:tool-search";
-    const source = NodeModule.stripTypeScriptTypes(
-      PI_Che_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
-        "export default async function",
-        "async function",
-      ),
-    );
-    await NodeVM.runInNewContext(`${source}\ncheMcpExtension(pi)`, {
+    await runExtensionInVm({
       process: { env: { Che_PI_RUNTIME_MODE: "approval-required" } },
       pi: {
         on: (name: string, handler: ToolCallHook) => {
@@ -640,13 +632,7 @@ describe("Pi tool discovery permissions", () => {
 async function loadRequestHook() {
   const handlers = new Map<string, RequestHook>();
   const commands = new Map<string, CommandHandler>();
-  const source = NodeModule.stripTypeScriptTypes(
-    PI_Che_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
-      "export default async function",
-      "async function",
-    ),
-  );
-  await NodeVM.runInNewContext(`${source}\ncheMcpExtension(pi)`, {
+  await runExtensionInVm({
     process: { env: {} },
     pi: {
       on: (name: string, handler: RequestHook) => handlers.set(name, handler),
@@ -686,20 +672,20 @@ describe("Pi service tier", () => {
 });
 
 describe("Pi upstream output-budget workaround", () => {
-  it.each(["max_tokens"])("caps %s without changing the conversation or tools", async (key) => {
+  it("caps max_tokens without changing the conversation or tools", async () => {
     const hook = await loadRequestHook();
     const payload = {
       model: "moonshotai/kimi-k2.6",
       messages: [{ role: "user", content: "hello" }],
       tools: [{ type: "function", function: { name: "read" } }],
-      [key]: 231_969,
+      max_tokens: 231_969,
     };
     const result = hook({ payload }, { model: { provider: "openrouter" } });
-    assert.equal(result?.[key], 32_768);
+    assert.equal(result?.max_tokens, 32_768);
     assert.strictEqual(result?.messages, payload.messages);
     assert.strictEqual(result?.tools, payload.tools);
     assert.equal(result?.model, payload.model);
-    assert.equal(payload[key], 231_969);
+    assert.equal(payload.max_tokens, 231_969);
   });
 });
 

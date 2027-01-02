@@ -6,7 +6,10 @@ import { WebView } from "react-native-webview";
 import { FilePreviewLoading, FilePreviewNotice } from "../features/files/FilePreviewFeedback";
 import { webViewDecelerationRate } from "../lib/webViewDecelerationRate";
 
-export function PdfPreview(props: { readonly uri: string }) {
+export function PdfPreview(props: {
+  readonly uri: string;
+  readonly onNotPdf?: (error: unknown) => void;
+}) {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
   return (

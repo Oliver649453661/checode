@@ -8,6 +8,7 @@ import type {
   RelayAgentActivityState,
 } from "@cheche/contracts/relay";
 import { RELAY_ACTIVITY_PUBLISH_TYP } from "@cheche/shared/relayJwt";
+import { verifyDpopProof } from "@cheche/shared/dpop";
 import { stableStringify } from "@cheche/shared/relaySigning";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -87,16 +88,55 @@ const freshRequest = Effect.gen(function* () {
 });
 
 function layer(replay?: Partial<DpopProofs.DpopProofReplay["Service"]>) {
+  const consumed = new Set<string>();
+  const consume: DpopProofs.DpopProofReplay["Service"]["consume"] =
+    replay?.consume ??
+    ((input) =>
+      Effect.sync(() => {
+        const key = `${input.thumbprint}:${input.jti}`;
+        if (consumed.has(key)) return false;
+        consumed.add(key);
+        return true;
+      }));
   return EnvironmentPublishSignatures.layer.pipe(
     Layer.provide(
       Layer.merge(
         RelayConfiguration.layer(config),
-        Layer.succeed(DpopProofs.DpopProofReplay, {
-          verifyAndConsume:
-            replay?.verifyAndConsume ?? (() => Effect.die("unexpected DPoP proof verification")),
-          consume: replay?.consume ?? (() => Effect.succeed(true)),
-          pruneExpired: replay?.pruneExpired ?? Effect.void,
-        }),
+        Layer.succeed(
+          DpopProofs.DpopProofReplay,
+          DpopProofs.DpopProofReplay.of({
+            verifyAndConsume:
+              replay?.verifyAndConsume ??
+              ((input) =>
+                Effect.gen(function* () {
+                  const verified = verifyDpopProof({
+                    proof: input.proof,
+                    method: input.method,
+                    url: input.url,
+                    nowEpochSeconds: Math.floor(input.now.epochMilliseconds / 1_000),
+                    ...(input.expectedThumbprint
+                      ? { expectedThumbprint: input.expectedThumbprint }
+                      : {}),
+                    ...(input.expectedAccessToken
+                      ? { expectedAccessToken: input.expectedAccessToken }
+                      : {}),
+                  });
+                  if (!verified.ok) {
+                    return yield* new DpopProofs.DpopProofRejected({ code: verified.code });
+                  }
+                  const ok = yield* consume({
+                    thumbprint: verified.thumbprint,
+                    jti: verified.jti,
+                    iat: verified.iat,
+                    expiresAt: DateTime.makeUnsafe((verified.iat + 301) * 1_000),
+                  });
+                  if (!ok) return yield* new DpopProofs.DpopProofRejected({ code: "replayed" });
+                  return verified.thumbprint;
+                })),
+            consume,
+            pruneExpired: replay?.pruneExpired ?? Effect.sync(() => void consumed.clear()),
+          }),
+        ),
       ),
     ),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer)),

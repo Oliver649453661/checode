@@ -37,23 +37,20 @@ function bindings(command: KeybindingCommand, when = "!editableFocus") {
 }
 
 describe("editable shortcut conditions", () => {
-  it.each(["commandPalette.toggle"] as const)(
-    "honors !editableFocus for %s without a caller-provided focus context",
-    (command) => {
-      using focus = setupFocus();
-      const rules = bindings(command);
+  it("honors !editableFocus without a caller-provided focus context", () => {
+    using focus = setupFocus();
+    const rules = bindings("commandPalette.toggle");
 
-      expect(
-        resolveShortcutCommand(keydown(focus.editor), rules, {
-          platform: "Linux",
-          context: { terminalFocus: false },
-        }),
-      ).toBeNull();
-      expect(resolveShortcutCommand(keydown(focus.other), rules, { platform: "Linux" })).toBe(
-        command,
-      );
-    },
-  );
+    expect(
+      resolveShortcutCommand(keydown(focus.editor), rules, {
+        platform: "Linux",
+        context: { terminalFocus: false },
+      }),
+    ).toBeNull();
+    expect(resolveShortcutCommand(keydown(focus.other), rules, { platform: "Linux" })).toBe(
+      "commandPalette.toggle",
+    );
+  });
 
   it("keeps shortcuts without an editable-focus condition active while editing", () => {
     using focus = setupFocus();

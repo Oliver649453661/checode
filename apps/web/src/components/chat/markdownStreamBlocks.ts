@@ -1,8 +1,17 @@
+import type { ElementContent, Root, RootContent } from "hast";
+
 import { githubHeadingSlug } from "./markdownFragments";
 
-// Footnotes, raw HTML, container directives and display math can tie blocks together.
+const SANITIZED_FRAGMENT_PREFIX = "user-content-";
+
+// Footnotes, raw HTML, container directives and `\[` display math can tie blocks together.
 // Checked per-line outside code fences so JSX/HTML/regex/math inside fenced code blocks still splits cleanly.
-const DOCUMENT_WIDE_SYNTAX_LINE = /^ {0,3}(?:<[A-Za-z!?/]|:::|\$\$|\\\[)|\[\^/;
+const DOCUMENT_WIDE_SYNTAX_LINE = /^ {0,3}(?:<[A-Za-z!?/]|:::|\\\[)|\[\^/;
+// Display math `$$` fences keep math blocks whole without invalidating prior streamed blocks.
+const DISPLAY_MATH_FENCE_PATTERN = /^ {0,3}\$\$[ \t]*$/;
+const DISPLAY_MATH_SAME_LINE_OPEN_PATTERN = /^ {0,3}\$\$(?!\$)/;
+const DISPLAY_MATH_TRIPLE_DOLLAR_PATTERN = /^ {0,3}\${3,}/;
+const DISPLAY_MATH_CLOSING_TAIL_PATTERN = /\$\$[ \t]*$/;
 // Link definitions apply document-wide, even inside quotes or list items and with multiline labels.
 const REFERENCE_DEFINITION_PATTERN =
   /^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[(?:\\[\s\S]|[^[\]\\])+\]:/m;
@@ -10,7 +19,8 @@ const REFERENCE_DEFINITION_PATTERN =
 const FENCE_PATTERN = /^ {0,3}(`{3,}(?![^`\n]*`)|~{3,})/;
 const BLANK_LINE_PATTERN = /^[ \t]*$/;
 // After a blank line these still continue the previous block: a list item or indented content.
-const CONTINUATION_PATTERN = /^(?:[ \t]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
+// A block starting with a BOM would treat it as the document's leading one.
+const CONTINUATION_PATTERN = /^(?:[ \t\ufeff]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
 // Claude insight fences render as one callout, so they stay in one block until the closing rule.
 const INSIGHT_OPEN_PATTERN = /^( {0,3})(`?)★ Insight[ \t]+─{3,}\2[ \t]*$/u;
 const INSIGHT_CLOSE_PATTERN = /^( {0,3})(`?)─{3,}\2[ \t]*$/u;
@@ -21,19 +31,30 @@ const ATX_HEADING_PATTERN =
 const SETEXT_UNDERLINE_PATTERN =
   /^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*(?:=+|-+)[ \t]*$/;
 
-interface StreamingBlockCheckpoint {
+export interface MarkdownStreamBlock {
+  readonly text: string;
+  /** Exact whole-document heading ids for blocks with duplicate-slug headings, or null when block-local ids match. */
+  readonly headingIds: ReadonlyArray<string | null> | null;
+}
+
+interface StreamingBlockCheckpoint<TBlock> {
   readonly committedPrefix: string;
-  readonly committedBlocks: readonly string[];
-  readonly committedHeadingKeys: readonly string[];
+  readonly committedBlocks: readonly TBlock[];
+  readonly committedTakenSlugs: readonly string[];
+  readonly committedNextSlugSuffix: readonly (readonly [string, number])[];
 }
 
 const STREAM_CHECKPOINT_CACHE_LIMIT = 8;
-const streamCheckpoints: StreamingBlockCheckpoint[] = [];
+const plainCheckpoints: StreamingBlockCheckpoint<string>[] = [];
+const richCheckpoints: StreamingBlockCheckpoint<MarkdownStreamBlock>[] = [];
 
-function findMatchingCheckpoint(text: string): StreamingBlockCheckpoint | undefined {
-  let best: StreamingBlockCheckpoint | undefined;
-  for (let index = streamCheckpoints.length - 1; index >= 0; index -= 1) {
-    const entry = streamCheckpoints[index]!;
+function findMatchingCheckpoint<TBlock>(
+  cache: readonly StreamingBlockCheckpoint<TBlock>[],
+  text: string,
+): StreamingBlockCheckpoint<TBlock> | undefined {
+  let best: StreamingBlockCheckpoint<TBlock> | undefined;
+  for (let index = cache.length - 1; index >= 0; index -= 1) {
+    const entry = cache[index]!;
     const prefixLen = entry.committedPrefix.length;
     if (
       prefixLen > 0 &&
@@ -54,93 +75,133 @@ function findMatchingCheckpoint(text: string): StreamingBlockCheckpoint | undefi
   return best;
 }
 
-function recordCheckpoint(entry: StreamingBlockCheckpoint): void {
-  for (let index = streamCheckpoints.length - 1; index >= 0; index -= 1) {
-    const existing = streamCheckpoints[index]!;
-    if (
-      entry.committedPrefix.length >= existing.committedPrefix.length &&
-      entry.committedPrefix.startsWith(existing.committedPrefix)
-    ) {
-      streamCheckpoints.splice(index, 1);
+function recordCheckpoint<TBlock>(
+  cache: StreamingBlockCheckpoint<TBlock>[],
+  entry: StreamingBlockCheckpoint<TBlock>,
+  matched: StreamingBlockCheckpoint<TBlock> | undefined,
+): void {
+  for (let index = cache.length - 1; index >= 0; index -= 1) {
+    const existing = cache[index]!;
+    if (existing === matched || entry.committedPrefix.startsWith(existing.committedPrefix)) {
+      cache.splice(index, 1);
       break;
     }
   }
-  streamCheckpoints.push(entry);
-  if (streamCheckpoints.length > STREAM_CHECKPOINT_CACHE_LIMIT) {
-    streamCheckpoints.shift();
+  cache.push(entry);
+  if (cache.length > STREAM_CHECKPOINT_CACHE_LIMIT) {
+    cache.shift();
   }
 }
 
-/**
- * Cuts Markdown at blank lines that close every open block, so each piece renders exactly as it
- * would inside the whole text. Returns null when the text uses syntax that spans blocks, such as
- * headings with the same slug, whose ids are numbered across the whole text.
- */
-export function splitMarkdownBlocks(text: string): string[] | null {
+// Strip unambiguous single-backtick code spans and matched bold/strikethrough delimiters so
+// typical coding-agent headings (e.g. "## Fix `foo_bar` & `baz`") keep incremental block
+// splitting instead of degrading to O(N^2) full-message re-parses per token.
+function normalizeSafeHeadingForSlug(headingText: string): string | null {
+  // Bail on syntax that can change plain-text extraction unpredictably (HTML, links, escapes,
+  // entities, math, directives/autolinks, or unmatched emphasis/backticks).
+  if (/[[\]<\\!$]|&[#A-Za-z0-9]+;|:(?!\s|$)/.test(headingText)) return null;
+  if (headingText.includes("``")) return null;
+  let normalized = headingText;
+  if (normalized.includes("`")) {
+    let backticks = 0;
+    for (let i = 0; i < normalized.length; i += 1) {
+      if (normalized.charCodeAt(i) === 96) backticks += 1;
+    }
+    if (backticks % 2 !== 0) return null;
+    normalized = normalized.replace(/`([^`]+)`/g, "$1");
+  }
+  // Strip matched **bold** and ~~del~~; bail on remaining *, ~, or non-intraword _.
+  normalized = normalized.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/~~([^~]+)~~/g, "$1");
+  if (/[*~]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/.test(normalized)) return null;
+  return normalized;
+}
+
+function splitBlocksCore<TBlock>(
+  text: string,
+  cache: StreamingBlockCheckpoint<TBlock>[],
+  rich: boolean,
+  makeBlock: (text: string, headingIds: MarkdownStreamBlock["headingIds"]) => TBlock,
+): TBlock[] | null {
   // remark-parse strips a leading BOM before recognizing the first heading.
   if (text.startsWith("\ufeff")) {
     return null;
   }
 
-  const checkpoint = text.length > 256 ? findMatchingCheckpoint(text) : undefined;
-  const initialBlockStart = checkpoint ? checkpoint.committedPrefix.length : 0;
+  const checkpoint = text.length > 256 ? findMatchingCheckpoint(cache, text) : undefined;
+  const initialBlockStart = checkpoint?.committedPrefix.length ?? 0;
   // The committed checkpoint prefix was already validated free of CR and reference definitions.
   const tailToValidate = initialBlockStart === 0 ? text : text.slice(initialBlockStart);
   if (tailToValidate.includes("\r") || REFERENCE_DEFINITION_PATTERN.test(tailToValidate)) {
     return null;
   }
 
-  const blocks: string[] = checkpoint ? checkpoint.committedBlocks.slice() : [];
+  const blocks = checkpoint?.committedBlocks.slice() ?? [];
   let blockStart = initialBlockStart;
   let lineStart = blockStart;
   let fence: string | null = null;
   let fenceIndent = 0;
+  let displayMathMode: "none" | "fence" | "inline" = "none";
   let afterBlankLine = checkpoint !== undefined;
   let insightIndent: string | null = null;
-  const headingKeys = new Set<string>(checkpoint?.committedHeadingKeys);
-  const headingKeyOrder: string[] = checkpoint ? checkpoint.committedHeadingKeys.slice() : [];
-  let committedHeadingKeyCount = headingKeyOrder.length;
 
-  // Strip unambiguous single-backtick code spans and matched bold/strikethrough delimiters so
-  // typical coding-agent headings (e.g. "## Fix `foo_bar` & `baz`") keep incremental block
-  // splitting instead of degrading to O(N^2) full-message re-parses per token.
-  const normalizeSafeHeadingForSlug = (headingText: string): string | null => {
-    // Bail on syntax that can change plain-text extraction unpredictably (HTML, links, escapes,
-    // entities, math, directives/autolinks, or unmatched emphasis/backticks).
-    if (/[[\]<\\!$]|&[#A-Za-z0-9]+;|:(?!\s|$)/.test(headingText)) return null;
-    if (headingText.includes("``")) return null;
-    let normalized = headingText;
-    if (normalized.includes("`")) {
-      // Require balanced single-backtick spans.
-      let backticks = 0;
-      for (let i = 0; i < normalized.length; i += 1) {
-        if (normalized.charCodeAt(i) === 96) backticks += 1;
+  let takenSlugs = checkpoint && new Set(checkpoint.committedTakenSlugs);
+  let nextSlugSuffix = checkpoint && new Map(checkpoint.committedNextSlugSuffix);
+  // Stage each reserved slug and its last suffix until the block closes. The tail stays editable.
+  let blockSlugs: Map<string, number> | undefined;
+  let blockHeadingIds: Array<string | null> = [];
+  let blockHasShiftedHeadingId = false;
+
+  const commitBlock = (endOffset: number) => {
+    blocks.push(
+      makeBlock(
+        text.slice(blockStart, endOffset),
+        blockHasShiftedHeadingId ? blockHeadingIds : null,
+      ),
+    );
+    blockStart = endOffset;
+    if (!blockSlugs || endOffset === text.length) return;
+    takenSlugs ??= new Set();
+    for (const [slug, count] of blockSlugs) {
+      takenSlugs.add(slug);
+      if (count > 0) {
+        nextSlugSuffix ??= new Map();
+        nextSlugSuffix.set(slug, count);
       }
-      if (backticks % 2 !== 0) return null;
-      normalized = normalized.replace(/`([^`]+)`/g, "$1");
     }
-    // Strip matched **bold** and ~~del~~; bail on remaining *, ~, or non-intraword _.
-    normalized = normalized.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/~~([^~]+)~~/g, "$1");
-    if (/[*~]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/.test(normalized)) return null;
-    return normalized;
+    blockSlugs.clear();
+    blockHeadingIds = [];
+    blockHasShiftedHeadingId = false;
   };
 
-  const needsWholeHeading = (headingText: string | undefined) => {
-    if (headingText === undefined) return false;
+  const headingNeedsWholeDocument = (line: string, mayUnderline = true) => {
+    if (mayUnderline && SETEXT_UNDERLINE_PATTERN.test(line)) return true;
+    const match = ATX_HEADING_PATTERN.exec(line);
+    if (!match) return false;
+    const headingText = match[1] ?? "";
     const slugSource = /[`*_~[\]<&\\!$]|:(?!\s|$)/.test(headingText)
       ? normalizeSafeHeadingForSlug(headingText)
       : headingText;
     if (slugSource === null) return true;
-    const key = githubHeadingSlug(slugSource);
-    if (!key) return false;
-    if (headingKeys.has(key)) return true;
-    headingKeys.add(key);
-    headingKeyOrder.push(key);
+    const baseSlug = githubHeadingSlug(slugSource);
+    blockSlugs ??= new Map();
+    if (!baseSlug) {
+      blockHeadingIds.push(null);
+      return false;
+    }
+    let docCount = blockSlugs.get(baseSlug) ?? nextSlugSuffix?.get(baseSlug) ?? 0;
+    let docSlug = baseSlug;
+    while (takenSlugs?.has(docSlug) || blockSlugs.has(docSlug)) {
+      if (!rich) return true;
+      // Local numbering agrees until a slug from an earlier block forces a skip.
+      if (takenSlugs?.has(docSlug)) blockHasShiftedHeadingId = true;
+      docCount += 1;
+      docSlug = `${baseSlug}-${docCount}`;
+    }
+    if (docSlug !== baseSlug) blockSlugs.set(baseSlug, docCount);
+    blockSlugs.set(docSlug, 0);
+    if (rich) blockHeadingIds.push(`${SANITIZED_FRAGMENT_PREFIX}${docSlug}`);
     return false;
   };
-  const headingNeedsWholeDocument = (line: string, mayUnderline = true) =>
-    (mayUnderline && SETEXT_UNDERLINE_PATTERN.test(line)) ||
-    needsWholeHeading(ATX_HEADING_PATTERN.exec(line)?.[1]);
   // Only a line right after paragraph text can underline it; elsewhere "---" is a thematic break.
   let afterContentLine = false;
   const textLength = text.length;
@@ -159,7 +220,12 @@ export function splitMarkdownBlocks(text: string): string[] | null {
           const restNl = text.indexOf("\n", restStart);
           const restEnd = restNl === -1 ? textLength : restNl;
           const restLine = text.slice(restStart, restEnd);
-          if (DOCUMENT_WIDE_SYNTAX_LINE.test(restLine) || headingNeedsWholeDocument(restLine)) {
+          if (
+            DOCUMENT_WIDE_SYNTAX_LINE.test(restLine) ||
+            DISPLAY_MATH_SAME_LINE_OPEN_PATTERN.test(restLine) ||
+            DISPLAY_MATH_TRIPLE_DOLLAR_PATTERN.test(restLine) ||
+            headingNeedsWholeDocument(restLine)
+          ) {
             return null;
           }
           if (restNl === -1) break;
@@ -175,24 +241,40 @@ export function splitMarkdownBlocks(text: string): string[] | null {
       ) {
         fence = null;
       }
+    } else if (displayMathMode !== "none") {
+      if (BLANK_LINE_PATTERN.test(line)) {
+        if (!rich || displayMathMode !== "fence") return null;
+      } else if (
+        displayMathMode === "fence"
+          ? DISPLAY_MATH_FENCE_PATTERN.test(line)
+          : DISPLAY_MATH_CLOSING_TAIL_PATTERN.test(line)
+      ) {
+        displayMathMode = "none";
+        afterContentLine = true;
+      } else if (
+        DOCUMENT_WIDE_SYNTAX_LINE.test(line) ||
+        SETEXT_UNDERLINE_PATTERN.test(line) ||
+        ATX_HEADING_PATTERN.test(line)
+      ) {
+        return null;
+      }
+      afterBlankLine = false;
     } else if (insightIndent !== null && INSIGHT_CLOSE_PATTERN.exec(line)?.[1] === insightIndent) {
       insightIndent = null;
       afterBlankLine = false;
     } else if (BLANK_LINE_PATTERN.test(line)) {
       afterBlankLine = true;
     } else {
-      if (DOCUMENT_WIDE_SYNTAX_LINE.test(line)) return null;
+      if (DOCUMENT_WIDE_SYNTAX_LINE.test(line) || DISPLAY_MATH_TRIPLE_DOLLAR_PATTERN.test(line)) {
+        return null;
+      }
       if (
         afterBlankLine &&
         insightIndent === null &&
         lineStart > blockStart &&
-        !CONTINUATION_PATTERN.test(line) &&
-        // A block starting with a BOM would treat it as the document's leading one.
-        !line.startsWith("\ufeff")
+        !CONTINUATION_PATTERN.test(line)
       ) {
-        blocks.push(text.slice(blockStart, lineStart));
-        blockStart = lineStart;
-        committedHeadingKeyCount = headingKeyOrder.length;
+        commitBlock(lineStart);
       }
       if (headingNeedsWholeDocument(line, mayUnderline)) return null;
       afterContentLine = opener === undefined;
@@ -202,18 +284,103 @@ export function splitMarkdownBlocks(text: string): string[] | null {
       // The renderer skips an opener that isn't a quote's first line and may open this one instead.
       else if (insightOpener !== undefined && insightOpener !== insightIndent) return null;
       fence = opener ?? null;
-      if (opener) fenceIndent = line.indexOf(opener);
+      if (opener) {
+        fenceIndent = line.indexOf(opener);
+      } else if (DISPLAY_MATH_FENCE_PATTERN.test(line)) {
+        displayMathMode = "fence";
+      } else if (
+        DISPLAY_MATH_SAME_LINE_OPEN_PATTERN.test(line) &&
+        !DISPLAY_MATH_CLOSING_TAIL_PATTERN.test(line.slice(line.indexOf("$$") + 2))
+      ) {
+        displayMathMode = "inline";
+      }
     }
     if (newlineIndex === -1) break;
     lineStart = newlineIndex + 1;
   }
-  if (blockStart > initialBlockStart && blocks.length > 0) {
-    recordCheckpoint({
-      committedPrefix: text.slice(0, blockStart),
-      committedBlocks: blocks.slice(),
-      committedHeadingKeys: headingKeyOrder.slice(0, committedHeadingKeyCount),
-    });
+  if (blockStart > initialBlockStart) {
+    recordCheckpoint(
+      cache,
+      {
+        committedPrefix: text.slice(0, blockStart),
+        committedBlocks: blocks.slice(),
+        committedTakenSlugs: takenSlugs ? [...takenSlugs] : [],
+        committedNextSlugSuffix: nextSlugSuffix ? [...nextSlugSuffix.entries()] : [],
+      },
+      checkpoint,
+    );
   }
-  blocks.push(text.slice(blockStart));
+  commitBlock(textLength);
   return blocks;
+}
+
+/**
+ * Cuts Markdown at blank lines that close every open block, so each piece renders identically
+ * in isolation. Returns null when syntax spans blocks or duplicate heading slugs require
+ * cross-block numbering.
+ */
+export function splitMarkdownBlocks(text: string): string[] | null {
+  return splitBlocksCore(text, plainCheckpoints, false, (value) => value);
+}
+
+/**
+ * Cuts streamed Markdown into independently renderable blocks while tracking duplicate heading
+ * slug counters and closed `$$...$$` display math blocks across prefixes so finished blocks stay
+ * mounted without full-document reparses.
+ */
+export function splitStreamingMarkdownBlocks(text: string): MarkdownStreamBlock[] | null {
+  return splitBlocksCore(text, richCheckpoints, true, (text, headingIds) => ({ text, headingIds }));
+}
+
+const headingAdjustedTrees = new WeakMap<Root, Map<string, Root>>();
+
+/**
+ * Rewrites generated heading ids on a cached hast tree to match whole-document duplicate slug
+ * numbering without mutating the shared tree.
+ */
+export function applyStreamBlockHeadingIds(
+  tree: Root,
+  headingIds: ReadonlyArray<string | null> | null,
+): Root {
+  if (headingIds === null || headingIds.length === 0) return tree;
+  const cacheKey = headingIds.map((id) => id ?? "").join("\0");
+  let byKey = headingAdjustedTrees.get(tree);
+  const cached = byKey?.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let headingIndex = 0;
+  const rewriteChildren = (children: ReadonlyArray<RootContent>): RootContent[] | null => {
+    let nextChildren: RootContent[] | null = null;
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index]!;
+      const nextChild = rewriteNode(child);
+      if (nextChild !== child) {
+        nextChildren ??= children.slice();
+        nextChildren[index] = nextChild;
+      }
+    }
+    return nextChildren;
+  };
+  const rewriteNode = (node: RootContent): RootContent => {
+    if (node.type !== "element") return node;
+    if (/^h[1-6]$/.test(node.tagName)) {
+      const desiredId = headingIds[headingIndex];
+      headingIndex += 1;
+      if (desiredId !== undefined && desiredId !== null && node.properties.id !== desiredId) {
+        return { ...node, properties: { ...node.properties, id: desiredId } };
+      }
+      return node;
+    }
+    const nextChildren = rewriteChildren(node.children);
+    return nextChildren ? { ...node, children: nextChildren as ElementContent[] } : node;
+  };
+
+  const nextChildren = rewriteChildren(tree.children);
+  const result = nextChildren ? { ...tree, children: nextChildren } : tree;
+  if (!byKey) {
+    byKey = new Map();
+    headingAdjustedTrees.set(tree, byKey);
+  }
+  byKey.set(cacheKey, result);
+  return result;
 }

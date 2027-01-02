@@ -13,8 +13,8 @@ describe("tanStackSourceRepositoryPath", () => {
 });
 
 describe("parseTanStackSourceRemote", () => {
-  it.each(["https://source.tanstack.com/@tanstack/ai.git"])("resolves the clone URL %s", (url) => {
-    expect(parseTanStackSourceRemote(url)).toEqual({
+  it("resolves the clone URL", () => {
+    expect(parseTanStackSourceRemote("https://source.tanstack.com/@tanstack/ai.git")).toEqual({
       host: "source.tanstack.com",
       repository: "tanstack/ai",
     });

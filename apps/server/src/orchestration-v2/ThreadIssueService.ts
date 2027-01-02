@@ -7,6 +7,8 @@
  */
 import {
   CommandId,
+  issueLinkMetadata,
+  type IssueLinkMetadata,
   threadIssueKeysEqual,
   type IssueLinkedThreadsResult,
   type IssueOperationError,
@@ -24,7 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { listLinkedIssueThreads } from "../issue/linkedThreads.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
-export interface LinkThreadIssueInput {
+export interface LinkThreadIssueInput extends IssueLinkMetadata {
   readonly threadId: ThreadId;
   readonly ref: IssueRef & { readonly host: string };
   readonly url: string;
@@ -90,6 +92,7 @@ const make = Effect.gen(function* () {
         url: input.url,
         displayKey: input.displayKey,
         title: input.title,
+        ...issueLinkMetadata(input),
         source: input.source,
       });
       return { alreadyLinked: false };

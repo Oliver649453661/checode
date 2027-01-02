@@ -13,14 +13,29 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
   // Native realpath returns the on-disk letter case.
   const realPath = (value: string) =>
     Effect.promise(() => NodeFSP.realpath(value).catch(() => path.resolve(value)));
-  return Effect.fn("ServerInternalPaths.isServerInternalPath")(function* (filePath: string) {
-    const [file, stateDir, secretsDir] = yield* Effect.all(
-      [realPath(filePath), realPath(config.stateDir), realPath(config.secretsDir)],
-      { concurrency: "unbounded" },
+  // Cache once the directory exists on disk so lazily created roots still canonicalize symlinks.
+  const makeCachedRealPath = (target: string) => {
+    let cached: string | undefined;
+    const resolve = () =>
+      NodeFSP.realpath(target).then(
+        (canonical) => {
+          cached = canonical;
+          return canonical;
+        },
+        () => path.resolve(target),
+      );
+    return Effect.suspend(() =>
+      cached !== undefined ? Effect.succeed(cached) : Effect.promise(resolve),
     );
+  };
+  const stateDir = makeCachedRealPath(config.stateDir);
+  const secretsDir = makeCachedRealPath(config.secretsDir);
+  // Untraced: called on every file and asset access check.
+  return Effect.fnUntraced(function* (filePath: string) {
+    const file = yield* realPath(filePath);
     return (
-      isWithinRoot(path, file, secretsDir) ||
-      (path.dirname(file) === stateDir && path.basename(file).includes(".sqlite")) ||
+      isWithinRoot(path, file, yield* secretsDir) ||
+      (path.basename(file).includes(".sqlite") && path.dirname(file) === (yield* stateDir)) ||
       // macOS does not resolve `/dev/fd/N` to the open file's path.
       isWithinRoot(path, file, "/dev/fd")
     );

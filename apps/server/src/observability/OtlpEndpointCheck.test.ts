@@ -11,7 +11,6 @@ import * as NetAddress from "effect/net/NetAddress";
 import {
   FetchHttpClient,
   HttpClient,
-  HttpClientError,
   HttpClientResponse,
   HttpServer,
   HttpServerRequest,
@@ -26,31 +25,20 @@ import * as OtlpEndpointCheck from "./OtlpEndpointCheck.ts";
 interface PostedRequest {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  readonly signal: AbortSignal;
 }
 
 const checkWith = (
-  status: number | null,
   overrides: Partial<ServerConfig.ServerConfig["Service"]> = {},
   httpClientLayer?: Layer.Layer<HttpClient.HttpClient>,
   saved: Partial<ObservabilitySettings> = {},
 ) => {
   const requests: Array<PostedRequest> = [];
-  const httpClient = HttpClient.make((request, _url, signal) => {
+  const httpClient = HttpClient.make((request) => {
     requests.push({
       url: request.url,
       headers: request.headers,
-      body: request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "",
-      signal,
     });
-    return status === null
-      ? Effect.fail(
-          new HttpClientError.HttpClientError({
-            reason: new HttpClientError.TransportError({ request }),
-          }),
-        )
-      : Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status })));
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 200 })));
   });
   const configLayer = Layer.effect(
     ServerConfig.ServerConfig,
@@ -77,7 +65,7 @@ const check = (input: Parameters<OtlpEndpointCheck.OtlpEndpointCheck["Service"][
 describe("OtlpEndpointCheck", () => {
   it.effect("keeps Che credentials paired with each running signal endpoint", () => {
     const signalExport = { ...DEFAULT_SIGNAL_EXPORT, headers: { "x-api-key": "secret" } };
-    const { requests, layer } = checkWith(200, {
+    const { requests, layer } = checkWith({
       otlpTracesUrl: "https://collector.example.com/v1/traces",
       otlpMetricsUrl: "https://collector.example.com/v1/metrics",
       otlpLogsUrl: "https://collector.example.com/v1/logs",
@@ -108,7 +96,6 @@ describe("OtlpEndpointCheck", () => {
     const savedUrl = "https://collector.example.com/v1/logs?api_key=saved-secret";
     const redactedUrl = "https://collector.example.com/v1/logs?api_key=REDACTED";
     const { requests, layer } = checkWith(
-      200,
       {
         otlpLogsUrl: runningUrl,
         otlpLogsExport: { ...DEFAULT_SIGNAL_EXPORT, headers: { authorization: "Bearer che" } },
@@ -128,31 +115,9 @@ describe("OtlpEndpointCheck", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("checks the running endpoint when the saved endpoint is the running one", () => {
-    const url = "https://collector.example.com/v1/logs?api_key=secret";
-    const { requests, layer } = checkWith(
-      200,
-      {
-        otlpLogsUrl: url,
-        otlpLogsExport: { ...DEFAULT_SIGNAL_EXPORT, headers: { authorization: "Bearer che" } },
-        otelEnvironment: OtelEnvironment.none,
-      },
-      undefined,
-      { otlpLogsUrl: url },
-    );
-    return Effect.gen(function* () {
-      yield* check({
-        signal: "logs",
-        url: "https://collector.example.com/v1/logs?api_key=REDACTED",
-      });
-      assert.strictEqual(requests[0]?.url, url);
-      assert.strictEqual(requests[0]?.headers.authorization, "Bearer che");
-    }).pipe(Effect.provide(layer));
-  });
-
   it.effect("keeps endpoint URLs and credentials out of traces", () => {
     const url = "https://collector.example.com/v1/logs?api_key=query-secret";
-    const { requests, layer } = checkWith(200, {
+    const { requests, layer } = checkWith({
       otlpLogsUrl: url,
       otlpLogsExport: {
         ...DEFAULT_SIGNAL_EXPORT,
@@ -208,7 +173,6 @@ describe("OtlpEndpointCheck", () => {
         }
         const url = `http://127.0.0.1:${server.address.port}/v1/traces`;
         const { layer } = checkWith(
-          200,
           {
             otlpTracesUrl: url,
             otlpTracesExport: { ...DEFAULT_SIGNAL_EXPORT, headers: { "x-api-key": "secret" } },

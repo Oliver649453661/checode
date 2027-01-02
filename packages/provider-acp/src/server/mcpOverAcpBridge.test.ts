@@ -18,6 +18,7 @@ describe("AcpMcpOverAcpBridge", () => {
         readonly body: unknown;
       }> = [];
       let deletes = 0;
+      let rejectedDeleteBodyCancelled = false;
       const bridge = yield* makeAcpMcpOverAcpBridge({
         endpoint: "http://127.0.0.1:1/mcp",
         authorization: "Bearer bridge-test",
@@ -32,7 +33,14 @@ describe("AcpMcpOverAcpBridge", () => {
             if (++deletes > 1) return new Response(null, { status: 204 });
             deleteStarted.resolve();
             await deleteResponse.promise;
-            return new Response(null, { status: 503 });
+            return new Response(
+              new ReadableStream({
+                cancel() {
+                  rejectedDeleteBodyCancelled = true;
+                },
+              }),
+              { status: 503 },
+            );
           }
           if (body === null || typeof body !== "object") return new Response(null, { status: 202 });
           const request = body as { readonly id?: unknown; readonly method?: unknown };
@@ -91,6 +99,7 @@ describe("AcpMcpOverAcpBridge", () => {
       expect(closing.message).toContain("Unknown MCP-over-ACP connection");
       deleteResponse.resolve();
       expect((yield* Fiber.join(rejected)).message).toContain("HTTP 503");
+      expect(rejectedDeleteBodyCancelled).toBe(true);
       yield* bridge.disconnect({ connectionId: connected.connectionId });
       expect(deletes).toBe(2);
 

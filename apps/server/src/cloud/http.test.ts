@@ -15,8 +15,10 @@ import {
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { HttpClient, HttpServer } from "effect/http";
+import * as Stream from "effect/Stream";
+import { HttpClient, HttpClientError, HttpServer } from "effect/http";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -84,33 +86,103 @@ const layerLinkProofRoutes = HttpApiBuilder.layer(LinkProofTestApi).pipe(
   Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
   Layer.provide(EnvironmentKeys.layer),
   Layer.provide(
-    Layer.mock(ConnectReachability.ConnectReachability)({ latest: Effect.succeedNone }),
+    Layer.succeed(
+      ConnectReachability.ConnectReachability,
+      ConnectReachability.ConnectReachability.of({
+        check: Effect.succeed({
+          status: "unreachable",
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          cause: "not_linked",
+          reason: "Not linked in test harness.",
+          hint: null,
+          fix: "Link the environment.",
+        }),
+        latest: Effect.succeedNone,
+      }),
+    ),
   ),
   Layer.provide(EnvironmentAuth.layer),
   Layer.provide([
     ManagedPolicy.layerTest(),
     SqlitePersistence.layerMemory,
     ServerEnvironment.layerIdentity,
-    Layer.mock(ServerEnvironment.ServerEnvironment)({
-      getDescriptor: Effect.succeed({
-        environmentId: EnvironmentId.make("wsl-environment"),
-        label: "WSL",
-        platform: { os: "linux", arch: "x64" },
-        serverVersion: "0.0.0-test",
-        capabilities: { repositoryIdentity: false },
+    Layer.succeed(
+      ServerEnvironment.ServerEnvironment,
+      ServerEnvironment.ServerEnvironment.of({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("wsl-environment")),
+        getDescriptor: Effect.succeed({
+          environmentId: EnvironmentId.make("wsl-environment"),
+          label: "WSL",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.0.0-test",
+          capabilities: { repositoryIdentity: false },
+        }),
       }),
-    }),
-    Layer.mock(ManagedEndpointRuntime.CloudManagedEndpointRuntime)({
-      withLinkStateLock: (effect) => effect,
-    }),
-    Layer.mock(CliTokenManager.CloudCliTokenManager)({}),
-    Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({}),
-    Layer.mock(HttpServer.HttpServer)({
-      address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 3773),
-    }),
+    ),
+    Layer.succeed(
+      ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+      ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
+        applyConfig: () => Effect.succeed({ status: "disabled" }),
+        inspectConnector: Effect.succeed(null),
+        readinessChanged: Stream.empty,
+        recoveryRequests: Stream.empty,
+        requestRecovery: () => Effect.void,
+        restartConnector: () => Effect.succeed(false),
+        tunnelConnected: Stream.empty,
+        withLinkStateLock: (effect) => effect,
+      }),
+    ),
+    Layer.succeed(
+      CliTokenManager.CloudCliTokenManager,
+      (() => {
+        let token: CliTokenManager.PersistedToken | null = null;
+        return CliTokenManager.CloudCliTokenManager.of({
+          get: Effect.fail(
+            new CliTokenManager.CloudCliCredentialRefreshError({
+              cause: new Error("Not signed in in test harness."),
+              status: 401,
+            }),
+          ),
+          getExisting: Effect.sync(() => Option.fromNullishOr(token)),
+          hasCredential: Effect.sync(() => token !== null),
+          store: (next) =>
+            Effect.sync(() => {
+              token = next;
+            }),
+          clear: Effect.sync(() => {
+            token = null;
+          }),
+        });
+      })(),
+    ),
+    Layer.succeed(
+      AgentAwarenessRelay.AgentAwarenessRelay,
+      AgentAwarenessRelay.AgentAwarenessRelay.of({
+        publishThread: () => Effect.void,
+        drain: Effect.void,
+        requestCatchUp: () => Effect.void,
+        start: () => Effect.void,
+      }),
+    ),
+    Layer.succeed(
+      HttpServer.HttpServer,
+      HttpServer.HttpServer.of({
+        address: NetAddress.inetAddressFromIpStringUnsafe("0.0.0.0", 3773),
+        serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+      }),
+    ),
     Layer.succeed(
       HttpClient.HttpClient,
-      HttpClient.make(() => Effect.die("Unexpected relay call")),
+      HttpClient.make((request) =>
+        Effect.fail(
+          new HttpClientError.HttpClientError({
+            reason: new HttpClientError.TransportError({
+              request,
+              description: "Unexpected relay call in link proof test.",
+            }),
+          }),
+        ),
+      ),
     ),
   ]),
   Layer.provideMerge(ServerSecretStore.layer),

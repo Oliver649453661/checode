@@ -3,37 +3,18 @@ import * as NodeFS from "node:fs";
 import * as NodeZlib from "node:zlib";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { afterEach, assert, expect, it, vi } from "@effect/vitest";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ChildProcessSpawner } from "effect/process";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsPullRequestCli from "./AzureDevOpsPullRequestCli.ts";
 import * as AzureDevOpsPullRequestProvider from "./AzureDevOpsPullRequestProvider.ts";
 
-const mockedExecute = vi.fn<AzureDevOpsCli.AzureDevOpsCli["Service"]["execute"]>();
-
-const layer = it.layer(
-  AzureDevOpsPullRequestCli.layer.pipe(
-    Layer.provide(
-      Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
-        execute: mockedExecute,
-      }),
-    ),
-    Layer.provide(NodeServices.layer),
-  ),
-);
-
-function output(stdout: string) {
-  return {
-    exitCode: ChildProcessSpawner.ExitCode(0),
-    stdout,
-    stderr: "",
-    stdoutTruncated: false,
-    stderrTruncated: false,
-  };
-}
+const output = TestSourceControlHost.processOutput;
 
 const VCS_DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 
@@ -42,6 +23,43 @@ function outputWithin(maxOutputBytes: number | undefined, response: string) {
   return ceiling >= Buffer.byteLength(response)
     ? output(response)
     : { ...output(response.slice(0, ceiling)), stdoutTruncated: true };
+}
+
+function makeHarness(
+  run: (
+    input: SourceControlHost.SourceControlProcessInput,
+    index: number,
+  ) => SourceControlHost.SourceControlProcessOutput,
+) {
+  const calls: Array<SourceControlHost.SourceControlProcessInput> = [];
+  const support = Layer.mergeAll(
+    TestSourceControlHost.layer({
+      process: {
+        run: (input) => {
+          if (input.command === "git") return Effect.succeed(output(""));
+          const index = calls.length;
+          calls.push(input);
+          return Effect.sync(() => run(input, index));
+        },
+      },
+    }),
+    NodeServices.layer,
+    Layer.succeed(HostProcess.Platform, "linux"),
+  );
+  const layer = Layer.mergeAll(
+    AzureDevOpsPullRequestCli.layer.pipe(
+      Layer.provide(AzureDevOpsCli.layer),
+      Layer.provide(support),
+    ),
+    AzureDevOpsCli.layer.pipe(Layer.provide(support)),
+    support,
+  );
+  const argsOfCall = (index: number): ReadonlyArray<string> => {
+    const call = calls[index];
+    assert.isDefined(call);
+    return call.args;
+  };
+  return { layer, calls, argsOfCall };
 }
 
 const json = (value: Record<string, unknown>) => JSON.stringify(value);
@@ -133,48 +151,30 @@ function streamedZip(
   return Buffer.concat([...parts, centralDirectory, end]);
 }
 
-function argsOfCall(index: number): ReadonlyArray<string> {
-  const call = mockedExecute.mock.calls[index];
-  assert.isDefined(call);
-  return call[0].args;
-}
-
-afterEach(() => {
-  mockedExecute.mockReset();
-});
-
-layer("AzureDevOpsPullRequestCli.layer", (it) => {
-  it.effect("reports the latest pushed source commit even while the trial merge is stale", () =>
-    Effect.gen(function* () {
-      const previousHead = "a".repeat(40);
-      const latestHead = "c".repeat(40);
-      mockedExecute
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(json({ ...pullRequestRow, lastMergeSourceCommit: { commitId: previousHead } })),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              json({
-                value: [
-                  {
-                    id: 2,
-                    sourceRefCommit: { commitId: latestHead },
-                    commonRefCommit: { commitId: "b".repeat(40) },
-                  },
-                  ...oneIteration.value,
-                ],
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(Effect.succeed(output(json({ changeEntries: [] }))))
-        .mockReturnValueOnce(Effect.succeed(output("[]")))
-        .mockReturnValueOnce(
-          Effect.succeed(output(json({ count: 1, value: [{ id: "4f1c", name: "release-1.0" }] }))),
-        );
+describe("AzureDevOpsPullRequestCli.layer", () => {
+  it.effect("reports the latest pushed source commit even while the trial merge is stale", () => {
+    const previousHead = "a".repeat(40);
+    const latestHead = "c".repeat(40);
+    const responses = [
+      json({ ...pullRequestRow, lastMergeSourceCommit: { commitId: previousHead } }),
+      json({
+        value: [
+          {
+            id: 2,
+            sourceRefCommit: { commitId: latestHead },
+            commonRefCommit: { commitId: "b".repeat(40) },
+          },
+          ...oneIteration.value,
+        ],
+      }),
+      json({ changeEntries: [] }),
+      "[]",
+      json({ count: 1, value: [{ id: "4f1c", name: "release-1.0" }] }),
+    ];
+    const { layer, calls, argsOfCall } = makeHarness((_input, index) =>
+      output(responses[index] ?? ""),
+    );
+    return Effect.gen(function* () {
       const provider = yield* AzureDevOpsPullRequestProvider.make;
       const detail = yield* provider.getChangeRequest({
         cwd: "/w",
@@ -187,22 +187,19 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       expect(argsOfCall(2)).toContain("iterationId=2");
       expect(argsOfCall(4)).toContain("pullRequestLabels");
       expect(detail.labels).toEqual([{ name: "release-1.0", color: null }]);
-      expect(mockedExecute).toHaveBeenCalledTimes(5);
-    }),
-  );
+      expect(calls).toHaveLength(5);
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("reads an Azure pull request page larger than the VCS default output limit", () =>
-    Effect.gen(function* () {
-      const rows = pullRequestRows(100, 1).map((row) => ({
-        ...row,
-        description: "x".repeat(10_000),
-      }));
-      const response = JSON.stringify(rows);
-      expect(Buffer.byteLength(response)).toBeGreaterThan(1_000_000);
-
-      mockedExecute.mockImplementationOnce((input) =>
-        Effect.succeed(outputWithin(input.maxOutputBytes, response)),
-      );
+  it.effect("reads an Azure pull request page larger than the VCS default output limit", () => {
+    const rows = pullRequestRows(100, 1).map((row) => ({
+      ...row,
+      description: "x".repeat(10_000),
+    }));
+    const response = JSON.stringify(rows);
+    expect(Buffer.byteLength(response)).toBeGreaterThan(1_000_000);
+    const { layer } = makeHarness((input) => outputWithin(input.maxOutputBytes, response));
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       const batch = yield* cli.listPullRequests({
@@ -216,12 +213,12 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
 
       assert.strictEqual(batch.items.length, 99);
       assert.isTrue(batch.truncated);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("steps over what it has already handed over, which is all Azure can be told", () =>
-    Effect.gen(function* () {
-      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequests(3, 1))));
+  it.effect("steps over what it has already handed over, which is all Azure can be told", () => {
+    const { layer, argsOfCall } = makeHarness(() => output(pullRequests(3, 1)));
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       yield* cli.listPullRequests({
@@ -238,12 +235,12 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       expect(args).toContain("--skip");
       assert.strictEqual(args[args.indexOf("--skip") + 1], "20");
       expect(args).not.toContain("2026-07-02T00:00:00Z");
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("asks Azure for the author's pull requests by creator", () =>
-    Effect.gen(function* () {
-      mockedExecute.mockReturnValueOnce(Effect.succeed(output(pullRequests(1, 1))));
+  it.effect("asks Azure for the author's pull requests by creator", () => {
+    const { layer, argsOfCall } = makeHarness(() => output(pullRequests(1, 1)));
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       yield* cli.listPullRequests({
@@ -258,23 +255,21 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
 
       expect(argsOfCall(0)).toContain("--creator=ana@acme.dev");
       expect(argsOfCall(0)).toContain("--reviewer=bilal@acme.dev");
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("sends a repository, viewer and author that look like `@path` as text", () =>
-    Effect.gen(function* () {
-      // az has one stdin; it reads each further value from a file that holds the text.
-      const filed = new Map<string, string>();
-      mockedExecute.mockImplementationOnce((input) =>
-        Effect.sync(() => {
-          for (const arg of input.args) {
-            const match = /^(--\w+)=@(.+)$/u.exec(arg);
-            if (match?.[1] === undefined || match[2] === undefined || match[2] === "-") continue;
-            filed.set(match[1], NodeFS.readFileSync(match[2], "utf8"));
-          }
-          return output(pullRequests(1, 1));
-        }),
-      );
+  it.effect("sends a repository, viewer and author that look like `@path` as text", () => {
+    // az has one stdin; it reads each further value from a file that holds the text.
+    const filed = new Map<string, string>();
+    const { layer, calls, argsOfCall } = makeHarness((input) => {
+      for (const arg of input.args) {
+        const match = /^(--\w+)=@(.+)$/u.exec(arg);
+        if (match?.[1] === undefined || match[2] === undefined || match[2] === "-") continue;
+        filed.set(match[1], NodeFS.readFileSync(match[2], "utf8"));
+      }
+      return output(pullRequests(1, 1));
+    });
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       yield* cli.listPullRequests({
@@ -288,7 +283,7 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       });
 
       expect(argsOfCall(0)).toContain("--repository=@-");
-      assert.strictEqual(mockedExecute.mock.calls[0]?.[0].stdin, "@web");
+      assert.strictEqual(calls[0]?.stdin, "@web");
       assert.deepStrictEqual(
         [...filed],
         [
@@ -297,14 +292,14 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
         ],
       );
       expect(argsOfCall(0).filter((arg) => arg.startsWith("@"))).toEqual([]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("reads the signed-in account, which az reports as a bare value", () =>
-    Effect.gen(function* () {
-      mockedExecute.mockReturnValueOnce(
-        Effect.succeed(output(JSON.stringify({ name: "bilal@acme.dev", type: "user" }))),
-      );
+  it.effect("reads the signed-in account, which az reports as a bare value", () => {
+    const { layer, argsOfCall } = makeHarness(() =>
+      output(JSON.stringify({ name: "bilal@acme.dev", type: "user" })),
+    );
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       const viewer = yield* cli.getViewer({ cwd: "/w" });
@@ -319,12 +314,12 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
         "--output",
         "json",
       ]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("sends a description that starts with a dash as one value, not as a flag", () =>
-    Effect.gen(function* () {
-      mockedExecute.mockReturnValue(Effect.succeed(output("{}")));
+  it.effect("sends a description that starts with a dash as one value, not as a flag", () => {
+    const { layer, argsOfCall } = makeHarness(() => output("{}"));
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       yield* cli.updatePullRequest({
@@ -334,14 +329,14 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       });
 
       expect(argsOfCall(0)).toContain("--description=- rewrote the page\n- kept the rest");
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
   it.effect(
     "sends a title or description that looks like `@path` as text, not as a file for az to read",
-    () =>
-      Effect.gen(function* () {
-        mockedExecute.mockReturnValue(Effect.succeed(output("{}")));
+    () => {
+      const { layer, calls, argsOfCall } = makeHarness(() => output("{}"));
+      return Effect.gen(function* () {
         const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
         yield* cli.updatePullRequest({
@@ -360,64 +355,37 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
         });
         expect(fileReads).not.toContain("notes.txt");
         // Each `@` value goes over stdin, which reaches az wherever it runs; one per call.
-        expect(mockedExecute.mock.calls.map(([call]) => call.stdin)).toEqual([
-          "@notes.txt",
-          "@notes.txt",
-        ]);
-      }),
+        expect(calls.map((call) => call.stdin)).toEqual(["@notes.txt", "@notes.txt"]);
+      }).pipe(Effect.provide(layer));
+    },
   );
 
-  it.effect("names the head's blob as what a cleared file was cleared at", () =>
-    Effect.gen(function* () {
-      mockedExecute
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              JSON.stringify({
-                pullRequestId: 42,
-                title: "Add the page",
-                status: "active",
-                sourceRefName: "refs/heads/feat/page",
-                targetRefName: "refs/heads/main",
-                creationDate: "2026-07-01T00:00:00Z",
-                url: "https://dev.azure.com/acme/_apis/git/repositories/web/pullRequests/42",
-                repository: { name: "web", project: { name: "platform" } },
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              JSON.stringify({
-                value: [
-                  {
-                    id: 1,
-                    sourceRefCommit: { commitId: "a".repeat(40) },
-                    commonRefCommit: { commitId: "b".repeat(40) },
-                  },
-                  {
-                    id: 2,
-                    sourceRefCommit: { commitId: "c".repeat(40) },
-                    commonRefCommit: { commitId: "b".repeat(40) },
-                  },
-                ],
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              JSON.stringify({
-                changeEntries: [
-                  { changeType: "edit", item: { path: "/README.md", objectId: "8f80" } },
-                  { changeType: "add", item: { path: "/DEMO.md", objectId: "0ca4" } },
-                ],
-              }),
-            ),
-          ),
-        );
+  it.effect("names the head's blob as what a cleared file was cleared at", () => {
+    const responses = [
+      json(pullRequestRow),
+      json({
+        value: [
+          {
+            id: 1,
+            sourceRefCommit: { commitId: "a".repeat(40) },
+            commonRefCommit: { commitId: "b".repeat(40) },
+          },
+          {
+            id: 2,
+            sourceRefCommit: { commitId: "c".repeat(40) },
+            commonRefCommit: { commitId: "b".repeat(40) },
+          },
+        ],
+      }),
+      json({
+        changeEntries: [
+          { changeType: "edit", item: { path: "/README.md", objectId: "8f80" } },
+          { changeType: "add", item: { path: "/DEMO.md", objectId: "0ca4" } },
+        ],
+      }),
+    ];
+    const { layer, argsOfCall } = makeHarness((_input, index) => output(responses[index] ?? ""));
+    return Effect.gen(function* () {
       const provider = yield* AzureDevOpsPullRequestProvider.make;
 
       assert.strictEqual(provider.capabilities.viewedFiles, "environment");
@@ -432,59 +400,20 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
 
       expect(argsOfCall(2)).toContain("iterationId=2");
       expect([...answer.revisions]).toEqual([["README.md", "8f80"]]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("takes Azure's own word on a file it will not spell out", () =>
-    Effect.gen(function* () {
-      mockedExecute
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              json({
-                pullRequestId: 42,
-                title: "Add the page",
-                status: "active",
-                sourceRefName: "refs/heads/feat/page",
-                targetRefName: "refs/heads/main",
-                creationDate: "2026-07-01T00:00:00Z",
-                url: "https://dev.azure.com/acme/_apis/git/repositories/web/pullRequests/42",
-                repository: { name: "web", project: { name: "platform" } },
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              json({
-                value: [
-                  {
-                    id: 1,
-                    sourceRefCommit: { commitId: "a".repeat(40) },
-                    commonRefCommit: { commitId: "b".repeat(40) },
-                  },
-                ],
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(
-              json({
-                changeEntries: [
-                  { changeType: "add", item: { path: "/logo.png", objectId: "8f80" } },
-                ],
-              }),
-            ),
-          ),
-        )
-        .mockReturnValueOnce(
-          Effect.succeed(
-            output(json({ content: "iVBORw0KGgo=", contentMetadata: { isBinary: true } })),
-          ),
-        );
+  it.effect("takes Azure's own word on a file it will not spell out", () => {
+    const responses = [
+      json(pullRequestRow),
+      json(oneIteration),
+      json({
+        changeEntries: [{ changeType: "add", item: { path: "/logo.png", objectId: "8f80" } }],
+      }),
+      json({ content: "iVBORw0KGgo=", contentMetadata: { isBinary: true } }),
+    ];
+    const { layer, argsOfCall } = makeHarness((_input, index) => output(responses[index] ?? ""));
+    return Effect.gen(function* () {
       const provider = yield* AzureDevOpsPullRequestProvider.make;
 
       const slice = yield* provider.getDiff({
@@ -497,36 +426,34 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       expect(argsOfCall(3)).toContain("includeContentMetadata=true");
       expect(slice.patch).toContain("Binary files a/logo.png and b/logo.png differ");
       assert.isTrue(slice.truncated);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
   it.effect(
     "reads a batch of files from one blobs zip, keeping only what Azure's read would say",
-    () =>
-      Effect.gen(function* () {
-        const id = (digit: string) => digit.repeat(40);
-        const utf8 = (text: string) => new TextEncoder().encode(text);
-        let sent = "";
-        mockedExecute.mockImplementationOnce((input) =>
-          Effect.sync(() => {
-            const flag = (name: string) => input.args[input.args.indexOf(name) + 1] ?? "";
-            sent = NodeFS.readFileSync(flag("--in-file"), "utf8");
-            NodeFS.writeFileSync(
-              flag("--out-file"),
-              streamedZip([
-                { name: id("a"), data: utf8("plain text\n") },
-                { name: id("b"), data: utf8("\uFEFFcafé ✓\n") },
-                { name: id("c"), data: Uint8Array.of(0x89, 0x50, 0x00, 0x01) },
-                // Windows-1252 "café" and UTF-16: Azure decodes these itself.
-                { name: id("d"), data: Uint8Array.of(0x63, 0x61, 0x66, 0xe9) },
-                { name: id("e"), data: Uint8Array.of(0xff, 0xfe, 0x68, 0x00) },
-                { name: id("f"), data: utf8("stored\n"), stored: true },
-                { name: id("9"), data: utf8("never asked for\n") },
-              ]),
-            );
-            return output("");
-          }),
+    () => {
+      const id = (digit: string) => digit.repeat(40);
+      const utf8 = (text: string) => new TextEncoder().encode(text);
+      let sent = "";
+      const { layer, argsOfCall } = makeHarness((input) => {
+        const flag = (name: string) => input.args[input.args.indexOf(name) + 1] ?? "";
+        sent = NodeFS.readFileSync(flag("--in-file"), "utf8");
+        NodeFS.writeFileSync(
+          flag("--out-file"),
+          streamedZip([
+            { name: id("a"), data: utf8("plain text\n") },
+            { name: id("b"), data: utf8("\uFEFFcafé ✓\n") },
+            { name: id("c"), data: Uint8Array.of(0x89, 0x50, 0x00, 0x01) },
+            // Windows-1252 "café" and UTF-16: Azure decodes these itself.
+            { name: id("d"), data: Uint8Array.of(0x63, 0x61, 0x66, 0xe9) },
+            { name: id("e"), data: Uint8Array.of(0xff, 0xfe, 0x68, 0x00) },
+            { name: id("f"), data: utf8("stored\n"), stored: true },
+            { name: id("9"), data: utf8("never asked for\n") },
+          ]),
         );
+        return output("");
+      });
+      return Effect.gen(function* () {
         const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
         const blobs = yield* cli.readBlobs({
@@ -545,11 +472,13 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
           [id("c")]: { contents: "", isBinary: true },
           [id("f")]: { contents: "stored\n", isBinary: false },
         });
-      }),
+      }).pipe(Effect.provide(layer));
+    },
   );
 
-  it.effect("refuses a reviewer az would read as a flag, before running anything", () =>
-    Effect.gen(function* () {
+  it.effect("refuses a reviewer az would read as a flag, before running anything", () => {
+    const { layer, calls } = makeHarness(() => output(""));
+    return Effect.gen(function* () {
       const cli = yield* AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli;
 
       const error = yield* Effect.flip(
@@ -562,7 +491,7 @@ layer("AzureDevOpsPullRequestCli.layer", (it) => {
       );
 
       assert.strictEqual(error._tag, "AzureDevOpsReviewerNameError");
-      assert.strictEqual(mockedExecute.mock.calls.length, 0);
-    }),
-  );
+      assert.strictEqual(calls.length, 0);
+    }).pipe(Effect.provide(layer));
+  });
 });

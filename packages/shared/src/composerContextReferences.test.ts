@@ -101,8 +101,10 @@ describe("attachment-only bootstrap prompts", () => {
     },
   );
 
-  it.each(["Describe the file"])("keeps other text unchanged (%j)", (text) => {
-    expect(restoreAttachmentOnlyBootstrapPrompt(text, true)).toBe(text);
+  it("keeps other text unchanged", () => {
+    expect(restoreAttachmentOnlyBootstrapPrompt("Describe the file", true)).toBe(
+      "Describe the file",
+    );
   });
 });
 
@@ -356,6 +358,20 @@ describe("provider projection", () => {
     expect(projected).toContain("pass this environmentId to che_thread_handoff");
     expect(projected).toContain("link it if needed with che_environment_link");
     expect(projected).not.toMatch(/https?:/);
+  });
+
+  it("keeps inline examples literal but projects bound chips and later prose occurrences", () => {
+    const bound = "[T](che-context://v1/terminal/ctx_t)";
+    const example = "[demo](che-context://v1/file/missing)";
+    const fence = `~~~\n${bound}\n~~~`;
+    const projected = projectComposerContextForProvider({
+      text: `\uFEFF${fence}\n\`${bound}\` \`${example}\` ${example}`,
+      records: [terminal, terminal],
+    });
+    expect(projected.split("\n\n")[0]).toBe(
+      `\uFEFF${fence}\n\`[Terminal: T; ref=ctx_t]\` \`${example}\` [File: demo; ref=missing]`,
+    );
+    expect(projected).toContain('<context kind="terminal" id="ctx_t" unavailable="true"/>');
   });
 
   it("keeps fenced context link examples literal while projecting prose references", () => {

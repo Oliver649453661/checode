@@ -81,6 +81,8 @@ export const ManagedPolicyLimits = Schema.Struct({
   /** Can only turn product analytics off, never force it on. */
   telemetry: Schema.optionalKey(Schema.Boolean),
   browserCookieImport: Schema.optionalKey(Schema.Boolean),
+  browserPasswordImport: Schema.optionalKey(Schema.Boolean),
+  browserAgentCookieAccess: Schema.optionalKey(Schema.Boolean),
   /** `false` turns the preview tunnel off: no client reaches this machine's loopback ports. */
   previewTunnel: Schema.optionalKey(Schema.Boolean),
   /** `false` turns a project's `worktreeLayout` commands off: none runs, approved or not. */
@@ -99,6 +101,8 @@ export const ManagedPolicySummaryLimits = Schema.Struct({
   webhookTasks: Schema.optionalKey(Schema.Boolean),
   telemetry: Schema.optionalKey(Schema.Boolean),
   browserCookieImport: Schema.optionalKey(Schema.Boolean),
+  browserPasswordImport: Schema.optionalKey(Schema.Boolean),
+  browserAgentCookieAccess: Schema.optionalKey(Schema.Boolean),
   previewTunnel: Schema.optionalKey(Schema.Boolean),
   worktreeLayoutCommands: Schema.optionalKey(Schema.Boolean),
   providers: Schema.optionalKey(
@@ -215,6 +219,8 @@ const CAPABILITY_LABELS = {
   connect: "Cheche Connect",
   webhookTasks: "webhook tasks",
   browserCookieImport: "importing browser cookies",
+  browserPasswordImport: "importing browser passwords",
+  browserAgentCookieAccess: "agent access to browser cookies and page scripts",
   previewTunnel: "opening this machine's local servers on other devices",
   worktreeLayoutCommands: "project worktree layout commands",
 } as const;

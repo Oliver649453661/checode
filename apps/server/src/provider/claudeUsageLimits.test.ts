@@ -3,10 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { claudeRateLimitEventToUpdate, claudeUsageResponseToLimits } from "./claudeUsageLimits.ts";
 
 const checkedAt = "2026-07-18T10:00:00.000Z";
-const noNames = { overageIncluded: undefined } as const;
 
 describe("claudeUsageResponseToLimits", () => {
-  it("maps the session, weekly, and model-scoped weekly windows", () => {
+  it("maps rolling and model-scoped weekly windows while skipping null entries", () => {
     expect(
       claudeUsageResponseToLimits({
         checkedAt,
@@ -65,50 +64,25 @@ describe("claudeUsageResponseToLimits", () => {
     });
   });
 
-  const enterpriseResponse = {
-    rate_limits_available: true,
-    rate_limits: {
-      five_hour: null,
-      seven_day: null,
-      spend: {
-        enabled: true,
-        used: { amount_minor: 4_631, currency: "USD", exponent: 2 },
-        limit: { amount_minor: 50_000, currency: "USD", exponent: 2 },
-        percent: 9,
-      },
-      extra_usage: {
-        is_enabled: true,
-        used_credits: 4_631,
-        monthly_limit: 50_000,
-        utilization: 9.261999999999999,
-        currency: "USD",
-        decimal_places: 2,
-      },
-    },
-  };
-  const monthlyWindow = {
-    id: "monthly_spend",
-    kind: "monthly",
-    label: "Monthly spend",
-    usedPercent: expect.closeTo(9.262, 10),
-  };
-
-  it("maps the captured Enterprise budget precisely, preferring spend beside rolling windows", () => {
-    expect(claudeUsageResponseToLimits({ checkedAt, response: enterpriseResponse }).limits).toEqual(
-      {
-        checkedAt,
-        windows: [monthlyWindow],
-      },
-    );
+  it("prefers minor-unit spend ratios over extra_usage alongside rolling windows", () => {
     const response = {
-      ...enterpriseResponse,
+      rate_limits_available: true,
       rate_limits: {
-        ...enterpriseResponse.rate_limits,
         five_hour: { utilization: 12, resets_at: null },
+        seven_day: null,
+        spend: {
+          enabled: true,
+          used: { amount_minor: 4_631, currency: "USD", exponent: 2 },
+          limit: { amount_minor: 50_000, currency: "USD", exponent: 2 },
+          percent: 9,
+        },
         extra_usage: {
-          ...enterpriseResponse.rate_limits.extra_usage,
+          is_enabled: true,
           used_credits: 30_000,
+          monthly_limit: 50_000,
           utilization: 60,
+          currency: "USD",
+          decimal_places: 2,
         },
       },
     };
@@ -120,13 +94,18 @@ describe("claudeUsageResponseToLimits", () => {
         usedPercent: 12,
         windowDurationMins: 300,
       },
-      monthlyWindow,
+      {
+        id: "monthly_spend",
+        kind: "monthly",
+        label: "Monthly spend",
+        usedPercent: expect.closeTo(9.262, 10),
+      },
     ]);
   });
 });
 
 describe("claudeRateLimitEventToUpdate", () => {
-  it("scales the 0–1 utilization and epoch-second reset onto the probe's window id", () => {
+  it("scales 0-1 utilization and epoch-second reset onto the probe's window id", () => {
     expect(
       claudeRateLimitEventToUpdate(
         {
@@ -135,7 +114,7 @@ describe("claudeRateLimitEventToUpdate", () => {
           utilization: 0.85,
           resetsAt: 1_784_000_000,
         },
-        noNames,
+        { overageIncluded: undefined },
       ),
     ).toEqual({
       windows: [

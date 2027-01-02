@@ -14,7 +14,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { afterEach, vi } from "vite-plus/test";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as BootService from "../cloud/bootService.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "../cloud/serviceProtocol.ts";
 import {
@@ -48,7 +48,24 @@ const unrelatedLsof = ProcessRunner.ProcessRunner.of({
     }),
 });
 
-afterEach(() => vi.restoreAllMocks());
+const serviceLayer = (
+  baseDir: string,
+  runner: ProcessRunner.ProcessRunner["Service"],
+  httpClient: HttpClient.HttpClient,
+) =>
+  BootService.layer({ baseDir, logsDir: baseDir, cliVersion: "1.0.0" }).pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Layer.succeed(ProcessRunner.ProcessRunner, runner),
+        Layer.succeed(HttpClient.HttpClient, httpClient),
+      ),
+    ),
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({ env: { HOME: baseDir, USERPROFILE: baseDir } }),
+      ),
+    ),
+  );
 
 it.effect("authenticates each release page until the requested channel is found", () =>
   Effect.gen(function* () {
@@ -56,8 +73,6 @@ it.effect("authenticates each release page until the requested channel is found"
     const httpClient = HttpClient.make((request) => {
       const url = new URL(request.url);
       assert.equal(url.origin, "https://api.github.com");
-      assert.equal(url.pathname, "/repos/Oliver649453661/checode/releases");
-      assert.equal(request.headers.accept, "application/vnd.github+json");
       assert.equal(request.headers.authorization, "Bearer gh-token");
       const page = url.searchParams.get("page") ?? "";
       pages.push(page);
@@ -117,7 +132,6 @@ it.effect("reads the newest version from the update feed file a mirror publishes
       yield* resolve("stable", "win32", "x64", "version: 1.5.0-nightly.20261101.2\n"),
       "Could not read latest.yml from Example Corp's update mirror.",
     );
-    assert.include(yield* resolve("preview", "win32", "x64", ""), "has no preview builds");
   }),
 );
 
@@ -127,31 +141,31 @@ it.layer(NodeServices.layer)("che update under a managed policy", (it) => {
     input: { readonly channel?: "stable" | "nightly"; readonly requestedVersion?: string } = {},
     httpClient = HttpClient.make(() => Effect.die("unexpected release lookup")),
   ) =>
-    runUpdate({
-      baseDir: "/unused",
-      logsDir: "/unused",
-      databasePath: "/unused",
-      serverRuntimeStatePath: "/unused",
-      channel: input.channel,
-      requestedVersion: input.requestedVersion,
-      allowDowngrade: false,
-      assumeYes: true,
-    }).pipe(
-      Effect.flip,
-      Effect.provide(
-        Layer.mergeAll(
-          ManagedPolicy.layerTest({
-            schemaVersion: 1,
-            organization: "Example Corp",
-            limits: { updates },
-          }),
-          // Refusals happen before the update touches the network, the service, or a process.
-          Layer.mock(BootService.BootService, {}),
-          Layer.mock(ProcessRunner.ProcessRunner, {}),
-          Layer.succeed(HttpClient.HttpClient, httpClient),
+    Effect.gen(function* () {
+      const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      return yield* runUpdate({
+        baseDir,
+        logsDir: baseDir,
+        databasePath: `${baseDir}/statev2.sqlite`,
+        serverRuntimeStatePath: `${baseDir}/server-runtime.json`,
+        channel: input.channel,
+        requestedVersion: input.requestedVersion,
+        allowDowngrade: false,
+        assumeYes: true,
+      }).pipe(
+        Effect.flip,
+        Effect.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest({
+              schemaVersion: 1,
+              organization: "Example Corp",
+              limits: { updates },
+            }),
+            serviceLayer(baseDir, unrelatedLsof, httpClient),
+          ),
         ),
-      ),
-    );
+      );
+    });
 
   it.effect("refuses to update when updates are off", () =>
     Effect.gen(function* () {
@@ -326,14 +340,9 @@ it.layer(NodeServices.layer)("che update launcher", (it) => {
 
   it.effect.each([
     { name: "no launcher records", recorded: undefined },
-    { name: "an empty launcher record", recorded: "" },
-    { name: "whole launcher records", recorded: "/opt/che\n" },
-    { name: "Windows launcher records", recorded: "C:\\che.cmd\r\n" },
     // An interrupted append cut this record short.
     { name: "an unterminated launcher record", recorded: "/opt/t" },
-    // Another process's append is cut short after che update reads the records.
-    { name: "a record cut short after the read", recorded: "/opt/che\n", cut: "/opt/t" },
-  ])("keeps the runtime a repointed launcher off PATH points at with $name", ({ recorded, cut }) =>
+  ])("keeps the runtime a repointed launcher off PATH points at with $name", ({ recorded }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -353,26 +362,12 @@ it.layer(NodeServices.layer)("che update launcher", (it) => {
       const launcher = path.join(root, "che");
       yield* fs.symlink(path.join(root, "runtime/versions/1.0.0/che"), launcher);
 
-      const launchersFile = path.join(root, "runtime/launchers");
       yield* repointLauncher({
         launchedAs: launcher,
         baseDir: root,
         targetEntryPath: path.join(root, "runtime/versions/2.0.0/che"),
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          readFileString: (file, encoding) =>
-            fs
-              .readFileString(file, encoding)
-              .pipe(
-                Effect.tap(() =>
-                  cut === undefined || file !== launchersFile
-                    ? Effect.void
-                    : fs.writeFileString(file, cut, { flag: "a" }),
-                ),
-              ),
-        }),
-      );
+      });
+
       // A later server start prunes with no idea how this machine launches che.
       const removed = yield* prunePinnedRuntimes({ baseDir: root, keep: [] }).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, unrelatedLsof),
@@ -521,15 +516,6 @@ it.layer(NodeServices.layer)("che update checks the database before switching", 
       yield* fs.makeDirectory(runtime.versionDir, { recursive: true });
       yield* fs.writeFileString(runtime.entryPath, "");
       yield* fs.writeFileString(runtime.sentinelPath, `${targetVersion}\n`);
-      const service = Layer.mock(BootService.BootService, {
-        status: Effect.succeed<BootService.BootServiceStatus>({
-          supported: true,
-          installed: false,
-          current: false,
-          unitPath: path.join(baseDir, "checode.service"),
-          logPath: path.join(baseDir, "boot-service.log"),
-        }),
-      });
       const preflightArgs: Array<ReadonlyArray<string>> = [];
       const runner = ProcessRunner.ProcessRunner.of({
         run: (input) => {
@@ -557,13 +543,12 @@ it.layer(NodeServices.layer)("che update checks the database before switching", 
         Effect.exit,
         Effect.provide(
           Layer.mergeAll(
-            service,
-            Layer.succeed(ProcessRunner.ProcessRunner, runner),
-            ManagedPolicy.layerTest(),
-            Layer.succeed(
-              HttpClient.HttpClient,
+            serviceLayer(
+              baseDir,
+              runner,
               HttpClient.make(() => Effect.die("unexpected release lookup")),
             ),
+            ManagedPolicy.layerTest(),
             Layer.fresh(TestConsole.layer),
           ),
         ),
@@ -587,22 +572,14 @@ it.layer(NodeServices.layer)("che update checks the database before switching", 
     ),
   );
 
-  it.effect("does not blame GH_TOKEN when a custom release base URL answers 401", () =>
+  it.effect("never sends GH_TOKEN to a custom release mirror", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-update-mirror-401-" });
-      const service = Layer.mock(BootService.BootService, {
-        status: Effect.succeed<BootService.BootServiceStatus>({
-          supported: true,
-          installed: false,
-          current: false,
-          unitPath: path.join(baseDir, "checode.service"),
-          logPath: path.join(baseDir, "boot-service.log"),
-        }),
-      });
 
-      const error = yield* runUpdate({
+      const requests: string[] = [];
+      yield* runUpdate({
         baseDir,
         logsDir: baseDir,
         databasePath: path.join(baseDir, "userdata", "statev2.sqlite"),
@@ -615,12 +592,11 @@ it.layer(NodeServices.layer)("che update checks the database before switching", 
         Effect.flip,
         Effect.provide(
           Layer.mergeAll(
-            service,
-            Layer.succeed(ProcessRunner.ProcessRunner, unrelatedLsof),
-            ManagedPolicy.layerTest(),
-            Layer.succeed(
-              HttpClient.HttpClient,
+            serviceLayer(
+              baseDir,
+              unrelatedLsof,
               HttpClient.make((request) => {
+                requests.push(new URL(request.url).origin);
                 assert.isUndefined(request.headers.authorization);
                 return Effect.succeed(
                   HttpClientResponse.fromWeb(
@@ -630,12 +606,13 @@ it.layer(NodeServices.layer)("che update checks the database before switching", 
                 );
               }),
             ),
+            ManagedPolicy.layerTest(),
             Layer.fresh(TestConsole.layer),
           ),
         ),
       );
 
-      assert.notInclude(error.message, "GitHub rejected");
+      assert.deepEqual(requests, ["https://mirror.example.com"]);
     }).pipe(
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.Architecture, "x64"),

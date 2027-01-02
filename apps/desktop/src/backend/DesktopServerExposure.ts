@@ -67,14 +67,34 @@ const normalizeOptionalHost = (value: string | undefined): string | undefined =>
   return normalized && normalized.length > 0 ? normalized : undefined;
 };
 
+/** RFC 2544 198.18.0.0/15: proxy and VPN TUN adapters use it for fake-IP routing, so other devices cannot reach it. */
+const isBenchmarkingAddressHost = (address: string): boolean => {
+  const parts = address.split(".");
+  if (parts.length !== 4 || parts.some((part) => !/^\d+$/.test(part))) return false;
+  const octets = parts.map(Number);
+  return (
+    octets.every((octet) => octet >= 0 && octet <= 255) &&
+    octets[0] === 198 &&
+    octets[1]! >= 18 &&
+    octets[1]! <= 19
+  );
+};
+
 const isUsableLanIpv4Address = (address: string): boolean =>
   !address.startsWith("127.") &&
   !address.startsWith("169.254.") &&
+  !isBenchmarkingAddressHost(address) &&
   !isTailscaleIpv4Address(address);
 
-// Private bridges and VM adapters are fallbacks; host bridges can carry the real LAN address.
 const HOST_ONLY_INTERFACE =
-  /^(bridge\d|utun|ipsec|ppp|tun|tap|wg|docker|br-|veth|virbr|vmnet|vboxnet|VirtualBox|VMware)/;
+  /^(bridge\d|utun|ipsec|ppp|tun|tap|wg|docker|br-[0-9a-f]{12}$|veth|virbr|vmnet|vboxnet|VirtualBox|VMware)/;
+
+// Hyper-V external switches also use vEthernet and can carry the host's LAN address.
+const isHostOnlyInterface = (name: string): boolean =>
+  HOST_ONLY_INTERFACE.test(name) ||
+  name === "vEthernet (Default Switch)" ||
+  name === "vEthernet (WSL)" ||
+  name === "vEthernet (WSL (Hyper-V firewall))";
 
 const isHttpsEndpointUrl = (value: string): boolean => {
   try {
@@ -101,8 +121,11 @@ const resolveLanAdvertisedHost = (
       )
       .map((address) => ({ name, address: address.address })),
   );
+  // An isolated `br-*` bridge can be listed before the NIC, so `br-*` is the last real choice.
   const preferred =
-    lanAddresses.find(({ name }) => !HOST_ONLY_INTERFACE.test(name)) ?? lanAddresses[0];
+    lanAddresses.find(({ name }) => !isHostOnlyInterface(name) && !name.startsWith("br-")) ??
+    lanAddresses.find(({ name }) => !isHostOnlyInterface(name)) ??
+    lanAddresses[0];
   return preferred?.address ?? null;
 };
 
@@ -251,13 +274,6 @@ export const DesktopServerExposureSetModeError = Schema.Union([
 ]);
 export type DesktopServerExposureSetModeError = typeof DesktopServerExposureSetModeError.Type;
 
-export const DesktopServerExposureError = Schema.Union([
-  DesktopServerExposureNoNetworkAddressError,
-  DesktopServerExposureModePersistenceError,
-  DesktopTailscaleServePersistenceError,
-]);
-export type DesktopServerExposureError = typeof DesktopServerExposureError.Type;
-
 export interface DesktopServerExposureBackendConfig {
   readonly port: number;
   readonly bindHost: string;
@@ -375,7 +391,7 @@ function resolveRuntimeState(input: {
   readonly advertisedHostOverride: Option.Option<string>;
 }): ResolvedRuntimeState {
   const advertisedHostOverride = Option.getOrUndefined(input.advertisedHostOverride);
-  const requestedExposure = resolveDesktopServerExposure({
+  const exposure = resolveDesktopServerExposure({
     mode: input.requestedMode,
     port: input.port,
     networkInterfaces: input.networkInterfaces,
@@ -383,21 +399,13 @@ function resolveRuntimeState(input: {
   });
   const unavailable =
     input.requestedMode === "network-accessible" &&
-    requestedExposure.endpointUrl === null &&
+    exposure.endpointUrl === null &&
     !Object.values(input.networkInterfaces).some((addresses) =>
       addresses?.some(
         (address) =>
           !address.internal && address.family === "IPv4" && isTailscaleIpv4Address(address.address),
       ),
     );
-  const exposure = unavailable
-    ? resolveDesktopServerExposure({
-        mode: "local-only",
-        port: input.port,
-        networkInterfaces: input.networkInterfaces,
-        ...(advertisedHostOverride ? { advertisedHostOverride } : {}),
-      })
-    : requestedExposure;
 
   return {
     state: runtimeStateFromResolvedExposure({
@@ -485,13 +493,17 @@ export const make = Effect.gen(function* () {
 
   // The server refuses to bind wider than the policy's clients allow, so network access or Serve
   // saved before the policy would keep the backend from starting. The backend runs without them;
-  // the saved choice stays for when the policy allows it.
-  const remoteAllowed = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
-    Effect.map((found) => found?.document.limits?.clients?.includes("remote") ?? true),
-    Effect.orElseSucceed(() => false),
+  // the saved choice stays for when the policy allows it. Read lazily so native policy helpers do
+  // not load during pre-ready layer construction.
+  const managedPolicy = yield* DesktopManagedPolicy.DesktopManagedPolicy;
+  const remoteAllowed = yield* Effect.cached(
+    managedPolicy.read.pipe(
+      Effect.map((found) => found?.document.limits?.clients?.includes("remote") ?? true),
+      Effect.orElseSucceed(() => false),
+    ),
   );
-  const withinPolicy = (settings: DesktopAppSettings.DesktopSettings) =>
-    remoteAllowed
+  const withinPolicy = (settings: DesktopAppSettings.DesktopSettings, allowed: boolean) =>
+    allowed
       ? settings
       : { ...settings, serverExposureMode: "local-only" as const, tailscaleServeEnabled: false };
 
@@ -502,20 +514,28 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const getState = readNetworkInterfaces.pipe(
-    Effect.flatMap(readCurrentState),
-    Effect.map(toContractState),
-  );
+  const getState = Effect.gen(function* () {
+    yield* remoteAllowed;
+    const currentNetworkInterfaces = yield* readNetworkInterfaces;
+    const state = yield* readCurrentState(currentNetworkInterfaces);
+    return toContractState(state);
+  });
   const backendConfig = Ref.get(stateRef).pipe(Effect.map(toBackendConfig));
 
   const configureFromSettings = Effect.fn("desktop.serverExposure.configureFromSettings")(
     function* ({ port }: { readonly port: number }) {
       yield* Effect.annotateCurrentSpan({ port });
-      const settings = yield* desktopSettings.get;
-      const currentNetworkInterfaces = yield* readNetworkInterfaces;
+      const [settings, allowed, currentNetworkInterfaces] = yield* Effect.all([
+        desktopSettings.get,
+        remoteAllowed,
+        readNetworkInterfaces,
+      ]);
+      const effectiveSettings = withinPolicy(settings, allowed);
+      // Binds every interface even before an address exists, so a network that connects after
+      // launch works without a restart.
       const resolved = resolveRuntimeState({
-        requestedMode: withinPolicy(settings).serverExposureMode,
-        settings: withinPolicy(settings),
+        requestedMode: effectiveSettings.serverExposureMode,
+        settings: effectiveSettings,
         port,
         networkInterfaces: currentNetworkInterfaces,
         advertisedHostOverride: config.desktopLanHostOverride,
@@ -530,15 +550,21 @@ export const make = Effect.gen(function* () {
   ) {
     yield* Effect.annotateCurrentSpan({ mode });
     const previous = yield* Ref.get(stateRef);
-    const currentSettings = yield* desktopSettings.get;
-    const nextSettings = {
-      ...currentSettings,
-      serverExposureMode: mode,
-    };
-    const currentNetworkInterfaces = yield* readNetworkInterfaces;
+    const [currentSettings, allowed, currentNetworkInterfaces] = yield* Effect.all([
+      desktopSettings.get,
+      remoteAllowed,
+      readNetworkInterfaces,
+    ]);
+    const effectiveSettings = withinPolicy(
+      {
+        ...currentSettings,
+        serverExposureMode: mode,
+      },
+      allowed,
+    );
     const resolved = resolveRuntimeState({
-      requestedMode: withinPolicy(nextSettings).serverExposureMode,
-      settings: withinPolicy(nextSettings),
+      requestedMode: effectiveSettings.serverExposureMode,
+      settings: effectiveSettings,
       port: previous.port,
       networkInterfaces: currentNetworkInterfaces,
       advertisedHostOverride: config.desktopLanHostOverride,
@@ -561,7 +587,8 @@ export const make = Effect.gen(function* () {
     yield* Ref.set(stateRef, resolved.state);
     return {
       state: toContractState(resolved.state),
-      requiresRelaunch: change.changed || requiresBackendRelaunch(previous, resolved.state),
+      requiresRelaunch:
+        requiresBackendRelaunch(previous, resolved.state) || (allowed && change.changed),
     };
   }, changePermit.withPermit);
 
@@ -587,16 +614,22 @@ export const make = Effect.gen(function* () {
           ),
         );
 
-      const nextState = yield* Ref.updateAndGet(stateRef, (current) => ({
-        ...current,
-        tailscaleServeEnabled: withinPolicy(result.settings).tailscaleServeEnabled,
-        tailscaleServePort: result.settings.tailscaleServePort,
-      }));
+      const allowed = yield* remoteAllowed;
+      const [previousTailscaleServeEnabled, nextState] = yield* Ref.modify(stateRef, (current) => {
+        const next = {
+          ...current,
+          tailscaleServeEnabled: withinPolicy(result.settings, allowed).tailscaleServeEnabled,
+          tailscaleServePort: result.settings.tailscaleServePort,
+        };
+        return [[current.tailscaleServeEnabled, next] as const, next];
+      });
 
       return {
         state: toContractState(nextState),
         // Serve runs at startup, so re-enabling an already-saved setting must still relaunch to retry.
-        requiresRelaunch: result.changed || nextState.tailscaleServeEnabled,
+        requiresRelaunch:
+          (allowed ? result.changed : previousTailscaleServeEnabled) ||
+          nextState.tailscaleServeEnabled,
       };
     },
     changePermit.withPermit,

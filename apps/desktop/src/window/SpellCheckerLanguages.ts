@@ -9,6 +9,18 @@ const baseLanguage = (tag: string): string => tag.toLowerCase().split("-")[0]!;
 const findExactLanguage = (tag: string, available: ReadonlyArray<string>): string | undefined =>
   available.find((language) => language.toLowerCase() === tag);
 
+const findExactOrRegionLanguage = (
+  tag: string,
+  available: ReadonlyArray<string>,
+): string | undefined => {
+  if (!tag.includes("-")) return undefined;
+  const exact = findExactLanguage(tag, available);
+  if (exact) return exact;
+  // Windows reports script subtags (e.g. en-Latn-GB) that Chromium dictionary ids omit.
+  const parts = tag.split("-");
+  return parts.length >= 3 ? findExactLanguage(`${parts[0]}-${parts[2]}`, available) : undefined;
+};
+
 const findBaseLanguage = (base: string, available: ReadonlyArray<string>): string | undefined =>
   available.find((language) => language.toLowerCase() === base) ??
   available.find((language) => language.toLowerCase().startsWith(`${base}-`));
@@ -27,9 +39,7 @@ export const resolveSpellCheckerLanguages = (
   const tags = preferredSystemLanguages.map(normalizeLanguageTag);
   // GLib follows en_GB with a generated "en", and Chromium's "en" is the en-US dictionary, so a tag
   // without a region is only a fallback and must not add another dictionary for its language.
-  const exactMatches = tags.map((tag) =>
-    tag.includes("-") ? findExactLanguage(tag, available) : undefined,
-  );
+  const exactMatches = tags.map((tag) => findExactOrRegionLanguage(tag, available));
   const coveredBases = new Set(
     exactMatches.flatMap((match) => (match ? [baseLanguage(match)] : [])),
   );

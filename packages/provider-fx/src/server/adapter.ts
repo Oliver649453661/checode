@@ -1,8 +1,9 @@
-import * as HostProcess from "@cheche/shared/HostProcess";
 import {
-  resolveEffectiveProviderBinary,
-  withInAppProviderEnvironment,
-} from "@cheche/shared/DataHome";
+  mergeEnvironmentVariables,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { resolveEffectiveProviderBinary } from "@cheche/shared/DataHome";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
 import { type OrchestrationV2ProviderCapabilities } from "@cheche/contracts";
 import { FxSettings } from "../settings.ts";
@@ -33,7 +34,6 @@ import {
   makeFxAcpRuntime,
   withFxSessionMode,
 } from "./acpSupport.ts";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import type * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import type * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
@@ -215,11 +215,13 @@ function makeFxAcpAdapterFlavor(options: FxAdapterV2Options): AcpAdapterV2Flavor
   const makeRuntime =
     options.makeRuntime ??
     (({ runtimePolicy: _runtimePolicy, processEnvironment, ...input }: AcpAdapterV2RuntimeInput) =>
-      makeFxAcpRuntime({
-        ...input,
-        fxSettings: options.settings,
-        environment: { ...options.environment, ...processEnvironment },
-      }));
+      Effect.flatMap(HostProcess.Platform, (platform) =>
+        makeFxAcpRuntime({
+          ...input,
+          fxSettings: options.settings,
+          environment: mergeEnvironmentVariables(options.environment, processEnvironment, platform),
+        }),
+      ));
   // A runtime serves one folder; "Default" resolves there.
   const runtimeCwds = new WeakMap<AcpSessionRuntime.AcpSessionRuntime["Service"], string>();
   return {
@@ -288,11 +290,11 @@ export const makeFxAdapterV2Driver = (
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-      const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
+      const environment = yield* resolveInAppProviderEnvironment(
+        host.paths.baseDir,
         input.environment,
         hostEnvironment,
       );
-      const environment = withInAppProviderEnvironment(host.paths.baseDir, mergedEnvironment);
       const settings: FxSettings = {
         ...input.config,
         enabled: input.enabled,

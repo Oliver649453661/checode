@@ -1,23 +1,31 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import * as NodeOS from "node:os";
 
-import { ExternalLauncherBrowserSpawnError } from "@cheche/contracts";
+import { DEFAULT_SIGNAL_EXPORT } from "@cheche/shared/observability";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as OtelEnvironment from "@cheche/shared/otelEnvironment";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestConsole from "effect/testing/TestConsole";
 
-import { DEFAULT_SIGNAL_EXPORT } from "@cheche/shared/observability";
-import * as OtelEnvironment from "@cheche/shared/otelEnvironment";
-
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ServerLogger from "./serverLogger.ts";
 import {
@@ -28,8 +36,6 @@ import {
 } from "./serverRuntimeStartup.ts";
 
 interface ExportedRequest {
-  readonly url: string;
-  readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
 }
 
@@ -39,8 +45,6 @@ const layerCollector = (requests: Array<ExportedRequest>) =>
     HttpClient.make((request) =>
       Effect.sync(() => {
         requests.push({
-          url: request.url,
-          headers: request.headers,
           body:
             request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "",
         });
@@ -53,9 +57,12 @@ const layerConfig = (overrides: Partial<ServerConfig.ServerConfig["Service"]>) =
   Layer.effect(
     ServerConfig.ServerConfig,
     Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const baseDir = path.join(NodeOS.tmpdir(), "che-server-logger-test");
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "che-server-logger-test-",
+      });
       const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, undefined);
+      yield* fileSystem.makeDirectory(derivedPaths.stateDir, { recursive: true });
       return ServerConfig.make({
         logLevel: "Info",
         traceMinLevel: "Info",
@@ -92,16 +99,20 @@ const layerConfig = (overrides: Partial<ServerConfig.ServerConfig["Service"]>) =
         ...overrides,
       });
     }),
-  ).pipe(Layer.provide(NodePath.layer));
+  ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provide(NodePath.layer), Layer.orDie);
 
-/**
- * Runs `program` (one log line by default) inside a span so the tracer logger
- * has somewhere to attach an event, then reports both what the collector
- * received and what landed on the span.
- */
+const layerBrowserSpawner = (spawn: ChildProcessSpawner.ChildProcessSpawner["Service"]["spawn"]) =>
+  ExternalLauncher.layer.pipe(
+    Layer.provide(
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, ChildProcessSpawner.make(spawn)),
+    ),
+    Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+    Layer.provide(NodeServices.layer),
+  );
+
 const logInSpanThrough = (
   overrides: Partial<ServerConfig.ServerConfig["Service"]>,
-  program: Effect.Effect<void> = Effect.log("server logger under test"),
+  program: Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const requests: Array<ExportedRequest> = [];
@@ -131,18 +142,21 @@ const logInSpanThrough = (
     return { requests, spans };
   });
 
-describe("ServerLoggerLive", () => {
-  it.effect("exports logged request failures without their connection tickets", () =>
+const pairingToken = "PAIRTOKEN7Q4K9";
+const pairingUrl = `http://localhost:3773/pair#token=${pairingToken}`;
+const otlpLogsUrl = "https://collector.example.com/v1/logs";
+
+describe("ServerLoggerLive redaction", () => {
+  it.effect("redacts connection tickets from exported request failures", () =>
     Effect.gen(function* () {
       const { requests } = yield* logInSpanThrough(
-        { otlpLogsUrl: "https://collector.example.com/v1/logs" },
+        { otlpLogsUrl },
         Effect.logError(
           Cause.die(
             new Error("RequestParseError (GET /ws?wsTicket=ticket-secret&dpop=proof-secret)"),
           ),
         ),
       );
-
       const body = requests.map((request) => request.body).join("\n");
       assert.include(body, "wsTicket=<redacted>&dpop=<redacted>");
       assert.notInclude(body, "ticket-secret");
@@ -150,92 +164,101 @@ describe("ServerLoggerLive", () => {
     }),
   );
 
-  describe("startup pairing URL", () => {
-    const pairingToken = "PAIRTOKEN7Q4K9";
-    const pairingUrl = `http://localhost:3773/pair#token=${pairingToken}`;
-    const announce = announceStartupPairingUrl(pairingUrl).pipe(
-      Effect.andThen(logBrowserAutoOpenUnavailable),
-    );
+  it.effect("prints the pairing URL without exporting its token to OTLP logs", () =>
+    Effect.gen(function* () {
+      const { requests } = yield* logInSpanThrough(
+        { otlpLogsUrl },
+        announceStartupPairingUrl(pairingUrl).pipe(Effect.andThen(logBrowserAutoOpenUnavailable)),
+      );
+      const body = requests.map((request) => request.body).join("\n");
+      assert.include(body, "Authentication required");
+      assert.notInclude(body, pairingToken);
+      const printed = (yield* TestConsole.logLines).map((line) =>
+        Array.isArray(line) ? line.join(" ") : String(line),
+      );
+      assert.isTrue(printed.some((line) => line.includes(`pairingUrl: ${pairingUrl}`)));
+    }).pipe(Effect.provide(TestConsole.layer)),
+  );
 
-    it.effect("prints the full URL but keeps its token out of exported log records", () =>
-      Effect.gen(function* () {
-        const { requests } = yield* logInSpanThrough(
-          { otlpLogsUrl: "https://collector.example.com/v1/logs" },
-          announce,
+  it.effect("opens the browser without putting the pairing token on the command line", () =>
+    Effect.gen(function* () {
+      const launched: Array<ReadonlyArray<string>> = [];
+      const configLayer = layerConfig({ host: "localhost", port: 3773 });
+      const authLayer = EnvironmentAuth.layer.pipe(
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ServerEnvironment.layerIdentity),
+        Layer.provideMerge(configLayer),
+        Layer.provide(NodeCrypto.layer),
+      );
+      const launcherLayer = layerBrowserSpawner((command) => {
+        if (command._tag === "StandardCommand") {
+          launched.push([String(command.command), ...command.args.map(String)]);
+        }
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            stdout: Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void),
+          }),
         );
+      });
+      yield* openStartupBrowser.pipe(
+        Effect.provide(Layer.mergeAll(authLayer, launcherLayer)),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      assert.deepStrictEqual(launched, [["xdg-open", "http://localhost:3773"]]);
+      const printed = (yield* TestConsole.logLines).map((line) =>
+        Array.isArray(line) ? line.join(" ") : String(line),
+      );
+      assert.isTrue(printed.some((line) => line.includes("http://localhost:3773/pair#token=")));
+    }).pipe(Effect.provide(TestConsole.layer)),
+  );
 
-        const body = requests.map((request) => request.body).join("\n");
-        assert.include(body, "Authentication required");
-        assert.notInclude(body, pairingToken);
-        const printed = (yield* TestConsole.logLines).map((line) =>
-          Array.isArray(line) ? line.join(" ") : String(line),
-        );
-        assert.isTrue(printed.some((line) => line.includes(`pairingUrl: ${pairingUrl}`)));
-      }).pipe(Effect.provide(TestConsole.layer)),
-    );
-
-    it.effect("prints the pairing URL and opens the browser on the server's own URL", () =>
-      Effect.gen(function* () {
-        const launched: Array<string> = [];
-        yield* openStartupBrowser.pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              layerConfig({ host: "localhost", port: 3773 }),
-              Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-                issueStartupPairingUrl: (baseUrl) =>
-                  Effect.succeed(`${baseUrl}/pair#token=${pairingToken}`),
-              }),
-              Layer.mock(ExternalLauncher.ExternalLauncher)({
-                launchBrowser: (target) => Effect.sync(() => void launched.push(target)),
-              }),
+  it.effect("keeps the pairing token out of traces when browser launch fails", () =>
+    Effect.gen(function* () {
+      const failingLaunch = maybeOpenBrowser(pairingUrl).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerConfig({ noBrowser: false }),
+            layerBrowserSpawner(() =>
+              Effect.fail(
+                PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "ChildProcess",
+                  method: "spawn",
+                  pathOrDescriptor: "xdg-open",
+                  cause: new Error("spawn xdg-open ENOENT"),
+                }),
+              ),
             ),
           ),
-        );
-
-        // Another OS account can read a launcher's command line, so the token stays off it.
-        assert.deepStrictEqual(launched, ["http://localhost:3773"]);
-        const printed = (yield* TestConsole.logLines).map((line) =>
-          Array.isArray(line) ? line.join(" ") : String(line),
-        );
-        assert.isTrue(printed.some((line) => line.includes(`pairingUrl: ${pairingUrl}`)));
-      }).pipe(Effect.provide(TestConsole.layer)),
-    );
-
-    it.effect("keeps the token out of traces when the browser fails to open", () =>
-      Effect.gen(function* () {
-        const failingLaunch = maybeOpenBrowser(pairingUrl).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              layerConfig({ noBrowser: false }),
-              Layer.mock(ExternalLauncher.ExternalLauncher)({
-                launchBrowser: (target) =>
-                  Effect.fail(
-                    new ExternalLauncherBrowserSpawnError({
-                      target,
-                      command: "xdg-open",
-                      args: [target],
-                      cause: new Error("spawn xdg-open ENOENT"),
-                    }),
-                  ).pipe(Effect.withSpan("externalLauncher.launchBrowser")),
-              }),
-            ),
-          ),
-        );
-        const { spans } = yield* logInSpanThrough({}, failingLaunch);
-
-        const recorded = JSON.stringify(
-          spans.map((span) => ({
-            name: span.name,
-            events: span.events.map(([name, , attributes]) => [name, attributes]),
-            exit:
-              span.status._tag === "Ended" && Exit.isFailure(span.status.exit)
-                ? Cause.pretty(span.status.exit.cause)
-                : null,
-          })),
-        );
-        assert.include(recorded, "browser auto-open unavailable");
-        assert.notInclude(recorded, pairingToken);
-      }),
-    );
-  });
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      const { spans } = yield* logInSpanThrough({}, failingLaunch);
+      const recorded = JSON.stringify(
+        spans.map((span) => ({
+          name: span.name,
+          events: span.events.map(([name, , attributes]) => [name, attributes]),
+          exit:
+            span.status._tag === "Ended" && Exit.isFailure(span.status.exit)
+              ? Cause.pretty(span.status.exit.cause)
+              : null,
+        })),
+      );
+      assert.include(recorded, "browser auto-open unavailable");
+      assert.notInclude(recorded, pairingToken);
+    }),
+  );
 });

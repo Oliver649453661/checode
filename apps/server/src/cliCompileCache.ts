@@ -40,17 +40,29 @@ export function enableCliCompileCache(): void {
     // oxlint-disable-next-line checode/no-global-process-runtime -- Runs before the CLI's Effect runtime loads.
     const directory = cliCacheDirectory(process.platform);
     if (process.env.APPIMAGE) {
-      // AppImage paths change each launch. Older shims cached anyway, filling Node's engine folders.
-      for (const entry of NodeFS.readdirSync(directory, { withFileTypes: true })) {
-        if (entry.isDirectory() && /^v\d/.test(entry.name)) {
-          NodeFS.rmSync(NodePath.join(directory, entry.name), { recursive: true, force: true });
-        }
-      }
+      // AppImage paths change each launch. Defer cleanup of older engine folders off cold start.
+      // @effect-diagnostics-next-line globalTimers:off -- Pre-Effect bootstrap; unreffed timer avoids keeping CLI exits alive.
+      setTimeout(() => {
+        try {
+          for (const entry of NodeFS.readdirSync(directory, { withFileTypes: true })) {
+            if (entry.isDirectory() && /^v\d/.test(entry.name)) {
+              NodeFS.rmSync(NodePath.join(directory, entry.name), { recursive: true, force: true });
+            }
+          }
+        } catch {}
+      }, 0).unref();
       return;
     }
     NodeModule.enableCompileCache(directory);
     const activeDir = NodeModule.getCompileCacheDir?.();
-    if (activeDir)
-      pruneCompileCacheDirectory({ cacheRoot: directory, activeDir, runtimeKind: "node" });
+    if (activeDir) {
+      // Defer stale compile-cache pruning off the critical cold-start path.
+      // @effect-diagnostics-next-line globalTimers:off -- Pre-Effect bootstrap; unreffed timer avoids keeping CLI exits alive.
+      setTimeout(() => {
+        try {
+          pruneCompileCacheDirectory({ cacheRoot: directory, activeDir, runtimeKind: "node" });
+        } catch {}
+      }, 0).unref();
+    }
   } catch {}
 }

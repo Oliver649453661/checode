@@ -1,6 +1,6 @@
 import { closeHistory, history, redo, redoDepth, undo, undoDepth } from "@tiptap/pm/history";
 import type { Schema } from "@tiptap/pm/model";
-import { EditorState, type Plugin, Selection } from "@tiptap/pm/state";
+import { EditorState, Plugin, Selection } from "@tiptap/pm/state";
 
 import { collapseDetachedMarkdownSource } from "../../composer-markdown-source";
 import { COMPOSER_UNDO_GROUP_DELAY } from "../../composer-undo-grouping";
@@ -16,8 +16,47 @@ interface HistorySnapshot {
   readonly selection: Record<string, unknown>;
 }
 
+const HISTORY_PLUGIN_KEY = history().spec.key;
+
+function isHistoryPlugin(plugin: Plugin): boolean {
+  if (HISTORY_PLUGIN_KEY !== undefined) {
+    return plugin.spec.key === HISTORY_PLUGIN_KEY;
+  }
+  const internalKey = (plugin as Plugin & { readonly key?: unknown }).key;
+  return typeof internalKey === "string" && internalKey.startsWith("history$");
+}
+
 function hasComposerHistory(state: EditorState): boolean {
   return undoDepth(state) > 0 || redoDepth(state) > 0;
+}
+
+/**
+ * Collapses transient detached markdown source and strips Tiptap editor-instance closure plugins,
+ * retaining only the ProseMirror history plugin(s) that carry undo/redo state.
+ */
+function detachEditorStatePlugins(savedState: EditorState): EditorState {
+  const safePlugins = savedState.plugins.filter((plugin) => !plugin.spec.appendTransaction);
+  const stateOnlyPlugins = savedState.plugins.flatMap((plugin) =>
+    plugin.spec.appendTransaction && plugin.spec.key && plugin.spec.state
+      ? [
+          new Plugin({
+            key: plugin.spec.key,
+            state: {
+              init: () => undefined,
+              apply: (_tr, value) => value,
+            },
+          }),
+        ]
+      : [],
+  );
+  const collapsed = collapseDetachedMarkdownSource(
+    savedState.reconfigure({ plugins: [...safePlugins, ...stateOnlyPlugins] }),
+  );
+  const historyPlugins = collapsed.plugins.filter(isHistoryPlugin);
+  return collapsed.plugins.length === historyPlugins.length &&
+    collapsed.plugins.every((plugin, index) => plugin === historyPlugins[index])
+    ? collapsed
+    : collapsed.reconfigure({ plugins: historyPlugins });
 }
 
 function snapshotOf(state: EditorState): HistorySnapshot {
@@ -45,39 +84,39 @@ function rehydrateEditorState(
   targetSchema: Schema,
   targetPlugins: readonly Plugin[],
 ): EditorState | null {
-  const cleanState = collapseDetachedMarkdownSource(savedState);
-  const past: HistorySnapshot[] = [];
-  const future: HistorySnapshot[] = [];
-
-  let cursor = cleanState;
-  const maxUndo = undoDepth(cursor);
-  for (let step = 0; step < maxUndo && undoDepth(cursor) > 0; step += 1) {
-    let next: EditorState | null = null;
-    const applied = undo(cursor, (tr) => {
-      next = cursor.apply(tr);
-    });
-    if (!applied || !next) break;
-    cursor = next;
-    past.push(snapshotOf(cursor));
-  }
-
-  cursor = cleanState;
-  const maxRedo = redoDepth(cursor);
-  for (let step = 0; step < maxRedo && redoDepth(cursor) > 0; step += 1) {
-    let next: EditorState | null = null;
-    const applied = redo(cursor, (tr) => {
-      next = cursor.apply(tr);
-    });
-    if (!applied || !next) break;
-    cursor = next;
-    future.push(snapshotOf(cursor));
-  }
-
-  const timeline = [...past.reverse(), snapshotOf(cleanState), ...future];
-  const [first, ...rest] = timeline;
-  if (!first || rest.length === 0) return null;
-
   try {
+    const cleanState = detachEditorStatePlugins(savedState);
+    const past: HistorySnapshot[] = [];
+    const future: HistorySnapshot[] = [];
+
+    let cursor = cleanState;
+    const maxUndo = undoDepth(cursor);
+    for (let step = 0; step < maxUndo && undoDepth(cursor) > 0; step += 1) {
+      let next: EditorState | null = null;
+      const applied = undo(cursor, (tr) => {
+        next = cursor.apply(tr);
+      });
+      if (!applied || !next) break;
+      cursor = next;
+      past.push(snapshotOf(cursor));
+    }
+
+    cursor = cleanState;
+    const maxRedo = redoDepth(cursor);
+    for (let step = 0; step < maxRedo && redoDepth(cursor) > 0; step += 1) {
+      let next: EditorState | null = null;
+      const applied = redo(cursor, (tr) => {
+        next = cursor.apply(tr);
+      });
+      if (!applied || !next) break;
+      cursor = next;
+      future.push(snapshotOf(cursor));
+    }
+
+    const timeline = [...past.reverse(), snapshotOf(cleanState), ...future];
+    const [first, ...rest] = timeline;
+    if (!first || rest.length === 0) return null;
+
     let replayed = EditorState.create({
       doc: targetSchema.nodeFromJSON(first.doc),
       plugins: [history({ newGroupDelay: COMPOSER_UNDO_GROUP_DELAY })],
@@ -122,7 +161,16 @@ export function saveComposerDraftEditorState(
   state: EditorState,
   mode: ComposerEditorMode,
 ) {
-  cacheComposerDraftEditorState(draftKey, hasComposerHistory(state) ? state : null, mode);
+  if (!hasComposerHistory(state)) {
+    cacheComposerDraftEditorState(draftKey, null, mode);
+    return;
+  }
+  try {
+    const detached = detachEditorStatePlugins(state);
+    cacheComposerDraftEditorState(draftKey, hasComposerHistory(detached) ? detached : null, mode);
+  } catch {
+    cacheComposerDraftEditorState(draftKey, null, mode);
+  }
 }
 
 export function restoreComposerDraftEditorState(input: {
@@ -152,7 +200,16 @@ export function restoreComposerDraftEditorState(input: {
   }
 
   if (savedState.schema === input.targetSchema) {
-    return savedState.reconfigure({ plugins: input.targetPlugins });
+    try {
+      const reconfigured = savedState.reconfigure({ plugins: input.targetPlugins });
+      entry.editorState = reconfigured;
+      return reconfigured;
+    } catch {
+      entry.editorState = null;
+      entry.mode = null;
+      entry.retained?.clear();
+      return null;
+    }
   }
 
   const rehydrated = rehydrateEditorState(savedState, input.targetSchema, input.targetPlugins);

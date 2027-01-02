@@ -443,33 +443,43 @@ export const make = Effect.gen(function* () {
       function* (input) {
         const pullRequest = yield* readPullRequest(input);
         const location = pullRequest.location;
-        const iterations =
+        const iterationsKey = `${input.cwd} ${input.number}`;
+        const iterationsAndChanges =
           location === null
-            ? []
-            : yield* cli
-                .listIterations({ cwd: input.cwd, location, number: input.number })
-                .pipe(Effect.orElseSucceed(() => []));
-        // The trial merge's lastMergeSourceCommit can lag behind a new source push.
-        const headSha = iterations.at(-1)?.headCommit;
-        const changedFiles =
-          location === null
-            ? 0
-            : yield* listLatestChanges({
-                cwd: input.cwd,
-                location,
-                number: input.number,
-                iterations,
-              }).pipe(
-                Effect.map((listed) => listed.changes.length),
-                Effect.orElseSucceed(() => 0),
+            ? Effect.succeed({ headSha: undefined as string | undefined, changedFiles: 0 })
+            : cli.listIterations({ cwd: input.cwd, location, number: input.number }).pipe(
+                Effect.tap((iterations) =>
+                  Effect.sync(() =>
+                    remember(knownIterations, LOCATION_CACHE_CAPACITY, iterationsKey, iterations),
+                  ),
+                ),
+                Effect.orElseSucceed((): ReadonlyArray<AzureDevOpsIteration> => []),
+                Effect.flatMap((iterations) => {
+                  // The trial merge's lastMergeSourceCommit can lag behind a new source push.
+                  const headSha = iterations.at(-1)?.headCommit;
+                  return listLatestChanges({
+                    cwd: input.cwd,
+                    location,
+                    number: input.number,
+                    iterations,
+                  }).pipe(
+                    Effect.map((listed) => ({ headSha, changedFiles: listed.changes.length })),
+                    Effect.orElseSucceed(() => ({ headSha, changedFiles: 0 })),
+                  );
+                }),
               );
-        const checks = yield* readChecks(input, pullRequest).pipe(Effect.orElseSucceed(() => []));
-        const labels =
-          location === null
-            ? pullRequest.labels
-            : yield* cli
-                .listLabels({ cwd: input.cwd, location, number: input.number })
-                .pipe(Effect.orElseSucceed(() => pullRequest.labels));
+        const [{ headSha, changedFiles }, checks, labels] = yield* Effect.all(
+          [
+            iterationsAndChanges,
+            readChecks(input, pullRequest).pipe(Effect.orElseSucceed(() => [])),
+            location === null
+              ? Effect.succeed(pullRequest.labels)
+              : cli
+                  .listLabels({ cwd: input.cwd, location, number: input.number })
+                  .pipe(Effect.orElseSucceed(() => pullRequest.labels)),
+          ],
+          { concurrency: 3 },
+        );
         const detail: ProviderChangeRequestDetail = {
           ...toChangeRequest(pullRequest),
           labels,

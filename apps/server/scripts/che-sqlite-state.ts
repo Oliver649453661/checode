@@ -2,7 +2,8 @@
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeOS from "node:os";
+import { resolveCliDataRoot } from "@cheche/shared/DataHome";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { fromJsonStringPretty } from "@cheche/shared/schemaJson";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -131,30 +132,22 @@ const resolveSqlSource = Effect.fn("resolveSqliteStateSqlSource")(function* (
   sql: string | undefined,
   file: string | undefined,
 ) {
-  if (sql !== undefined && file !== undefined) {
+  if (sql !== undefined && file !== undefined)
     return yield* new SqliteStateMultipleSqlSourcesError();
-  }
-  if (sql === undefined && file === undefined) {
-    return yield* new SqliteStateMissingSqlSourceError();
-  }
-
+  if (sql === undefined && file === undefined) return yield* new SqliteStateMissingSqlSourceError();
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  let source: string;
-  if (sql !== undefined) {
-    source = sql;
-  } else {
-    const filePath = path.resolve(file as string);
-    source = yield* fs
-      .readFileString(filePath)
-      .pipe(Effect.mapError((cause) => new SqliteStateSqlFileError({ filePath, cause })));
-  }
-
+  const source =
+    sql ??
+    (yield* fs
+      .readFileString(path.resolve(file!))
+      .pipe(
+        Effect.mapError(
+          (cause) => new SqliteStateSqlFileError({ filePath: path.resolve(file!), cause }),
+        ),
+      ));
   const trimmed = source.trim();
-  if (trimmed.length === 0) {
-    return yield* new SqliteStateEmptySqlError();
-  }
-  return trimmed;
+  return trimmed.length === 0 ? yield* new SqliteStateEmptySqlError() : trimmed;
 });
 
 function normalizeSqliteValue(value: RawSqliteValue): typeof SqliteStateValue.Type {
@@ -177,75 +170,116 @@ function normalizeSqliteRow(row: RawSqliteRow): typeof SqliteStateRow.Type {
   );
 }
 
+// A symlink, `..` or another letter case can name the live database; follow where they lead.
+export const resolveDatabasePath = Effect.fn("resolveDatabasePath")(function* (file: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const clean = (p: string) => p.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+  const start = clean(path.resolve(file));
+  const tail: Array<string> = [];
+  for (let current = start, hops = 0; ;) {
+    const resolved = yield* fs.realPath(current).pipe(Effect.option);
+    if (Option.isSome(resolved)) return path.join(clean(resolved.value), ...tail.reverse());
+    const link = hops++ < 16 ? yield* fs.readLink(current).pipe(Effect.option) : Option.none();
+    if (Option.isSome(link)) {
+      current = clean(path.resolve(path.dirname(current), clean(link.value)));
+      continue;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return start;
+    tail.push(path.basename(current));
+    current = parent;
+  }
+});
+
+// A hard link has its own path, so both resolved paths and dev:ino identities are compared.
+export const aliasesDatabase = Effect.fn("aliasesDatabase")(function* (
+  targets: ReadonlyArray<string>,
+  candidates: ReadonlyArray<string>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const linux = (yield* HostProcess.Platform) === "linux";
+  const collect = Effect.fnUntraced(function* (databases: ReadonlyArray<string>) {
+    const keys = new Set<string>();
+    for (const db of databases) {
+      const base = path.resolve(db);
+      const real = yield* resolveDatabasePath(base);
+      const files = new Set([real, ...[base, real].flatMap((r) => [`${r}-wal`, `${r}-shm`])]);
+      for (const entry of files) {
+        const file = entry === real ? real : yield* resolveDatabasePath(entry);
+        keys.add(`p:${linux ? file : file.toLowerCase()}`);
+        const info = yield* fs.stat(file).pipe(Effect.option);
+        if (Option.isSome(info) && Option.isSome(info.value.ino)) {
+          keys.add(`i:${info.value.dev}:${info.value.ino.value}`);
+        }
+      }
+    }
+    return keys;
+  });
+  const [a, b] = yield* Effect.all([collect(targets), collect(candidates)]);
+  return [...a].some((key) => b.has(key));
+});
+
+export const isProtectedDatabaseTarget = Effect.fn("isProtectedDatabaseTarget")(function* (
+  targets: ReadonlyArray<string>,
+  options: RunSqliteStateOptions = {},
+) {
+  const path = yield* Path.Path;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const legacy = path.resolve(options.sharedHome ?? path.join(homeDirectory, ".che"));
+  const db = (root: string) => path.join(root, "userdata", "statev2.sqlite");
+  if (yield* aliasesDatabase(targets, [db(legacy)])) return true;
+  const active = path.resolve(
+    resolveCliDataRoot(undefined, {
+      homeDirectory,
+      platform: yield* HostProcess.Platform,
+      env: yield* HostProcess.Environment,
+      persistMarker: false,
+    }),
+  );
+  return active !== legacy && (yield* aliasesDatabase(targets, [db(active)]));
+});
+
 export const runSqliteState = Effect.fn("runSqliteState")(function* (
   input: RunSqliteStateInput,
   options: RunSqliteStateOptions = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const baseDir = path.resolve(input.baseDir);
-  const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".che"));
-  const databasePath = path.join(baseDir, "userdata", "statev2.sqlite");
+  const databasePath = path.join(path.resolve(input.baseDir), "userdata", "statev2.sqlite");
   const source = yield* resolveSqlSource(input.sql, input.file);
 
   if (!(yield* fs.exists(databasePath))) {
     return yield* new SqliteStateDatabaseMissingError({ databasePath });
   }
-  if (input.operation === "exec") {
-    const [canonicalBaseDir, canonicalSharedHome] = yield* Effect.all([
-      fs.realPath(baseDir),
-      fs.realPath(sharedHome).pipe(Effect.orElseSucceed(() => sharedHome)),
-    ]);
-    if (canonicalBaseDir === canonicalSharedHome) {
-      return yield* new SqliteStateSharedHomeMutationError();
-    }
+  if (input.operation === "exec" && (yield* isProtectedDatabaseTarget([databasePath], options))) {
+    return yield* new SqliteStateSharedHomeMutationError();
   }
 
-  const program = Effect.gen(function* () {
+  return yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql.unsafe("PRAGMA busy_timeout = 5000").unprepared;
     // This connection can checkpoint statev2.sqlite, so it needs Sqlite.ts's F_FULLFSYNC barrier.
     yield* sql.unsafe("PRAGMA checkpoint_fullfsync = ON").unprepared;
-
     if (input.operation === "query") {
       const rows = yield* sql.unsafe<RawSqliteRow>(source).unprepared.pipe(
         Effect.provideService(SqlClient.SafeIntegers, true),
         Effect.map((rows) => rows.map(normalizeSqliteRow)),
       );
-      return {
-        operation: "query",
-        database: databasePath,
-        rows,
-      } as const;
+      return { operation: "query", database: databasePath, rows } as const;
     }
-
-    const timestamp = DateTime.formatIso(yield* DateTime.now).replaceAll(":", "-");
-    const backupPath = `${databasePath}.backup-${timestamp}`;
-    yield* sql`VACUUM INTO ${backupPath}`;
-    yield* fs.chmod(backupPath, 0o600);
+    const backup = `${databasePath}.backup-${DateTime.formatIso(yield* DateTime.now).replaceAll(":", "-")}`;
+    yield* sql`VACUUM INTO ${backup}`;
+    yield* fs.chmod(backup, 0o600);
     yield* sql.withTransaction(sql.unsafe(source).unprepared);
-
-    return {
-      operation: "exec",
-      database: databasePath,
-      backup: backupPath,
-    } as const;
-  });
-
-  return yield* program.pipe(
+    return { operation: "exec", database: databasePath, backup } as const;
+  }).pipe(
     Effect.provide(
-      NodeSqliteClient.layer({
-        filename: databasePath,
-        readonly: input.operation === "query",
-      }),
+      NodeSqliteClient.layer({ filename: databasePath, readonly: input.operation === "query" }),
     ),
     Effect.mapError(
-      (cause) =>
-        new SqliteStateDatabaseError({
-          operation: input.operation,
-          databasePath,
-          cause,
-        }),
+      (cause) => new SqliteStateDatabaseError({ operation: input.operation, databasePath, cause }),
     ),
   );
 });

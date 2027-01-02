@@ -9,6 +9,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import { spawnAndCollect } from "@cheche/provider-core/server/snapshotProbe";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { readEnvironmentValue } from "@cheche/provider-core/server/instanceEnvironment";
 
 // The SDK's own placeholder grammar: `${env:NAME}`, `${NAME}` and `${NAME:-default}`.
 const PLACEHOLDER_PATTERN = /\$\{(?:env:([A-Za-z_][A-Za-z0-9_]*)|([^:}]+)(?::-([^}]*))?)\}/g;
@@ -102,14 +103,21 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
   const root = yield* spawnAndCollect(
     "git",
-    ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd }),
+    ChildProcess.make("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      env: environment,
+      extendEnv: true,
+    }),
   ).pipe(Effect.option);
   const projectRoot =
     Option.isSome(root) && root.value.code === 0 ? root.value.stdout.replace(/\n$/, "") : cwd;
   const userHome = yield* HostProcess.HomeDirectory;
-  const cursorDataDirectory = hostEnvironment.CURSOR_DATA_DIR || path.join(userHome, ".cursor");
+  const cursorDataDirectory =
+    readEnvironmentValue(hostEnvironment, "CURSOR_DATA_DIR", platform) ||
+    path.join(userHome, ".cursor");
   const loadDisabled = fileSystem
     .readFileString(
       path.join(
@@ -140,8 +148,8 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
       PLACEHOLDER_PATTERN,
       (match, envName: string | undefined, name: string, fallback: string | undefined) =>
         (envName === undefined
-          ? (variables.get(name) ?? environment[name] ?? fallback)
-          : (environment[envName] ?? "")) ?? match,
+          ? (variables.get(name) ?? readEnvironmentValue(environment, name, platform) ?? fallback)
+          : (readEnvironmentValue(environment, envName, platform) ?? "")) ?? match,
     );
 
   const seen = new Set<string>();

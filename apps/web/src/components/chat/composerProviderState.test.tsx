@@ -139,26 +139,24 @@ describe("getComposerProviderState", () => {
     });
   });
 
-  it.each([
-    {
-      driver: "opencode",
+  it("preserves explicit opencode options when the selected model is absent from the catalog", () => {
+    const options = selections(["variant", "max"], ["agent", "build"]);
+    const state = getComposerProviderState({
+      provider: ProviderDriverKind.make("opencode"),
       model: "opencode/kimi-k3",
-      catalogModel: "opencode/big-pickle",
-      options: selections(["variant", "max"], ["agent", "build"]),
-    },
-  ])(
-    "preserves explicit $driver options when the selected model is absent from the catalog",
-    ({ driver, model, catalogModel, options }) => {
-      const state = getComposerProviderState({
-        provider: ProviderDriverKind.make(driver),
-        model,
-        models: [{ slug: catalogModel, name: catalogModel, isCustom: false, capabilities: {} }],
-        modelOptions: options,
-      });
+      models: [
+        {
+          slug: "opencode/big-pickle",
+          name: "opencode/big-pickle",
+          isCustom: false,
+          capabilities: {},
+        },
+      ],
+      modelOptions: options,
+    });
 
-      expect(state.modelOptionsForDispatch).toEqual(options);
-    },
-  );
+    expect(state.modelOptionsForDispatch).toEqual(options);
+  });
 
   it("defaults fastMode to false when the provider reports true but the user has not selected it", () => {
     const state = getComposerProviderState({

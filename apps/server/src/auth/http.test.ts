@@ -7,7 +7,8 @@ import {
   EnvironmentHttpApi,
 } from "@cheche/contracts";
 import { expect, it } from "@effect/vitest";
-import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
+import { DPOP_REPLAY_MARKER_PREFIX } from "./dpop.ts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -66,6 +67,10 @@ const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const requestServices = ServerSecretStore.layer.pipe(
+  Layer.provide(layerConfig),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
   new Request(`http://127.0.0.1${path}`, {
@@ -76,17 +81,9 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
 
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {
-    const random = yield* SecureRandom.SecureRandom;
-    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
-      get: () => Effect.succeedNone,
-      set: () => Effect.void,
-      create: () => Effect.void,
-      getOrCreateRandom: () => Effect.die("Not used by these routes."),
-      remove: () => Effect.void,
-    });
-    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
-    );
+    const requestContext = yield* Effect.context<
+      SecureRandom.SecureRandom | ServerSecretStore.ServerSecretStore
+    >();
     return yield* Effect.acquireUseRelease(
       Effect.sync(
         () =>
@@ -181,24 +178,15 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
       ([environmentA, environmentB]) =>
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(requestServices)),
 );
 
 // The web handler runs on its own runtime, so proofs need wall-clock time.
 it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
   Effect.gen(function* () {
-    const random = yield* SecureRandom.SecureRandom;
-    const written: Array<string> = [];
-    const recordingSecretStore = ServerSecretStore.ServerSecretStore.of({
-      get: () => Effect.succeedNone,
-      set: () => Effect.void,
-      create: (name) => Effect.sync(() => void written.push(name)),
-      getOrCreateRandom: () => Effect.die("Not used by these routes."),
-      remove: () => Effect.void,
-    });
-    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, recordingSecretStore),
-    );
+    const requestContext = yield* Effect.context<
+      SecureRandom.SecureRandom | ServerSecretStore.ServerSecretStore
+    >();
     const url = "http://127.0.0.1/oauth/token";
     const key = makeDpopKey();
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
@@ -213,7 +201,7 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
           requested_token_type: AuthAccessTokenType,
         }),
       });
-    return yield* Effect.acquireUseRelease(
+    yield* Effect.acquireUseRelease(
       Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
       (environment) =>
         Effect.promise(async () => {
@@ -237,9 +225,12 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
           );
           expect(badProof.status).toBe(401);
           expect(badProof.headers.get("www-authenticate")).toBe("DPoP");
-          expect(written).toEqual([]);
         }),
       (environment) => Effect.promise(() => environment.dispose()),
     );
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    const fs = yield* FileSystem.FileSystem;
+    const store = yield* ServerSecretStore.ServerSecretStore;
+    const files = yield* fs.readDirectory(store.directory!);
+    expect(files.filter((name) => name.startsWith(DPOP_REPLAY_MARKER_PREFIX))).toEqual([]);
+  }).pipe(Effect.provide(requestServices)),
 );

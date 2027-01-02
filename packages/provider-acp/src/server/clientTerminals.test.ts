@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as TestClock from "effect/testing/TestClock";
 import * as Result from "effect/Result";
@@ -15,6 +16,25 @@ import {
   resolveEmbeddedTerminalContent,
   type AcpClientTerminals,
 } from "./clientTerminals.ts";
+
+const makeStubChildHandle = (
+  overrides: Partial<Parameters<typeof ChildProcessSpawner.makeHandle>[0]> = {},
+) =>
+  ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(1),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    stdin: Sink.drain,
+    stdout: Stream.empty,
+    stderr: Stream.empty,
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    unref: Effect.succeed(Effect.void),
+    ...overrides,
+  });
 
 const withTerminals = <A, E>(use: (terminals: AcpClientTerminals) => Effect.Effect<A, E>) =>
   Effect.gen(function* () {
@@ -130,30 +150,30 @@ describe("AcpClientTerminals", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.live.each([{ text: "a".repeat(64) + "TAIL", limit: 16 }])(
-    "truncates buffered output from the beginning at the $limit byte limit",
-    ({ text, limit }) =>
-      withTerminals((terminals) =>
-        Effect.gen(function* () {
-          const created = yield* terminals.create({
-            sessionId: "session",
-            command: process.execPath,
-            args: ["-e", `process.stdout.write(${JSON.stringify(text)});`],
-            outputByteLimit: limit,
-          });
-          yield* terminals.waitForExit({ sessionId: "session", terminalId: created.terminalId });
+  it.live("truncates buffered output from the beginning at the 16 byte limit", () => {
+    const text = "a".repeat(64) + "TAIL";
+    const limit = 16;
+    return withTerminals((terminals) =>
+      Effect.gen(function* () {
+        const created = yield* terminals.create({
+          sessionId: "session",
+          command: process.execPath,
+          args: ["-e", `process.stdout.write(${JSON.stringify(text)});`],
+          outputByteLimit: limit,
+        });
+        yield* terminals.waitForExit({ sessionId: "session", terminalId: created.terminalId });
 
-          const output = yield* terminals.output({
-            sessionId: "session",
-            terminalId: created.terminalId,
-          });
-          expect(output.truncated).toBe(true);
-          expect(output.output.endsWith("TAIL")).toBe(true);
-          expect(Buffer.byteLength(output.output)).toBeLessThanOrEqual(limit);
-          expect(output.output).not.toContain("\uFFFD");
-        }),
-      ),
-  );
+        const output = yield* terminals.output({
+          sessionId: "session",
+          terminalId: created.terminalId,
+        });
+        expect(output.truncated).toBe(true);
+        expect(output.output.endsWith("TAIL")).toBe(true);
+        expect(Buffer.byteLength(output.output)).toBeLessThanOrEqual(limit);
+        expect(output.output).not.toContain("\uFFFD");
+      }),
+    );
+  });
 
   it.live("kills long-running commands and rejects released terminal handles", () =>
     withTerminals((terminals) =>
@@ -192,19 +212,9 @@ describe("AcpClientTerminals", () => {
       // Models `sh -c "setsid server & echo done"`: sh exits, the orphan inherits stdout/stderr.
       const orphanExited = yield* Deferred.make<void>();
       const heldOpen = Stream.fromEffectDrain(Deferred.await(orphanExited));
-      const child = ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
-        isRunning: Effect.succeed(false),
-        kill: () => Effect.void,
-        stdin: Sink.drain,
+      const child = makeStubChildHandle({
         stdout: Stream.make(new TextEncoder().encode("done\n")).pipe(Stream.concat(heldOpen)),
         stderr: heldOpen,
-        all: Stream.empty,
-        getInputFd: () => Sink.drain,
-        getOutputFd: () => Stream.empty,
-        unref: Effect.succeed(Effect.void),
       });
       const terminals = yield* makeAcpClientTerminals({ defaultCwd: process.cwd() }).pipe(
         Effect.provideService(
@@ -228,66 +238,124 @@ describe("AcpClientTerminals", () => {
     }),
   );
 
-  it.effect.each([{ deadline: "default", forceKillAfter: undefined, deadlineMillis: 5000 }])(
-    "waits for the $deadline deadline before force-killing a SIGTERM-ignoring terminal",
-    ({ forceKillAfter, deadlineMillis }) =>
+  it.effect(
+    "interrupts inherited pipe pumps on eviction so evicted terminals cannot starve live buffers",
+    () =>
       Effect.gen(function* () {
-        const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-        const child = ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
-          exitCode: Deferred.await(exited),
-          exitStatus: Effect.map(Deferred.await(exited), (code) => ({
-            _tag: "Exited",
-            code,
-          })),
-          isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
-          // Model a process that only exits when the spawner escalates after its deadline.
-          kill: (options) =>
-            options?.forceKillAfter === undefined
-              ? Deferred.await(exited).pipe(Effect.asVoid)
-              : Effect.sleep(options.forceKillAfter).pipe(
-                  Effect.andThen(Deferred.succeed(exited, ChildProcessSpawner.ExitCode(137))),
-                  Effect.asVoid,
-                ),
-          stdin: Sink.drain,
-          stdout: Stream.empty,
-          stderr: Stream.empty,
-          all: Stream.empty,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          unref: Effect.succeed(Effect.void),
-        });
-        const terminals = yield* makeAcpClientTerminals({
-          defaultCwd: process.cwd(),
-          ...(forceKillAfter === undefined ? {} : { forceKillAfter }),
-        }).pipe(
-          Effect.provideService(
-            ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(() => Effect.succeed(child)),
-          ),
-        );
-        yield* Effect.addFinalizer(() =>
-          Deferred.succeed(exited, ChildProcessSpawner.ExitCode(137)).pipe(
-            Effect.andThen(terminals.disposeAll),
-          ),
-        );
-        const terminal = yield* terminals.create({
-          sessionId: "session",
-          command: "ignores-SIGTERM",
-        });
-        const request = { sessionId: "session", ...terminal };
-        const killing = yield* terminals.kill(request).pipe(Effect.forkChild);
-        const waiting = yield* terminals.waitForExit(request).pipe(Effect.forkChild);
+        const orphanStdout = yield* Queue.unbounded<Uint8Array>();
+        const stdoutInterrupted = yield* Deferred.make<void>();
+        const stderrInterrupted = yield* Deferred.make<void>();
+        let spawnIndex = 0;
 
-        yield* TestClock.adjust(deadlineMillis - 1);
-        expect(yield* child.isRunning).toBe(true);
-        expect(killing.pollUnsafe()).toBeUndefined();
-        expect(waiting.pollUnsafe()).toBeUndefined();
-        yield* TestClock.adjust("1 millis");
-        expect(yield* child.isRunning).toBe(false);
-        yield* Fiber.join(killing);
-        expect(yield* Fiber.join(waiting)).toEqual({ exitCode: 137, signal: null });
+        const spawner = ChildProcessSpawner.make(() => {
+          const current = ++spawnIndex;
+          if (current === 1) {
+            return Effect.succeed(
+              makeStubChildHandle({
+                pid: ChildProcessSpawner.ProcessId(current),
+                stdout: Stream.fromQueue(orphanStdout).pipe(
+                  Stream.onExit(() =>
+                    Deferred.succeed(stdoutInterrupted, undefined).pipe(Effect.asVoid),
+                  ),
+                ),
+                stderr: Stream.fromEffectDrain(
+                  Effect.never.pipe(
+                    Effect.onInterrupt(() =>
+                      Deferred.succeed(stderrInterrupted, undefined).pipe(Effect.asVoid),
+                    ),
+                  ),
+                ),
+              }),
+            );
+          }
+          const isLive = current === 34;
+          return Effect.succeed(
+            makeStubChildHandle({
+              pid: ChildProcessSpawner.ProcessId(current),
+              stdout: isLive ? Stream.make(new TextEncoder().encode("live-output")) : Stream.empty,
+            }),
+          );
+        });
+
+        const terminals = yield* makeAcpClientTerminals({ defaultCwd: process.cwd() }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        yield* Effect.addFinalizer(() => terminals.disposeAll);
+
+        const orphan = yield* terminals.create({ sessionId: "session", command: "orphan" });
+        yield* TestClock.adjust("2 seconds");
+        yield* terminals.waitForExit({ sessionId: "session", ...orphan });
+        yield* terminals.release({ sessionId: "session", ...orphan });
+
+        // Exceed MAX_RETAINED_TERMINALS (32) so the first released terminal is evicted.
+        for (let index = 0; index < 32; index += 1) {
+          const quick = yield* terminals.create({ sessionId: "session", command: "quick" });
+          yield* terminals.waitForExit({ sessionId: "session", ...quick });
+          yield* terminals.release({ sessionId: "session", ...quick });
+        }
+
+        expect(terminals.readOutputSnapshot("session", orphan.terminalId)).toBeUndefined();
+        yield* Deferred.await(stdoutInterrupted);
+        yield* Deferred.await(stderrInterrupted);
+
+        // Even if the orphaned pipe emits a large chunk after eviction, live terminals stay intact.
+        yield* Queue.offer(orphanStdout, new Uint8Array(8 * 1024 * 1024));
+        const live = yield* terminals.create({ sessionId: "session", command: "live" });
+        yield* terminals.waitForExit({ sessionId: "session", ...live });
+        const output = yield* terminals.output({ sessionId: "session", ...live });
+        expect(output.output).toBe("live-output");
+        expect(output.truncated).toBe(false);
       }),
+  );
+
+  it.effect("waits for the default deadline before force-killing a SIGTERM-ignoring terminal", () =>
+    Effect.gen(function* () {
+      const deadlineMillis = 5000;
+      const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const child = makeStubChildHandle({
+        exitCode: Deferred.await(exited),
+        exitStatus: Effect.map(Deferred.await(exited), (code) => ({
+          _tag: "Exited",
+          code,
+        })),
+        isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+        // Model a process that only exits when the spawner escalates after its deadline.
+        kill: (options) =>
+          options?.forceKillAfter === undefined
+            ? Deferred.await(exited).pipe(Effect.asVoid)
+            : Effect.sleep(options.forceKillAfter).pipe(
+                Effect.andThen(Deferred.succeed(exited, ChildProcessSpawner.ExitCode(137))),
+                Effect.asVoid,
+              ),
+      });
+      const terminals = yield* makeAcpClientTerminals({ defaultCwd: process.cwd() }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.succeed(child)),
+        ),
+      );
+      yield* Effect.addFinalizer(() =>
+        Deferred.succeed(exited, ChildProcessSpawner.ExitCode(137)).pipe(
+          Effect.andThen(terminals.disposeAll),
+        ),
+      );
+      const terminal = yield* terminals.create({
+        sessionId: "session",
+        command: "ignores-SIGTERM",
+      });
+      const request = { sessionId: "session", ...terminal };
+      const killing = yield* terminals.kill(request).pipe(Effect.forkChild);
+      const waiting = yield* terminals.waitForExit(request).pipe(Effect.forkChild);
+
+      yield* TestClock.adjust(deadlineMillis - 1);
+      expect(yield* child.isRunning).toBe(true);
+      expect(killing.pollUnsafe()).toBeUndefined();
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 millis");
+      expect(yield* child.isRunning).toBe(false);
+      yield* Fiber.join(killing);
+      expect(yield* Fiber.join(waiting)).toEqual({ exitCode: 137, signal: null });
+    }),
   );
 
   it.live("rejects terminal handles from a different ACP session", () =>

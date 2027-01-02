@@ -14,14 +14,18 @@ import {
   ThreadId,
 } from "@cheche/contracts";
 import * as KeyedLock from "@cheche/shared/KeyedLock";
+import { isNetworkPath } from "@cheche/shared/path";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { reserveWorktree, worktreePathVariants } from "../vcs/worktreeRemoval.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ImportedHistory from "./importedHistory.ts";
@@ -81,11 +85,12 @@ export class ThreadImportService extends Context.Service<
   {
     readonly importThread: <E = never>(
       input: OrchestratorMcpThreadImportInput & {
+        readonly projectId: ProjectId;
         readonly runtimeMode: RuntimeMode;
         readonly interactionMode: ProviderInteractionMode;
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
         /** Prepares the thread's checkout, only when this import creates the thread. */
-        readonly workspace?: Effect.Effect<ImportedWorkspace, E>;
+        readonly workspace?: (threadId: ThreadId) => Effect.Effect<ImportedWorkspace, E>;
       },
     ) => Effect.Effect<OrchestratorMcpThreadImportResult, ThreadImportError | E>;
   }
@@ -95,7 +100,30 @@ const make = Effect.gen(function* () {
   const sink = yield* EventSink.EventSinkV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const crypto = yield* Digest.Digest;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const imports = yield* KeyedLock.make<ThreadId>();
+
+  const bindWorktree = Effect.fn("ThreadImportService.bindWorktree")(function* (
+    folder: string | null,
+  ) {
+    if (folder === null) return;
+    const resolved = path.resolve(folder);
+    const paths = yield* worktreePathVariants(fs, resolved);
+    if (!(yield* reserveWorktree("bind", paths))) {
+      return yield* Effect.fail("This worktree is being removed.");
+    }
+    // Removal may have finished while resolving the path. Network paths stay lexical.
+    if (isNetworkPath(resolved)) return;
+    const real = paths[1];
+    if (
+      real === undefined ||
+      (yield* fs.realPath(resolved)) !== real ||
+      (yield* fs.stat(real)).type !== "Directory"
+    ) {
+      return yield* Effect.fail("The imported worktree changed or is no longer available.");
+    }
+  });
 
   /** The thread an import of `source` creates here, the same on every retry. */
   const importedThreadId = (source: OrchestratorMcpThreadImportInput["source"]) =>
@@ -136,7 +164,8 @@ const make = Effect.gen(function* () {
           .pipe(Effect.orElseSucceed(() => null));
         let landed = existing;
         if (existing === null) {
-          const workspace = input.workspace === undefined ? undefined : yield* input.workspace;
+          const workspace =
+            input.workspace === undefined ? undefined : yield* input.workspace(threadId);
           const now = yield* DateTime.now;
           const thread: OrchestrationV2AppThread = {
             createdBy: "agent",
@@ -173,46 +202,48 @@ const make = Effect.gen(function* () {
             lastVisitedAt: null,
             deletedAt: null,
           };
-          landed = yield* sink
-            .write({
-              events: [
-                {
-                  id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:created`),
-                  type: "thread.created",
-                  threadId,
-                  providerInstanceId: input.modelSelection.instanceId,
-                  occurredAt: now,
-                  payload: thread,
-                },
-                ...historyEvents(threadId, input.messages),
-              ],
-            })
-            .pipe(
-              Effect.as(null),
-              // A concurrent retry may have written the same events first.
-              Effect.catchCause((cause) =>
-                threads.getThreadShell(threadId).pipe(
-                  Effect.orElseSucceed(() => null),
-                  Effect.filterOrElse(
-                    (raced): raced is NonNullable<typeof raced> => raced !== null,
-                    () => Effect.failCause(cause),
-                  ),
+          landed = yield* bindWorktree(thread.worktreePath).pipe(
+            Effect.andThen(() =>
+              sink.write({
+                events: [
+                  {
+                    id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:created`),
+                    type: "thread.created",
+                    threadId,
+                    providerInstanceId: input.modelSelection.instanceId,
+                    occurredAt: now,
+                    payload: thread,
+                  },
+                  ...historyEvents(threadId, input.messages),
+                ],
+              }),
+            ),
+            Effect.scoped,
+            Effect.as(null),
+            // A concurrent retry may have written the same events first.
+            Effect.catchCause((cause) =>
+              threads.getThreadShell(threadId).pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.filterOrElse(
+                  (raced): raced is NonNullable<typeof raced> => raced !== null,
+                  () => Effect.failCause(cause),
                 ),
               ),
-              // The checkout was made for a thread that now does not exist.
-              Effect.tapError(() => workspace?.undo ?? Effect.void),
-              // An interrupt can land after the write committed; the thread then owns the checkout.
-              Effect.onInterrupt(() =>
-                threads.getThreadShell(threadId).pipe(
-                  Effect.flatMap((written) =>
-                    written === null ? (workspace?.undo ?? Effect.void) : Effect.void,
-                  ),
-                  // A lookup that fails says nothing about the write: keep the checkout.
-                  Effect.ignore,
+            ),
+            // The checkout was made for a thread that now does not exist.
+            Effect.tapError(() => workspace?.undo ?? Effect.void),
+            // An interrupt can land after the write committed; the thread then owns the checkout.
+            Effect.onInterrupt(() =>
+              threads.getThreadShell(threadId).pipe(
+                Effect.flatMap((written) =>
+                  written === null ? (workspace?.undo ?? Effect.void) : Effect.void,
                 ),
+                // A lookup that fails says nothing about the write: keep the checkout.
+                Effect.ignore,
               ),
-              Effect.mapError((cause) => new ThreadImportWriteError({ threadId, cause })),
-            );
+            ),
+            Effect.mapError((cause) => new ThreadImportWriteError({ threadId, cause })),
+          );
         }
         // A retry, or the loser of a race, continues the thread only as the import that made it.
         if (landed !== null) {

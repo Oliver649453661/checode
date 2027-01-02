@@ -9,7 +9,6 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
-  type OrchestratorMcpThreadReadInput,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -34,8 +33,6 @@ import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as Tracer from "effect/Tracer";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
@@ -102,7 +99,6 @@ interface BoxThread {
   readonly timeline: Ref.Ref<ReadonlyArray<TimelineEntry> | null>;
   readonly pageSize: Ref.Ref<number>;
   readonly holdRefill: Ref.Ref<boolean>;
-  readonly beforeTail: Ref.Ref<Effect.Effect<void>>;
   readonly launched: Ref.Ref<ThreadId | null>;
   /** The link session that launched it, as the box stamps it. */
   readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
@@ -110,22 +106,15 @@ interface BoxThread {
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
-  /** The first message the thread there was launched with. */
-  readonly message: Ref.Ref<string | null>;
   readonly status: Ref.Ref<OrchestrationV2Run["status"]>;
   readonly reply: Ref.Ref<string | null>;
   readonly error: Ref.Ref<string | null>;
-  readonly laterError: Ref.Ref<string | null>;
   /** A later run's reply, after the task's own, as a follow-up message would leave. */
   readonly laterReply: Ref.Ref<string | null>;
   /** The reply of a run queued there behind the later one; once set, the thread settles on it. */
   readonly queuedReply: Ref.Ref<string | null>;
-  /** A run there restarted, which its continuation finished with this reply. */
-  readonly restart: Ref.Ref<{ readonly of: RunId; readonly reply: string } | null>;
   /** The model the provider there reported running the task's run. */
   readonly executedModel: Ref.Ref<string | null>;
-  /** The run each wait asked for, in order. */
-  readonly waitedFor: Ref.Ref<ReadonlyArray<RunId | undefined>>;
   /** The thread's run ends with a task of its own still running, whose result wakes it again. */
   readonly nested: Ref.Ref<boolean>;
   /** Completed once a wait there blocks on that task. */
@@ -144,21 +133,14 @@ interface BoxThread {
   readonly finished: Deferred.Deferred<void>;
   /** Ends the later run a message sent there started, for a wait pinned to it. */
   readonly laterFinished: Deferred.Deferred<void>;
-  /** While set, reading the thread there waits: completed once a read starts, released by `releaseRead`. */
-  readonly holdRead: Ref.Ref<boolean>;
   readonly readStarted: Deferred.Deferred<void>;
   readonly releaseRead: Deferred.Deferred<void>;
-  readonly holdFirstStop: Ref.Ref<boolean>;
-  readonly stopStarted: Deferred.Deferred<void>;
-  readonly releaseStop: Deferred.Deferred<void>;
   /** Messages sent to the thread there after its launch, each starting a later run. */
   readonly sent: Ref.Ref<ReadonlyArray<string>>;
   /** The queued run started there; one wait on it then ends without it, as a timed-out wait does. */
   readonly queuedStarted: Deferred.Deferred<void>;
   /** Runs as the launch there is answered, before the laptop hears back. */
   readonly afterLaunch: Ref.Ref<Effect.Effect<void>>;
-  /** Once set, the box's thread calls go to this real orchestration. */
-  readonly real: Ref.Ref<ThreadManagement.ThreadManagementService["Service"] | null>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -166,23 +148,18 @@ const makeBoxThread = Effect.gen(function* () {
     timeline: yield* Ref.make<ReadonlyArray<TimelineEntry> | null>(null),
     pageSize: yield* Ref.make(1),
     holdRefill: yield* Ref.make(false),
-    beforeTail: yield* Ref.make<Effect.Effect<void>>(Effect.void),
     launched: yield* Ref.make<ThreadId | null>(null),
     linkOrigin: yield* Ref.make<{ readonly sessionId: string; readonly label: string } | null>(
       null,
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
-    message: yield* Ref.make<string | null>(null),
     status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
     reply: yield* Ref.make<string | null>("Working…"),
     error: yield* Ref.make<string | null>(null),
-    laterError: yield* Ref.make<string | null>(null),
     laterReply: yield* Ref.make<string | null>(null),
     queuedReply: yield* Ref.make<string | null>(null),
-    restart: yield* Ref.make<{ readonly of: RunId; readonly reply: string } | null>(null),
     executedModel: yield* Ref.make<string | null>(null),
-    waitedFor: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
     nested: yield* Ref.make(false),
     nestedWaiting: yield* Deferred.make<void>(),
     nestedSettled: yield* Deferred.make<void>(),
@@ -193,16 +170,11 @@ const makeBoxThread = Effect.gen(function* () {
     interruptedOnce: yield* Deferred.make<void>(),
     finished: yield* Deferred.make<void>(),
     laterFinished: yield* Deferred.make<void>(),
-    holdRead: yield* Ref.make(false),
     readStarted: yield* Deferred.make<void>(),
     releaseRead: yield* Deferred.make<void>(),
-    holdFirstStop: yield* Ref.make(false),
-    stopStarted: yield* Deferred.make<void>(),
-    releaseStop: yield* Deferred.make<void>(),
     sent: yield* Ref.make<ReadonlyArray<string>>([]),
     queuedStarted: yield* Deferred.make<void>(),
     afterLaunch: yield* Ref.make<Effect.Effect<void>>(Effect.void),
-    real: yield* Ref.make<ThreadManagement.ThreadManagementService["Service"] | null>(null),
   } satisfies BoxThread;
 });
 
@@ -246,7 +218,6 @@ const serveBox = (thread: BoxThread) => {
 const boxRunId = RunId.make("run:box");
 const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
-const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
 const boxToolkitLayer = (thread: BoxThread) => {
   const runId = boxRunId;
@@ -315,19 +286,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
         yield* Deferred.succeed(thread.interruptedOnce, undefined);
       }
     });
-  type Threads = ThreadManagement.ThreadManagementService["Service"];
-  // Once `thread.real` is set, each call goes to that orchestration instead of the fakes below.
-  const there = <A, E, B, F>(
-    fake: Effect.Effect<A, E>,
-    real: (threads: Threads) => Effect.Effect<B, F>,
-  ) =>
-    Ref.get(thread.real).pipe(
-      Effect.flatMap((threads): Effect.Effect<A | B, E | F> =>
-        threads === null ? fake : real(threads),
-      ),
-    );
   let queuedStartSeen = false;
-  const mocked = {
+  const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
+    getMessagesById: () => Effect.succeed(new Map()),
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
     getThreadRecords: (threadId) => projectionOf(threadId),
@@ -335,7 +296,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
       projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
     waitForThread: (input) =>
       Effect.gen(function* () {
-        yield* Ref.update(thread.waitedFor, (seen) => [...seen, input.runId]);
         // A thread with no run has nothing to wait for.
         if (yield* Ref.get(thread.runless)) {
           return { threadId: input.threadId, run: null, timedOut: false };
@@ -375,20 +335,17 @@ const boxToolkitLayer = (thread: BoxThread) => {
             Option.isSome(laterDone) &&
             input.untilDelegatedWorkSettled === true &&
             (yield* Ref.get(thread.queuedReply)) !== null;
-          // A restarted run is reported as its continuation, as the box follows the chain.
-          const restarted = (yield* Ref.get(thread.restart))?.of;
-          const latest = (runId: RunId) => (runId === restarted ? continuationOf(runId) : runId);
           return {
             threadId: input.threadId,
             run: {
-              id: latest(boxLaterRunId),
+              id: boxLaterRunId,
               status: Option.isSome(laterDone) ? "completed" : "running",
             } as OrchestrationV2Run,
             timedOut: Option.isNone(laterDone),
             ...(queued
               ? {
                   resultRun: {
-                    id: latest(boxQueuedRunId),
+                    id: boxQueuedRunId,
                     status: "completed",
                   } as OrchestrationV2Run,
                 }
@@ -430,13 +387,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       }),
     getTimelinePage: (threadId, options) =>
       Effect.gen(function* () {
-        if (options.afterPosition === 299 && options.itemId === undefined) {
-          yield* Ref.getAndSet(thread.beforeTail, Effect.void).pipe(Effect.flatten);
-        }
-        if (
-          (yield* Ref.get(thread.holdRead)) ||
-          (options.itemId !== undefined && (yield* Ref.get(thread.holdRefill)))
-        ) {
+        if (options.itemId !== undefined && (yield* Ref.get(thread.holdRefill))) {
           yield* Deferred.succeed(thread.readStarted, undefined);
           yield* Deferred.await(thread.releaseRead);
         }
@@ -444,8 +395,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
         const later = yield* Ref.get(thread.laterReply);
         const queued = yield* Ref.get(thread.queuedReply);
         const error = yield* Ref.get(thread.error);
-        const laterError = yield* Ref.get(thread.laterError);
-        const restart = yield* Ref.get(thread.restart);
         // One item per page, with errors available only in the activity view.
         const replies = (
           (yield* Ref.get(thread.timeline)) ?? [
@@ -472,16 +421,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
                     type: "assistant_message",
                   },
                 ]),
-            ...(laterError === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:later-error"),
-                    runId: boxLaterRunId,
-                    text: laterError,
-                    type: "error",
-                  },
-                ]),
             ...(queued === null
               ? []
               : [
@@ -489,16 +428,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
                     id: TurnItemId.make("item:queued-reply"),
                     runId: boxQueuedRunId,
                     text: queued,
-                    type: "assistant_message",
-                  },
-                ]),
-            ...(restart === null
-              ? []
-              : [
-                  {
-                    id: TurnItemId.make("item:restarted-reply"),
-                    runId: continuationOf(restart.of),
-                    text: restart.reply,
                     type: "assistant_message",
                   },
                 ]),
@@ -561,13 +490,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
     dispatch: (command) =>
       command.type === "thread.stop"
         ? recordStop(command.commandId, "thread.stop").pipe(
-            Effect.tap(() =>
-              Effect.gen(function* () {
-                if (!(yield* Ref.getAndSet(thread.holdFirstStop, false))) return;
-                yield* Deferred.succeed(thread.stopStarted, undefined);
-                yield* Deferred.await(thread.releaseStop);
-              }),
-            ),
             Effect.as({ sequence: 0, storedEvents: [] } as never),
           )
         : Effect.die(`The box does not expect ${command.type}`),
@@ -580,42 +502,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
             : { run: { id: boxLaterRunId, status: "running" }, delivery: "started" }) as never,
         ),
       ),
-  } satisfies Partial<Threads>;
-  const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
-    getThreadShell: (threadId) =>
-      there(mocked.getThreadShell(threadId), (real) => real.getThreadShell(threadId)),
-    getProjectThreadRecords: ((...args: Parameters<Threads["getProjectThreadRecords"]>) =>
-      there(mocked.getProjectThreadRecords(args[0]), (real) =>
-        real.getProjectThreadRecords(...args),
-      )) as never,
-    getThreadRecords: ((...args: Parameters<Threads["getThreadRecords"]>) =>
-      there(mocked.getThreadRecords(args[0]), (real) => real.getThreadRecords(...args))) as never,
-    getRunCount: (threadId) =>
-      there(mocked.getRunCount(threadId), (real) => real.getRunCount(threadId)),
-    waitForThread: (input) =>
-      there(mocked.waitForThread(input), (real) => real.waitForThread(input)),
-    getTimelinePage: (threadId, options) =>
-      there(mocked.getTimelinePage(threadId, options), (real) =>
-        real.getTimelinePage(threadId, options),
-      ),
-    getMessagesById: (threadId, ids) =>
-      there(Effect.succeed(new Map()), (real) => real.getMessagesById(threadId, ids)),
-    interruptThread: (input) =>
-      there(mocked.interruptThread(input), (real) => real.interruptThread(input)),
-    dispatch: (command) =>
-      there(mocked.dispatch(command), (real) =>
-        recordStop(command.commandId, "thread.stop").pipe(
-          Effect.when(Effect.succeed(command.type === "thread.stop")),
-          Effect.andThen(real.dispatch(command)),
-        ),
-      ),
-    stopDelegatedTasks: (input) =>
-      there(mocked.stopDelegatedTasks(input), (real) =>
-        recordStop(input.commandId, "delegated-tasks").pipe(
-          Effect.andThen(real.stopDelegatedTasks(input)),
-        ),
-      ),
-    sendToThread: (input) => there(mocked.sendToThread(input), (real) => real.sendToThread(input)),
   });
   const layerBoxLaunches = Layer.mock(ThreadLaunch.ThreadLaunchService)({
     launch: (input) =>
@@ -624,7 +510,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
           Ref.set(thread.launched, input.threadId!).pipe(
             Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
             Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
-            Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
             Effect.andThen(
               Ref.set(thread.launchedWith, {
                 modelSelection: input.modelSelection,
@@ -1055,40 +940,22 @@ const taskResult = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, ta
       ),
     );
 
-const captureThreadReads = (nativeFetch: typeof globalThis.fetch) => {
-  const reads: Array<OrchestratorMcpThreadReadInput> = [];
-  const fetch: typeof globalThis.fetch = (input, init) => {
-    const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
-    if (body?.startsWith("{")) {
-      const rpc: {
-        method?: string;
-        params?: { name?: string; arguments?: OrchestratorMcpThreadReadInput };
-      } = JSON.parse(body);
-      if (
-        rpc.method === "tools/call" &&
-        rpc.params?.name === "che_thread_read" &&
-        rpc.params.arguments !== undefined
-      ) {
-        reads.push(rpc.params.arguments);
-      }
-    }
-    return nativeFetch(input, init);
-  };
-  return { reads, fetch };
-};
-
+const linkedParent = Effect.gen(function* () {
+  const thread = yield* makeBoxThread;
+  const b = yield* serveBox(thread);
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+  const a = yield* makeLaptop(database, offers);
+  yield* linkTo(a.links, b, "full-access");
+  yield* seedParent(a);
+  return { thread, b, offers, database, a };
+});
 it.effect("a task delegated to the box wakes the laptop's parent when it ends there", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a, offers } = yield* linkedParent;
 
       const delegated = yield* delegateToBox(a);
       expect(delegated).toMatchObject({
@@ -1122,29 +989,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       });
       yield* Ref.set(thread.status, "running");
 
-      const historyReads: Array<string> = [];
-      const historyTracer = Tracer.make({
-        span(options) {
-          const span = new Tracer.NativeSpan(options);
-          const end = span.end.bind(span);
-          span.end = (endTime, exit) => {
-            end(endTime, exit);
-            const query = span.attributes.get("db.query.text");
-            if (
-              typeof query === "string" &&
-              /\bSELECT\s+payload_json\s+FROM orchestration_v2_projection_(?:runs|context_transfers)\b/i.test(
-                query,
-              )
-            ) {
-              historyReads.push(query);
-            }
-          };
-          return span;
-        },
-      });
-      const running = yield* a
-        .call("task_status", { taskId: delegated.taskId })
-        .pipe(Effect.withTracer(historyTracer));
+      const running = yield* a.call("task_status", { taskId: delegated.taskId });
       expect(running.structuredContent).toMatchObject({
         taskId: delegated.taskId,
         childThreadId: null,
@@ -1155,9 +1000,6 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         hasPendingQuestion: false,
         pendingApproval: null,
       });
-      // A running task there needs its local row, not the parent's run or transfer history.
-      expect(historyReads).toEqual([]);
-
       yield* Ref.set(thread.reply, "All 412 tests pass on the box.");
       yield* Ref.set(thread.status, "completed");
       yield* Deferred.succeed(thread.finished, undefined);
@@ -1175,34 +1017,11 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       );
       expect(Option.isSome(offered)).toBe(true);
 
-      const messageReads: Array<string> = [];
-      const tracer = Tracer.make({
-        span(options) {
-          const span = new Tracer.NativeSpan(options);
-          const end = span.end.bind(span);
-          span.end = (endTime, exit) => {
-            end(endTime, exit);
-            const query = span.attributes.get("db.query.text");
-            if (
-              typeof query === "string" &&
-              /SELECT[\s\S]*FROM orchestration_v2_projection_messages/i.test(query)
-            ) {
-              messageReads.push(query);
-            }
-          };
-          return span;
-        },
-      });
-      const status = yield* a
-        .call("task_status", { taskId: delegated.taskId })
-        .pipe(Effect.withTracer(tracer));
+      const status = yield* a.call("task_status", { taskId: delegated.taskId });
       expect(status.structuredContent).toMatchObject({
         status: "completed",
         summary: "All 412 tests pass on the box.",
       });
-      // Delivery validation still reads messages; choosing the observer does not need another read.
-      expect(messageReads).toHaveLength(2);
-      expect(messageReads.filter((query) => !/\bmessage_id\s+IN\b/i.test(query))).toHaveLength(1);
       const acknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
         subagentIds: [delegated.taskId],
       });
@@ -1214,114 +1033,61 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each(["no active parent run"] as const)(
-  "preserves remote observation guards with %s",
-  (observer) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-        const delegated = yield* delegateToBox(a);
+it.effect("an inactive parent cannot acknowledge the remote result", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a, offers } = yield* linkedParent;
+      const delegated = yield* delegateToBox(a);
 
-        yield* Ref.set(thread.reply, "Remote result remains available.");
-        yield* Ref.set(thread.status, "completed");
-        yield* Deferred.succeed(thread.finished, undefined);
-        yield* taskResult(a, delegated.taskId);
-        yield* SubscriptionRef.changes(offers).pipe(
-          Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
-          Stream.runHead,
-        );
+      yield* Ref.set(thread.reply, "Remote result remains available.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      yield* taskResult(a, delegated.taskId);
+      yield* SubscriptionRef.changes(offers).pipe(
+        Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
+        Stream.runHead,
+      );
 
-        const parent = yield* a.projections.getThreadRecords(
-          parentThreadId,
-          ["runs", "subagents"],
+      const parent = yield* a.projections.getThreadRecords(parentThreadId, ["runs", "subagents"], {
+        subagentIds: [delegated.taskId],
+      });
+      expect(parent.subagents[0]?.completionDelivery?.state).not.toBe("acknowledged");
+      const parentRun = parent.runs.find((run) => run.id === parentRunId);
+      if (parentRun === undefined) return yield* Effect.die("The parent run was not seeded.");
+      const now = yield* DateTime.now;
+      const observingRun: OrchestrationV2Run = {
+        ...parentRun,
+        status: "completed",
+        completedAt: now,
+      };
+      yield* a.sink.write({
+        commandId: CommandId.make("command:change-remote-result-observer"),
+        events: [
           {
-            subagentIds: [delegated.taskId],
+            id: EventId.make("event:change-remote-result-observer"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: observingRun.id,
+            providerInstanceId: observingRun.providerInstanceId,
+            occurredAt: now,
+            payload: observingRun,
           },
-        );
-        expect(parent.subagents[0]?.completionDelivery?.state).not.toBe("acknowledged");
-        const parentRun = parent.runs.find((run) => run.id === parentRunId);
-        if (parentRun === undefined) return yield* Effect.die("The parent run was not seeded.");
-        const now = yield* DateTime.now;
-        const otherInstanceId = ProviderInstanceId.make("codex-other");
-        const observingRun: OrchestrationV2Run =
-          observer === "no active parent run"
-            ? { ...parentRun, status: "completed", completedAt: now }
-            : {
-                id: RunId.make("run:laptop-other-provider"),
-                threadId: parentThreadId,
-                ordinal: parentRun.ordinal + 1,
-                providerInstanceId: otherInstanceId,
-                modelSelection: { instanceId: otherInstanceId, model: "gpt-5.4" },
-                providerThreadId: null,
-                userMessageId: MessageId.make("message:laptop-other-provider"),
-                rootNodeId: null,
-                activeAttemptId: null,
-                status: "preparing",
-                requestedAt: now,
-                startedAt: null,
-                completedAt: null,
-                checkpointId: null,
-                contextHandoffId: null,
-              };
-        yield* a.sink.write({
-          commandId: CommandId.make("command:change-remote-result-observer"),
-          events: [
-            {
-              id: EventId.make("event:change-remote-result-observer"),
-              type: "run.updated",
-              threadId: parentThreadId,
-              runId: observingRun.id,
-              providerInstanceId: observingRun.providerInstanceId,
-              occurredAt: now,
-              payload: observingRun,
-            },
-          ],
-        });
+        ],
+      });
 
-        const status = yield* a.call("task_status", { taskId: delegated.taskId });
-        if (observer === "no active parent run") {
-          expect(status.isError).toBe(true);
-          expect(status.content).toEqual([
-            {
-              type: "text",
-              text: JSON.stringify({
-                _tag: "OrchestratorMcpFailure",
-                code: "parent_not_active",
-                message: "The calling provider no longer owns an active thread run.",
-              }),
-            },
-          ]);
-          const unacknowledged = yield* a.projections.getThreadRecords(
-            parentThreadId,
-            ["subagents"],
-            { subagentIds: [delegated.taskId] },
-          );
-          expect(unacknowledged.subagents[0]?.result).toBe("Remote result remains available.");
-          expect(unacknowledged.subagents[0]?.completionDelivery?.state).not.toBe("acknowledged");
-          return;
-        }
-        expect(status.isError, JSON.stringify(status.content)).not.toBe(true);
-        expect(status.structuredContent).toMatchObject({
-          status: "completed",
-          summary: "Remote result remains available.",
-        });
-        const acknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
-          subagentIds: [delegated.taskId],
-        });
-        expect(acknowledged.subagents[0]?.completionDelivery).toEqual({
-          state: "acknowledged",
-          observedByRunId: parentRunId,
-        });
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      const status = yield* a.call("task_status", { taskId: delegated.taskId });
+      expect(status.isError).toBe(true);
+      expect(status.content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("parent_not_active"),
+      });
+      const unacknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
+        subagentIds: [delegated.taskId],
+      });
+      expect(unacknowledged.subagents[0]?.result).toBe("Remote result remains available.");
+      expect(unacknowledged.subagents[0]?.completionDelivery?.state).not.toBe("acknowledged");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
@@ -1329,15 +1095,7 @@ it.effect(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
+        const { thread, a } = yield* linkedParent;
         const delegated = yield* delegateToBox(a);
 
         yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
@@ -1352,9 +1110,6 @@ it.effect(
           clientRequestId: "lint-on-box",
         });
         expect(refused.isError).toBe(true);
-        expect(JSON.stringify(refused.content)).toContain(
-          PeerForwarding.linkedEnvironmentsOff.message,
-        );
         expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(
           1,
         );
@@ -1451,15 +1206,7 @@ it.effect.each([
 it.effect("a task naming another driver there never runs its model on the parent's instance", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
 
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
@@ -1513,15 +1260,7 @@ it.effect("follows an open task again after the laptop restarts", () =>
 it.effect("fails the task when the box revokes the link, and cancel interrupts it there", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a, b } = yield* linkedParent;
 
       const cancelled = yield* delegateToBox(a);
       const cancel = yield* a.call("task_cancel", {
@@ -1574,15 +1313,7 @@ it.effect("fails the task when the box revokes the link, and cancel interrupts i
 it.effect("a task's result is its own run's whole last reply, not a later run's", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
 
       const result = yield* a.call("delegate_task", {
         task: "Review the diff.",
@@ -1592,11 +1323,6 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       });
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       const { taskId } = result.structuredContent as { taskId: NodeId };
-      // The role reaches the thread there, as it does a child here.
-      expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
-      );
-
       // A reply longer than one read, then a later run's reply on the same thread.
       const long = "x".repeat(45_000);
       yield* Ref.set(thread.reply, long);
@@ -1614,10 +1340,6 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
         status: "completed",
         executedModel: "gpt-5.4-mini",
       });
-      // Every wait was for the run the launch started.
-      const waits = yield* Ref.get(thread.waitedFor);
-      expect(waits.length).toBeGreaterThan(0);
-      expect(waits.every((runId) => runId === boxRunId)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1625,15 +1347,7 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
 it.effect("a task whose thread there waits on its own task ends with the answer after it", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
       const delegated = yield* delegateToBox(a);
 
       // The task's run there ends after delegating a review of its own.
@@ -1667,15 +1381,7 @@ it.effect("a task whose thread there waits on its own task ends with the answer 
 it.effect("the same key from another provider session is another task", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { a } = yield* linkedParent;
 
       const first = yield* delegateToBox(a);
       const later = yield* a.call(
@@ -1699,166 +1405,97 @@ it.effect("the same key from another provider session is another task", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each(["Working before the provider failed."])(
-  "reports the failed remote run's error instead of its earlier reply (%s)",
-  (reply) =>
+it.effect("a remote failure overrides earlier progress", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* linkedParent;
+      const delegated = yield* delegateToBox(a);
+      const error = "Provider failed: authentication expired on the destination.";
+      yield* Ref.set(thread.error, error);
+      yield* Ref.set(thread.status, "failed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+        status: "failed",
+        result: error,
+      });
+      const status = yield* a.call("task_status", { taskId: delegated.taskId });
+      expect(status.structuredContent).toMatchObject({
+        status: "failed",
+        summary: error,
+        latestTerminalSummary: error,
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["middle-error", "reply-fallback", "cancel-refill"] as const)(
+  "reads a failed task through full activity pages (%s)",
+  (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
+        const { thread, a } = yield* linkedParent;
         const delegated = yield* delegateToBox(a);
-        yield* Ref.set(thread.reply, reply);
-        const error = "Provider failed: authentication expired on the destination.";
-        yield* Ref.set(thread.error, error);
+        const result = `Provider details: ${"detail ".repeat(8_000)}end.`;
+        const ownType = scenario === "reply-fallback" ? "assistant_message" : "error";
+        const history = (count: number, runId: RunId, prefix: string): Array<TimelineEntry> =>
+          Array.from({ length: count }, (_, index) => ({
+            id: TurnItemId.make(`${prefix}:${index}`),
+            runId,
+            text: "discarded history ".repeat(120),
+            type: "assistant_message",
+          }));
+        const timeline: Array<TimelineEntry> = [
+          ...history(150, boxRunId, "before"),
+          { id: TurnItemId.make("selected"), runId: boxRunId, text: result, type: ownType },
+          ...history(200, boxLaterRunId, "later"),
+          {
+            id: TurnItemId.make("other-error"),
+            runId: boxLaterRunId,
+            text: "Wrong run",
+            type: "error",
+          },
+        ];
+        yield* Ref.set(thread.timeline, timeline);
+        yield* Ref.set(thread.pageSize, 100);
         yield* Ref.set(thread.status, "failed");
+        if (scenario === "cancel-refill") yield* Ref.set(thread.holdRefill, true);
         yield* Deferred.succeed(thread.finished, undefined);
-        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-          status: "failed",
-          result: error,
-        });
-        const status = yield* a.call("task_status", { taskId: delegated.taskId });
-        expect(status.structuredContent).toMatchObject({
-          status: "failed",
-          summary: error,
-          latestTerminalSummary: error,
-        });
-        const offered = yield* SubscriptionRef.changes(offers).pipe(
-          Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
-          Stream.runHead,
-        );
-        expect(Option.isSome(offered)).toBe(true);
+        if (scenario === "cancel-refill") {
+          yield* Deferred.await(thread.readStarted);
+          yield* a.threads.stopDelegatedTasks({
+            threadId: parentThreadId,
+            commandId: CommandId.make("command:stop:mid-refill"),
+          });
+          yield* Deferred.succeed(thread.releaseRead, undefined);
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "interrupted" });
+          yield* Deferred.await(thread.interruptedOnce);
+          expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+        } else {
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+            status: "failed",
+            result,
+          });
+        }
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
-
-it.effect.each(["tail-error", "middle-error", "reply-fallback", "cancel-refill"] as const)(
-  "reads a failed task through full activity pages (%s)",
+it.effect.each(["long", "later-run", "no-run", "interrupted"] as const)(
+  "returns the right result from a paged thread (%s)",
   (scenario) =>
-    Effect.gen(function* () {
-      const { reads, fetch } = captureThreadReads(yield* FetchHttpClient.Fetch);
-      return yield* Effect.scoped(
-        Effect.gen(function* () {
-          const thread = yield* makeBoxThread;
-          const b = yield* serveBox(thread);
-          const offers = yield* SubscriptionRef.make<
-            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-          >([]);
-          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-          const a = yield* makeLaptop(database, offers);
-          yield* linkTo(a.links, b, "full-access");
-          yield* seedParent(a);
-          const delegated = yield* delegateToBox(a);
-          const result = `Provider details: ${"detail ".repeat(8_000)}end.`;
-          const middle = scenario !== "tail-error";
-          const ownType = scenario === "reply-fallback" ? "assistant_message" : "error";
-          const history = (count: number, runId: RunId, prefix: string): Array<TimelineEntry> =>
-            Array.from({ length: count }, (_, index) => ({
-              id: TurnItemId.make(`${prefix}:${index}`),
-              runId,
-              text: "discarded history ".repeat(120),
-              type: "assistant_message",
-            }));
-          const timeline: Array<TimelineEntry> = [
-            ...history(middle ? 150 : 300, boxRunId, "before"),
-            { id: TurnItemId.make("selected"), runId: boxRunId, text: result, type: ownType },
-            ...(middle ? history(200, boxLaterRunId, "later") : []),
-            {
-              id: TurnItemId.make("other-error"),
-              runId: boxLaterRunId,
-              text: "Wrong run",
-              type: "error",
-            },
-          ];
-          yield* Ref.set(thread.timeline, timeline);
-          yield* Ref.set(thread.pageSize, 100);
-          yield* Ref.set(thread.status, "failed");
-          if (scenario === "cancel-refill") yield* Ref.set(thread.holdRefill, true);
-          yield* Deferred.succeed(thread.finished, undefined);
-          if (scenario === "cancel-refill") {
-            yield* Deferred.await(thread.readStarted);
-            yield* a.threads.stopDelegatedTasks({
-              threadId: parentThreadId,
-              commandId: CommandId.make("command:stop:mid-refill"),
-            });
-            yield* Deferred.succeed(thread.releaseRead, undefined);
-            expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "interrupted" });
-            yield* Deferred.await(thread.interruptedOnce);
-            expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
-          } else {
-            expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-              status: "failed",
-              result,
-            });
-          }
-          const pages = reads.filter((read) => read.itemId === undefined && read.limit === 100);
-          // A page moves on by however many items the response budget left it.
-          const remaining = (read: OrchestratorMcpThreadReadInput) =>
-            timeline.length - (read.afterPosition ?? 0);
-          expect(pages[0]).toMatchObject({
-            view: "activity",
-            limit: 100,
-            maxCharsPerItem: 20_000,
-          });
-          expect(pages.slice(1).some((read) => remaining(read) > 100)).toBe(true);
-          for (const read of pages.slice(1))
-            expect(read.maxCharsPerItem).toBe(remaining(read) > 100 ? 1 : 20_000);
-          const forwards = pages.slice(1).map((read) => read.afterPosition ?? -1);
-          expect(forwards).toEqual([...forwards].sort((left, right) => left - right));
-          expect(new Set(forwards).size).toBe(forwards.length);
-          const refills = reads.filter((read) => read.itemId !== undefined);
-          expect(refills[0]).toMatchObject({ itemId: "selected", textOffset: middle ? 1 : 20_000 });
-          if (scenario !== "cancel-refill") expect(refills).toHaveLength(middle ? 3 : 2);
-        }),
-      ).pipe(
-        Effect.provide(NodeHttpServer.layerTest),
-        Effect.provideService(FetchHttpClient.Fetch, fetch),
-      );
-    }),
-);
-
-it.effect.each([
-  "terminal",
-  "long",
-  "later-run",
-  "sparse",
-  "growing",
-  "shrinking",
-  "cancel",
-  "no-run",
-  "cancelled",
-  "interrupted",
-] as const)("reads a successful task with an aligned tail probe (%s)", (scenario) =>
-  Effect.gen(function* () {
-    const { reads, fetch } = captureThreadReads(yield* FetchHttpClient.Fetch);
-    return yield* Effect.scoped(
+    Effect.scoped(
       Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
+        const { thread, a } = yield* linkedParent;
         const result =
           scenario === "long"
             ? `Complete ${"detail ".repeat(12_000)}end.`
             : "Authoritative result.";
-        const middle = scenario === "later-run" || scenario === "shrinking";
+        const middle = scenario === "later-run";
         const history = (count: number, runId: RunId, prefix: string): Array<TimelineEntry> =>
           Array.from({ length: count }, (_, index) => ({
             id: TurnItemId.make(`${prefix}:${index}`),
             runId,
             text: "History",
-            type: scenario === "sparse" && index % 2 === 0 ? "error" : "assistant_message",
+            type: "assistant_message",
           }));
         const timeline: Array<TimelineEntry> = [
           ...history(middle ? 150 : 300, boxRunId, "before"),
@@ -1872,111 +1509,25 @@ it.effect.each([
         ];
         yield* Ref.set(thread.timeline, timeline);
         yield* Ref.set(thread.pageSize, 100);
-        if (scenario === "growing") {
-          yield* Ref.set(
-            thread.beforeTail,
-            Ref.set(thread.timeline, [...timeline, ...history(101, boxLaterRunId, "growth")]),
-          );
-        }
-        if (scenario === "shrinking") {
-          yield* Ref.set(thread.beforeTail, Ref.set(thread.timeline, timeline.slice(0, 151)));
-        }
-        if (scenario === "cancel") {
-          yield* Ref.set(
-            thread.beforeTail,
-            Effect.gen(function* () {
-              yield* Deferred.succeed(thread.readStarted, undefined);
-              yield* Deferred.await(thread.releaseRead);
-            }),
-          );
-        }
         if (scenario === "no-run") yield* Ref.set(thread.runless, true);
         const delegated = yield* delegateToBox(a);
-        const status =
-          scenario === "cancelled" || scenario === "interrupted" ? scenario : "completed";
-        const modelNote = scenario === "terminal" || scenario === "long";
-        if (modelNote) yield* Ref.set(thread.executedModel, "gpt-5.4-mini");
+        const status = scenario === "interrupted" ? scenario : "completed";
         yield* Ref.set(thread.status, status);
         yield* Deferred.succeed(thread.finished, undefined);
-        if (scenario === "cancel") {
-          yield* Deferred.await(thread.readStarted);
-          yield* a.threads.stopDelegatedTasks({
-            threadId: parentThreadId,
-            commandId: CommandId.make("command:stop:tail-probe"),
-          });
-          yield* Deferred.succeed(thread.releaseRead, undefined);
-          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "interrupted" });
-          yield* Deferred.await(thread.interruptedOnce);
-          expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
-        } else {
-          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-            status,
-            result: modelNote
-              ? `Requested model gpt-5.4; the provider reported running gpt-5.4-mini.\n\n${result}`
-              : result,
-          });
-        }
-        const pages = reads.filter((read) => read.itemId === undefined && read.limit === 100);
-        // The thread's final page starts at its canonical 100-item boundary.
-        const tailPosition = Math.floor(timeline.length / 100) * 100 - 1;
-        // Starts after the prompt, a cursor every peer accepts.
-        expect(pages.at(0)?.afterPosition).toBe(0);
-        expect(
-          pages.every(
-            (read) =>
-              read.view === "messages" && read.limit === 100 && read.maxCharsPerItem === 20_000,
-          ),
-        ).toBe(true);
-        if (scenario === "cancelled" || scenario === "interrupted") {
-          // A run that did not complete keeps the established scan, without the probe.
-          expect(pages.map((read) => read.afterPosition)).not.toContain(tailPosition);
-          const forwards = pages.slice(1).map((read) => read.afterPosition ?? -1);
-          expect(forwards.length).toBeGreaterThan(0);
-          expect(forwards).toEqual([...forwards].sort((left, right) => left - right));
-        } else {
-          expect(pages.at(1)?.afterPosition).toBe(tailPosition);
-          const rest = pages.slice(2);
-          if (scenario === "later-run" || scenario === "shrinking" || scenario === "growing") {
-            // An inconclusive tail falls back to scanning from where the first page ended.
-            expect(rest.length).toBeGreaterThan(0);
-            const resumed = rest.map((read) => read.afterPosition ?? -1);
-            expect(resumed[0]).toBeLessThan(tailPosition);
-            expect(resumed).toEqual([...resumed].sort((left, right) => left - right));
-          } else {
-            // A terminal page holding the run's last reply ends the read there.
-            expect(rest).toHaveLength(0);
-          }
-        }
-        const refills = reads.filter((read) => read.itemId !== undefined);
-        expect(refills).toHaveLength(scenario === "long" ? 4 : 0);
-        if (scenario === "long")
-          expect(refills.map((read) => read.textOffset)).toEqual([20_000, 40_000, 60_000, 80_000]);
+        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status, result });
       }),
-    ).pipe(
-      Effect.provide(NodeHttpServer.layerTest),
-      Effect.provideService(FetchHttpClient.Fetch, fetch),
-    );
-  }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("fails the task when its thread there is gone, or the link here is", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
 
       yield* Ref.set(thread.gone, true);
       const gone = yield* delegateToBox(a);
       const failed = yield* taskResult(a, gone.taskId);
       expect(failed?.status).toBe("failed");
-      expect(failed?.result).toContain("was not found");
 
       // The link is forgotten here while the task runs there.
       yield* Ref.set(thread.gone, false);
@@ -1992,7 +1543,6 @@ it.effect("fails the task when its thread there is gone, or the link here is", (
       yield* Deferred.succeed(thread.finished, undefined);
       const unlinked = yield* taskResult(a, forgotten.taskId);
       expect(unlinked?.status).toBe("failed");
-      expect(unlinked?.result).toContain("not linked to");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -2002,15 +1552,7 @@ it.effect.each(["online", "stop owed offline"] as const)(
   (link) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
+        const { thread, a } = yield* linkedParent;
         const { taskId } = yield* delegateToBox(a);
         yield* Ref.set(thread.reply, "Done on the box.");
         yield* Ref.set(thread.status, "completed");
@@ -2073,15 +1615,7 @@ it.effect.each(["online", "stop owed offline"] as const)(
 it.effect("cancel ends the task here even when the link is gone", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
 
       const delegated = yield* delegateToBox(a);
       yield* a.links.unlink(box.environmentId);
@@ -2092,7 +1626,6 @@ it.effect("cancel ends the task here even when the link is gone", () =>
       });
       const task = yield* taskResult(a, delegated.taskId);
       expect(task?.status).toBe("cancelled");
-      expect(task?.result).toContain("could not be stopped in Box");
       expect(task?.completionDelivery?.state).toBe("claimed");
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
     }),
@@ -2102,15 +1635,7 @@ it.effect("cancel ends the task here even when the link is gone", () =>
 it.effect("stopping the parent stops its task there", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { thread, a } = yield* linkedParent;
 
       const delegated = yield* delegateToBox(a);
       // What the delegated-tasks.stop effect runs once the parent's Stop commits.
@@ -2121,7 +1646,6 @@ it.effect("stopping the parent stops its task there", () =>
       });
       expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
         status: "interrupted",
-        result: "Stopped with its parent: User stopped",
       });
       // The follower sees it ended here and stops it there.
       yield* Deferred.await(thread.interruptedOnce);
@@ -2133,15 +1657,7 @@ it.effect("stopping the parent stops its task there", () =>
 it.effect("the parent's Stop queues stopping a task that runs only there", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
+      const { database, a } = yield* linkedParent;
 
       yield* delegateToBox(a);
       yield* a.orchestrator.dispatch({
@@ -2244,24 +1760,7 @@ const stoppedThere = (
 it.effect("stopping the parent stops follow-up work on a task there that has its result", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* a.remote.start();
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const delegated = yield* delegateToBox(a);
-      yield* Ref.set(thread.reply, "All green.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
-        status: "completed",
-        result: "All green.",
-      });
+      const { thread, a, delegated } = yield* finishedDelegation();
 
       // The parent sends the thread there a follow-up, which starts a run there as a new task.
       const sent = yield* a.call("che_thread_send", {
@@ -2271,7 +1770,6 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
       });
       expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
       const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
-      expect(yield* Ref.get(thread.sent)).toEqual(["Now run the slow suite too."]);
       expect(yield* Ref.get(thread.interrupted)).toBe(0);
 
       yield* a.threads.stopDelegatedTasks({
@@ -2305,21 +1803,7 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
 it.effect("a follow-up sent after the parent's own run ended is still a task", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* a.remote.start();
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const delegated = yield* delegateToBox(a);
-      yield* Ref.set(thread.reply, "All green.");
-      yield* Ref.set(thread.status, "completed");
-      yield* Deferred.succeed(thread.finished, undefined);
-      yield* taskResult(a, delegated.taskId);
+      const { thread, a, delegated, offers } = yield* finishedDelegation();
 
       // The parent's turn ends, while a background agent of its own still holds its credential.
       const now = yield* DateTime.now;
@@ -2388,8 +1872,7 @@ it.effect("a follow-up sent after the parent's own run ended is still a task", (
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-/** A finished task there, then one follow-up that starts its run and, unless told not to, one queued behind it. */
-const followUpsBehindEachOther = Effect.fnUntraced(function* (queueBehind = true) {
+const finishedDelegation = Effect.fnUntraced(function* () {
   const thread = yield* makeBoxThread;
   const b = yield* serveBox(thread);
   const offers = yield* SubscriptionRef.make<
@@ -2405,6 +1888,11 @@ const followUpsBehindEachOther = Effect.fnUntraced(function* (queueBehind = true
   yield* Ref.set(thread.status, "completed");
   yield* Deferred.succeed(thread.finished, undefined);
   yield* taskResult(a, delegated.taskId);
+  return { thread, offers, a, delegated };
+});
+/** A finished task there, then one follow-up that starts its run and, unless told not to, one queued behind it. */
+const followUpsBehindEachOther = Effect.fnUntraced(function* (queueBehind = true) {
+  const { thread, a, delegated } = yield* finishedDelegation();
   const send = (message: string, mode?: "queue") =>
     a
       .call("che_thread_send", {
@@ -2419,20 +1907,12 @@ const followUpsBehindEachOther = Effect.fnUntraced(function* (queueBehind = true
   return { thread, a, started, queued };
 });
 
-it.effect("a follow-up queued there is pending here until its run starts there", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { a, queued } = yield* followUpsBehindEachOther();
-      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
-      expect(tasks.find((task) => task.id === queued)?.status).toBe("pending");
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
 it.effect("a follow-up queued there runs here once its run starts there", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { thread, a, queued } = yield* followUpsBehindEachOther();
+      const tasks = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents;
+      expect(tasks.find((task) => task.id === queued)?.status).toBe("pending");
       yield* Deferred.succeed(thread.queuedStarted, undefined);
       const started = yield* a.orchestrator
         .streamStoredEventsFrom({

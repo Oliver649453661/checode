@@ -1,5 +1,5 @@
-import { markdownMathRanges } from "@cheche/shared/markdownMath";
 import { speakTex, type SpeakMath } from "@cheche/shared/read-aloud";
+import { markdownMathRanges } from "~/markdown/wordsHast";
 import baseRules from "speech-rule-engine/lib/mathmaps/base.json?url";
 import deRules from "speech-rule-engine/lib/mathmaps/de.json?url";
 import enRules from "speech-rule-engine/lib/mathmaps/en.json?url";
@@ -50,6 +50,46 @@ async function loadEngine(locale: string) {
   return engine;
 }
 
+function stripBlockquotePrefix(body: string, source: string): string {
+  return /(?:^|\r?\n)[ \t]*>[ \t]?/.test(source)
+    ? body.replace(/(^|\r?\n)[ \t]*>[ \t]?/g, "$1")
+    : body;
+}
+
+function extractMathFormula(
+  source: string,
+): { readonly tex: string; readonly display: boolean } | null {
+  const trimmed = source.trim();
+  const fenceMatch = /^(`{3,}|~{3,})[ \t]*math\b[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t>]*\1[ \t]*$/u.exec(
+    trimmed,
+  );
+  if (fenceMatch) {
+    return { tex: stripBlockquotePrefix(fenceMatch[2]!, trimmed), display: true };
+  }
+  if (trimmed.startsWith("\\[") && trimmed.endsWith("\\]") && trimmed.length >= 4) {
+    const body = stripBlockquotePrefix(trimmed.slice(2, -2), trimmed).replace(
+      /^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g,
+      "",
+    );
+    return { tex: body, display: true };
+  }
+  if (trimmed.startsWith("\\(") && trimmed.endsWith("\\)") && trimmed.length >= 4) {
+    return { tex: trimmed.slice(2, -2), display: false };
+  }
+  const dollarDisplay = /^(\${2,})([\s\S]*)\1$/u.exec(trimmed);
+  if (dollarDisplay) {
+    const body = stripBlockquotePrefix(dollarDisplay[2]!, trimmed).replace(
+      /^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g,
+      "",
+    );
+    return { tex: body, display: true };
+  }
+  if (trimmed.startsWith("$") && trimmed.endsWith("$") && trimmed.length >= 2) {
+    return { tex: trimmed.slice(1, -1), display: false };
+  }
+  return null;
+}
+
 /**
  * Words for the reply's formulas, the way screen readers say them (ClearSpeak), when replies
  * render math. Without math rendering, the reply shows TeX, so that is what is read. Replies
@@ -57,7 +97,10 @@ async function loadEngine(locale: string) {
  */
 export function prepareReadAloudMath(markdown: string): Promise<SpeakMath> | undefined {
   if (!getClientSettings().mathRenderingEnabled) return undefined;
-  const formulas = markdownMathRanges(markdown);
+  const formulas = markdownMathRanges(markdown).flatMap(({ start, end }) => {
+    const formula = extractMathFormula(markdown.slice(start, end));
+    return formula ? [formula] : [];
+  });
   return formulas.length ? speakFormulas(formulas) : undefined;
 }
 
@@ -70,8 +113,14 @@ async function speakFormulas(
     import("katex"),
   ]);
   const spoken = new Map<string, string | undefined>();
-  for (const { tex, display } of formulas)
-    if (!spoken.has(tex)) spoken.set(tex, speakTex(katex.default, sre.toSpeech, tex, display));
+  for (const { tex, display } of formulas) {
+    if (!spoken.has(tex)) {
+      const speech = speakTex(katex.default, sre.toSpeech, tex, display);
+      spoken.set(tex, speech);
+      const trimmed = tex.trim();
+      if (trimmed !== tex && !spoken.has(trimmed)) spoken.set(trimmed, speech);
+    }
+  }
   // A formula KaTeX cannot parse is read as its source.
-  return (tex) => spoken.get(tex);
+  return (tex) => spoken.get(tex) ?? spoken.get(tex.trim());
 }

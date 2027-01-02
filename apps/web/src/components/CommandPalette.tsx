@@ -1,7 +1,6 @@
 import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
-import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
 import { threadPullRequestLinkMode } from "@cheche/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@cheche/shared/threadPullRequests";
 
@@ -101,10 +100,10 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
 import { useAtomValue } from "@effect/atom-react";
+import { useStore } from "zustand";
 
 import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
@@ -185,7 +184,6 @@ import { resolvePastedPath } from "@cheche/shared/path";
 import {
   dispatchCommandPalette,
   getCommandPaletteReturnFocus,
-  useCommandPaletteMount,
   useCommandPalettePopupMount,
   useCommandPaletteStore,
 } from "../commandPaletteStore";
@@ -279,6 +277,7 @@ import {
 } from "./CommandPalettePortForwardItems";
 import {
   CommandPaletteVirtualizedResults,
+  createPaletteHighlight,
   scrollCommandPaletteRowIntoView,
 } from "./CommandPaletteResults";
 import { lazy, Suspense } from "react";
@@ -303,8 +302,7 @@ import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/com
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
-import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
-import type { ChatComposerHandle } from "./chat/ChatComposer";
+import { useComposerHandleContext } from "../composerHandleContext";
 import {
   isPickableProjectMember,
   pickableProjectGroups,
@@ -385,22 +383,6 @@ export function CommandPaletteOverlay() {
         initialContext={state.restoredSearch}
       />
     </CommandDialog>
-  );
-}
-
-export function CommandPalette({ children }: { children: ReactNode }) {
-  useCommandPaletteMount();
-  const state = useCommandPaletteStore();
-  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
-
-  return (
-    <ComposerHandleContext value={composerHandleRef}>
-      <ThreadContextDragGhost />
-      <div className="contents" inert={state.open}>
-        {children}
-      </div>
-      <CommandPaletteOverlay />
-    </ComposerHandleContext>
   );
 }
 
@@ -528,7 +510,8 @@ function OpenCommandPaletteDialog(props: {
   const setQuery = (query: string) => dispatchSearch({ type: "query", query });
   const deferredQuery = useDeferredValue(query);
   const isActionsOnly = deferredQuery.startsWith(">");
-  const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
+  const [highlight] = useState(createPaletteHighlight);
+  const setHighlightedItemValue = (value: string | null) => highlight.setState({ value });
   const [interactedSearchQuery, setInteractedSearchQuery] = useState<string | null>(null);
   const resultListRef = useRef<LegendListRef | null>(null);
   // A pushed view drops the typed highlight until the user moves it again.
@@ -2945,7 +2928,10 @@ function OpenCommandPaletteDialog(props: {
         : (remoteProjectInputPlaceholder(addProjectCloneFlow, messages) ??
           getCommandPaletteInputPlaceholder(paletteMode, messages));
   const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
-  const hasHighlightedBrowseItem = highlightedItemValue?.startsWith("browse:") ?? false;
+  const hasHighlightedBrowseItem = useStore(
+    highlight,
+    ({ value }) => value?.startsWith("browse:") ?? false,
+  );
   const canWriteSourceControl = useEnvironmentScope(
     addProjectCloneFlow?.environmentId ?? null,
     AuthSourceControlWriteScope,
@@ -2984,7 +2970,14 @@ function OpenCommandPaletteDialog(props: {
           ? gt`Create & Add`
           : gt`Add`;
   const addShortcutLabel = hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter";
-  const hasHighlightedNewProjectItem = newProjectFlow !== null && highlightedItemValue !== null;
+  const hasHighlightedNewProjectItem = useStore(
+    highlight,
+    ({ value }) => newProjectFlow !== null && value !== null,
+  );
+  const isPublishToggleHighlighted = useStore(
+    highlight,
+    ({ value }) => newProjectFlow !== null && value === newProjectPublishToggleValue,
+  );
   const createShortcutLabel = hasHighlightedNewProjectItem
     ? `${submitModifierLabel} Enter`
     : "Enter";
@@ -3041,6 +3034,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
+    const highlightedItemValue = highlight.getState().value;
     if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) {
       // Confirming an IME candidate must not submit a path or select a row.
       (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
@@ -3472,9 +3466,9 @@ function OpenCommandPaletteDialog(props: {
 
   const footerActionLabel =
     newProjectFlow !== null
-      ? highlightedItemValue === null
+      ? !hasHighlightedNewProjectItem
         ? gt`Create`
-        : highlightedItemValue === newProjectPublishToggleValue
+        : isPublishToggleHighlighted
           ? gt`Toggle`
           : gt`Select`
       : addProjectCloneFlow?.step === "repository"
@@ -3603,7 +3597,7 @@ function OpenCommandPaletteDialog(props: {
         <CommandPaletteVirtualizedResults
           rows={resultRows.rows}
           listRef={resultListRef}
-          highlightedItemValue={highlightedItemValue}
+          highlight={highlight}
           isActionsOnly={isActionsOnly}
           keybindings={keybindings}
           onExecuteItem={executeItem}

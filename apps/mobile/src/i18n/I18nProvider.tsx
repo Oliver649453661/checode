@@ -24,9 +24,7 @@ initializeGT({
 
 export function useLanguagePreference(): string {
   const preferences = useAtomValue(mobilePreferencesAtom);
-  return AsyncResult.isSuccess(preferences)
-    ? (preferences.value.language ?? DEFAULT_LOCALE)
-    : DEFAULT_LOCALE;
+  return AsyncResult.isSuccess(preferences) ? (preferences.value.language ?? "system") : "system";
 }
 
 /** Translates the app into the saved language; "system" follows the device. Mounted once in App. */

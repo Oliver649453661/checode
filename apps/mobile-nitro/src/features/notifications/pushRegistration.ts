@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off - Live Activity reconciliation and token waits run outside Effect.
 import { ManagedRelay } from "@cheche/client-runtime/relay";
 import { createRuntimeCommand, runAtomCommand } from "@cheche/client-runtime/state/runtime";
+import { resolveThreadAlertKinds } from "@cheche/client-runtime/state/thread-alert-kinds";
 import type { EnvironmentId } from "@cheche/contracts";
 import type {
   RelayAgentActivitySnapshotResponse,
@@ -18,7 +19,7 @@ import { m } from "../../i18n/messages.ts";
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import { chePlatform } from "../../platform/native.ts";
 import { markStartupPhase } from "../../platform/startupTrace.ts";
-import { readPreferences } from "../../state/preferences.ts";
+import { loadPreferences, readPreferences } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import {
@@ -88,8 +89,9 @@ let session: PushRegistrationSession | null = null;
 let generation = 0;
 let acceptedSignature: string | null = null;
 let lastPushToken: string | null = null;
-let running: Promise<void> | null = null;
+let running: Promise<boolean> | null = null;
 let rerun = false;
+let registrationQueue: Promise<unknown> = Promise.resolve();
 let liveActivitiesOverride: boolean | undefined;
 let stopForegroundListener: (() => void) | null = null;
 let initialReconcileTimer: ReturnType<typeof setTimeout> | null = null;
@@ -111,8 +113,9 @@ function readPushToken(): Promise<string | null> {
       .registerForPushNotifications()
       .then(
         (token) => {
-          lastPushToken = token;
-          resolve(token);
+          const normalized = token.trim() || null;
+          lastPushToken = normalized;
+          resolve(normalized);
         },
         // A failed lookup must not drop a token the relay already holds.
         () => resolve(lastPushToken),
@@ -129,10 +132,14 @@ function appUrlScheme(bundleId: string): string {
   return bundleId.endsWith(".dev") ? "chenitro-dev" : "chenitro";
 }
 
-async function registerOnce(overrideLiveActivities?: boolean): Promise<void> {
+/** Resolves false only when the relay rejected this registration. */
+async function registerOnce(overrideLiveActivities?: boolean): Promise<boolean> {
   const current = session;
   const expected = generation;
-  if (current === null) return;
+  if (current === null) return true;
+  // Sign-in can start this before App reads the saved preferences.
+  await loadPreferences();
+  if (expected !== generation) return true;
   const liveActivitiesEnabled = overrideLiveActivities ?? isLiveActivitiesEnabled();
   const build = chePlatform().getAppBuild();
   const isAndroid = build.apsEnvironment === "";
@@ -154,6 +161,9 @@ async function registerOnce(overrideLiveActivities?: boolean): Promise<void> {
   const permission = await chePlatform().getNotificationPermission();
   // Android FCM data delivery is independent of notification permission; iOS requires permission.
   const pushToken = permission === "granted" || isAndroid ? await readPushToken() : null;
+  const hasPushToken = Boolean(pushToken);
+  // Read after the waits above so a switch flipped meanwhile is what gets sent.
+  const alertKinds = resolveThreadAlertKinds(readPreferences().notificationsOnlyWhenNeeded);
   const parsedMajor = Number.parseInt(build.systemVersion.split(".")[0] ?? "", 10);
   const payload: RelayDeviceRegistrationRequest = isAndroid
     ? {
@@ -166,12 +176,9 @@ async function registerOnce(overrideLiveActivities?: boolean): Promise<void> {
         bundleId: build.bundleId,
         ...(pushToken ? { pushToken } : {}),
         preferences: {
-          liveActivitiesEnabled: liveActivitiesEnabled && permission === "granted",
-          notificationsEnabled: permission === "granted",
-          notifyOnApproval: true,
-          notifyOnInput: true,
-          notifyOnCompletion: true,
-          notifyOnFailure: true,
+          liveActivitiesEnabled: liveActivitiesEnabled && permission === "granted" && hasPushToken,
+          notificationsEnabled: permission === "granted" && hasPushToken,
+          ...alertKinds,
         },
       }
     : {
@@ -187,38 +194,50 @@ async function registerOnce(overrideLiveActivities?: boolean): Promise<void> {
         preferences: {
           liveActivitiesEnabled,
           notificationsEnabled: permission === "granted",
-          notifyOnApproval: true,
-          notifyOnInput: true,
-          notifyOnCompletion: true,
-          notifyOnFailure: true,
+          ...alertKinds,
         },
       };
   const signature = JSON.stringify(payload);
+  if (expected !== generation) return true;
   if (signature === acceptedSignature) {
     setState({ status: "registered", withPushToken: Boolean(pushToken) });
-    return;
+    return true;
   }
   markStartupPhase("Push registration authorization started");
   const clerkToken = await current
     .readClerkToken()
     .finally(() => markStartupPhase("Push registration authorization finished"));
-  if (expected !== generation) return;
+  if (expected !== generation) return true;
   if (!clerkToken) {
     setState({ status: "unknown", withPushToken: false });
-    return;
+    return true;
   }
   markStartupPhase("Push registration requested");
+  // The relay can commit a send whose response is lost, so the old signature may no longer be
+  // what it holds.
+  acceptedSignature = null;
   const result = await runAtomCommand(appAtomRegistry, registerDevice, {
     clerkToken,
     payload,
   }).finally(() => markStartupPhase("Push registration finished"));
-  if (expected !== generation) return;
+  if (expected !== generation) return true;
   if (result._tag === "Success") {
     acceptedSignature = signature;
     setState({ status: "registered", withPushToken: Boolean(pushToken) });
-  } else if (appAtomRegistry.get(pushRegistrationAtom).status !== "registered") {
+    return true;
+  }
+  if (appAtomRegistry.get(pushRegistrationAtom).status !== "registered") {
     setState({ status: "failed", withPushToken: false });
   }
+  return false;
+}
+
+// Settings refreshes and the Live Activity switch both read preferences, then send. One at a time
+// keeps an older read from reaching the relay after a newer one.
+function registerInOrder(overrideLiveActivities?: boolean): Promise<boolean> {
+  const next = registrationQueue.then(() => registerOnce(overrideLiveActivities));
+  registrationQueue = next.catch(() => undefined);
+  return next;
 }
 
 async function registerLiveActivityTokenWithRelay(activityPushToken: string): Promise<boolean> {
@@ -342,6 +361,12 @@ async function reconcileAgentActivityAndLiveActivities(): Promise<void> {
             Date.now() + AGENT_ACTIVITY_WIDGET_STALE_AFTER_MS,
           )
           .catch(() => undefined);
+        if (!isCurrent() || !isLiveActivitiesEnabled()) {
+          if (startedId) {
+            await platform.endAllAgentLiveActivities().catch(() => undefined);
+          }
+          return;
+        }
         if (startedId) activeIds = [startedId];
       }
     }
@@ -373,7 +398,9 @@ export function armLiveActivityForLocalWork(input: {
   readonly threadTitle: string;
   readonly projectTitle: string;
 }): void {
-  if (Platform.OS !== "ios" || session === null || !isLiveActivitiesEnabled()) return;
+  const current = session;
+  const expected = generation;
+  if (Platform.OS !== "ios" || current === null || !isLiveActivitiesEnabled()) return;
   const config = appAtomRegistry.get(serverEnvironment.configValueAtom(input.environmentId));
   if (config?.environment.capabilities.agentActivityPublishing === false) return;
 
@@ -407,6 +434,15 @@ export function armLiveActivityForLocalWork(input: {
         Date.now() + AGENT_ACTIVITY_WIDGET_STALE_AFTER_MS,
       );
       if (!activityId) return;
+      if (
+        session === null ||
+        session !== current ||
+        generation !== expected ||
+        !isLiveActivitiesEnabled()
+      ) {
+        await platform.endAllAgentLiveActivities().catch(() => undefined);
+        return;
+      }
       const token = platform.getAgentLiveActivityPushToken(activityId);
       if (token) {
         await registerLiveActivityTokenWithRelay(token);
@@ -419,8 +455,11 @@ export function armLiveActivityForLocalWork(input: {
   })();
 }
 
-/** Registers (again) now, or after the registration already running; resolves when done. */
-export function refreshPushRegistration(): Promise<void> {
+/**
+ * Registers (again) now, or after the registration already running. Resolves false when the relay
+ * rejected the last attempt.
+ */
+export function refreshPushRegistration(): Promise<boolean> {
   if (running !== null) {
     rerun = true;
     return running;
@@ -429,15 +468,18 @@ export function refreshPushRegistration(): Promise<void> {
     setState({ status: "pending", withPushToken: false });
   }
   running = (async () => {
+    let accepted: boolean;
     do {
       rerun = false;
-      await registerOnce().catch(() => {
+      accepted = await registerInOrder().catch(() => {
         if (appAtomRegistry.get(pushRegistrationAtom).status !== "registered") {
           setState({ status: "failed", withPushToken: false });
         }
+        return false;
       });
     } while (rerun);
     running = null;
+    return accepted;
   })();
   return running;
 }
@@ -452,7 +494,7 @@ export async function updateLiveActivityRegistrationPreference(enabled: boolean)
     } catch {}
   }
   if (session === null) return;
-  await registerOnce(enabled);
+  await registerInOrder(enabled);
   if (enabled) {
     void reconcileAgentActivityAndLiveActivities().catch(() => undefined);
   }
@@ -475,6 +517,7 @@ export function setPushRegistrationSession(next: PushRegistrationSession | null)
     return;
   }
   generation++;
+  liveActivitiesOverride = undefined;
   acceptedSignature = null;
   registeredActivityPushTokens.clear();
   if (initialReconcileTimer !== null) {

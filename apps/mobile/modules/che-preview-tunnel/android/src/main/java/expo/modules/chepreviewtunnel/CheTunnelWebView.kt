@@ -62,7 +62,14 @@ class CheTunnelWebView(context: Context, appContext: AppContext) : ExpoView(cont
     WebViewCompat.setProfile(webView, profile)
     webView.settings.javaScriptEnabled = true
     webView.settings.domStorageEnabled = true
+    webView.settings.allowFileAccess = false
+    webView.settings.allowContentAccess = false
     webView.webViewClient = object : WebViewClient() {
+      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+        val scheme = request.url.scheme?.lowercase()
+        return scheme != "http" && scheme != "https"
+      }
+
       override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = report(true)
       override fun onPageFinished(view: WebView, url: String?) = report(false)
       override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) =
@@ -133,10 +140,19 @@ class CheTunnelWebView(context: Context, appContext: AppContext) : ExpoView(cont
       }
     }
     this.listener = listener
+    activeTunnels.add(this)
+    if (applyProxyOverride(listener)) return
+    activeTunnels.remove(this)
+    listener.close()
+    this.listener = null
+    fail("This WebView cannot route localhost.")
+  }
+
+  private fun applyProxyOverride(targetListener: SocksListener): Boolean {
     val onSet = Runnable {
       main.post {
-        // Detached before the override applied; onDetachedFromWindow already cleared it.
-        if (this.listener !== listener) return@post
+        // Detached before the override applied; onDetachedFromWindow already handled it.
+        if (this.listener !== targetListener) return@post
         proxied = true
         pendingUrl?.let { loadUrl(it) }
       }
@@ -146,27 +162,33 @@ class CheTunnelWebView(context: Context, appContext: AppContext) : ExpoView(cont
     // Older WebViews reject `socks5://`; their `socks://` is SOCKS4, which the listener speaks too.
     for (scheme in listOf("socks5", "socks")) {
       val config = ProxyConfig.Builder()
-        .addProxyRule("$scheme://127.0.0.1:${listener.port}")
+        .addProxyRule("$scheme://127.0.0.1:${targetListener.port}")
         .addBypassRule("*")
         .removeImplicitRules()
         .build()
       val set = runCatching {
         ProxyController.getInstance().setProxyOverride(config, { it.run() }, onSet)
       }
-      if (set.isSuccess) return
+      if (set.isSuccess) return true
     }
-    fail("This WebView cannot route localhost.")
+    return false
   }
 
   override fun onDetachedFromWindow() {
     super.onDetachedFromWindow()
-    // Cleared even when the override has not applied yet, so it never outlives this view.
-    if (listener != null) {
-      ProxyController.getInstance().clearProxyOverride({ it.run() }) {}
-    }
+    activeTunnels.remove(this)
+    val hadListener = listener != null
     listener?.close()
     listener = null
     proxied = false
+    if (!hadListener) return
+    val fallback = activeTunnels.lastOrNull()
+    val fallbackListener = fallback?.listener
+    if (fallback != null && fallbackListener != null) {
+      fallback.applyProxyOverride(fallbackListener)
+    } else {
+      ProxyController.getInstance().clearProxyOverride({ it.run() }) {}
+    }
   }
 
   /** Called when React removes the view; a detach alone keeps the page for a reattach. */
@@ -195,5 +217,6 @@ class CheTunnelWebView(context: Context, appContext: AppContext) : ExpoView(cont
 
   private companion object {
     const val SCROLL_STEP_DP = 24f
+    val activeTunnels = mutableListOf<CheTunnelWebView>()
   }
 }

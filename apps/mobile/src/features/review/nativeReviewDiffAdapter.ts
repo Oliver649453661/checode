@@ -379,33 +379,33 @@ function shouldUseWordDiffRanges(
 }
 
 function addNativeWordDiffRanges(
-  rows: ReadonlyArray<NativeReviewDiffRow>,
+  rows: NativeReviewDiffRow[],
   lineRows: ReadonlyArray<ReviewRenderableLineRow>,
 ): ReadonlyArray<NativeReviewDiffRow> {
-  const nextRows = [...rows];
-  const addedRowIndexes = new Map<number, number>();
-  const pairs: Array<{ deletionRowIndex: number; additionTokenIndex: number }> = [];
-  let lineIndex = 0;
-
-  // Pierre can split adjacent change blocks to align similar lines. Keep those pairings.
-  rows.forEach((row, rowIndex) => {
-    if (row.kind !== "line") return;
-    const source = lineRows[lineIndex++];
-    if (source?.change === "add" && source.additionTokenIndex !== null) {
-      addedRowIndexes.set(source.additionTokenIndex, rowIndex);
-    } else if (source?.change === "delete" && source.comparison?.change === "add") {
-      pairs.push({ deletionRowIndex: rowIndex, additionTokenIndex: source.comparison.tokenIndex });
-    }
-  });
-
+  // buildRenderableRows emits paired additions and deletions in token order. Walk them with
+  // two cursors so a large patch needs neither a map of every addition nor a list of pairs.
+  let deletionLine = 0;
+  let additionLine = 0;
+  let addedRowIndex = 0;
   let comparisonCount = 0;
-  for (const { deletionRowIndex, additionTokenIndex } of pairs) {
+  for (let deletionRowIndex = 0; deletionRowIndex < rows.length; deletionRowIndex++) {
     if (comparisonCount >= NATIVE_REVIEW_MAX_WORD_DIFF_COMPARISONS) break;
-    const addedRowIndex = addedRowIndexes.get(additionTokenIndex);
-    if (addedRowIndex === undefined) continue;
-    const deletedRow = nextRows[deletionRowIndex];
-    const addedRow = nextRows[addedRowIndex];
-    if (!deletedRow?.content || !addedRow?.content) continue;
+    const deletedRow = rows[deletionRowIndex]!;
+    if (deletedRow.kind !== "line") continue;
+    const source = lineRows[deletionLine++];
+    if (source?.change !== "delete" || source.comparison?.change !== "add") continue;
+    const target = source.comparison.tokenIndex;
+    while (addedRowIndex < rows.length) {
+      if (rows[addedRowIndex]!.kind === "line") {
+        const candidate = lineRows[additionLine];
+        if (candidate?.change === "add" && candidate.additionTokenIndex === target) break;
+        additionLine++;
+      }
+      addedRowIndex++;
+    }
+    if (addedRowIndex === rows.length) break; // The paired addition was truncated.
+    const addedRow = rows[addedRowIndex];
+    if (!deletedRow.content || !addedRow?.content) continue;
 
     comparisonCount += 1;
     const ranges = computeWordAltDiffRanges({
@@ -416,14 +416,14 @@ function addNativeWordDiffRanges(
     const additionRanges = trimWordDiffRanges(addedRow.content, ranges.addition);
 
     if (shouldUseWordDiffRanges(deletedRow.content, deletionRanges)) {
-      nextRows[deletionRowIndex] = { ...deletedRow, wordDiffRanges: deletionRanges };
+      rows[deletionRowIndex] = { ...deletedRow, wordDiffRanges: deletionRanges };
     }
     if (shouldUseWordDiffRanges(addedRow.content, additionRanges)) {
-      nextRows[addedRowIndex] = { ...addedRow, wordDiffRanges: additionRanges };
+      rows[addedRowIndex] = { ...addedRow, wordDiffRanges: additionRanges };
     }
   }
 
-  return nextRows;
+  return rows;
 }
 
 function mapLineRow(

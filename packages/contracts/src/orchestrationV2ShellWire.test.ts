@@ -6,7 +6,6 @@ import { ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import {
   OrchestrationV2ArchivedShellSnapshot,
-  OrchestrationV2GetArchivedShellSnapshotInput,
   OrchestrationV2OlderSettledThreadsPage,
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellStreamItem,
@@ -36,7 +35,6 @@ const decodeOlderPage = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2OlderSettledThreadsPage),
 );
 const decodePatch = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2ThreadShellPatch));
-const decodeArchivedInput = Schema.decodeUnknownSync(OrchestrationV2GetArchivedShellSnapshotInput);
 
 const t0 = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
 const t1 = DateTime.makeUnsafe("2026-10-02T12:30:00.000Z");
@@ -367,12 +365,6 @@ describe("compact shell wire codec", () => {
         JSON.parse(JSON.stringify(encodeOlderPage({ ...emptyOlderPage, compactShell: true }))),
       ),
     ).toEqual(emptyOlderPage);
-
-    expect(decodeArchivedInput({})).toEqual({});
-    expect(decodeArchivedInput({ compactShell: true, compactIds: true })).toEqual({
-      compactShell: true,
-      compactIds: true,
-    });
   });
 
   it("rejects out-of-bounds idTable indices", () => {
@@ -540,13 +532,6 @@ describe("compact shell wire codec", () => {
     };
     expect(decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(patched))))).toEqual(
       patched,
-    );
-    const syncMarker: OrchestrationV2ShellStreamItem = {
-      kind: "synchronized",
-      throughSequence: 12,
-    };
-    expect(decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(syncMarker))))).toEqual(
-      syncMarker,
     );
   });
 

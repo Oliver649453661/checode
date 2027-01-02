@@ -68,6 +68,14 @@ const layerWakeups = Wakeups.layer({
   ),
 });
 
+const unsupportedSsh = () =>
+  Effect.fail(
+    new ConnectionBlockedError({
+      reason: "unsupported",
+      detail: m(msg`${{ feature: "SSH" }} environments are only available in the desktop app.`),
+    }),
+  );
+
 const layerCapabilities = Layer.effectContext(
   Effect.gen(function* () {
     const storage = yield* MobileStorage.MobileStorage;
@@ -106,66 +114,34 @@ const layerCapabilities = Layer.effectContext(
         }),
       }),
     ).pipe(
-      Context.add(
-        ClientCapabilities.PrimaryEnvironmentAuth,
-        ClientCapabilities.PrimaryEnvironmentAuth.of({
-          bearerToken: Effect.succeedNone,
-        }),
-      ),
+      Context.add(ClientCapabilities.PrimaryEnvironmentAuth, { bearerToken: Effect.succeedNone }),
       Context.add(ClientCapabilities.AnalyticsDevice, {
         id: storage.loadOrCreateAnalyticsDeviceId.pipe(Effect.option),
       }),
-      Context.add(
-        ClientCapabilities.RelayDeviceIdentity,
-        ClientCapabilities.RelayDeviceIdentity.of({
-          deviceId: storage.loadOrCreateAgentAwarenessDeviceId.pipe(
-            Effect.mapError(
-              (cause) =>
-                new ConnectionTransientError({
-                  reason: "remote-unavailable",
-                  detail: m(
-                    msg`Could not load the mobile device identity: ${{ cause: String(cause) }}`,
-                  ),
-                }),
-            ),
-            Effect.asSome,
-          ),
-        }),
-      ),
-      Context.add(
-        ClientCapabilities.ClientPresentation,
-        ClientCapabilities.ClientPresentation.of({
-          metadata: authClientMetadata(Constants.expoConfig?.version),
-        }),
-      ),
-      Context.add(
-        ClientCapabilities.SshEnvironmentGateway,
-        ClientCapabilities.SshEnvironmentGateway.of({
-          provision: Effect.fn("ClientCapabilities.SshEnvironmentGateway.provision")(() =>
-            Effect.fail(
-              new ConnectionBlockedError({
-                reason: "unsupported",
+      Context.add(ClientCapabilities.RelayDeviceIdentity, {
+        deviceId: storage.loadOrCreateAgentAwarenessDeviceId.pipe(
+          Effect.mapError(
+            (cause) =>
+              new ConnectionTransientError({
+                reason: "remote-unavailable",
                 detail: m(
-                  msg`${{ feature: "SSH" }} environments are only available in the desktop app.`,
+                  msg`Could not load the mobile device identity: ${{ cause: String(cause) }}`,
                 ),
               }),
-            ),
           ),
-          prepare: Effect.fn("ClientCapabilities.SshEnvironmentGateway.prepare")(() =>
-            Effect.fail(
-              new ConnectionBlockedError({
-                reason: "unsupported",
-                detail: m(
-                  msg`${{ feature: "SSH" }} environments are only available in the desktop app.`,
-                ),
-              }),
-            ),
-          ),
-          disconnect: Effect.fn("ClientCapabilities.SshEnvironmentGateway.disconnect")(
-            () => Effect.void,
-          ),
-        }),
-      ),
+          Effect.asSome,
+        ),
+      }),
+      Context.add(ClientCapabilities.ClientPresentation, {
+        metadata: authClientMetadata(Constants.expoConfig?.version),
+      }),
+      Context.add(ClientCapabilities.SshEnvironmentGateway, {
+        provision: Effect.fn("ClientCapabilities.SshEnvironmentGateway.provision")(unsupportedSsh),
+        prepare: Effect.fn("ClientCapabilities.SshEnvironmentGateway.prepare")(unsupportedSsh),
+        disconnect: Effect.fn("ClientCapabilities.SshEnvironmentGateway.disconnect")(
+          () => Effect.void,
+        ),
+      }),
     );
   }),
 );
@@ -180,20 +156,7 @@ const layerPlatformConnectionSource = Layer.succeed(
 const layerProvidedConnectionStorage = ConnectionStorage.layer.pipe(Layer.provide(Runtime.layer));
 const layerProvidedCapabilities = layerCapabilities.pipe(Layer.provide(Runtime.layer));
 
-type ConnectionPlatformLayerSource =
-  | typeof layerProvidedConnectionStorage
-  | typeof Runtime.layer
-  | typeof layerConnectivity
-  | typeof layerWakeups
-  | typeof layerProvidedCapabilities
-  | typeof layerPlatformConnectionSource
-  | typeof EnvironmentOwnedDataCleanup.layer;
-
-export const layer: Layer.Layer<
-  Layer.Success<ConnectionPlatformLayerSource>,
-  Layer.Error<ConnectionPlatformLayerSource>,
-  Layer.Services<ConnectionPlatformLayerSource>
-> = Layer.mergeAll(
+export const layer = Layer.mergeAll(
   layerProvidedConnectionStorage,
   Runtime.layer,
   layerConnectivity,

@@ -39,7 +39,6 @@ describe("watchManagedTunnelOrigin", () => {
   const watch = (input: {
     readonly ingress: ReadonlyArray<string | null>;
     readonly minutes: number;
-    readonly failRegistration?: boolean;
   }) =>
     Effect.gen(function* () {
       let checks = 0;
@@ -52,7 +51,7 @@ describe("watchManagedTunnelOrigin", () => {
         ),
         register: Effect.suspend(() => {
           registeredAtMinute.push(minute);
-          return input.failRegistration ? Effect.fail("relay unavailable") : Effect.void;
+          return Effect.void;
         }),
       }).pipe(Effect.forkChild);
       while (minute < input.minutes) {

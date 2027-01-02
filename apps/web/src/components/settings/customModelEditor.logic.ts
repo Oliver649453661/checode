@@ -1,44 +1,26 @@
+import type {
+  CustomModelDraft,
+  DescriptorPreset,
+  EditorChoice,
+  EditorDescriptor,
+} from "@cheche/client-runtime/custom-model-editor";
 import {
   type ModelCapabilities,
   ProviderDriverKind,
   type ProviderOptionDescriptor,
 } from "@cheche/contracts";
-import { type CustomModelDefinition, createModelCapabilities } from "@cheche/shared/model";
+import type { CustomModelDefinition } from "@cheche/shared/model";
 import { mFallback, msg, type M, type Msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
-export interface EditorChoice {
-  readonly key: string;
-  readonly id: string;
-  readonly label: string;
-  readonly isDefault: boolean;
-  readonly description?: string;
-}
-
-export interface EditorDescriptor {
-  readonly key: string;
-  readonly type: "select" | "boolean";
-  readonly id: string;
-  readonly label: string;
-  readonly choices: ReadonlyArray<EditorChoice>;
-  readonly currentBooleanValue?: boolean | undefined;
-  readonly description?: string | undefined;
-}
-
-export interface CustomModelDraft {
-  readonly slug: string;
-  readonly name: string;
-  readonly descriptors: ReadonlyArray<EditorDescriptor>;
-}
-
-/** `Label` is `string` once the labels are resolved; the table below holds `msg()` messages. */
-export interface DescriptorPreset<Label = string> {
-  readonly id: string;
-  readonly label: Label;
-  readonly type: "select" | "boolean";
-  readonly choices?: ReadonlyArray<{ id: string; label: Label; isDefault?: boolean }>;
-}
+export {
+  definitionFromDraft,
+  type CustomModelDraft,
+  type DescriptorPreset,
+  type EditorChoice,
+  type EditorDescriptor,
+} from "@cheche/client-runtime/custom-model-editor";
 
 const EFFORT_CHOICES = [
   { id: "low", label: msg({ context: "reasoning level" })`Low` },
@@ -251,44 +233,4 @@ export function validateDraft(
     }
   }
   return null;
-}
-
-export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinition {
-  const descriptors: ProviderOptionDescriptor[] = draft.descriptors.map((descriptor) => {
-    const id = descriptor.id.trim();
-    const label = descriptor.label.trim();
-    if (descriptor.type === "boolean") {
-      return {
-        id,
-        label,
-        type: "boolean",
-        ...(descriptor.description !== undefined ? { description: descriptor.description } : {}),
-        ...(descriptor.currentBooleanValue !== undefined
-          ? { currentValue: descriptor.currentBooleanValue }
-          : {}),
-      };
-    }
-    const options = descriptor.choices.map((choice) => ({
-      id: choice.id.trim(),
-      label: choice.label.trim() || choice.id.trim(),
-      ...(choice.description !== undefined ? { description: choice.description } : {}),
-      ...(choice.isDefault ? { isDefault: true } : {}),
-    }));
-    const currentValue = options.find((option) => option.isDefault)?.id;
-    return {
-      id,
-      label,
-      type: "select",
-      ...(descriptor.description !== undefined ? { description: descriptor.description } : {}),
-      options,
-      ...(currentValue ? { currentValue } : {}),
-    };
-  });
-  const name = draft.name.trim();
-  return {
-    slug: draft.slug,
-    name: name || draft.slug,
-    capabilities:
-      descriptors.length > 0 ? createModelCapabilities({ optionDescriptors: descriptors }) : null,
-  };
 }

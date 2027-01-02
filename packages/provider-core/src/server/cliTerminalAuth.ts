@@ -3,6 +3,7 @@ import {
   type ProviderAuthMethod,
   type ProviderInstanceId,
 } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as PtyAdapter from "@cheche/shared/PtyAdapter";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -13,6 +14,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type { ProviderAuthController } from "./auth.ts";
+import { mergeEnvironmentVariables } from "./instanceEnvironment.ts";
 import * as ProviderAuthFlow from "./providerAuthFlow.ts";
 import {
   extractLatestTerminalSignInUrl,
@@ -51,6 +53,7 @@ function buildCliLaunch(
   executable: string,
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
 ): {
   readonly shell: string;
   readonly args: ReadonlyArray<string>;
@@ -62,7 +65,9 @@ function buildCliLaunch(
   return {
     shell: process.execPath,
     args: [executable, ...args],
-    env: process.versions.electron ? { ...env, ELECTRON_RUN_AS_NODE: "1" } : env,
+    env: process.versions.electron
+      ? mergeEnvironmentVariables(env, { ELECTRON_RUN_AS_NODE: "1" }, platform)
+      : env,
   };
 }
 
@@ -102,7 +107,13 @@ export const makeCliTerminalAuthController = Effect.fn("CliTerminalAuth.make")(f
         detail: `${options.displayName} does not support this sign-in method.`,
       });
     }
-    const launch = buildCliLaunch(options.resolveBinary(), method.args, options.environment());
+    const platform = yield* HostProcess.Platform;
+    const launch = buildCliLaunch(
+      options.resolveBinary(),
+      method.args,
+      options.environment(),
+      platform,
+    );
     yield* runProviderAuthTerminal({
       instanceId: options.instanceId,
       context,
@@ -127,10 +138,12 @@ export const makeCliTerminalAuthController = Effect.fn("CliTerminalAuth.make")(f
     options.logoutArgs && Option.isSome(spawnerOpt)
       ? Effect.scoped(
           Effect.gen(function* () {
+            const platform = yield* HostProcess.Platform;
             const launch = buildCliLaunch(
               options.resolveBinary(),
               options.logoutArgs!,
               options.environment(),
+              platform,
             );
             const resolved = yield* resolveSpawnCommand(launch.shell, launch.args, {
               env: launch.env,

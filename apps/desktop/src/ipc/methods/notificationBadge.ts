@@ -4,8 +4,10 @@ import * as Electron from "electron";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { msg } from "gt-i18n";
 
 import * as ElectronApp from "../../electron/ElectronApp.ts";
+import { m } from "../../i18n/messages.ts";
 import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 import { SET_NOTIFICATION_BADGE_CHANNEL } from "../channels.ts";
@@ -32,14 +34,14 @@ const MAX_SCALED_ICON_CACHE_ENTRIES = 32;
 function formatBadgeDescription(count: number, tone: NotificationBadgeTone | undefined): string {
   if (count <= 0) return "";
   if (count === 1) {
-    if (tone === "failed") return "1 thread failed";
-    if (tone === "attention") return "1 thread needs input or approval";
-    return "1 thread completed";
+    if (tone === "failed") return m(msg("1 thread failed"));
+    if (tone === "attention") return m(msg("1 thread needs input or approval"));
+    return m(msg("1 thread completed"));
   }
   if (tone === "failed" || tone === "attention") {
-    return `${count} threads need attention`;
+    return m(msg`${{ count: String(count) }} threads need attention`);
   }
-  return `${count} threads with new notifications`;
+  return m(msg`${{ count: String(count) }} threads with new notifications`);
 }
 
 function resolveScaleFactorForWindow(
@@ -95,6 +97,24 @@ interface AppliedBadgeState {
   readonly tone: NotificationBadgeTone | undefined;
 }
 
+// On Windows a minimized or hidden window can still report focus; only a visible one clears alerts.
+function isWindowVisibleAndFocused(window: Electron.BrowserWindow | null): boolean {
+  if (!window) return false;
+  if (typeof window.isDestroyed === "function" && window.isDestroyed()) return false;
+  if (typeof window.isVisible === "function" && !window.isVisible()) return false;
+  if (typeof window.isMinimized === "function" && window.isMinimized()) return false;
+  return isWindowFocused(window);
+}
+
+function isWindowFocused(window: Electron.BrowserWindow): boolean {
+  if (typeof window.isFocused === "function") return window.isFocused();
+  return Electron.BrowserWindow.getFocusedWindow() === window;
+}
+
+function hasVisibleFocusedWindow(): boolean {
+  return isWindowVisibleAndFocused(Electron.BrowserWindow.getFocusedWindow());
+}
+
 export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificationBadge")(
   function* () {
     const ipc = yield* DesktopIpc.DesktopIpc;
@@ -141,7 +161,7 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
       options?: { readonly force?: boolean },
     ): void => {
       try {
-        const count = Electron.BrowserWindow.getFocusedWindow() ? 0 : badge.count;
+        const count = hasVisibleFocusedWindow() ? 0 : badge.count;
         const effective: AppliedBadgeState = {
           count,
           image: count > 0 ? badge.image : null,
@@ -195,7 +215,13 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
 
     const notifyRendererCleared = () => {
       for (const window of Electron.BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) window.webContents.send(SET_NOTIFICATION_BADGE_CHANNEL);
+        if (!window.isDestroyed() && window.webContents?.isDestroyed?.() !== true) {
+          try {
+            window.webContents.send(SET_NOTIFICATION_BADGE_CHANNEL);
+          } catch {
+            // Skip windows whose webContents fails during teardown so remaining windows are notified.
+          }
+        }
       }
     };
 
@@ -214,7 +240,7 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
         result: Schema.Void,
         handler: (badge) =>
           Effect.sync(() => {
-            if (badge.count > 0 && Electron.BrowserWindow.getFocusedWindow()) {
+            if (badge.count > 0 && hasVisibleFocusedWindow()) {
               clear({ alwaysNotifyRenderer: true });
             } else {
               applyNotificationBadge(badge);
@@ -226,7 +252,7 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
     if (hasDisplayEvents) {
       const reapplyForDisplayChange = () => {
         cachedPrimaryScaleFactor = null;
-        if (activeBadge !== null && !Electron.BrowserWindow.getFocusedWindow()) {
+        if (activeBadge !== null && !hasVisibleFocusedWindow()) {
           applyNotificationBadge(activeBadge, { force: true });
         }
       };
@@ -254,10 +280,50 @@ export const installNotificationBadge = Effect.fn("desktop.ipc.installNotificati
       );
     }
 
-    yield* app.on("browser-window-focus", () => clear());
+    const windowCleanups = new Map<Electron.BrowserWindow, () => void>();
+    // On Windows taskbar/tray restore, browser-window-focus can fire before isMinimized/isVisible
+    // updates; clear on restore and show once the window is visible and focused.
+    const watchWindow = (window: Electron.BrowserWindow | undefined) => {
+      if (
+        !window ||
+        windowCleanups.has(window) ||
+        (typeof window.isDestroyed === "function" && window.isDestroyed()) ||
+        typeof window.on !== "function"
+      ) {
+        return;
+      }
+      const onReveal = () => {
+        if (isWindowVisibleAndFocused(window)) clear();
+      };
+      const detach = () => {
+        if (!windowCleanups.delete(window)) return;
+        if (
+          typeof window.removeListener === "function" &&
+          !(typeof window.isDestroyed === "function" && window.isDestroyed())
+        ) {
+          window.removeListener("restore", onReveal);
+          window.removeListener("show", onReveal);
+          window.removeListener("closed", detach);
+        }
+      };
+      window.on("restore", onReveal);
+      window.on("show", onReveal);
+      window.on("closed", detach);
+      windowCleanups.set(window, detach);
+    };
+    for (const window of Electron.BrowserWindow.getAllWindows()) {
+      watchWindow(window);
+    }
+    yield* app.on("browser-window-created", (_event: unknown, window?: Electron.BrowserWindow) => {
+      watchWindow(window);
+    });
+    yield* app.on("browser-window-focus", (_event: unknown, window?: Electron.BrowserWindow) => {
+      if (window === undefined || isWindowVisibleAndFocused(window)) clear();
+    });
     yield* app.on("before-quit", () => clear());
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
+        for (const detach of windowCleanups.values()) detach();
         clear();
         scaledIconCache.clear();
       }),

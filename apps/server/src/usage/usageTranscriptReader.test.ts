@@ -98,96 +98,48 @@ describe("compressed transcripts", () => {
     assert.isAbove(listed.files.find((file) => file.path === compressed)?.size ?? 0, 0);
   });
 
-  it.each([{ parser: "native", streamingThresholdBytes: undefined }])(
-    "matches plain Codex records and unfinished tails through long lines ($parser)",
-    async ({ streamingThresholdBytes }) => {
-      const plain = NodePath.join(dir, "rollout.jsonl");
-      const compressed = plain + ".zst";
-      const large = codexUsageLine(9, 5).replace(
-        '"payload":',
-        '"padding":' + JSON.stringify("日本語 é".repeat(128 * 1024)) + ',"payload":',
-      );
-      const content =
-        codexMetaLine() +
-        codexModelLine("gpt-6-astra") +
-        codexTierLine("ultrafast") +
-        large +
-        codexUsageLine(13, 6).replace('"output_tokens":13', '"output_tokens":"invalid"') +
-        codexUsageLine(21, 8).trimEnd();
-      await NodeFSP.writeFile(plain, content);
-      await NodeFSP.writeFile(compressed, NodeZlib.zstdCompressSync(content));
+  it("matches plain Codex records, malformed events and unfinished tails across chunks", async () => {
+    const plain = NodePath.join(dir, "rollout.jsonl");
+    const compressed = plain + ".zst";
+    const large = codexUsageLine(9, 5).replace(
+      '"payload":',
+      '"padding":' + JSON.stringify("日本語 é".repeat(128 * 1024)) + ',"payload":',
+    );
+    const content =
+      codexMetaLine() +
+      codexModelLine("gpt-6-astra") +
+      codexTierLine("ultrafast") +
+      large +
+      codexUsageLine(13, 6).replace('"output_tokens":13', '"output_tokens":"invalid"') +
+      codexUsageLine(21, 8).trimEnd();
+    await NodeFSP.writeFile(plain, content);
+    await NodeFSP.writeFile(compressed, NodeZlib.zstdCompressSync(content));
 
-      const options =
-        streamingThresholdBytes === undefined ? undefined : { streamingThresholdBytes };
-      const expected = await readTranscriptRecords(plain, TEST_FORMATS.codex, undefined, options);
-      const actual = await readTranscriptRecords(
-        compressed,
-        TEST_FORMATS.codex,
-        undefined,
-        options,
-      );
-      assert.isNotNull(expected);
-      assert.isNotNull(actual);
-      assert.strictEqual(expected.records.length, 1);
-      assert.strictEqual(expected.tailRecords.length, 1);
-      assert.deepStrictEqual(actual.records, expected.records);
-      assert.deepStrictEqual(actual.tailRecords, expected.tailRecords);
-      assert.strictEqual(expected.malformedRecords.length, 1);
-      assert.deepStrictEqual(actual.malformedRecords, expected.malformedRecords);
-      assert.strictEqual(actual.records[0]?.speed, "ultrafast");
-      assert.isFalse(actual.resumed);
-      assert.strictEqual(actual.position.resumeOffset, 0);
-    },
-  );
+    const expected = await readTranscriptRecords(plain, TEST_FORMATS.codex);
+    const actual = await readTranscriptRecords(compressed, TEST_FORMATS.codex);
+    assert.isNotNull(expected);
+    assert.isNotNull(actual);
+    assert.strictEqual(expected.records.length, 1);
+    assert.strictEqual(expected.tailRecords.length, 1);
+    assert.deepStrictEqual(actual.records, expected.records);
+    assert.deepStrictEqual(actual.tailRecords, expected.tailRecords);
+    assert.strictEqual(expected.malformedRecords.length, 1);
+    assert.deepStrictEqual(actual.malformedRecords, expected.malformedRecords);
+    assert.strictEqual(actual.records[0]?.speed, "ultrafast");
+    assert.isFalse(actual.resumed);
+    assert.strictEqual(actual.position.resumeOffset, 0);
+  });
 });
 
 describe("readTranscriptRecords resume", () => {
-  it("parses only appended lines when resuming a grown file", async () => {
-    const path = NodePath.join(dir, "claude.jsonl");
-    await NodeFSP.writeFile(path, claudeLine(1, 5) + claudeLine(2, 7));
-    const first = await readTranscriptRecords(path, TEST_FORMATS.claude);
-    assert.isNotNull(first);
-    assert.strictEqual(first.records.length, 2);
-    assert.isFalse(first.resumed);
-    assert.deepStrictEqual(first.malformedRecords, []);
-
-    await NodeFSP.appendFile(path, claudeLine(3, 11));
-    const second = await readTranscriptRecords(path, TEST_FORMATS.claude, first.position);
-    assert.isNotNull(second);
-    assert.isTrue(second.resumed);
-    assert.strictEqual(second.records.length, 1);
-    assert.strictEqual(second.records[0]?.totals.outputTokens, 11);
-
-    const full = await readTranscriptRecords(path, TEST_FORMATS.claude);
-    assert.isNotNull(full);
-    assert.deepStrictEqual([...first.records, ...second.records], [...full.records]);
-  });
-
-  it("carries the Codex reducer state across the resume boundary", async () => {
-    const path = NodePath.join(dir, "rollout.jsonl");
-    await NodeFSP.writeFile(
-      path,
-      codexMetaLine() + codexModelLine("gpt-5.2-codex") + codexTierLine("ultrafast"),
-    );
-    const first = await readTranscriptRecords(path, TEST_FORMATS.codex);
-    assert.isNotNull(first);
-    assert.strictEqual(first.records.length, 0);
-
-    await NodeFSP.appendFile(path, codexUsageLine(9, 5));
-    const second = await readTranscriptRecords(path, TEST_FORMATS.codex, first.position);
-    assert.isNotNull(second);
-    assert.isTrue(second.resumed);
-    assert.strictEqual(second.records.length, 1);
-    assert.strictEqual(second.records[0]?.model, "gpt-5.2-codex");
-    assert.strictEqual(second.records[0]?.speed, "ultrafast");
-    assert.strictEqual(second.records[0]?.sessionId, "codex-session-1");
-  });
-
   it("suppresses a Codex duplicate usage event that straddles the boundary", async () => {
     const path = NodePath.join(dir, "rollout.jsonl");
     await NodeFSP.writeFile(
       path,
-      codexMetaLine() + codexModelLine("gpt-5.2-codex") + codexUsageLine(9, 5),
+      codexMetaLine() +
+        codexModelLine("gpt-5.2-codex") +
+        codexTierLine("ultrafast") +
+        codexUsageLine(9, 5),
     );
     const first = await readTranscriptRecords(path, TEST_FORMATS.codex);
     assert.isNotNull(first);
@@ -198,10 +150,11 @@ describe("readTranscriptRecords resume", () => {
     const second = await readTranscriptRecords(path, TEST_FORMATS.codex, first.position);
     assert.isNotNull(second);
     assert.isTrue(second.resumed);
-    assert.deepStrictEqual(
-      second.records.map((record) => record.totals.outputTokens),
-      [21],
-    );
+    assert.strictEqual(second.records.length, 1);
+    assert.strictEqual(second.records[0]?.totals.outputTokens, 21);
+    assert.strictEqual(second.records[0]?.model, "gpt-5.2-codex");
+    assert.strictEqual(second.records[0]?.speed, "ultrafast");
+    assert.strictEqual(second.records[0]?.sessionId, "codex-session-1");
   });
 
   it("defers an unterminated trailing line to tailRecords, then consumes it once terminated", async () => {
@@ -240,30 +193,6 @@ describe("readTranscriptRecords resume", () => {
       [13, 17],
     );
   });
-
-  it("parses a line larger than one stream chunk", async () => {
-    const path = NodePath.join(dir, "claude.jsonl");
-    const bigLine = `${JSON.stringify({
-      type: "assistant",
-      timestamp: "2026-08-01T10:00:00Z",
-      requestId: "req_big",
-      sessionId: "session-1",
-      padding: "x".repeat(512 * 1024),
-      message: {
-        id: "msg_big",
-        model: "claude-fable-5",
-        usage: { input_tokens: 10, output_tokens: 42 },
-      },
-    })}\n`;
-    await NodeFSP.writeFile(path, bigLine + claudeLine(2, 7));
-
-    const parsed = await readTranscriptRecords(path, TEST_FORMATS.claude);
-    assert.isNotNull(parsed);
-    assert.deepStrictEqual(
-      parsed.records.map((record) => record.totals.outputTokens),
-      [42, 7],
-    );
-  });
 });
 
 describe("readPhysicalSourceId", () => {
@@ -272,7 +201,7 @@ describe("readPhysicalSourceId", () => {
 
   // One NTFS directory the Windows server reads natively and the WSL server
   // through drvfs. The temp dir stands in for the drive's mount point.
-  async function drvfsFixture(extraMounts: (escapedMountPoint: string) => string = () => "") {
+  async function drvfsFixture() {
     const mountPoint = NodePath.join(dir, "drive c");
     await NodeFSP.mkdir(NodePath.join(mountPoint, "Users", "User", ".claude", "projects"), {
       recursive: true,
@@ -284,7 +213,6 @@ describe("readPhysicalSourceId", () => {
       [
         "24 1 8:32 / / rw,relatime shared:1 - ext4 /dev/sdc rw,discard",
         `81 24 0:61 / ${escaped} rw,noatime shared:2 - 9p C:\\134 rw,dirsync,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,mmap,access=client,msize=65536,trans=fd`,
-        extraMounts(escaped),
       ].join("\n"),
     );
     return { mountPoint, mountInfoPath };

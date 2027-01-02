@@ -39,6 +39,7 @@ import com.margelo.nitro.core.Promise
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
+import java.io.IOException
 import java.math.BigInteger
 import java.net.URI
 import java.nio.ByteBuffer
@@ -61,6 +62,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -160,16 +163,24 @@ class HybridChePlatform : HybridChePlatformSpec() {
   override fun readCacheFile(path: String): Promise<String?> =
     Promise.async {
       val file = cacheFile(path)
-      if (!file.isFile) null else file.readText(Charsets.UTF_8)
+      if (!file.isFile) null else readText(file)
     }
 
   override fun writeCacheFile(path: String, contents: String): Promise<Unit> =
+    writeCacheData(path) { it.writeText(contents, Charsets.UTF_8) }
+
+  override fun writeCompressedCacheFile(path: String, contents: String): Promise<Unit> =
+    writeCacheData(path) { file ->
+      GZIPOutputStream(file.outputStream()).use { it.write(contents.toByteArray()) }
+    }
+
+  private fun writeCacheData(path: String, write: (File) -> Unit): Promise<Unit> =
     Promise.async {
       val file = cacheFile(path)
       file.parentFile?.mkdirs()
       val temp = File(file.parentFile, "${file.name}.tmp.${System.nanoTime()}")
       try {
-        temp.writeText(contents, Charsets.UTF_8)
+        write(temp)
         if (!temp.renameTo(file)) {
           temp.copyTo(file, overwrite = true)
           temp.delete()
@@ -616,6 +627,18 @@ class HybridChePlatform : HybridChePlatformSpec() {
       }
       val base = File(AndroidHost.context.cacheDir, "checode")
       return parts.fold(base) { acc, segment -> File(acc, segment) }
+    }
+
+    private fun readText(file: File): String? {
+      val bytes = file.readBytes()
+      // Gzip data starts with 1f 8b, which is not valid UTF-8. A damaged copy counts as missing.
+      val packed = bytes.size > 1 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()
+      if (!packed) return bytes.toString(Charsets.UTF_8)
+      return try {
+        GZIPInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
+      } catch (_: IOException) {
+        null
+      }
     }
 
     private fun totalSize(file: File): Long {

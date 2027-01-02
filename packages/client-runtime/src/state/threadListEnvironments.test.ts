@@ -121,12 +121,21 @@ describe("createThreadListEnvironmentsAtom", () => {
     const hostA = EnvironmentId.make("host-a");
     const hostB = EnvironmentId.make("host-b");
     const hostC = EnvironmentId.make("host-c");
-    const configA = makeConfig({
+    type ConfigOptions = NonNullable<Parameters<typeof makeConfig>[0]>;
+    const renamedProviders: ConfigOptions["providers"] = [
+      {
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Work Renamed",
+        accentColor: "#ef4444",
+      },
+    ];
+    let optionsA: ConfigOptions = {
       providers: [{ instanceId: "codex", driver: "codex", displayName: "Work" }],
       machine: "laptop",
       threadAutoSettleOptOut: false,
       snoozePresets: undefined,
-    });
+    };
     const configB = makeConfig({
       providers: [{ instanceId: "claude", driver: "claudeAgent", displayName: "Personal" }],
       machine: "server",
@@ -136,7 +145,7 @@ describe("createThreadListEnvironmentsAtom", () => {
 
     const configsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
       new Map([
-        [hostA, configA],
+        [hostA, makeConfig(optionsA)],
         [hostB, configB],
       ]),
     );
@@ -145,30 +154,21 @@ describe("createThreadListEnvironmentsAtom", () => {
     const registry = AtomRegistry.make();
     registry.mount(environmentsAtom);
     try {
+      const updateA = (patch: Partial<ConfigOptions>) => {
+        optionsA = { ...optionsA, ...patch };
+        registry.set(
+          configsAtom,
+          new Map([
+            [hostA, makeConfig(optionsA)],
+            [hostB, configB],
+          ]),
+        );
+        return registry.get(environmentsAtom);
+      };
       const initial = registry.get(environmentsAtom);
 
       // 1. Provider metadata change updates only providersByEnvironmentId.
-      const configAProviders = makeConfig({
-        providers: [
-          {
-            instanceId: "codex",
-            driver: "codex",
-            displayName: "Work Renamed",
-            accentColor: "#ef4444",
-          },
-        ],
-        machine: "laptop",
-        threadAutoSettleOptOut: false,
-        snoozePresets: undefined,
-      });
-      registry.set(
-        configsAtom,
-        new Map([
-          [hostA, configAProviders],
-          [hostB, configB],
-        ]),
-      );
-      const afterProvider = registry.get(environmentsAtom);
+      const afterProvider = updateA({ providers: renamedProviders });
       expect(afterProvider.providersByEnvironmentId).not.toBe(initial.providersByEnvironmentId);
       expect(afterProvider.providersByEnvironmentId.get(hostA)?.[0]?.displayName).toBe(
         "Work Renamed",
@@ -185,27 +185,7 @@ describe("createThreadListEnvironmentsAtom", () => {
       expect(afterProvider.snoozePresetsByEnvironmentId).toBe(initial.snoozePresetsByEnvironmentId);
 
       // 2. Machine kind change updates only machineByEnvironmentId.
-      const configAMachine = makeConfig({
-        providers: [
-          {
-            instanceId: "codex",
-            driver: "codex",
-            displayName: "Work Renamed",
-            accentColor: "#ef4444",
-          },
-        ],
-        machine: "desktop",
-        threadAutoSettleOptOut: false,
-        snoozePresets: undefined,
-      });
-      registry.set(
-        configsAtom,
-        new Map([
-          [hostA, configAMachine],
-          [hostB, configB],
-        ]),
-      );
-      const afterMachine = registry.get(environmentsAtom);
+      const afterMachine = updateA({ machine: "desktop" });
       expect(afterMachine.machineByEnvironmentId).not.toBe(afterProvider.machineByEnvironmentId);
       expect(afterMachine.machineByEnvironmentId.get(hostA)).toBe("desktop");
       expect(afterMachine.providersByEnvironmentId).toBe(afterProvider.providersByEnvironmentId);
@@ -219,27 +199,7 @@ describe("createThreadListEnvironmentsAtom", () => {
       );
 
       // 3. Capability change updates only autoSettleOptOutEnvironmentIds.
-      const configACapability = makeConfig({
-        providers: [
-          {
-            instanceId: "codex",
-            driver: "codex",
-            displayName: "Work Renamed",
-            accentColor: "#ef4444",
-          },
-        ],
-        machine: "desktop",
-        threadAutoSettleOptOut: true,
-        snoozePresets: undefined,
-      });
-      registry.set(
-        configsAtom,
-        new Map([
-          [hostA, configACapability],
-          [hostB, configB],
-        ]),
-      );
-      const afterCapability = registry.get(environmentsAtom);
+      const afterCapability = updateA({ threadAutoSettleOptOut: true });
       expect(afterCapability.autoSettleOptOutEnvironmentIds).not.toBe(
         afterMachine.autoSettleOptOutEnvironmentIds,
       );
@@ -253,27 +213,9 @@ describe("createThreadListEnvironmentsAtom", () => {
       );
 
       // 4. Snooze preset change (including undefined -> explicit array -> empty array) updates only snoozePresetsByEnvironmentId.
-      const configASnooze = makeConfig({
-        providers: [
-          {
-            instanceId: "codex",
-            driver: "codex",
-            displayName: "Work Renamed",
-            accentColor: "#ef4444",
-          },
-        ],
-        machine: "desktop",
-        threadAutoSettleOptOut: true,
+      const afterSnooze = updateA({
         snoozePresets: [{ kind: "at", day: "tomorrow", time: "09:00" }],
       });
-      registry.set(
-        configsAtom,
-        new Map([
-          [hostA, configASnooze],
-          [hostB, configB],
-        ]),
-      );
-      const afterSnooze = registry.get(environmentsAtom);
       expect(afterSnooze.snoozePresetsByEnvironmentId).not.toBe(
         afterCapability.snoozePresetsByEnvironmentId,
       );
@@ -290,27 +232,7 @@ describe("createThreadListEnvironmentsAtom", () => {
       );
       expect(afterSnooze.pinReorderEnvironmentIds).toBe(afterCapability.pinReorderEnvironmentIds);
 
-      const configASnoozeEmpty = makeConfig({
-        providers: [
-          {
-            instanceId: "codex",
-            driver: "codex",
-            displayName: "Work Renamed",
-            accentColor: "#ef4444",
-          },
-        ],
-        machine: "desktop",
-        threadAutoSettleOptOut: true,
-        snoozePresets: [],
-      });
-      registry.set(
-        configsAtom,
-        new Map([
-          [hostA, configASnoozeEmpty],
-          [hostB, configB],
-        ]),
-      );
-      const afterSnoozeEmpty = registry.get(environmentsAtom);
+      const afterSnoozeEmpty = updateA({ snoozePresets: [] });
       expect(afterSnoozeEmpty.snoozePresetsByEnvironmentId.get(hostA)).toEqual([]);
 
       // 5. Adding a disconnected host without auto-settle opt-out keeps opt-out and reorder sets stable.
@@ -318,7 +240,7 @@ describe("createThreadListEnvironmentsAtom", () => {
       registry.set(
         configsAtom,
         new Map([
-          [hostA, configASnoozeEmpty],
+          [hostA, makeConfig(optionsA)],
           [hostB, configB],
           [hostC, configC],
         ]),

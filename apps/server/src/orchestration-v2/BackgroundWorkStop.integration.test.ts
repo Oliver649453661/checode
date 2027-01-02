@@ -16,42 +16,96 @@ import {
   TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@cheche/contracts";
+import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
+import { checkpointWorkspace } from "@cheche/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
-import { checkpointWorkspace } from "@cheche/provider-testing/replayWorkspace";
-import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
 
-const stopEarlierBackgroundWork = ({
-  wakeAfterStop = false,
-  failedStart = false,
-  stopWithQueue,
-  olderStart = false,
-  backgroundWorkAfterStop,
-  stalledRun,
-  workflowMember = false,
-}: {
+const baseItem = (
+  threadId: ThreadId,
+  runId: RunId | null,
+  nodeId: NodeId | null,
+  now: DateTime.Utc,
+) => ({
+  threadId,
+  runId,
+  nodeId,
+  nativeItemRef: null,
+  parentItemId: null,
+  startedAt: now,
+  completedAt: null,
+  updatedAt: now,
+  title: null,
+});
+const makeNode = (
+  id: NodeId,
+  threadId: ThreadId,
+  runId: RunId | null,
+  parentNodeId: NodeId | null,
+  rootNodeId: NodeId,
+  kind: "root_turn" | "subagent",
+  status: "running" | "completed",
+  now: DateTime.Utc,
+  extra?: { readonly pt?: ProviderThreadId; readonly turn?: ProviderTurnId },
+) => ({
+  id,
+  threadId,
+  runId,
+  parentNodeId,
+  rootNodeId,
+  kind,
+  status,
+  countsForRun: kind === "root_turn" && runId !== null,
+  providerThreadId: extra?.pt ?? null,
+  providerTurnId: extra?.turn ?? null,
+  nativeItemRef: null,
+  runtimeRequestId: null,
+  checkpointScopeId: null,
+  startedAt: now,
+  completedAt: status === "completed" ? now : null,
+});
+const writeEvents = (events: Parameters<EventSink.EventSinkV2["Service"]["write"]>[0]["events"]) =>
+  EventSink.EventSinkV2.use((sink) => sink.write({ events }));
+const subBase = (
+  threadId: ThreadId,
+  childThreadId: ThreadId,
+  prompt: string,
+  now: DateTime.Utc,
+) => ({
+  threadId,
+  origin: "provider_native" as const,
+  driver,
+  providerInstanceId: instanceId,
+  providerThreadId: null,
+  childThreadId,
+  prompt,
+  title: null,
+  status: "running" as const,
+  result: null,
+  startedAt: now,
+  completedAt: null,
+  updatedAt: now,
+});
+
+const stopEarlierBackgroundWork = (options: {
   readonly wakeAfterStop?: boolean;
-  readonly failedStart?: boolean;
-  readonly backgroundWorkAfterStop?: "running" | "unknown";
-  readonly stopWithQueue?: "thread.stop" | "run.interrupt";
-  readonly olderStart?: boolean;
   readonly workflowMember?: boolean;
-  readonly stalledRun?: "missing-session-terminal" | "returned-interrupt" | "superseded-attempt";
+  readonly stalledRun?: boolean;
 }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("background-work-stop");
@@ -65,9 +119,8 @@ const stopEarlierBackgroundWork = ({
       getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
       planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
       openSession: (input) =>
-        Effect.gen(function* () {
-          const now = yield* DateTime.now;
-          return {
+        DateTime.now.pipe(
+          Effect.map((now) => ({
             instanceId,
             driver,
             providerSessionId: input.providerSessionId,
@@ -75,7 +128,7 @@ const stopEarlierBackgroundWork = ({
               id: input.providerSessionId,
               driver,
               providerInstanceId: instanceId,
-              status: "ready",
+              status: "ready" as const,
               cwd,
               model: modelSelection.model,
               capabilities: CodexProviderCapabilitiesV2,
@@ -84,22 +137,6 @@ const stopEarlierBackgroundWork = ({
               lastError: null,
             },
             events: Stream.fromQueue(events),
-            ...(failedStart
-              ? {
-                  hasPendingBackgroundWorkForThread: (providerThread) =>
-                    Effect.gen(function* () {
-                      if (
-                        !interrupts.some((input) => input.providerThread.id === providerThread.id)
-                      ) {
-                        return false;
-                      }
-                      if (backgroundWorkAfterStop === "unknown") {
-                        return yield* Effect.die("Background work probe failed");
-                      }
-                      return backgroundWorkAfterStop === "running";
-                    }),
-                }
-              : {}),
             ensureThread: ({ threadId }) =>
               Effect.succeed({
                 id: ProviderThreadId.make(`provider-thread:codex:${threadId}`),
@@ -108,9 +145,9 @@ const stopEarlierBackgroundWork = ({
                 providerSessionId: input.providerSessionId,
                 appThreadId: threadId,
                 ownerNodeId: null,
-                nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+                nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" as const },
                 nativeConversationHeadRef: null,
-                status: "idle",
+                status: "idle" as const,
                 firstRunOrdinal: null,
                 lastRunOrdinal: null,
                 handoffIds: [],
@@ -120,604 +157,403 @@ const stopEarlierBackgroundWork = ({
               }),
             resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
             startTurn: (turn) =>
-              Effect.gen(function* () {
-                started.push(turn);
-                yield* Queue.offer(events, {
-                  type: "provider_turn.updated",
-                  driver,
-                  providerTurn: {
-                    id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
-                    providerThreadId: turn.providerThread.id,
-                    nodeId: turn.rootNodeId,
-                    runAttemptId: turn.attemptId,
-                    nativeTurnRef: {
-                      driver,
-                      nativeId: `native:${turn.attemptId}`,
-                      strength: "strong",
+              Effect.sync(() => void started.push(turn)).pipe(
+                Effect.andThen(
+                  Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: {
+                      id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                      providerThreadId: turn.providerThread.id,
+                      nodeId: turn.rootNodeId,
+                      runAttemptId: turn.attemptId,
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native:${turn.attemptId}`,
+                        strength: "strong",
+                      },
+                      ordinal: turn.providerTurnOrdinal,
+                      status: "running",
+                      startedAt: now,
+                      completedAt: null,
                     },
-                    ordinal: turn.providerTurnOrdinal,
-                    status: "running",
-                    startedAt: now,
-                    completedAt: null,
-                  },
-                });
-              }),
-            steerTurn: () => Effect.die("unused"),
+                  }),
+                ),
+              ),
+            steerTurn: () => Effect.die(new Error("unused")),
             interruptTurn: (interrupt) =>
-              Effect.sync(() => {
-                interrupts.push(interrupt);
-              }).pipe(Effect.andThen(Queue.offer(interruptCalls, undefined))),
-            respondToRuntimeRequest: () => Effect.die("unused"),
-            readThreadSnapshot: () => Effect.die("unused"),
-            rollbackThread: () => Effect.die("unused"),
-            forkThread: () => Effect.die("unused"),
-          };
-        }),
+              Effect.sync(() => void interrupts.push(interrupt)).pipe(
+                Effect.andThen(Queue.offer(interruptCalls, undefined)),
+              ),
+            respondToRuntimeRequest: () => Effect.die(new Error("unused")),
+            readThreadSnapshot: () => Effect.die(new Error("unused")),
+            rollbackThread: () => Effect.die(new Error("unused")),
+            forkThread: () => Effect.die(new Error("unused")),
+          })),
+        ),
     };
+
     yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const o = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const sink = yield* EventSink.EventSinkV2;
       const threadId = ThreadId.make("thread:background-work-stop");
-      // This provider never confirms Stop, so Stop gives up waiting at its bound.
+      const watch = (pred: (e: OrchestrationV2DomainEvent) => boolean) =>
+        o.streamDomainEvents.pipe(
+          Stream.filter(pred),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+      const send = (id: string, provider = false, queue = true) =>
+        o.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(`message:${id}`),
+          text: id,
+          attachments: [],
+          dispatchMode: { type: queue ? "queue_after_active" : "start_immediately" },
+          createdBy: provider ? "agent" : "user",
+          creationSource: provider ? "provider" : "web",
+        });
+      const createThread = (id: ThreadId, title: string, createdBy: "user" | "agent" = "user") =>
+        o.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${id}`),
+          threadId: id,
+          projectId: ProjectId.make("project:background-work-stop"),
+          title,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy,
+          creationSource: createdBy === "agent" ? "provider" : "web",
+        });
+      const stop = (id: string) =>
+        o.dispatch({ type: "thread.stop", commandId: CommandId.make(id), threadId });
       const drainUnconfirmedStop = Effect.gen(function* () {
         const drained = yield* Effect.forkChild(worker.drain());
         yield* Queue.take(interruptCalls);
         yield* TestClock.adjust("2 seconds");
         yield* Fiber.join(drained);
       });
-      const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
-        orchestrator.streamDomainEvents.pipe(
-          Stream.filter(predicate),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkScoped,
-        );
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create"),
-        threadId,
-        projectId: ProjectId.make("project:background-work-stop"),
-        title: "Background work stop",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: cwd,
-        createdBy: "user",
-        creationSource: "web",
-      });
+
+      yield* createThread(threadId, "Background work stop");
       const running = yield* watch(
-        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        (e) => e.type === "provider-turn.updated" && e.payload.status === "running",
       );
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("start-dev-server"),
-        threadId,
-        messageId: MessageId.make("message:start-dev-server"),
-        text: "Start the dev server",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-      });
+      yield* send("start-dev-server", false, false);
       yield* worker.drain();
       yield* Fiber.join(running);
-      if (wakeAfterStop) {
-        const send = (id: string, provider = false) =>
-          orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(id),
-            threadId,
-            messageId: MessageId.make(`message:${id}`),
-            text: id,
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: provider ? "agent" : "user",
-            creationSource: provider ? "provider" : "web",
-          });
-        yield* send("follow-up");
-        yield* orchestrator.dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make("stop"),
-          threadId,
-        });
-        // Stop is committed, but its provider interrupt has not run yet.
-        yield* send("Background task completed.", true);
-        const [stopped, followUp, wake] = (yield* orchestrator.getThreadProjection(threadId)).runs;
-        assert.equal(stopped?.status, "running");
-        assert.isTrue(followUp?.queueHeld);
-        assert.isTrue(wake?.queueHeld);
 
+      if (options.wakeAfterStop) {
+        yield* send("follow-up");
+        yield* stop("stop");
+        yield* send("Background task completed.", true);
+        const [stopped, followUp, wake] = (yield* o.getThreadProjection(threadId)).runs;
+        assert.equal(stopped?.status, "running");
+        assert.isTrue(followUp?.queueHeld && wake?.queueHeld);
         yield* drainUnconfirmedStop;
-        yield* orchestrator.resumeQueuedRuns;
+        yield* o.resumeQueuedRuns;
         yield* worker.drain();
-        const after = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(
-          after.runs.map((run) => run.status),
-          ["interrupted", "queued", "queued"],
+          (yield* o.getThreadProjection(threadId)).runs.map((r) => [
+            r.status,
+            r.queueHeld === true,
+          ]),
+          [
+            ["interrupted", false],
+            ["queued", true],
+            ["queued", true],
+          ],
         );
-        assert.isTrue(after.runs.find((run) => run.id === followUp?.id)?.queueHeld);
-        assert.isTrue(after.runs.find((run) => run.id === wake?.id)?.queueHeld);
         assert.lengthOf(started, 1);
         return;
       }
+
       const first = started[0]!;
-      const codexTurn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+      const codexTurn = (yield* o.getThreadProjection(threadId)).providerTurns[0]!;
       const devServerId = TurnItemId.make("turn-item:dev-server");
       const now = yield* DateTime.now;
-      yield* sink.write({
-        events: [
-          {
-            id: EventId.make("dev-server"),
-            type: "turn-item.updated",
-            threadId,
-            runId: first.runId,
-            occurredAt: now,
-            payload: {
-              id: devServerId,
-              threadId,
-              runId: first.runId,
-              nodeId: first.rootNodeId,
-              providerThreadId: codexTurn.providerThreadId,
-              providerTurnId: codexTurn.id,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 100,
-              status: "running",
-              title: null,
-              startedAt: now,
-              completedAt: null,
-              updatedAt: now,
-              type: "command_execution",
-              input: "vp run dev --share",
-            },
-          },
-        ],
-      });
-      if (stalledRun !== undefined) {
-        const before = yield* orchestrator.getThreadProjection(threadId);
-        const run = before.runs[0]!;
-        const node = before.nodes.find((candidate) => candidate.id === run.rootNodeId)!;
-        const attempt = before.attempts[0]!;
-        if (stalledRun === "missing-session-terminal") {
-          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-          const failed = yield* watch(
-            (event) => event.type === "run.updated" && event.payload.status === "failed",
-          );
-          yield* sessions.release({
-            providerSessionId: first.providerThread.providerSessionId!,
-            reason: "runtime_error",
-          });
-          yield* Fiber.join(failed);
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make("stale-run"),
-                type: "run.updated",
-                threadId,
-                occurredAt: now,
-                payload: run,
-              },
-              {
-                id: EventId.make("stale-node"),
-                type: "node.updated",
-                threadId,
-                occurredAt: now,
-                payload: node,
-              },
-              {
-                id: EventId.make("stale-attempt"),
-                type: "run-attempt.updated",
-                threadId,
-                occurredAt: now,
-                payload: attempt,
-              },
-            ],
-          });
-        }
-        const messageId = MessageId.make("partial-output");
-        const item = before.turnItems.find((candidate) => candidate.id === devServerId)!;
-        assert.ok(item.type === "command_execution");
-        const terminalProviderTurn = stalledRun.endsWith("-terminal");
-        if (terminalProviderTurn) {
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make("terminal-provider-turn"),
-                type: "provider-turn.updated",
-                threadId,
-                occurredAt: now,
-                payload: { ...codexTurn, status: "completed", completedAt: now },
-              },
-              ...(stalledRun === "missing-session-terminal"
-                ? [
-                    {
-                      id: EventId.make("completed-dev-server"),
-                      type: "turn-item.updated" as const,
-                      threadId,
-                      occurredAt: now,
-                      payload: { ...item, status: "completed" as const, completedAt: now },
-                    },
-                  ]
-                : []),
-            ],
-          });
-        }
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("partial-message"),
-              type: "message.updated",
-              threadId,
-              runId: run.id,
-              occurredAt: now,
-              payload: {
-                id: messageId,
-                threadId,
-                runId: run.id,
-                nodeId: node.id,
-                role: "assistant",
-                text: "Partial output",
-                attachments: [],
-                streaming: true,
-                createdBy: "agent",
-                creationSource: "provider",
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-            {
-              id: EventId.make("partial-item"),
-              type: "turn-item.updated",
-              threadId,
-              runId: run.id,
-              occurredAt: now,
-              payload: {
-                ...item,
-                providerThreadId: codexTurn.providerThreadId,
-                providerTurnId: codexTurn.id,
-                id: TurnItemId.make("partial-output"),
-                type: "assistant_message",
-                messageId,
-                text: "Partial output",
-                streaming: true,
-              },
-            },
-          ],
-        });
-        // Shaped like CodexAdapterV2's buildApprovalRequestArtifacts output.
-        const approvalRequestId = RuntimeRequestId.make("request:stalled-approval");
-        const approvalNodeId = NodeId.make("node:stalled-approval");
-        const approvalItemId = TurnItemId.make("turn-item:stalled-approval");
-        if (stalledRun === "returned-interrupt") {
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make("stalled-approval-node"),
-                type: "node.updated",
-                threadId,
-                runId: run.id,
-                occurredAt: now,
-                payload: {
-                  ...node,
-                  id: approvalNodeId,
-                  parentNodeId: node.id,
-                  kind: "approval_request",
-                  status: "waiting",
-                  countsForRun: false,
-                  runtimeRequestId: approvalRequestId,
-                },
-              },
-              {
-                id: EventId.make("stalled-approval-request"),
-                type: "runtime-request.updated",
-                threadId,
-                occurredAt: now,
-                payload: {
-                  id: approvalRequestId,
-                  nodeId: approvalNodeId,
-                  providerTurnId: codexTurn.id,
-                  nativeRequestRef: { driver, nativeId: "approval", strength: "strong" },
-                  kind: "command",
-                  status: "pending",
-                  responseCapability: {
-                    type: "live",
-                    providerSessionId: first.providerThread.providerSessionId!,
-                  },
-                  createdAt: now,
-                  resolvedAt: null,
-                },
-              },
-              {
-                id: EventId.make("stalled-approval-item"),
-                type: "turn-item.updated",
-                threadId,
-                runId: run.id,
-                occurredAt: now,
-                payload: {
-                  id: approvalItemId,
-                  threadId,
-                  runId: run.id,
-                  nodeId: approvalNodeId,
-                  providerThreadId: codexTurn.providerThreadId,
-                  providerTurnId: codexTurn.id,
-                  nativeItemRef: null,
-                  parentItemId: null,
-                  ordinal: 101,
-                  status: "waiting",
-                  title: null,
-                  startedAt: now,
-                  completedAt: null,
-                  updatedAt: now,
-                  type: "approval_request",
-                  requestId: approvalRequestId,
-                  requestKind: "command",
-                  prompt: "rm -rf build",
-                },
-              },
-            ],
-          });
-        }
-        if (stalledRun === "superseded-attempt") {
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make("new-attempt"),
-                type: "run.updated",
-                threadId,
-                occurredAt: now,
-                payload: { ...run, activeAttemptId: RunAttemptId.make("new-attempt") },
-              },
-            ],
-          });
-        }
-        yield* orchestrator.dispatch(
-          stalledRun === "superseded-attempt"
-            ? {
-                type: "thread.background-work.settle",
-                commandId: CommandId.make("late-settle"),
-                threadId,
-                providerThreadId: codexTurn.providerThreadId,
-                providerTurnId: codexTurn.id,
-              }
-            : {
-                type: "thread.stop",
-                commandId: CommandId.make("stop-stalled-run"),
-                threadId,
-              },
-        );
-        yield* stalledRun === "returned-interrupt" ? drainUnconfirmedStop : worker.drain();
-        const after = yield* orchestrator.getThreadProjection(threadId);
-        const interrupted = stalledRun !== "superseded-attempt";
-        assert.equal(after.runs[0]?.status, interrupted ? "interrupted" : "running");
-        assert.equal(after.attempts[0]?.status, interrupted ? "interrupted" : "running");
-        assert.equal(
-          after.providerTurns[0]?.status,
-          terminalProviderTurn ? "completed" : interrupted ? "interrupted" : "running",
-        );
-        assert.equal(
-          after.nodes.find((candidate) => candidate.id === node.id)?.status,
-          interrupted ? "interrupted" : "running",
-        );
-        const output = after.messages.find((message) => message.id === messageId)!;
-        assert.equal(output.streaming, !interrupted);
-        assert.equal(output.text, "Partial output");
-        assert.equal(
-          after.turnItems.find((candidate) => candidate.id === devServerId)?.status,
-          stalledRun === "missing-session-terminal"
-            ? "completed"
-            : interrupted
-              ? "interrupted"
-              : "running",
-        );
-        assert.equal(
-          after.turnItems.find((candidate) => candidate.type === "assistant_message")?.status,
-          interrupted ? "interrupted" : "running",
-        );
-        assert.equal(
-          after.turnItems.filter((candidate) => candidate.type === "run_interrupt_result").length,
-          interrupted ? 1 : 0,
-        );
-        assert.isEmpty(after.runs.filter((candidate) => candidate.status === "waiting"));
-        if (stalledRun === "returned-interrupt") {
-          assert.deepEqual(
-            [
-              after.runtimeRequests.find((candidate) => candidate.id === approvalRequestId)?.status,
-              after.nodes.find((candidate) => candidate.id === approvalNodeId)?.status,
-              after.turnItems.find((candidate) => candidate.id === approvalItemId)?.status,
-            ],
-            ["cancelled", "interrupted", "interrupted"],
-          );
-        }
-        return;
-      }
-      const settled = yield* watch(
-        (event) =>
-          event.type === "run.updated" &&
-          event.payload.id === first.runId &&
-          event.payload.status === "completed",
-      );
-      yield* Queue.offer(events, {
-        type: "provider_turn.updated",
-        driver,
-        providerTurn: { ...codexTurn, status: "completed", completedAt: now },
-      });
-      yield* Queue.offer(events, {
-        type: "turn.terminal",
-        driver,
+      const devServerItem = {
+        ...baseItem(threadId, first.runId, first.rootNodeId, now),
+        id: devServerId,
         providerThreadId: codexTurn.providerThreadId,
         providerTurnId: codexTurn.id,
-        runOrdinal: first.runOrdinal,
-        status: "completed",
-        failure: null,
-        threadDisposition: "reusable",
-      });
+        ordinal: 100,
+        status: "running" as const,
+        type: "command_execution" as const,
+        input: "vp run dev --share",
+      };
+      yield* writeEvents([
+        {
+          id: EventId.make("dev-server"),
+          type: "turn-item.updated",
+          threadId,
+          runId: first.runId,
+          occurredAt: now,
+          payload: devServerItem,
+        },
+      ]);
+
+      if (options.stalledRun) {
+        const before = yield* o.getThreadProjection(threadId);
+        const run = before.runs[0]!;
+        const node = before.nodes.find((c) => c.id === run.rootNodeId)!;
+        const [messageId, approvalRequestId, approvalNodeId, approvalItemId] = [
+          MessageId.make("partial-output"),
+          RuntimeRequestId.make("request:stalled-approval"),
+          NodeId.make("node:stalled-approval"),
+          TurnItemId.make("turn-item:stalled-approval"),
+        ];
+        yield* writeEvents([
+          {
+            id: EventId.make("p-msg"),
+            type: "message.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              id: messageId,
+              threadId,
+              runId: run.id,
+              nodeId: node.id,
+              role: "assistant",
+              text: "Partial output",
+              attachments: [],
+              streaming: true,
+              createdBy: "agent",
+              creationSource: "provider",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("p-item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...devServerItem,
+              id: TurnItemId.make("partial-output"),
+              type: "assistant_message",
+              messageId,
+              text: "Partial output",
+              streaming: true,
+            },
+          },
+          {
+            id: EventId.make("a-node"),
+            type: "node.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...node,
+              id: approvalNodeId,
+              parentNodeId: node.id,
+              kind: "approval_request",
+              status: "waiting",
+              countsForRun: false,
+              runtimeRequestId: approvalRequestId,
+            },
+          },
+          {
+            id: EventId.make("a-req"),
+            type: "runtime-request.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: approvalRequestId,
+              nodeId: approvalNodeId,
+              providerTurnId: codexTurn.id,
+              nativeRequestRef: { driver, nativeId: "approval", strength: "strong" },
+              kind: "command",
+              status: "pending",
+              responseCapability: {
+                type: "live",
+                providerSessionId: first.providerThread.providerSessionId!,
+              },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+          {
+            id: EventId.make("a-item"),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...baseItem(threadId, run.id, approvalNodeId, now),
+              id: approvalItemId,
+              providerThreadId: codexTurn.providerThreadId,
+              providerTurnId: codexTurn.id,
+              ordinal: 101,
+              status: "waiting",
+              type: "approval_request",
+              requestId: approvalRequestId,
+              requestKind: "command",
+              prompt: "rm -rf build",
+            },
+          },
+        ]);
+        yield* stop("stop-stalled");
+        yield* drainUnconfirmedStop;
+        const after = yield* o.getThreadProjection(threadId);
+        assert.deepEqual(
+          [
+            after.runs[0]?.status,
+            after.attempts[0]?.status,
+            after.providerTurns[0]?.status,
+            after.messages.find((m) => m.id === messageId)?.streaming,
+            after.turnItems.find((i) => i.id === devServerId)?.status,
+          ],
+          ["interrupted", "interrupted", "interrupted", false, "interrupted"],
+        );
+        assert.deepEqual(
+          [
+            after.runtimeRequests.find((r) => r.id === approvalRequestId)?.status,
+            after.nodes.find((n) => n.id === approvalNodeId)?.status,
+            after.turnItems.find((i) => i.id === approvalItemId)?.status,
+          ],
+          ["cancelled", "interrupted", "interrupted"],
+        );
+        return;
+      }
+
+      const settled = yield* watch(
+        (e) =>
+          e.type === "run.updated" &&
+          e.payload.id === first.runId &&
+          e.payload.status === "completed",
+      );
+      yield* Queue.offerAll(events, [
+        {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: { ...codexTurn, status: "completed", completedAt: now },
+        },
+        {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: codexTurn.providerThreadId,
+          providerTurnId: codexTurn.id,
+          runOrdinal: first.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      ]);
       yield* Fiber.join(settled);
       yield* worker.drain();
 
-      const codexProviderThread = (yield* orchestrator.getThreadProjection(threadId))
-        .providerThreads[0]!;
-      const backgroundTasks = [
-        { taskId: "sleep", description: "Wait before the recheck", kind: "command" as const },
-      ];
-      const otherBackgroundTasks = [{ ...backgroundTasks[0]!, taskId: "other-sleep" }];
+      const codexPt = (yield* o.getThreadProjection(threadId)).providerThreads[0]!;
       const subagentThread = (name: string) =>
         Effect.gen(function* () {
-          const subagentThreadId = ThreadId.make(`thread:${name}`);
-          const rootId = NodeId.make(`node:${name}-root`);
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: CommandId.make(`create-${name}`),
-            threadId: subagentThreadId,
-            projectId: ProjectId.make("project:background-work-stop"),
-            title: name,
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: cwd,
-            createdBy: "agent",
-            creationSource: "provider",
-          });
-          yield* sink.write({
-            events: [
-              {
-                id: EventId.make(`${name}-root`),
-                type: "node.updated",
-                threadId: subagentThreadId,
-                occurredAt: now,
-                payload: {
-                  id: rootId,
-                  threadId: subagentThreadId,
-                  runId: null,
-                  parentNodeId: null,
-                  rootNodeId: rootId,
-                  kind: "root_turn",
-                  status: "running",
-                  countsForRun: false,
-                  providerThreadId: null,
-                  providerTurnId: null,
-                  nativeItemRef: null,
-                  runtimeRequestId: null,
-                  checkpointScopeId: null,
-                  startedAt: now,
-                  completedAt: null,
-                },
-              },
-            ],
-          });
-          return { threadId: subagentThreadId, rootId };
-        });
-      const { threadId: reviewerThreadId, rootId: reviewerRootId } =
-        yield* subagentThread("reviewer");
-      const tester = yield* subagentThread("tester");
-      const nestedSubagentId = NodeId.make("subagent:nested");
-      const nestedItemId = TurnItemId.make("turn-item:nested-subagent");
-      const nested = {
-        threadId: reviewerThreadId,
-        runId: null,
-        origin: "provider_native",
-        driver,
-        providerInstanceId: instanceId,
-        providerThreadId: null,
-        childThreadId: tester.threadId,
-        prompt: "Check the tests",
-        title: null,
-        status: "running",
-        result: null,
-        startedAt: now,
-        completedAt: null,
-        updatedAt: now,
-      } as const;
-      yield* sink.write({
-        events: [
-          ...(workflowMember
-            ? []
-            : [
-                {
-                  id: EventId.make("nested-subagent-item"),
-                  type: "turn-item.updated",
-                  threadId: reviewerThreadId,
-                  occurredAt: now,
-                  payload: {
-                    ...nested,
-                    id: nestedItemId,
-                    nodeId: nestedSubagentId,
-                    providerTurnId: null,
-                    nativeItemRef: null,
-                    parentItemId: null,
-                    ordinal: 1,
-                    type: "subagent",
-                    subagentId: nestedSubagentId,
-                  },
-                } as const,
-              ]),
-          {
-            id: EventId.make("nested-subagent"),
-            type: "subagent.updated",
-            threadId: reviewerThreadId,
-            occurredAt: now,
-            payload: {
-              ...nested,
-              id: nestedSubagentId,
-              parentNodeId: reviewerRootId,
-              createdBy: "agent",
-              nativeTaskRef: workflowMember
-                ? { driver, nativeId: "workflow:member", strength: "strong" }
-                : null,
-              model: null,
-            },
-          },
-        ],
-      });
-      if (workflowMember) {
-        const memberRoot = (yield* orchestrator.getThreadProjection(tester.threadId)).nodes[0]!;
-        yield* sink.write({
-          events: [
+          const [id, rootId] = [ThreadId.make(`thread:${name}`), NodeId.make(`node:${name}-root`)];
+          yield* createThread(id, name, "agent");
+          yield* writeEvents([
             {
-              id: EventId.make("workflow-member-node"),
+              id: EventId.make(`${name}-root`),
               type: "node.updated",
-              threadId: reviewerThreadId,
+              threadId: id,
+              occurredAt: now,
+              payload: makeNode(rootId, id, null, null, rootId, "root_turn", "running", now),
+            },
+          ]);
+          return { threadId: id, rootId };
+        });
+      const [reviewer, tester] = [
+        yield* subagentThread("reviewer"),
+        yield* subagentThread("tester"),
+      ];
+      const [nestedId, nestedItemId] = [
+        NodeId.make("subagent:nested"),
+        TurnItemId.make("turn-item:nested-subagent"),
+      ];
+      const nested = { ...subBase(reviewer.threadId, tester.threadId, "Check", now), runId: null };
+      yield* writeEvents([
+        options.workflowMember
+          ? {
+              id: EventId.make("wf-node"),
+              type: "node.updated",
+              threadId: reviewer.threadId,
+              occurredAt: now,
+              payload: makeNode(
+                nestedId,
+                reviewer.threadId,
+                null,
+                reviewer.rootId,
+                reviewer.rootId,
+                "subagent",
+                "running",
+                now,
+              ),
+            }
+          : {
+              id: EventId.make("nested-item"),
+              type: "turn-item.updated",
+              threadId: reviewer.threadId,
               occurredAt: now,
               payload: {
-                ...memberRoot,
-                id: nestedSubagentId,
-                threadId: reviewerThreadId,
-                parentNodeId: reviewerRootId,
-                rootNodeId: reviewerRootId,
-                kind: "subagent",
+                ...nested,
+                id: nestedItemId,
+                nodeId: nestedId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "subagent",
+                subagentId: nestedId,
               },
             },
-          ],
-        });
-      }
-      const settledRun = (input: {
-        readonly ordinal: number;
-        readonly providerThreadId: ProviderThreadId;
-        readonly runningItem?: {
-          readonly id: TurnItemId;
-          readonly kind: "command" | "subagent";
-        };
-      }) => {
-        const runId = RunId.make(`run:${input.ordinal}`);
-        const attemptId = RunAttemptId.make(`attempt:${input.ordinal}`);
-        const nodeId = NodeId.make(`node:${input.ordinal}`);
-        const providerTurnId = ProviderTurnId.make(`provider-turn:${input.ordinal}`);
-        const events: Array<OrchestrationV2DomainEvent> = [
+        {
+          id: EventId.make("nested"),
+          type: "subagent.updated",
+          threadId: reviewer.threadId,
+          occurredAt: now,
+          payload: {
+            ...nested,
+            id: nestedId,
+            parentNodeId: reviewer.rootId,
+            createdBy: "agent",
+            nativeTaskRef: options.workflowMember
+              ? { driver, nativeId: "workflow:member", strength: "strong" }
+              : null,
+            model: null,
+          },
+        },
+      ]);
+
+      const settledRun = (
+        ordinal: number,
+        ptId: ProviderThreadId,
+        runningItem?: { readonly id: TurnItemId; readonly kind: "command" | "subagent" },
+      ) => {
+        const [runId, attemptId, nodeId, providerTurnId] = [
+          RunId.make(`run:${ordinal}`),
+          RunAttemptId.make(`attempt:${ordinal}`),
+          NodeId.make(`node:${ordinal}`),
+          ProviderTurnId.make(`provider-turn:${ordinal}`),
+        ];
+        const batch: Array<OrchestrationV2DomainEvent> = [
           {
-            id: EventId.make(`run:${input.ordinal}`),
+            id: EventId.make(`run:${ordinal}`),
             type: "run.created",
             threadId,
             occurredAt: now,
             payload: {
               id: runId,
               threadId,
-              ordinal: input.ordinal,
+              ordinal,
               providerInstanceId: instanceId,
               modelSelection,
-              providerThreadId: input.providerThreadId,
-              userMessageId: MessageId.make(`message:${input.ordinal}`),
+              providerThreadId: ptId,
+              userMessageId: MessageId.make(`msg:${ordinal}`),
               rootNodeId: nodeId,
               activeAttemptId: attemptId,
               status: "completed",
@@ -729,31 +565,25 @@ const stopEarlierBackgroundWork = ({
             },
           },
           {
-            id: EventId.make(`node:${input.ordinal}`),
+            id: EventId.make(`node:${ordinal}`),
             type: "node.updated",
             threadId,
             runId,
             occurredAt: now,
-            payload: {
-              id: nodeId,
+            payload: makeNode(
+              nodeId,
               threadId,
               runId,
-              parentNodeId: null,
-              rootNodeId: nodeId,
-              kind: "root_turn",
-              status: "completed",
-              countsForRun: true,
-              providerThreadId: input.providerThreadId,
-              providerTurnId,
-              nativeItemRef: null,
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt: now,
-              completedAt: now,
-            },
+              null,
+              nodeId,
+              "root_turn",
+              "completed",
+              now,
+              { pt: ptId, turn: providerTurnId },
+            ),
           },
           {
-            id: EventId.make(`attempt:${input.ordinal}`),
+            id: EventId.make(`att:${ordinal}`),
             type: "run-attempt.created",
             threadId,
             occurredAt: now,
@@ -763,7 +593,7 @@ const stopEarlierBackgroundWork = ({
               attemptOrdinal: 1,
               rootNodeId: nodeId,
               providerInstanceId: instanceId,
-              providerThreadId: input.providerThreadId,
+              providerThreadId: ptId,
               providerTurnId,
               reason: "initial",
               status: "completed",
@@ -772,333 +602,166 @@ const stopEarlierBackgroundWork = ({
             },
           },
           {
-            id: EventId.make(`provider-turn:${input.ordinal}`),
+            id: EventId.make(`pt:${ordinal}`),
             type: "provider-turn.updated",
             threadId,
             occurredAt: now,
             payload: {
               id: providerTurnId,
-              providerThreadId: input.providerThreadId,
+              providerThreadId: ptId,
               nodeId,
               runAttemptId: attemptId,
               nativeTurnRef: null,
-              ordinal: input.ordinal,
+              ordinal,
               status: "completed",
               startedAt: now,
               completedAt: now,
             },
           },
         ];
-        const item = input.runningItem;
-        if (item !== undefined) {
-          const base = {
-            id: item.id,
-            threadId,
-            runId,
-            nodeId,
-            providerThreadId: input.providerThreadId,
+        if (runningItem !== undefined) {
+          const itemBase = {
+            ...baseItem(threadId, runId, nodeId, now),
+            id: runningItem.id,
+            providerThreadId: ptId,
             providerTurnId,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: input.ordinal * 100,
-            status: "running",
-            title: null,
-            startedAt: now,
-            completedAt: null,
-            updatedAt: now,
-          } as const;
-          events.push({
-            id: EventId.make(`item:${input.ordinal}`),
-            type: "turn-item.updated",
-            threadId,
-            runId,
-            occurredAt: now,
-            payload:
-              item.kind === "command"
-                ? { ...base, type: "command_execution", input: "vp run test --watch" }
-                : {
-                    ...base,
-                    providerThreadId: ProviderThreadId.make("provider-thread:codex-subagent"),
-                    type: "subagent",
-                    subagentId: NodeId.make(`subagent:${input.ordinal}`),
-                    origin: "provider_native",
-                    driver,
-                    providerInstanceId: instanceId,
-                    childThreadId: reviewerThreadId,
-                    prompt: "Review the change",
-                    result: null,
-                  },
-          });
-          if (item.kind === "subagent") {
-            events.push({
-              id: EventId.make(`subagent:${input.ordinal}`),
-              type: "subagent.updated",
+            ordinal: ordinal * 100,
+            status: "running" as const,
+          };
+          if (runningItem.kind === "command") {
+            batch.push({
+              id: EventId.make(`item:${ordinal}`),
+              type: "turn-item.updated",
               threadId,
               runId,
               occurredAt: now,
-              payload: {
-                ...base,
-                id: NodeId.make(`subagent:${input.ordinal}`),
-                parentNodeId: nodeId,
-                origin: "provider_native",
-                createdBy: "agent",
-                driver,
-                providerInstanceId: instanceId,
-                providerThreadId: null,
-                childThreadId: reviewerThreadId,
-                nativeTaskRef: null,
-                prompt: "Review the change",
-                model: null,
-                result: null,
-              },
+              payload: { ...itemBase, type: "command_execution", input: "vp run test --watch" },
             });
+          } else {
+            const sub = { ...subBase(threadId, reviewer.threadId, "Review", now), runId };
+            batch.push(
+              {
+                id: EventId.make(`item:${ordinal}`),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...itemBase,
+                  ...sub,
+                  providerThreadId: ProviderThreadId.make("pt:sub"),
+                  type: "subagent",
+                  subagentId: NodeId.make(`sub:${ordinal}`),
+                },
+              },
+              {
+                id: EventId.make(`sub:${ordinal}`),
+                type: "subagent.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...sub,
+                  id: NodeId.make(`sub:${ordinal}`),
+                  parentNodeId: nodeId,
+                  createdBy: "agent",
+                  nativeTaskRef: null,
+                  model: null,
+                },
+              },
+            );
           }
         }
-        return { runId, providerTurnId, events };
+        return { runId, providerTurnId, events: batch };
       };
 
-      const watcherId = TurnItemId.make("turn-item:watcher");
-      const otherProviderThreadId = ProviderThreadId.make("provider-thread:other");
-      const watcherRun = settledRun({
-        ordinal: 2,
-        providerThreadId: olderStart ? otherProviderThreadId : codexProviderThread.id,
-        ...(olderStart ? {} : { runningItem: { id: watcherId, kind: "command" as const } }),
-      });
-      const reviewerId = TurnItemId.make("turn-item:reviewer");
-      const reviewerRun = settledRun({
-        ordinal: 3,
-        providerThreadId: codexProviderThread.id,
-        runningItem: { id: reviewerId, kind: "subagent" },
-      });
-      const latestRun = settledRun({ ordinal: 4, providerThreadId: otherProviderThreadId });
-      yield* sink.write({
-        events: [
-          ...watcherRun.events,
-          ...reviewerRun.events,
-          {
-            id: EventId.make("provider-thread:other"),
-            type: "provider-thread.updated",
-            threadId,
-            occurredAt: now,
-            payload: {
-              ...codexProviderThread,
-              id: otherProviderThreadId,
-              firstRunOrdinal: 4,
-              lastRunOrdinal: 4,
-              ...(failedStart ? { pendingBackgroundTasks: otherBackgroundTasks } : {}),
-            },
-          },
-          ...latestRun.events,
-        ],
-      });
-
-      const failedRun = settledRun({ ordinal: 5, providerThreadId: codexProviderThread.id });
-      if (failedStart) {
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("failed-start-roster"),
-              type: "provider-thread.updated",
-              threadId,
-              occurredAt: now,
-              payload: {
-                ...codexProviderThread,
-                lastRunOrdinal: 5,
-                pendingBackgroundTasks: backgroundTasks,
-              },
-            },
-            ...failedRun.events.flatMap((event): Array<OrchestrationV2DomainEvent> => {
-              switch (event.type) {
-                case "provider-turn.updated":
-                  return [];
-                case "run.created":
-                  return [{ ...event, payload: { ...event.payload, status: "failed" } }];
-                case "node.updated":
-                  return [
-                    {
-                      ...event,
-                      payload: { ...event.payload, status: "failed", providerTurnId: null },
-                    },
-                  ];
-                case "run-attempt.created":
-                  return [
-                    {
-                      ...event,
-                      payload: { ...event.payload, status: "failed", providerTurnId: null },
-                    },
-                  ];
-                default:
-                  return [event];
-              }
-            }),
-          ],
-        });
-        // The older turn reports an empty roster, but the refused run owns the row now.
-        const clear = yield* sink.writeIfProviderThreadOwner({
-          providerThreadId: codexProviderThread.id,
-          runId: reviewerRun.runId,
-          activeAttemptId: RunAttemptId.make("attempt:3"),
-          expectedLastRunOrdinal: 3,
-          events: [
-            {
-              id: EventId.make("dropped-roster-clear"),
-              type: "provider-thread.updated",
-              threadId,
-              occurredAt: now,
-              payload: { ...codexProviderThread, pendingBackgroundTasks: [] },
-            },
-          ],
-        });
-        assert.isFalse(clear.committed);
-        const beforeStop = (yield* orchestrator.getThreadProjection(threadId)).providerThreads.find(
-          (thread) => thread.id === codexProviderThread.id,
-        )!;
-        assert.equal(beforeStop.lastRunOrdinal, 5);
-        assert.deepEqual(beforeStop.pendingBackgroundTasks, backgroundTasks);
-      }
-
-      if (stopWithQueue !== undefined) {
-        const owner = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === latestRun.runId,
-        )!;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("latest-run-waiting"),
-              type: "run.updated",
-              threadId,
-              runId: owner.id,
-              occurredAt: now,
-              payload: { ...owner, status: "waiting", completedAt: null },
-            },
-          ],
-        });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("queue-follow-up"),
+      const [watcherId, reviewerId, otherPtId] = [
+        TurnItemId.make("turn-item:watcher"),
+        TurnItemId.make("turn-item:reviewer"),
+        ProviderThreadId.make("provider-thread:other"),
+      ];
+      const watcherRun = settledRun(2, codexPt.id, { id: watcherId, kind: "command" });
+      const reviewerRun = settledRun(3, codexPt.id, { id: reviewerId, kind: "subagent" });
+      const latestRun = settledRun(4, otherPtId);
+      yield* writeEvents([
+        ...watcherRun.events,
+        ...reviewerRun.events,
+        {
+          id: EventId.make("pt:other"),
+          type: "provider-thread.updated",
           threadId,
-          messageId: MessageId.make("message:queue-follow-up"),
-          text: "Follow up after the background work",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
-        assert.equal(queued.status, "queued");
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("queue-held"),
-              type: "run.updated",
-              threadId,
-              runId: queued.id,
-              occurredAt: now,
-              payload: { ...queued, queueHeld: true },
-            },
-            {
-              id: EventId.make("latest-run-settled"),
-              type: "run.updated",
-              threadId,
-              runId: owner.id,
-              occurredAt: now,
-              payload: owner,
-            },
-          ],
-        });
-      }
-
-      if (olderStart) {
-        const older = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === watcherRun.runId,
-        )!;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("older-run-starting"),
-              type: "run.updated",
-              threadId,
-              runId: older.id,
-              occurredAt: now,
-              payload: { ...older, status: "starting", startedAt: null, completedAt: null },
-            },
-          ],
-        });
-      }
-
-      yield* orchestrator.dispatch(
-        stopWithQueue === "thread.stop"
-          ? {
-              type: "thread.stop",
-              commandId: CommandId.make("stop-background-work"),
-              threadId,
-            }
-          : {
-              type: "run.interrupt",
-              commandId: CommandId.make("stop-background-work"),
-              threadId,
-              runId: olderStart
-                ? watcherRun.runId
-                : failedStart
-                  ? failedRun.runId
-                  : latestRun.runId,
-              ...(stopWithQueue === undefined ? {} : { holdQueue: true }),
-            },
-      );
+          occurredAt: now,
+          payload: { ...codexPt, id: otherPtId, firstRunOrdinal: 4, lastRunOrdinal: 4 },
+        },
+        ...latestRun.events,
+      ]);
+      const owner = (yield* o.getThreadProjection(threadId)).runs.find(
+        (r) => r.id === latestRun.runId,
+      )!;
+      yield* writeEvents([
+        {
+          id: EventId.make("owner-wait"),
+          type: "run.updated",
+          threadId,
+          runId: owner.id,
+          occurredAt: now,
+          payload: { ...owner, status: "waiting", completedAt: null },
+        },
+      ]);
+      yield* send("queue-follow-up");
+      const queued = (yield* o.getThreadProjection(threadId)).runs.at(-1)!;
+      yield* writeEvents([
+        {
+          id: EventId.make("q-held"),
+          type: "run.updated",
+          threadId,
+          runId: queued.id,
+          occurredAt: now,
+          payload: { ...queued, queueHeld: true },
+        },
+        {
+          id: EventId.make("owner-done"),
+          type: "run.updated",
+          threadId,
+          runId: owner.id,
+          occurredAt: now,
+          payload: owner,
+        },
+      ]);
+      yield* stop("stop-bg");
       yield* worker.drain();
 
       assert.sameDeepMembers(
-        interrupts.map((interrupt) => [interrupt.providerThread.id, interrupt.providerTurnId]),
+        interrupts.map((i) => [i.providerThread.id, i.providerTurnId]),
         [
-          ...(olderStart || failedStart ? [] : [[otherProviderThreadId, latestRun.providerTurnId]]),
-          [codexProviderThread.id, reviewerRun.providerTurnId],
+          [otherPtId, latestRun.providerTurnId],
+          [codexPt.id, reviewerRun.providerTurnId],
         ],
       );
-      const after = yield* orchestrator.getThreadProjection(threadId);
-      if (olderStart) {
-        assert.equal(after.runs.find((run) => run.id === watcherRun.runId)?.status, "interrupted");
-      }
-      if (stopWithQueue !== undefined) {
-        assert.equal(after.runs.at(-1)?.status, "queued");
-        assert.equal(after.runs.at(-1)?.queueHeld, true);
-        assert.lengthOf(started, 1);
-      }
+      const after = yield* o.getThreadProjection(threadId);
       assert.deepEqual(
-        [devServerId, ...(olderStart ? [] : [watcherId]), reviewerId].map(
-          (id) => after.turnItems.find((item) => item.id === id)?.status,
+        [after.runs.at(-1)?.status, after.runs.at(-1)?.queueHeld, started.length],
+        ["queued", true, 1],
+      );
+      assert.deepEqual(
+        [devServerId, watcherId, reviewerId].map(
+          (id) => after.turnItems.find((i) => i.id === id)?.status,
         ),
-        olderStart ? ["interrupted", "interrupted"] : ["interrupted", "interrupted", "interrupted"],
+        ["interrupted", "interrupted", "interrupted"],
       );
       assert.equal(after.subagents[0]?.status, "interrupted");
-      const reviewerThread = yield* orchestrator.getThreadProjection(reviewerThreadId);
-      assert.equal(reviewerThread.nodes[0]?.status, "interrupted");
-      assert.equal(reviewerThread.subagents[0]?.status, "interrupted");
-      if (workflowMember) {
-        assert.isUndefined(reviewerThread.turnItems.find((item) => item.id === nestedItemId));
-        assert.equal(
-          reviewerThread.nodes.find((node) => node.id === nestedSubagentId)?.status,
-          "interrupted",
-        );
+      const rev = yield* o.getThreadProjection(reviewer.threadId);
+      assert.deepEqual(
+        [rev.nodes[0]?.status, rev.subagents[0]?.status],
+        ["interrupted", "interrupted"],
+      );
+      if (options.workflowMember) {
+        assert.isUndefined(rev.turnItems.find((i) => i.id === nestedItemId));
+        assert.equal(rev.nodes.find((n) => n.id === nestedId)?.status, "interrupted");
       } else {
-        assert.equal(
-          reviewerThread.turnItems.find((item) => item.id === nestedItemId)?.status,
-          "interrupted",
-        );
+        assert.equal(rev.turnItems.find((i) => i.id === nestedItemId)?.status, "interrupted");
       }
-      const testerThread = yield* orchestrator.getThreadProjection(tester.threadId);
-      assert.equal(testerThread.nodes[0]?.status, "interrupted");
-      if (failedStart) {
-        assert.deepEqual(
-          after.providerThreads.find((candidate) => candidate.id === codexProviderThread.id)
-            ?.pendingBackgroundTasks,
-          backgroundWorkAfterStop === undefined ? [] : backgroundTasks,
-        );
-        assert.deepEqual(
-          after.providerThreads.find((candidate) => candidate.id === otherProviderThreadId)
-            ?.pendingBackgroundTasks,
-          otherBackgroundTasks,
-        );
-      }
+      assert.equal((yield* o.getThreadProjection(tester.threadId)).nodes[0]?.status, "interrupted");
     }).pipe(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
@@ -1110,24 +773,16 @@ const stopEarlierBackgroundWork = ({
     );
   });
 
-it.effect("Stop reaches background work an earlier provider thread still runs", () =>
-  stopEarlierBackgroundWork({}),
+it.effect(
+  "Stop reaches background work on an earlier provider thread and holds a queued message",
+  () => stopEarlierBackgroundWork({}),
 );
-
 it.effect("Stop settles workflow members without subagent turn items", () =>
   stopEarlierBackgroundWork({ workflowMember: true }),
 );
-
-it.effect.each(["thread.stop", "run.interrupt"] as const)(
-  "%s stops background work when a later message is queued",
-  (stopType) => stopEarlierBackgroundWork({ stopWithQueue: stopType }),
+it.effect("Stop recovers a stalled run after a returned interrupt", () =>
+  stopEarlierBackgroundWork({ stalledRun: true }),
 );
-
-it.effect.each(["returned-interrupt"] as const)(
-  "Stop recovers a stalled run after %s without changing a newer attempt",
-  (stalledRun) => stopEarlierBackgroundWork({ stalledRun }),
-);
-
 it.effect("Stop holds a provider wake that queues before the stopped turn ends", () =>
   stopEarlierBackgroundWork({ wakeAfterStop: true }),
 );

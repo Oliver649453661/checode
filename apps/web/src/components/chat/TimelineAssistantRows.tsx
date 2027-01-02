@@ -46,6 +46,12 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     !row.message.streaming && !row.suppressEmptyResponse && text.trim().length === 0
       ? gt`(empty response)`
       : text;
+  const threadRef = ctx.threadRef;
+  const projectedItem = row.projectedItem;
+  const agentDirectories =
+    threadRef && projectedItem
+      ? () => agentWorkingDirectories(readThreadTurnItems(threadRef), projectedItem)
+      : undefined;
 
   return (
     <>
@@ -64,7 +70,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
         >
           <AssistantCitationSource
             messageId={row.message.id}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+            {...(threadRef ? { threadRef } : {})}
             itemKey={row.id}
             request={ctx.citationRequest}
             listRef={ctx.listRef}
@@ -74,12 +80,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
               renderInsights
               previewMarkdownFences
               cwd={ctx.markdownCwd}
-              agentDirectories={() =>
-                ctx.threadRef && row.projectedItem
-                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
-                  : []
-              }
-              threadRef={ctx.threadRef ?? undefined}
+              agentDirectories={agentDirectories}
+              threadRef={threadRef ?? undefined}
               isStreaming={Boolean(row.message.streaming)}
               streamingId={row.message.id}
               lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
@@ -191,7 +193,7 @@ function AssistantForkButton({
         </>
       }
     >
-      <GitForkIcon className={cn("size-3", busy && "motion-safe:animate-pulse")} />
+      <GitForkIcon className={cn("size-3.5", busy && "motion-safe:animate-pulse")} />
     </SharedTooltipTrigger>
   );
 }
@@ -239,7 +241,7 @@ function AssistantMessageMeta({
         "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
         alwaysVisible
           ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-describedby]]:opacity-100",
         className,
       )}
     >
@@ -316,7 +318,7 @@ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemI
         </>
       }
     >
-      <ReplyIcon className="size-3" />
+      <ReplyIcon className="size-3.5" />
     </SharedTooltipTrigger>
   );
 }

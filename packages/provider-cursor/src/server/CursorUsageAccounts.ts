@@ -6,9 +6,10 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
-import * as Fiber from "effect/Fiber";
+import * as FiberHandle from "effect/FiberHandle";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -21,7 +22,7 @@ import {
   CURSOR_MIN_FETCH_SPAN_MS,
   cursorFetchRange,
   decodeCursorAccountCaches,
-  encodeCursorAccountCaches,
+  encodeCursorAccountCachesChunks,
   isCursorCacheFresh,
   mergeCursorFetch,
   type CursorAccountCache,
@@ -31,6 +32,8 @@ import * as CursorAccountReader from "./CursorAccountReader.ts";
 import { readStoredCursorApiKey } from "./credentialStore.ts";
 
 const CURSOR_ACCOUNT_READ_ERROR = "Cursor account usage could not be read.";
+const PERSIST_DEBOUNCE_MS = 2_000;
+const utf8Encoder = new TextEncoder();
 
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
@@ -62,11 +65,25 @@ const make = Effect.gen(function* () {
   const cachePath = path.join(host.paths.stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
   const caches = new Map<string, CursorAccountCache>();
   let cacheDirty = false;
+  let lastActiveCredentialKeys: ReadonlySet<string> | undefined;
   /** Failed refreshes share the cache TTL to prevent repeated requests; null means no login. */
   const failures = new Map<string, { readonly atMs: number; readonly error: string | null }>();
   const refreshes = new Map<string, Deferred.Deferred<void>>();
   /** Widest range the next read asks for, narrowed after failures until the cache is complete. */
   const fetchSpans = new Map<string, number>();
+
+  const pruneInactiveCaches = (activeKeys: ReadonlySet<string>): boolean => {
+    let pruned = false;
+    for (const key of caches.keys()) {
+      if (!activeKeys.has(key) && !refreshes.has(key)) {
+        caches.delete(key);
+        failures.delete(key);
+        fetchSpans.delete(key);
+        pruned = true;
+      }
+    }
+    return pruned;
+  };
 
   const ensureLoaded = yield* Effect.cached(
     fileSystem.readFileString(cachePath).pipe(
@@ -80,31 +97,48 @@ const make = Effect.gen(function* () {
 
   // Serialize snapshots; clear dirty before encoding and restore it on failure so changes retry.
   const persistLock = yield* Semaphore.make(1);
-  const persist = Effect.gen(function* () {
-    if (!cacheDirty) return;
-    cacheDirty = false;
-    yield* Effect.sync(() => encodeCursorAccountCaches(caches)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-      Effect.catchCause(() =>
-        Effect.sync(() => {
+  const persist = Effect.uninterruptible(
+    persistLock.withPermit(
+      Effect.gen(function* () {
+        if (
+          lastActiveCredentialKeys !== undefined &&
+          pruneInactiveCaches(lastActiveCredentialKeys)
+        ) {
           cacheDirty = true;
-        }),
-      ),
-    );
-  }).pipe(persistLock.withPermit, Effect.withSpan("CursorUsageAccounts.persist"));
+        }
+        while (cacheDirty) {
+          cacheDirty = false;
+          let failed = false;
+          yield* Effect.sync(() => encodeCursorAccountCachesChunks(caches)).pipe(
+            Effect.flatMap((contents) =>
+              writeFileStringAtomically({ filePath: cachePath, contents }),
+            ),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.catchCause(() =>
+              Effect.sync(() => {
+                cacheDirty = true;
+                failed = true;
+              }),
+            ),
+          );
+          if (failed) break;
+        }
+      }),
+    ),
+  ).pipe(Effect.withSpan("CursorUsageAccounts.persist"));
 
-  const pendingPersists = new Set<Fiber.Fiber<void>>();
-  const schedulePersist = Effect.forkDetach(persist).pipe(
-    Effect.map((fiber) => {
-      pendingPersists.add(fiber);
-      fiber.addObserver(() => pendingPersists.delete(fiber));
-    }),
+  const persistDebounce = yield* FiberHandle.make<void>();
+  const schedulePersist = Effect.suspend(() =>
+    cacheDirty && persistDebounce.state._tag === "Open"
+      ? FiberHandle.run(
+          persistDebounce,
+          Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(Effect.andThen(persist)),
+          { onlyIfMissing: true },
+        ).pipe(Effect.asVoid)
+      : Effect.void,
   );
-  const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...pendingPersists])).pipe(
-    Effect.asVoid,
-  );
+  const awaitPersisted = FiberHandle.clear(persistDebounce).pipe(Effect.andThen(persist));
   yield* Effect.addFinalizer(() => awaitPersisted);
 
   const refreshLock = yield* Semaphore.make(2);
@@ -207,14 +241,19 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const credentialKeyFor = (apiKey: string) =>
+    digest
+      .digest(Digest.sha256, utf8Encoder.encode(apiKey))
+      .pipe(Effect.map((bytes) => `api-key:${Hex.encode(bytes)}`));
+
   const accountSource = Effect.fn("CursorUsageAccounts.accountSource")(function* (
     credential: CursorCredentialSource,
+    credentialKey: string,
     windowStartMs: number,
     retentionStartMs: number,
     awaitRefresh: boolean,
   ) {
     yield* ensureLoaded;
-    const credentialKey = `api-key:${Hex.encode(yield* digest.digest(Digest.sha256, new TextEncoder().encode(credential.apiKey)))}`;
     const nowMs = yield* Clock.currentTimeMillis;
     const recentFailure = failures.get(credentialKey);
     let refreshing = false;
@@ -278,11 +317,22 @@ const make = Effect.gen(function* () {
       );
       const uniqueApiKeys = [...new Set(apiKeys.filter((apiKey) => apiKey !== undefined))];
       if (uniqueApiKeys.length > 0) {
+        yield* ensureLoaded;
+        const activeCredentials = yield* Effect.forEach(uniqueApiKeys, (apiKey) =>
+          credentialKeyFor(apiKey).pipe(Effect.map((credentialKey) => ({ apiKey, credentialKey }))),
+        );
+        const activeKeys = new Set(activeCredentials.map((entry) => entry.credentialKey));
+        lastActiveCredentialKeys = activeKeys;
+        if (pruneInactiveCaches(activeKeys)) {
+          cacheDirty = true;
+          yield* schedulePersist;
+        }
         const sources: ReadonlyArray<ProviderUsageScan | null> = yield* Effect.forEach(
-          uniqueApiKeys,
-          (apiKey) =>
+          activeCredentials,
+          ({ apiKey, credentialKey }) =>
             accountSource(
               { kind: "apiKey", apiKey },
+              credentialKey,
               windowStartMs,
               retentionCutoffMs,
               awaitRefresh,

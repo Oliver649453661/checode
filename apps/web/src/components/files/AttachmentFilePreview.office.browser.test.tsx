@@ -1,17 +1,8 @@
-import { render } from "../../../test/render";
+import JSZip from "jszip";
 import { expect, it, vi } from "vite-plus/test";
 import "~/index.css";
+import { render } from "../../../test/render";
 
-const { refresh, assetUrlState } = vi.hoisted(() => ({
-  refresh: vi.fn<() => Promise<string | null>>(),
-  assetUrlState: vi.fn<() => import("~/assets/assetUrls").AssetUrlState>(),
-}));
-
-vi.mock(import("~/assets/assetUrls"), async (original) => ({
-  ...(await original()),
-  useAssetUrlRefresh: () => refresh,
-  useAssetUrlState: assetUrlState,
-}));
 // The real source view highlights through a worker pool; the text it receives is what matters here.
 // Never load the original: its highlighter graph can outlast waitFor on a cold CI browser.
 vi.mock(import("./ReadOnlySourcePreview"), () => ({
@@ -41,34 +32,41 @@ vi.mock(import("./office/WordDocument"), async () => {
 });
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
+import { prepareOffice, WORD_LIMITS } from "./officeArchive";
 import { type OfficeWorkerResult } from "./officePreviewProtocol";
-import { WORD_LIMITS } from "./officeArchive";
-import { previewFailureText } from "./previewFailureMessages";
 
-it.each([false])(
-  "rejects excessive archive entries before JSZip (directories: %s)",
-  async (directories) => {
-    const { default: JSZip } = await import("jszip");
-    const { prepareOffice } = await import("./officeArchive");
-    const archive = new JSZip();
-    for (let i = 0; i < 4096; i++)
-      archive.file(`entry-${i}${directories ? "/" : ".txt"}`, "", { dir: directories });
-    const bytes = await archive.generateAsync({ type: "arraybuffer" });
-    const load = vi.spyOn(JSZip, "loadAsync");
-    try {
-      await expect(prepareOffice(bytes, "docx")).rejects.toThrow("2,048 entries");
-      expect(load).not.toHaveBeenCalled();
-      // The actual central-directory records must also be bounded if EOCD lies.
-      const view = new DataView(bytes);
-      view.setUint16(bytes.byteLength - 22 + 8, 1, true);
-      view.setUint16(bytes.byteLength - 22 + 10, 1, true);
-      await expect(prepareOffice(bytes, "docx")).rejects.toThrow("2,048 entries");
-      expect(load).not.toHaveBeenCalled();
-    } finally {
-      load.mockRestore();
-    }
-  },
-);
+function runOfficeWorker(bytes: ArrayBuffer, kind: "docx" | "xlsx") {
+  const worker = new Worker(new URL("./officePreview.worker.ts", import.meta.url), {
+    type: "module",
+  });
+  return new Promise<OfficeWorkerResult>((resolve) => {
+    worker.addEventListener(
+      "message",
+      (event: MessageEvent<OfficeWorkerResult>) => resolve(event.data),
+      { once: true },
+    );
+    worker.postMessage({ type: "open", kind, bytes }, [bytes]);
+  }).finally(() => worker.terminate());
+}
+
+it("rejects excessive archive entries before JSZip", async () => {
+  const archive = new JSZip();
+  for (let i = 0; i < 4096; i++) archive.file(`entry-${i}.txt`, "");
+  const bytes = await archive.generateAsync({ type: "arraybuffer" });
+  const load = vi.spyOn(JSZip, "loadAsync");
+  try {
+    await expect(prepareOffice(bytes, "docx")).rejects.toThrow("2,048 entries");
+    expect(load).not.toHaveBeenCalled();
+    // The actual central-directory records must also be bounded if EOCD lies.
+    const view = new DataView(bytes);
+    view.setUint16(bytes.byteLength - 22 + 8, 1, true);
+    view.setUint16(bytes.byteLength - 22 + 10, 1, true);
+    await expect(prepareOffice(bytes, "docx")).rejects.toThrow("2,048 entries");
+    expect(load).not.toHaveBeenCalled();
+  } finally {
+    load.mockRestore();
+  }
+});
 
 it("rejects oversized embedded images before decoding pixels and retains ordinary images", async () => {
   const { officeImageBitmap } = await import("./office/image-bitmap");
@@ -90,93 +88,39 @@ it("rejects oversized embedded images before decoding pixels and retains ordinar
   }
 });
 
-it.each(["paragraphs"])("bounds excessive Word %s before rendering DOM", async (scenario) => {
-  const { default: JSZip } = await import("jszip");
+it("bounds excessive Word paragraphs before rendering DOM", async () => {
   const archive = new JSZip();
-  const body = ["paragraphs", "section after prefix", "oversized section"].includes(scenario)
-    ? "<w:p><w:r><w:t>x</w:t></w:r></w:p>".repeat(200_000)
-    : scenario === "runs"
-      ? `<w:p>${"<w:r><w:t>x</w:t></w:r>".repeat(50_001)}</w:p>`
-      : scenario === "tables"
-        ? "<w:tbl/>".repeat(2 * WORD_LIMITS.bodyElements)
-        : scenario === "XML bytes"
-          ? `<w:p><w:r><w:t>${"x".repeat(2 * 1024 * 1024)}</w:t></w:r></w:p>`
-          : "<w:p/>";
+  const body = "<w:p><w:r><w:t>x</w:t></w:r></w:p>".repeat(200_000);
   const section =
     '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:left="1440" w:bottom="1440" w:right="1440"/></w:sectPr>';
   archive.file(
     "word/document.xml",
-    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}${scenario === "section after prefix" ? '<w:p xmlns:s="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:pPr><s:sectPr><s:pgSz s:w="11906" s:h="16838"/></s:sectPr></w:pPr></w:p>' : ""}${scenario === "oversized section" ? `<w:sectPr>${"<w:cols/>".repeat(2_001)}</w:sectPr>` : section}</w:body></w:document>`,
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}${section}</w:body></w:document>`,
   );
-  if (scenario === "auxiliary XML" || scenario === "renamed XML")
-    archive.file(
-      scenario === "renamed XML" ? "word/footnotes.dat" : "word/footnotes.xml",
-      `<w:footnotes>${"<w:p/>".repeat(WORD_LIMITS.auxiliaryMarkup + 1)}</w:footnotes>`,
-    );
-  const file = await archive.generateAsync({ type: "blob", compression: "DEFLATE" });
-  const src = URL.createObjectURL(file);
-  try {
-    const worker = new Worker(new URL("./officePreview.worker.ts", import.meta.url), {
-      type: "module",
-    });
-    try {
-      const result = await new Promise<OfficeWorkerResult>((resolve) => {
-        worker.addEventListener(
-          "message",
-          (event: MessageEvent<OfficeWorkerResult>) => resolve(event.data),
-          { once: true },
-        );
-        void file
-          .arrayBuffer()
-          .then((bytes) => worker.postMessage({ type: "open", kind: "docx", bytes }, [bytes]));
-      });
-      if (
-        scenario === "auxiliary XML" ||
-        scenario === "renamed XML" ||
-        scenario === "oversized section"
-      ) {
-        expect(result).toMatchObject({
-          type: "error",
-          code: expect.stringMatching(/^word-limited-/),
-        });
-      } else {
-        expect(result.type).toBe("docx");
-        if (result.type !== "docx") throw new Error("Expected a Word prefix");
-        expect(result.truncated).toBe(true);
-        const bounded = await JSZip.loadAsync(result.bytes);
-        const markup = await bounded.file("word/document.xml")!.async("string");
-        {
-          const xml = markup;
-          const document = new DOMParser().parseFromString(xml, "application/xml");
-          expect(document.querySelector("parsererror")).toBeNull();
-          const bodies = document.getElementsByTagNameNS("*", "body");
-          expect(bodies).toHaveLength(1);
-          const section = bodies[0]!.lastElementChild!;
-          expect(section.localName).toBe("sectPr");
-          const size = section.getElementsByTagNameNS("*", "pgSz")[0]!;
-          expect(size.getAttributeNS(section.namespaceURI, "w")).toBe(
-            scenario === "section after prefix" ? "11906" : "16838",
-          );
-          expect(size.getAttributeNS(section.namespaceURI, "orient")).toBe(
-            scenario === "section after prefix" ? null : "landscape",
-          );
-        }
-        expect(markup.length).toBeLessThan(body.length);
-        expect(markup.length).toBeLessThanOrEqual(WORD_LIMITS.bodyBytes);
-        expect(markup.match(/<(?![!?/])/g)!.length).toBeLessThanOrEqual(WORD_LIMITS.bodyTags);
-      }
-    } finally {
-      worker.terminate();
-    }
-  } finally {
-    URL.revokeObjectURL(src);
-  }
+  const bytes = await archive.generateAsync({ type: "arraybuffer", compression: "DEFLATE" });
+  const result = await runOfficeWorker(bytes, "docx");
+  expect(result.type).toBe("docx");
+  if (result.type !== "docx") throw new Error("Expected a Word prefix");
+  expect(result.truncated).toBe(true);
+  const bounded = await JSZip.loadAsync(result.bytes);
+  const markup = await bounded.file("word/document.xml")!.async("string");
+  const document = new DOMParser().parseFromString(markup, "application/xml");
+  expect(document.querySelector("parsererror")).toBeNull();
+  const bodies = document.getElementsByTagNameNS("*", "body");
+  expect(bodies).toHaveLength(1);
+  const sectPr = bodies[0]!.lastElementChild!;
+  expect(sectPr.localName).toBe("sectPr");
+  const size = sectPr.getElementsByTagNameNS("*", "pgSz")[0]!;
+  expect(size.getAttributeNS(sectPr.namespaceURI, "w")).toBe("16838");
+  expect(size.getAttributeNS(sectPr.namespaceURI, "orient")).toBe("landscape");
+  expect(markup.length).toBeLessThan(body.length);
+  expect(markup.length).toBeLessThanOrEqual(WORD_LIMITS.bodyBytes);
+  expect(markup.match(/<(?![!?/])/g)!.length).toBeLessThanOrEqual(WORD_LIMITS.bodyTags);
 });
 
 it.each(["ordinary parts", "python-docx package", "default template styles"])(
   "retains Word %s without a limit warning",
   async (scenario) => {
-    const { default: JSZip } = await import("jszip");
     const archive = new JSZip();
     const ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -185,7 +129,7 @@ it.each(["ordinary parts", "python-docx package", "default template styles"])(
       "_rels/.rels",
       `<Relationships><Relationship Id="doc" Type="${r}/officeDocument" Target="word/document.xml"/></Relationships>`,
     );
-    if (scenario === "python-docx package" || scenario === "binary package properties") {
+    if (scenario === "python-docx package") {
       const packageRelationships = "http://schemas.openxmlformats.org/package/2006/relationships";
       archive.file(
         "_rels/.rels",
@@ -202,20 +146,6 @@ it.each(["ordinary parts", "python-docx package", "default template styles"])(
       archive.file("_xmlsignatures/origin.sigs", new Uint8Array());
       for (const part of ["core", "app", "custom"])
         archive.file(`docProps/${part}.xml`, '<properties xmlns="urn:properties"/>');
-      if (scenario === "binary package properties") {
-        const roles = [
-          `${packageRelationships}/metadata/core-properties`,
-          `${r}/extended-properties`,
-          `${packageRelationships}/metadata/custom-properties`,
-          `${packageRelationships}/digital-signature/signature`,
-        ];
-        archive.file(
-          "_rels/.rels",
-          `<Relationships><Relationship Id="doc" Type="${r}/officeDocument" Target="word/document.xml"/>${roles.map((role, i) => `<Relationship Id="metadata${i}" Type="${role}" Target="docProps/metadata${i}.dat"/>`).join("")}</Relationships>`,
-        );
-        for (const i of roles.keys())
-          archive.file(`docProps/metadata${i}.dat`, new Uint8Array([255, 216, 255, 0]));
-      }
     }
     const ordinary = scenario === "ordinary parts";
     archive.file(
@@ -245,7 +175,7 @@ it.each(["ordinary parts", "python-docx package", "default template styles"])(
     );
     archive.file(
       "word/styles.xml",
-      `<w:styles xmlns:w="${ns}"><w:docDefaults/><w:style w:type="paragraph" w:styleId="base"><w:rPr><w:b/></w:rPr></w:style>${Array.from({ length: 20 }, (_, i) => `<w:style w:styleId="s${i}" w:type="paragraph">${scenario === "inherited styles" ? '<w:basedOn w:val="base"/>' : ""}<w:rPr><w:color w:val="123456"/></w:rPr></w:style>`).join("")}</w:styles>`,
+      `<w:styles xmlns:w="${ns}"><w:docDefaults/><w:style w:type="paragraph" w:styleId="base"><w:rPr><w:b/></w:rPr></w:style>${Array.from({ length: 20 }, (_, i) => `<w:style w:styleId="s${i}" w:type="paragraph"><w:rPr><w:color w:val="123456"/></w:rPr></w:style>`).join("")}</w:styles>`,
     );
     if (scenario === "default template styles") {
       const heading =
@@ -285,7 +215,6 @@ it.each(["ordinary parts", "python-docx package", "default template styles"])(
         ),
       );
     }
-    const { prepareOffice } = await import("./officeArchive");
     const prepared = await prepareOffice(
       await archive.generateAsync({ type: "arraybuffer", compression: "DEFLATE" }),
       "docx",
@@ -313,8 +242,7 @@ it.each(["ordinary parts", "python-docx package", "default template styles"])(
   },
 );
 
-it.each(["XFD200"])("bounds spreadsheet cells at %s before padding", async (ref) => {
-  const { default: JSZip } = await import("jszip");
+it("bounds spreadsheet cells at XFD200 before padding", async () => {
   const archive = new JSZip();
   archive.file(
     "xl/workbook.xml",
@@ -327,46 +255,24 @@ it.each(["XFD200"])("bounds spreadsheet cells at %s before padding", async (ref)
   );
   archive.file(
     "xl/custom.xml",
-    `<worksheet><dimension ref="A1:${ref}"/><sheetData><row r="1"><c r="A1"><v>7</v></c></row><row r="${ref.replace(/\D/g, "")}">${ref === "XFD300" ? `<c r="${ref}" s="1"/>` : `<c r="${ref}"><v>9</v></c>`}</row></sheetData></worksheet>`,
+    '<worksheet><dimension ref="A1:XFD200"/><sheetData><row r="1"><c r="A1"><v>7</v></c></row><row r="200"><c r="XFD200"><v>9</v></c></row></sheetData></worksheet>',
   );
   const bytes = await archive.generateAsync({ type: "arraybuffer" });
-  const worker = new Worker(new URL("./officePreview.worker.ts", import.meta.url), {
-    type: "module",
-  });
-  try {
-    const result = await new Promise<OfficeWorkerResult>((resolve) => {
-      worker.addEventListener(
-        "message",
-        (event: MessageEvent<OfficeWorkerResult>) => resolve(event.data),
-        { once: true },
-      );
-      worker.postMessage({ type: "open", kind: "xlsx", bytes }, [bytes]);
-    });
-    if (ref === "AZ9999999" || ref === "XFD1048576") {
-      expect(result.type === "error" ? previewFailureText(result) : result.type).toContain(
-        ref === "AZ9999999" ? "invalid" : "preview limit",
-      );
-    } else {
-      expect(result.type).toBe("xlsx");
-      if (result.type !== "xlsx") throw new Error("Expected workbook values");
-      const bounded = await JSZip.loadAsync(result.bytes);
-      const sheet = new DOMParser().parseFromString(
-        await bounded.file("xl/custom.xml")!.async("string"),
-        "application/xml",
-      );
-      expect(sheet.querySelector('c[r="A1"] v')?.textContent).toBe("7");
-      expect(sheet.querySelectorAll("row").length).toBeLessThanOrEqual(500);
-      expect(result.truncated).toBe(ref === "XFD200" || ref === "XFD300");
-      if (ref === "AX500") expect(sheet.querySelector('c[r="AX500"] v')?.textContent).toBe("9");
-      else expect(sheet.querySelector('c[r="' + ref + '"]')).toBeNull();
-    }
-  } finally {
-    worker.terminate();
-  }
+  const result = await runOfficeWorker(bytes, "xlsx");
+  expect(result.type).toBe("xlsx");
+  if (result.type !== "xlsx") throw new Error("Expected workbook values");
+  const bounded = await JSZip.loadAsync(result.bytes);
+  const sheet = new DOMParser().parseFromString(
+    await bounded.file("xl/custom.xml")!.async("string"),
+    "application/xml",
+  );
+  expect(sheet.querySelector('c[r="A1"] v')?.textContent).toBe("7");
+  expect(sheet.querySelectorAll("row").length).toBeLessThanOrEqual(500);
+  expect(result.truncated).toBe(true);
+  expect(sheet.querySelector('c[r="XFD200"]')).toBeNull();
 });
 
 it("keeps spreadsheet dates on their calendar day west of UTC", async () => {
-  const { default: JSZip } = await import("jszip");
   const archive = new JSZip();
   archive.file(
     "xl/workbook.xml",
@@ -442,8 +348,8 @@ it("keeps spreadsheet dates on their calendar day west of UTC", async () => {
   }
 });
 
-it.each([100])("prepares all %i pages of a table-heavy Word report", async (pages) => {
-  const { default: JSZip } = await import("jszip");
+it("prepares all 100 pages of a table-heavy Word report", async () => {
+  const pages = 100;
   const archive = new JSZip();
   const paragraph = (text: string) =>
     `<w:p><w:pPr><w:spacing w:after="120"/><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr><w:t>${text}</w:t></w:r></w:p>`;
@@ -478,15 +384,10 @@ it.each([100])("prepares all %i pages of a table-heavy Word report", async (page
   expect(screen.container.querySelector('[role="alert"]')).toBeNull();
 });
 
-it.each([
-  [
-    new URL("../../../test/fixtures/file-passwords/locked.docx", import.meta.url),
-    "docx",
-    "Unlocked Word",
-  ],
-] as const)("opens the password-protected document at %s", async (src, kind, content) => {
+it("opens a password-protected docx document after rejecting a wrong password", async () => {
+  const src = new URL("../../../test/fixtures/file-passwords/locked.docx", import.meta.url);
   const blob = await fetch(src).then((response) => response.blob());
-  const file = new File([blob], `locked.${kind}`, { type: "application/octet-stream" });
+  const file = new File([blob], "locked.docx", { type: "application/octet-stream" });
   await using screen = await render(
     <AttachmentFilePreview
       name={file.name}
@@ -502,11 +403,5 @@ it.each([
   await expect.element(password).toHaveFocus();
   await password.fill("open me");
   await screen.getByRole("button", { name: "Unlock" }).click();
-  if (kind === "docx") await expect.element(screen.getByText(content)).toBeVisible();
-  else {
-    await vi.waitFor(() => {
-      const frame = screen.container.querySelector("iframe");
-      expect(frame?.getAttribute("srcdoc")).toContain(content);
-    });
-  }
+  await expect.element(screen.getByText("Unlocked Word")).toBeVisible();
 });

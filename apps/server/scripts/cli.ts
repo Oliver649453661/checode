@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -40,6 +41,31 @@ const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.Stan
       exitCode,
     });
   }
+});
+
+const copyWebClientWithoutSourceMaps = Effect.fn("copyWebClientWithoutSourceMaps")(function* (
+  sourceDir: string,
+  targetDir: string,
+): Effect.fn.Return<void, PlatformError, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(targetDir, { recursive: true });
+  const entries = yield* fs.readDirectory(sourceDir);
+  yield* Effect.forEach(
+    entries,
+    Effect.fnUntraced(function* (entry) {
+      if (entry.endsWith(".map")) return;
+      const sourcePath = path.join(sourceDir, entry);
+      const targetPath = path.join(targetDir, entry);
+      const stat = yield* fs.stat(sourcePath);
+      if (stat.type === "Directory") {
+        yield* copyWebClientWithoutSourceMaps(sourcePath, targetPath);
+      } else {
+        yield* fs.copyFile(sourcePath, targetPath);
+      }
+    }),
+    { concurrency: 16 },
+  );
 });
 
 const applyDevelopmentIconOverrides = Effect.fn("applyDevelopmentIconOverrides")(function* (
@@ -92,7 +118,8 @@ const buildCmd = Command.make(
       const clientTarget = path.join(serverDir, "dist/client");
 
       if (yield* fs.exists(webDist)) {
-        yield* fs.copy(webDist, clientTarget);
+        yield* fs.remove(clientTarget, { recursive: true, force: true });
+        yield* copyWebClientWithoutSourceMaps(webDist, clientTarget);
         yield* applyDevelopmentIconOverrides(repoRoot, serverDir);
         yield* Effect.log("[cli] Bundled web app into dist/client");
       } else {

@@ -2,6 +2,12 @@
 
 Use the composer to send prompts, attach files, reference threads or pull requests, invoke skills, and steer or queue follow-ups.
 
+## Export a conversation
+
+Choose **Export Markdown** from the thread title menu or the sidebar context menu on desktop and web. On a phone, open the thread actions or long-press a conversation in the list, then choose **Export Markdown** to open the system share sheet.
+
+The file contains visible messages in conversation order. Drafts, tool output, internal reasoning and attachment files stay out of it. If the app cannot load the entire conversation, it asks before saving a partial copy and marks that copy in the file. Review the text before sharing it, especially if you pasted sensitive information into a message.
+
 ## Limits and large pastes
 
 - **Message length**: Up to 120,000 characters.
@@ -162,7 +168,7 @@ Queued messages appear at the end of the thread (web/desktop) or above the compo
 - **Send now**: Injects it immediately into a running turn (or moves a slash command to the front of the queue).
 - **Edit**: Opens the message and its attachments in the composer without losing your existing draft.
 - Use **Move up** or **Move down** to change the order of pending messages. A message already running stays in place.
-- **Remove** cancels the queued message.
+- **Remove** cancels the queued message. When you clear a queued edit on desktop or web, click the trash button to remove it. Pressing `Enter` on an empty edit leaves it in the queue. **Cancel** returns to your draft and keeps the original queued message.
 
 If you stop the agent or the server restarts, queued messages pause in order. Click **Resume** in an empty composer (or send a new message) to continue. When the provider supports native continuation, **Resume** continues without sending a new prompt.
 

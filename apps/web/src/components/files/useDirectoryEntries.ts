@@ -3,6 +3,7 @@ import type { EnvironmentId, ProjectEntry } from "@cheche/contracts";
 import { useAtomMount, useAtomSubscribe } from "@effect/atom-react";
 import { executeAtomQuery } from "@cheche/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { msg } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -37,11 +38,23 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
     stale.current.delete(directoryPath);
     const atom = projectEnvironment.listEntries({ environmentId, input: { cwd, directoryPath } });
     const detached = detachedRequests.current.get(directoryPath);
+    let readAgain = false;
     const request = (async () => {
       // A shared query still waiting would join the removed folder's read.
       if (detached) await detached;
       if (running.current >= 4) await new Promise<void>((resolve) => waiting.current.push(resolve));
       else running.current++;
+      // A first read that joins a closed explorer’s pending listing may predate a mutation.
+      readAgain =
+        !refresh &&
+        active.current &&
+        Option.exists(
+          appAtomRegistry
+            .getNodes()
+            .get(atom.initialValueTarget ?? atom)
+            ?.valueOption() ?? Option.none(),
+          (result) => result.waiting,
+        );
       const result = active.current
         ? await executeAtomQuery(appAtomRegistry, atom, {
             refresh: true,
@@ -57,6 +70,7 @@ export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
       .then((result) => {
         // A request is dropped from `requests` when its folder disappears, so its read is stale.
         if (!active.current || !result || requests.current.get(directoryPath) !== request) return;
+        if (readAgain) void load(directoryPath, true);
         if (result._tag === "Success") {
           const children = result.value.entries.filter(
             (entry) =>

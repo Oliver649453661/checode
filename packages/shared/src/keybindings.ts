@@ -105,6 +105,16 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   },
   { key: "mod+shift+enter", command: "thread.steerQueuedMessage", when: "!terminalFocus" },
   { key: "alt+arrowup", command: "thread.editQueuedMessage", when: "composerFocus" },
+  {
+    key: "mod+alt+arrowup",
+    command: "composer.increaseEffort",
+    when: "composerFocus && !modelPickerOpen",
+  },
+  {
+    key: "mod+alt+arrowdown",
+    command: "composer.decreaseEffort",
+    when: "composerFocus && !modelPickerOpen",
+  },
   { key: "mod+enter", command: "composer.sendAlternate", when: "composerFocus && turnRunning" },
   {
     key: "mod+enter",
@@ -151,6 +161,8 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   { key: "mod+shift+]", command: "thread.next" },
   { key: "cmd+shift+[", command: "terminal.previous", when: "terminalFocus && isMac" },
   { key: "cmd+shift+]", command: "terminal.next", when: "terminalFocus && isMac" },
+  { key: "ctrl+tab", command: "thread.next", when: "isDesktop" },
+  { key: "ctrl+shift+tab", command: "thread.previous", when: "isDesktop" },
   { key: "mod+shift+c", command: "thread.copyReference", when: "!terminalFocus" },
   { key: "mod+shift+s", command: "thread.settle", when: "!terminalFocus" },
   { key: "mod+shift+p", command: "thread.pin", when: "!terminalFocus" },

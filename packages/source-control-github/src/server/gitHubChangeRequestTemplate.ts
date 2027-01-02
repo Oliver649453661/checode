@@ -6,6 +6,8 @@ import type * as SourceControlHost from "@cheche/source-control-core/server/Sour
 
 const TEMPLATE_MAX_BYTES = 8_000;
 const TREE_LIST_MAX_BYTES = 100_000;
+const BATCH_MAX_OBJECTS = 64;
+const BATCH_TIMEOUT_MS = 10_000;
 const TRUNCATION_MARKER = "[truncated]";
 
 const TEMPLATE_PATHS = [
@@ -33,10 +35,12 @@ const TEMPLATE_DIRECTORIES = [
 ] as const;
 
 type ExecuteGit = SourceControlHost.SourceControlHost["Service"]["git"]["execute"];
+type RunProcess = SourceControlHost.SourceControlHost["Service"]["process"]["run"];
 
 interface TemplateTreeEntry {
   readonly objectId: string;
   readonly path: string;
+  readonly size: number | undefined;
 }
 
 function parseTemplateTreeEntries(output: string): ReadonlyArray<TemplateTreeEntry> {
@@ -51,7 +55,8 @@ function parseTemplateTreeEntries(output: string): ReadonlyArray<TemplateTreeEnt
       continue;
     }
 
-    const [mode, type, objectId] = record.slice(0, separator).split(" ");
+    const fields = record.slice(0, separator).trim().split(/\s+/);
+    const [mode, type, objectId, sizeText] = fields;
     if (
       type !== "blob" ||
       (mode !== "100644" && mode !== "100755") ||
@@ -61,16 +66,94 @@ function parseTemplateTreeEntries(output: string): ReadonlyArray<TemplateTreeEnt
       continue;
     }
 
-    entries.push({ objectId, path: record.slice(separator + 1) });
+    const size =
+      sizeText !== undefined && /^\d+$/.test(sizeText) ? Number.parseInt(sizeText, 10) : undefined;
+    entries.push({ objectId, path: record.slice(separator + 1), size });
   }
   return entries;
+}
+
+function parseBatchBlobs(
+  buffer: Buffer,
+  objectIds: ReadonlyArray<string>,
+): ReadonlyMap<string, Option.Option<string>> | undefined {
+  const results = new Map<string, Option.Option<string>>();
+  let offset = 0;
+  for (const objectId of objectIds) {
+    const headerEnd = buffer.indexOf(0x0a, offset);
+    if (headerEnd < 0) return undefined;
+    const header = buffer.subarray(offset, headerEnd).toString("utf8");
+    offset = headerEnd + 1;
+    const parts = header.split(" ");
+    if (parts[0] !== objectId || parts[1] !== "blob") return undefined;
+    const size = Number.parseInt(parts[2] ?? "", 10);
+    if (!Number.isSafeInteger(size) || size < 0 || size > TEMPLATE_MAX_BYTES) return undefined;
+    if (offset + size + 1 > buffer.byteLength) return undefined;
+    const content = buffer
+      .subarray(offset, offset + size)
+      .toString("utf8")
+      .trim();
+    offset += size + 1;
+    results.set(objectId, content.length === 0 ? Option.none() : Option.some(content));
+  }
+  return offset === buffer.byteLength ? results : undefined;
+}
+
+function readTemplateBlobsBatch(
+  cwd: string,
+  entries: ReadonlyArray<TemplateTreeEntry>,
+  runProcess?: RunProcess,
+): Effect.Effect<ReadonlyMap<string, Option.Option<string>>> {
+  if (runProcess === undefined) {
+    return Effect.succeed(new Map());
+  }
+  const objectIds: Array<string> = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.size === undefined || entry.size <= 0 || entry.size > TEMPLATE_MAX_BYTES) continue;
+    if (seen.has(entry.objectId)) continue;
+    seen.add(entry.objectId);
+    objectIds.push(entry.objectId);
+    if (objectIds.length >= BATCH_MAX_OBJECTS) break;
+  }
+  if (objectIds.length < 2) {
+    return Effect.succeed(new Map());
+  }
+  const maxBytes = objectIds.length * (TEMPLATE_MAX_BYTES + 128);
+  return runProcess({
+    operation: "gitHubChangeRequestTemplate.readTemplateBlobsBatch",
+    command: "git",
+    args: ["cat-file", "--batch"],
+    cwd,
+    stdin: `${objectIds.join("\n")}\n`,
+    allowNonZeroExit: true,
+    timeoutMs: BATCH_TIMEOUT_MS,
+    maxOutputBytes: maxBytes,
+    outputMode: "truncate",
+  }).pipe(
+    Effect.map((output): ReadonlyMap<string, Option.Option<string>> => {
+      if (output.exitCode !== 0 || output.stdoutTruncated || output.stdoutInvalidUtf8 === true) {
+        return new Map();
+      }
+      return parseBatchBlobs(Buffer.from(output.stdout, "utf8"), objectIds) ?? new Map();
+    }),
+    Effect.orElseSucceed((): ReadonlyMap<string, Option.Option<string>> => new Map()),
+  );
 }
 
 function readTemplateBlob(input: {
   readonly cwd: string;
   readonly executeGit: ExecuteGit;
   readonly entry: TemplateTreeEntry;
+  readonly prefetched: ReadonlyMap<string, Option.Option<string>>;
 }): Effect.Effect<Option.Option<string>, GitCommandError> {
+  if (input.entry.size === 0) {
+    return Effect.succeedNone;
+  }
+  const cached = input.prefetched.get(input.entry.objectId);
+  if (cached !== undefined) {
+    return Effect.succeed(cached);
+  }
   return input
     .executeGit({
       operation: "gitHubChangeRequestTemplate.readTemplateBlob",
@@ -105,6 +188,7 @@ const readTemplateDirectory = Effect.fn("gitHubChangeRequestTemplate.readTemplat
     readonly executeGit: ExecuteGit;
     readonly entries: ReadonlyArray<TemplateTreeEntry>;
     readonly directory: string;
+    readonly prefetched: ReadonlyMap<string, Option.Option<string>>;
   }): Effect.fn.Return<DirectoryTemplateResult, GitCommandError> {
     const prefix = `${input.directory}/`;
     const candidates = input.entries.filter((entry) => {
@@ -136,6 +220,7 @@ export const detect = Effect.fn("gitHubChangeRequestTemplate.detect")(function* 
   cwd: string,
   treeish: string,
   executeGit: ExecuteGit,
+  runProcess?: RunProcess,
 ) {
   return yield* Effect.gen(function* () {
     // Read committed regular blobs; worktree paths can become symlinks between validation and open.
@@ -177,6 +262,7 @@ export const detect = Effect.fn("gitHubChangeRequestTemplate.detect")(function* 
         "ls-tree",
         "-r",
         "-z",
+        "-l",
         "--full-tree",
         treeish,
         "--",
@@ -204,8 +290,21 @@ export const detect = Effect.fn("gitHubChangeRequestTemplate.detect")(function* 
         ),
       ];
     });
+    const directoryCandidates = TEMPLATE_DIRECTORIES.flatMap((directory) => {
+      const prefix = `${directory}/`;
+      return entries.filter((entry) => {
+        if (!entry.path.startsWith(prefix)) return false;
+        const relativePath = entry.path.slice(prefix.length);
+        return !relativePath.includes("/") && /\.(?:md|txt)$/i.test(relativePath);
+      });
+    });
+    const prefetched = yield* readTemplateBlobsBatch(
+      cwd,
+      [...candidates, ...directoryCandidates],
+      runProcess,
+    );
     for (const entry of candidates) {
-      const template = yield* readTemplateBlob({ cwd, executeGit, entry });
+      const template = yield* readTemplateBlob({ cwd, executeGit, entry, prefetched });
       if (Option.isSome(template)) {
         return template;
       }
@@ -217,6 +316,7 @@ export const detect = Effect.fn("gitHubChangeRequestTemplate.detect")(function* 
         executeGit,
         entries,
         directory,
+        prefetched,
       });
       if (directoryTemplate._tag === "Template") {
         return Option.some(directoryTemplate.template);

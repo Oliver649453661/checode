@@ -1,3 +1,4 @@
+import { IssueBlockedBadge } from "./IssueBadges";
 import type { EnvironmentIssueEntry } from "@cheche/client-runtime/issue-list";
 import { MessageSquareIcon } from "lucide-react";
 import { memo } from "react";
@@ -77,6 +78,7 @@ function IssueRowImpl({
           title={entry.title}
           status={
             <>
+              <IssueBlockedBadge issue={entry} />
               {entry.assignees.length > 0 ? (
                 <span className="flex items-center -space-x-1">
                   {entry.assignees.slice(0, 3).map((assignee) => (

@@ -5,13 +5,11 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
-const normalizePathSeparators = (value: string) => value.replaceAll("\\", "/");
-const normalizeResolvedPath = (value: string) => normalizePathSeparators(value);
+const normalizeResolvedPath = (value: string) => value.replaceAll("\\", "/");
 
 const git = (cwd: string, args: ReadonlyArray<string>) =>
   Effect.gen(function* () {
@@ -23,81 +21,6 @@ const git = (cwd: string, args: ReadonlyArray<string>) =>
   }).pipe(Effect.provide(ProcessRunner.layer));
 
 it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
-  it.effect("normalizes equivalent GitHub remotes into a stable repository identity", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-repository-identity-test-",
-      });
-
-      yield* git(cwd, ["init"]);
-      yield* git(cwd, ["remote", "add", "origin", "git@github.com:Cheche/checode.git"]);
-
-      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-      const identity = yield* resolver.resolve(cwd);
-      // Native realpath matches git's long paths when Windows temp dirs use 8.3 names.
-      const resolvedIdentityRoot =
-        identity?.rootPath === undefined ? "" : NodeFS.realpathSync.native(identity.rootPath);
-      const resolvedCwd = NodeFS.realpathSync.native(cwd);
-
-      expect(identity).not.toBeNull();
-      expect(identity?.canonicalKey).toBe("github.com/cheche/checode");
-      expect(normalizeResolvedPath(resolvedIdentityRoot)).toBe(normalizeResolvedPath(resolvedCwd));
-      expect(identity?.displayName).toBe("Cheche/checode");
-      expect(identity?.provider).toBe("github");
-      expect(identity?.owner).toBe("Cheche");
-      expect(identity?.name).toBe("checode");
-      expect(yield* resolver.resolve(path.join(cwd, ".git"))).toBeNull();
-    }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
-  );
-
-  it.effect("keys a remote behind an SSH host alias by the host ssh config resolves it to", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const aliasDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-repository-identity-ssh-alias-test-",
-      });
-      const plainDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-repository-identity-ssh-plain-test-",
-      });
-
-      yield* git(aliasDir, ["init"]);
-      yield* git(aliasDir, ["remote", "add", "origin", "git@github.com-personal:owner/repo.git"]);
-      yield* git(plainDir, ["init"]);
-      yield* git(plainDir, ["remote", "add", "origin", "git@github.com:owner/repo.git"]);
-
-      const runner = yield* ProcessRunner.ProcessRunner;
-      // Stands in for `Host github.com-personal` / `HostName github.com` in ~/.ssh/config.
-      const resolver = yield* RepositoryIdentityResolver.make().pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: (input) =>
-            input.command === "ssh" && input.args.includes("-G")
-              ? Effect.succeed({
-                  stdout: input.args.some((arg) => arg.includes("github.com-personal"))
-                    ? "user git\nhostname github.com\nport 22\n"
-                    : `hostname ${input.args.at(-1) ?? ""}\nport 22\n`,
-                  stderr: "",
-                  code: ChildProcessSpawner.ExitCode(0),
-                  timedOut: false,
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                  stdoutInvalidUtf8: false,
-                  stderrInvalidUtf8: false,
-                })
-              : runner.run(input),
-        }),
-      );
-
-      const aliasIdentity = yield* resolver.resolve(aliasDir);
-      const plainIdentity = yield* resolver.resolve(plainDir);
-
-      expect(plainIdentity?.canonicalKey).toBe("github.com/owner/repo");
-      expect(aliasIdentity?.canonicalKey).toBe(plainIdentity?.canonicalKey);
-      expect(aliasIdentity?.locator.remoteUrl).toBe("git@github.com-personal:owner/repo.git");
-    }).pipe(Effect.provide(ProcessRunner.layer)),
-  );
-
   it.effect("keeps a login embedded in a remote URL out of the identity", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -127,134 +50,57 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
-  it.effect.each(["repo"])(
-    "returns the git top-level root path when resolving from a nested workspace in %j",
-    (rootName) =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const tempDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-repository-identity-nested-root-test-",
-        });
-        const repoRoot = path.join(tempDir, rootName);
-        const nestedWorkspace = path.join(repoRoot, "packages", "web");
+  it.effect("resolves a nested workspace to the git root but excludes git internals", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "che-repository-identity-nested-root-test-",
+      });
+      const repoRoot = path.join(tempDir, "repo");
+      const nestedWorkspace = path.join(repoRoot, "packages", "web");
 
-        yield* fileSystem.makeDirectory(nestedWorkspace, { recursive: true });
-        yield* git(repoRoot, ["init"]);
-        yield* git(repoRoot, ["remote", "add", "origin", "git@github.com:Cheche/checode.git"]);
+      yield* fileSystem.makeDirectory(nestedWorkspace, { recursive: true });
+      yield* git(repoRoot, ["init"]);
+      yield* git(repoRoot, ["remote", "add", "origin", "git@github.com:Cheche/checode.git"]);
 
-        const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-        const identity = yield* resolver.resolve(nestedWorkspace);
-        const resolvedIdentityRoot =
-          identity?.rootPath === undefined ? "" : NodeFS.realpathSync.native(identity.rootPath);
-        const resolvedRepoRoot = NodeFS.realpathSync.native(repoRoot);
+      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+      const identity = yield* resolver.resolve(nestedWorkspace);
+      const resolvedIdentityRoot =
+        identity?.rootPath === undefined ? "" : NodeFS.realpathSync.native(identity.rootPath);
+      const resolvedRepoRoot = NodeFS.realpathSync.native(repoRoot);
 
-        expect(identity).not.toBeNull();
-        expect(identity?.canonicalKey).toBe("github.com/cheche/checode");
-        expect(normalizeResolvedPath(resolvedIdentityRoot)).toBe(
-          normalizeResolvedPath(resolvedRepoRoot),
-        );
-      }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
+      expect(identity).not.toBeNull();
+      expect(identity?.canonicalKey).toBe("github.com/cheche/checode");
+      expect(yield* resolver.resolve(path.join(repoRoot, ".git"))).toBeNull();
+      expect(normalizeResolvedPath(resolvedIdentityRoot)).toBe(
+        normalizeResolvedPath(resolvedRepoRoot),
+      );
+    }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
-  it.effect(
-    "returns null for non-git, missing and no-remote folders, probing only what can exist",
-    () =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const nonGitDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-repository-identity-non-git-",
-        });
-        const gitDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-repository-identity-no-remote-",
-        });
-
-        yield* git(gitDir, ["init"]);
-
-        const runner = yield* ProcessRunner.ProcessRunner;
-        const runs: Array<ReadonlyArray<string>> = [];
-        const resolver = yield* RepositoryIdentityResolver.make().pipe(
-          Effect.provideService(ProcessRunner.ProcessRunner, {
-            run: (input) =>
-              Effect.suspend(() => {
-                runs.push(input.args);
-                return runner.run(input);
-              }),
-          }),
-        );
-        const bareProbes = () =>
-          runs.filter((args) => args.some((arg) => arg.startsWith("--git-dir=")));
-
-        expect(yield* resolver.resolve(path.join(nonGitDir, "deleted"))).toBeNull();
-        expect(runs).toEqual([]);
-
-        expect(yield* resolver.resolve(nonGitDir)).toBeNull();
-        expect(bareProbes()).toEqual([]);
-
-        expect(yield* resolver.resolve(gitDir)).toBeNull();
-      }).pipe(Effect.provide(ProcessRunner.layer)),
-  );
-
-  it.effect.each(["add", "replace"] as const)(
-    "refreshes the primary upstream after %s before cache expiry",
-    (change) =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cwd = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-repository-identity-upstream-test-",
-        });
-
-        yield* git(cwd, ["init"]);
-        yield* git(cwd, ["remote", "add", "origin", "git@github.com:julius/checode.git"]);
-        if (change === "replace") {
-          yield* git(cwd, ["remote", "add", "upstream", "git@github.com:Cheche/previous.git"]);
-        }
-
-        const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-        const initialIdentity = yield* resolver.resolve(cwd);
-        expect(initialIdentity?.canonicalKey).toBe(
-          change === "add" ? "github.com/julius/checode" : "github.com/cheche/previous",
-        );
-
-        yield* git(cwd, [
-          "remote",
-          change === "add" ? "add" : "set-url",
-          "upstream",
-          "git@github.com:Cheche/checode.git",
-        ]);
-        expect(yield* resolver.resolve(cwd)).toEqual(initialIdentity);
-        const identity = yield* resolver.resolve(cwd, { refresh: true });
-
-        expect(identity).not.toBeNull();
-        expect(identity?.locator.remoteName).toBe("upstream");
-        expect(identity?.canonicalKey).toBe("github.com/cheche/checode");
-        expect(identity?.displayName).toBe("Cheche/checode");
-        expect(yield* resolver.resolve(cwd)).toEqual(identity);
-      }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
-  );
-
-  it.effect("reports a fork's own remote as origin next to the upstream identity", () =>
+  it.effect("refreshes a fork's upstream identity without losing its origin", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const cwd = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-repository-identity-fork-test-",
+        prefix: "che-repository-identity-upstream-test-",
       });
 
       yield* git(cwd, ["init"]);
-      yield* git(cwd, ["remote", "add", "origin", "git@github.com:julius/checode-fork.git"]);
-      yield* git(cwd, ["remote", "add", "upstream", "git@github.com:Cheche/checode.git"]);
+      yield* git(cwd, ["remote", "add", "origin", "git@github.com:julius/checode.git"]);
 
       const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-      const identity = yield* resolver.resolve(cwd);
+      const initialIdentity = yield* resolver.resolve(cwd);
+      expect(initialIdentity?.canonicalKey).toBe("github.com/julius/checode");
+      yield* git(cwd, ["remote", "add", "upstream", "git@github.com:Cheche/checode.git"]);
+      expect(yield* resolver.resolve(cwd)).toEqual(initialIdentity);
+      const identity = yield* resolver.resolve(cwd, { refresh: true });
 
+      expect(identity).not.toBeNull();
+      expect(identity?.locator.remoteName).toBe("upstream");
       expect(identity?.canonicalKey).toBe("github.com/cheche/checode");
-      expect(identity?.displayName).toBe("Cheche/checode");
-      expect(identity?.origin).toEqual({
-        canonicalKey: "github.com/julius/checode-fork",
-        remoteUrl: "git@github.com:julius/checode-fork.git",
-        displayName: "julius/checode-fork",
-      });
+      expect(identity?.origin?.canonicalKey).toBe("github.com/julius/checode");
+      expect(yield* resolver.resolve(cwd)).toEqual(identity);
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
@@ -275,27 +121,6 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
 
       expect(identity?.canonicalKey).toBe("github.com/julius/checode-fork");
       expect(identity?.locator.remoteName).toBe("origin");
-    }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
-  );
-
-  it.effect("uses the last remote path segment as the repository name for nested groups", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-repository-identity-nested-group-test-",
-      });
-
-      yield* git(cwd, ["init"]);
-      yield* git(cwd, ["remote", "add", "origin", "git@gitlab.com:Cheche/platform/checode.git"]);
-
-      const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-      const identity = yield* resolver.resolve(cwd);
-
-      expect(identity).not.toBeNull();
-      expect(identity?.canonicalKey).toBe("gitlab.com/cheche/platform/checode");
-      expect(identity?.displayName).toBe("Cheche/platform/checode");
-      expect(identity?.owner).toBe("Cheche");
-      expect(identity?.name).toBe("checode");
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 });

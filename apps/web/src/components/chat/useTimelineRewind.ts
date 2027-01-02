@@ -8,6 +8,7 @@ import type { SessionPhase } from "../../types";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   type EnvironmentId,
   type MessageId,
   type ScopedThreadRef,
@@ -23,7 +24,7 @@ import {
 import { readLocalApi } from "../../localApi";
 import { findRevertCheckpoint } from "@cheche/client-runtime/state/thread-checkpoints";
 import { type ChatMessage } from "../../types";
-import { newThreadId } from "~/lib/utils";
+import { newThreadId, randomUUID } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { threadEnvironment } from "../../state/threads";
@@ -90,6 +91,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   const revertThreadCheckpoint = useOrchestrationCommand(threadEnvironment.revertCheckpoint, {
     reportFailure: false,
   });
+  const forkLatest = useAtomCommand(threadEnvironment.forkLatest, { reportFailure: false });
   const forkThreadFromRun = useAtomCommand(threadEnvironment.forkFromRun, {
     reportFailure: false,
   });
@@ -184,23 +186,31 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   };
   const onConfirmRevertStable = useStableCallback(onConfirmRevert);
 
-  const onForkFromRun = async (input: {
-    readonly sourceThreadId: ThreadId;
-    readonly runId: RunId;
-  }) => {
+  const onForkFromRun = async (
+    input:
+      | { readonly sourceThreadId: ThreadId; readonly runId: RunId }
+      | { readonly consumeCommand: () => boolean },
+  ) => {
     if (!activeThread || activeEnvironmentUnavailable) return;
     const sourcePathname = (router.state.resolvedLocation ?? router.state.location).pathname;
     const targetThreadId = newThreadId();
     const targetThreadRef = scopeThreadRef(environmentId, targetThreadId);
-    const result = await forkThreadFromRun({
-      environmentId,
-      input: {
-        sourceThreadId: input.sourceThreadId,
-        targetThreadId,
-        runId: input.runId,
-        title: m(msg`${{ title: activeThread.title }} fork`),
-      },
-    });
+    const title = m(msg`${{ title: activeThread.title }} fork`);
+    const result =
+      "consumeCommand" in input
+        ? await forkLatest({
+            environmentId,
+            input: {
+              commandId: CommandId.make(randomUUID()),
+              threadId: routeThreadRef.threadId,
+              targetThreadId,
+              title,
+            },
+          })
+        : await forkThreadFromRun({
+            environmentId,
+            input: { ...input, targetThreadId, title },
+          });
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
@@ -211,6 +221,8 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       }
       return;
     }
+    // A slow fork must not erase a new draft or pull the user away from another thread.
+    if ("consumeCommand" in input && !input.consumeCommand()) return;
     const targetThreadReady = await waitForThreadShell(targetThreadRef);
     if (!targetThreadReady) {
       setThreadError(

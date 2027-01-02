@@ -1,6 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
 import {
   ACP_REGISTRY_LEGACY_SESSION_CURSOR_MAX_LENGTH,
+  ACP_REGISTRY_MAX_PROBE_MODELS,
   ACP_REGISTRY_SESSION_CURSOR_MAX_LENGTH,
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
@@ -14,22 +15,21 @@ import {
   type ServerProviderSlashCommand,
 } from "@cheche/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import * as PtyAdapter from "@cheche/shared/PtyAdapter";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import {
   findModelConfigOption,
@@ -44,7 +44,6 @@ import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.
 import * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
 
 const MAX_AUTH_METHODS = 32;
-const MAX_MODELS = 256;
 const MAX_ID_LENGTH = 128;
 const MAX_NAME_LENGTH = 160;
 const MAX_DESCRIPTION_LENGTH = 1_024;
@@ -127,17 +126,20 @@ function normalizeModels(
   const seen = new Set<string>();
   const models: Array<AcpRegistryProbeModel> = [];
   for (const candidate of candidates) {
-    if (models.length === MAX_MODELS) break;
     const id = boundedOpaqueValue(candidate.id, MAX_ID_LENGTH);
     if (id === undefined || seen.has(id)) continue;
-    seen.add(id);
-    models.push(normalizedModel(id, candidate));
-  }
-  // Keep the running model visible even when its advertised position exceeds the cap.
-  if (currentModelId !== null && models.length === MAX_MODELS && !seen.has(currentModelId)) {
-    const current = candidates.find((candidate) => candidate.id === currentModelId);
-    if (current !== undefined) {
-      models[MAX_MODELS - 1] = normalizedModel(currentModelId, current);
+    if (models.length < ACP_REGISTRY_MAX_PROBE_MODELS) {
+      seen.add(id);
+      models.push(normalizedModel(id, candidate));
+      if (
+        models.length === ACP_REGISTRY_MAX_PROBE_MODELS &&
+        (currentModelId === null || seen.has(currentModelId))
+      ) {
+        break;
+      }
+    } else if (id === currentModelId) {
+      models[models.length - 1] = normalizedModel(id, candidate);
+      break;
     }
   }
   return models;
@@ -261,13 +263,25 @@ export function normalizeAcpRegistryLiveConfiguration(
   const effortOption =
     configOptions.find((option) => option.category === "thought_level") ??
     configOptions.find(isAcpThoughtLevelOption);
-  const models = normalizeModels(candidates, boundedCurrentModelId).map((model) => {
-    const reasoningEffort = advertisedReasoningEffort(
-      effortOption,
-      modelState?.availableModels.find((info) => info.modelId === model.id)?._meta,
-    );
-    return reasoningEffort === undefined ? model : { ...model, reasoningEffort };
-  });
+  const modelMetaById = new Map<string, Readonly<Record<string, unknown>> | null | undefined>();
+  if (effortOption?.type === "select" && modelState?.availableModels !== undefined) {
+    for (const info of modelState.availableModels) {
+      if (!modelMetaById.has(info.modelId)) {
+        modelMetaById.set(info.modelId, info._meta);
+      }
+    }
+  }
+  const normalizedModels = normalizeModels(candidates, boundedCurrentModelId);
+  const models =
+    modelMetaById.size === 0
+      ? normalizedModels
+      : normalizedModels.map((model) => {
+          const reasoningEffort = advertisedReasoningEffort(
+            effortOption,
+            modelMetaById.get(model.id),
+          );
+          return reasoningEffort === undefined ? model : { ...model, reasoningEffort };
+        });
   const descriptors = acpProviderOptionDescriptors({ configOptions, modeState });
   const modelOptionIds = new Set(
     configOptions
@@ -433,7 +447,7 @@ const discoverAcpRegistryModelOptions = Effect.fn("AcpRegistryProbe.discoverMode
   function* (
     runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
     originalModelId: string | null,
-    result: AcpRegistryConfigurationProbeResult,
+    readResult: Effect.Effect<AcpRegistryConfigurationProbeResult>,
     discovery: AcpRegistryModelDiscovery,
   ) {
     const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
@@ -444,7 +458,7 @@ const discoverAcpRegistryModelOptions = Effect.fn("AcpRegistryProbe.discoverMode
       // Each answer is a bounded batch; asking again after it publishes progress and
       // continues, and every model is tried at most once per probe.
       while (true) {
-        const modelIds = (yield* discovery.onProbed(result))
+        const modelIds = (yield* discovery.onProbed(yield* readResult))
           .filter((modelId) => !attempted.has(modelId) && offered.has(modelId))
           .slice(0, MODEL_DISCOVERY_BATCH_SIZE);
         if (modelIds.length === 0) return;
@@ -527,8 +541,6 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       PROBE_TIMEOUT_MS,
       input.environment,
     );
-    const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const random = yield* SecureRandom.SecureRandom;
     const pty = yield* Effect.serviceOption(PtyAdapter.PtyAdapter);
 
     // Downloads and package installs have their own bounded timeouts inside AcpRegistryCatalog.
@@ -555,39 +567,36 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       const runtimeCoordinator = yield* Effect.serviceOption(
         AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
       );
-      const runtimeContext = yield* Layer.build(
-        AcpSessionRuntime.layer({
-          spawn,
-          cwd: input.cwd,
-          clientCapabilities: {
-            auth: { terminal: Option.isSome(pty) },
-            elicitation: { url: {} },
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-          },
-          clientInfo: { name: "che-code-provider-test", version: "0.0.0" },
-          authenticateOnAuthRequired: false,
-          onInitialized: (initializeResult) =>
-            Ref.set(
-              authMethodsRef,
-              normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
-                command: resolved.spawn.command,
-                args: resolved.spawn.args,
-              }),
-            ),
-          ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
-        }).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
-              Layer.succeed(SecureRandom.SecureRandom, random),
-            ),
+      const platform = yield* HostProcess.Platform;
+      const runtime = yield* AcpSessionRuntime.make({
+        // Kilo persists session/new immediately and does not advertise session/delete.
+        spawn: {
+          ...spawn,
+          env: mergeEnvironmentVariables(
+            spawn.env ?? input.environment,
+            { KILO_DB: ":memory:" },
+            platform,
           ),
-        ),
-      );
-      const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
-        Effect.provide(runtimeContext),
-      );
+        },
+        cwd: input.cwd,
+        clientCapabilities: {
+          auth: { terminal: Option.isSome(pty) },
+          elicitation: { url: {} },
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: { name: "che-code-provider-test", version: "0.0.0" },
+        authenticateOnAuthRequired: false,
+        onInitialized: (initializeResult) =>
+          Ref.set(
+            authMethodsRef,
+            normalizeAcpRegistryAuthMethods(initializeResult.authMethods, {
+              command: resolved.spawn.command,
+              args: resolved.spawn.args,
+            }),
+          ),
+        ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
+      });
       const commandsRef = yield* Ref.make<AcpRegistryAvailableCommands>(
         emptyAcpRegistryAvailableCommands(),
       );
@@ -690,7 +699,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
       return {
         resolved,
         started,
-        commands: yield* Ref.get(commandsRef),
+        commandsRef,
         liveConfiguration,
         runtime,
       };
@@ -708,7 +717,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
     );
     return yield* Effect.gen(function* () {
       const session = yield* openSession;
-      const result: AcpRegistryConfigurationProbeResult = {
+      const result = {
         probe: acpRegistryProbeResult(
           input.instanceId,
           session.started,
@@ -719,20 +728,21 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
           },
           session.liveConfiguration,
         ),
-        slashCommands: session.commands.slashCommands,
-        skills: session.commands.skills,
         modelsFromModelSelect: session.liveConfiguration.modelsFromModelSelect === true,
       };
+      const readResult = Ref.get(session.commandsRef).pipe(
+        Effect.map((commands) => ({ ...result, ...commands })),
+      );
       // Runs in the probe session before it is deleted, outside the setup deadline.
       if (input.modelDiscovery !== undefined) {
         yield* discoverAcpRegistryModelOptions(
           session.runtime,
           session.liveConfiguration.currentModelId,
-          result,
+          readResult,
           input.modelDiscovery,
         );
       }
-      return result;
+      return yield* readResult;
     }).pipe(
       Effect.mapError((error) =>
         error._tag === "AcpRegistryOperationError" ? error : acpRegistryProbeFailure(error),
@@ -747,39 +757,25 @@ const MANAGEMENT_TIMEOUT = Duration.seconds(60);
 export const makeAcpRegistryManagementRuntime = Effect.fn("AcpRegistryProbe.makeManagementRuntime")(
   function* (input: AcpRegistryManagementInput) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
-    const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const random = yield* SecureRandom.SecureRandom;
     const runtimeCoordinator = yield* Effect.serviceOption(
       AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
     );
     const resolved = yield* catalog
       .resolve(input.settings, input.cwd, input.environment)
       .pipe(Effect.mapError(AcpRegistrySupport.toAcpRegistryOperationError));
-    const runtimeContext = yield* Layer.build(
-      AcpSessionRuntime.layer({
-        spawn: resolved.spawn,
-        cwd: input.cwd,
-        clientCapabilities: {
-          auth: { terminal: false },
-          elicitation: { url: {} },
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-        },
-        clientInfo: { name: "che-code-session-manager", version: "0.0.0" },
-        authenticateOnAuthRequired: false,
-        ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
-      }).pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
-            Layer.succeed(SecureRandom.SecureRandom, random),
-          ),
-        ),
-      ),
-    );
-    const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
-      Effect.provide(runtimeContext),
-    );
+    const runtime = yield* AcpSessionRuntime.make({
+      spawn: resolved.spawn,
+      cwd: input.cwd,
+      clientCapabilities: {
+        auth: { terminal: false },
+        elicitation: { url: {} },
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: "che-code-session-manager", version: "0.0.0" },
+      authenticateOnAuthRequired: false,
+      ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
+    });
     yield* runtime.handleElicitation((request) =>
       Effect.gen(function* () {
         if (

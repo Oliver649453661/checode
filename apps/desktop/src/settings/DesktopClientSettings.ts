@@ -1,8 +1,7 @@
 import { ClientSettingsSchema, type ClientSettings } from "@cheche/contracts";
+import { writeFileStringAtomically } from "@cheche/shared/atomicWrite";
 import { fromLenientJson } from "@cheche/shared/schemaJson";
-import { resolveSymlinkTarget } from "@cheche/shared/symlink";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -41,19 +40,10 @@ export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopCl
   }
 }
 
-const DesktopClientSettingsWriteOperation = Schema.Literals([
-  "create-temporary-file-name",
-  "resolve-symlink",
-  "encode-document",
-  "create-directory",
-  "write-temporary-file",
-  "replace-settings-file",
-]);
-
 export class DesktopClientSettingsWriteError extends Schema.TaggedError<DesktopClientSettingsWriteError>()(
   "DesktopClientSettingsWriteError",
   {
-    operation: DesktopClientSettingsWriteOperation,
+    operation: Schema.Literals(["encode-document", "write-file"]),
     path: Schema.String,
     cause: Schema.Defect(),
   },
@@ -97,6 +87,8 @@ const readClientSettings = (
               ),
             ),
     }),
+    // Power lost during a save can leave a file of NULs, or an empty one: no settings to keep.
+    Effect.map(Option.filter((raw) => raw.replaceAll("\0", "").trim() !== "")),
     Effect.flatMap(
       Option.match({
         onNone: () => Effect.succeed(Option.none<ClientSettings>()),
@@ -128,22 +120,7 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
   readonly path: Path.Path;
   readonly settingsPath: string;
   readonly settings: ClientSettings;
-  readonly suffix: string;
 }): Effect.fn.Return<void, DesktopClientSettingsWriteError> {
-  const targetPath = yield* resolveSymlinkTarget(input.settingsPath).pipe(
-    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
-    Effect.provideService(Path.Path, input.path),
-    Effect.mapError(
-      (cause) =>
-        new DesktopClientSettingsWriteError({
-          operation: "resolve-symlink",
-          path: input.settingsPath,
-          cause,
-        }),
-    ),
-  );
-  const directory = input.path.dirname(targetPath);
-  const tempPath = `${targetPath}.${process.pid}.${input.suffix}.tmp`;
   const encoded = yield* encodeClientSettingsJson(input.settings).pipe(
     Effect.mapError(
       (cause) =>
@@ -154,45 +131,27 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
         }),
     ),
   );
-  yield* input.fileSystem.makeDirectory(directory, { recursive: true }).pipe(
+  yield* writeFileStringAtomically({
+    filePath: input.settingsPath,
+    contents: `${encoded}\n`,
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+    Effect.provideService(Path.Path, input.path),
     Effect.mapError(
       (cause) =>
         new DesktopClientSettingsWriteError({
-          operation: "create-directory",
-          path: directory,
+          operation: "write-file",
+          path: input.settingsPath,
           cause,
         }),
     ),
   );
-  yield* Effect.gen(function* () {
-    yield* input.fileSystem.writeFileString(tempPath, `${encoded}\n`).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopClientSettingsWriteError({
-            operation: "write-temporary-file",
-            path: tempPath,
-            cause,
-          }),
-      ),
-    );
-    yield* input.fileSystem.rename(tempPath, targetPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DesktopClientSettingsWriteError({
-            operation: "replace-settings-file",
-            path: input.settingsPath,
-            cause,
-          }),
-      ),
-    );
-  }).pipe(Effect.ensuring(input.fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)));
 });
 
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const random = yield* SecureRandom.SecureRandom;
   const cacheMutex = yield* Semaphore.make(1);
   const cacheRef = yield* Ref.make<Option.Option<ClientSettings>>(Option.none());
   let syncCache: ClientSettings | undefined;
@@ -217,17 +176,12 @@ export const make = Effect.gen(function* () {
     getCachedSync: () => Option.fromNullishOr(syncCache),
     set: Effect.fn("desktop.clientSettings.set")(function (settings) {
       return cacheMutex.withPermits(1)(
-        random.uuidV4().pipe(
-          Effect.map((uuid) => uuid.replace(/-/g, "")),
-          Effect.flatMap((suffix) =>
-            writeClientSettings({
-              fileSystem,
-              path,
-              settingsPath: environment.clientSettingsPath,
-              settings,
-              suffix,
-            }),
-          ),
+        writeClientSettings({
+          fileSystem,
+          path,
+          settingsPath: environment.clientSettingsPath,
+          settings,
+        }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               syncCache = settings;
@@ -240,20 +194,3 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(DesktopClientSettings, make);
-
-export const layerTest = (initialSettings: Option.Option<ClientSettings> = Option.none()) =>
-  Layer.effect(
-    DesktopClientSettings,
-    Effect.gen(function* () {
-      const settingsRef = yield* Ref.make(initialSettings);
-      let syncCache = Option.getOrUndefined(initialSettings);
-      return DesktopClientSettings.of({
-        get: Ref.get(settingsRef),
-        getCachedSync: () => Option.fromNullishOr(syncCache),
-        set: Effect.fn("DesktopClientSettings.set")(function (settings) {
-          syncCache = settings;
-          return Ref.set(settingsRef, Option.some(settings));
-        }),
-      });
-    }),
-  );

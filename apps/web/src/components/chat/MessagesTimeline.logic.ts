@@ -486,7 +486,9 @@ export function resolveTimelineMinimapCurrentIndex(input: {
 }
 
 export function resolveTimelineMinimapHasPersistentGutter(sideGutter: number): boolean {
-  return sideGutter >= TIMELINE_MINIMAP_PERSISTENT_GUTTER;
+  // ChatCanvas subtracts half of a scrollbar width measured in whole pixels, so under
+  // browser zoom a 48px gutter can measure up to half a pixel off.
+  return Math.round(sideGutter) >= TIMELINE_MINIMAP_PERSISTENT_GUTTER;
 }
 
 const TIMELINE_MINIMAP_HIT_STRIP_LEFT = 32;
@@ -1798,9 +1800,60 @@ export function deriveMessagesTimelineRows(
     worktreeSetup?: WorktreeSetupSnapshot | null;
     toolCallVisibility?: ToolCallVisibility;
     revealedMessageId?: MessageId | null;
+    /** Opens the turn fold containing this entry on the same pass without a second fold scan. */
+    autoExpandEntryId?: string | undefined;
   },
   resolve: MessageResolver = m,
 ): MessagesTimelineRow[] {
+  return deriveMessagesTimelineRowsAndFolds(input, resolve).rows;
+}
+
+function buildTurnFoldRunIdsByEntryId(
+  foldsByAnchorEntryId: ReadonlyMap<string, TurnFold>,
+): ReadonlyMap<string, RunId> {
+  const byEntryId = new Map<string, RunId>();
+  for (const fold of foldsByAnchorEntryId.values()) {
+    for (const entryId of fold.hiddenEntryIds) byEntryId.set(entryId, fold.runId);
+  }
+  return byEntryId;
+}
+
+function turnFoldsCacheKey(
+  input: Pick<
+    MessagesTimelineRowsInput,
+    | "latestRun"
+    | "isWorking"
+    | "runlessWorkActive"
+    | "runningRunId"
+    | "toolCallVisibility"
+    | "revealedMessageId"
+  >,
+): string {
+  const run = input.latestRun;
+  return [
+    run?.runId ?? "",
+    run?.status ?? "",
+    run?.turnEnded === true ? "1" : "0",
+    input.runningRunId ?? "",
+    input.isWorking ? "1" : "0",
+    input.runlessWorkActive === true ? "1" : "0",
+    input.toolCallVisibility ?? "",
+    input.revealedMessageId ?? "",
+  ].join("\0");
+}
+
+const turnFoldRunIdsCache = new WeakMap<
+  ReadonlyArray<TimelineEntry>,
+  { readonly key: string; readonly byEntryId: ReadonlyMap<string, RunId> }
+>();
+
+function deriveMessagesTimelineRowsAndFolds(
+  input: Parameters<typeof deriveMessagesTimelineRows>[0],
+  resolve: MessageResolver = m,
+): {
+  readonly rows: MessagesTimelineRow[];
+  readonly turnFoldRunIdsByEntryId: ReadonlyMap<string, RunId>;
+} {
   const timelineEntries = timelineRowEntries(input);
   const embeddedResultRunIds = new Set<RunId>();
   for (const entry of timelineEntries) {
@@ -1874,11 +1927,24 @@ export function deriveMessagesTimelineRows(
           unfoldedRunIds: activeVisualResponseRunIds,
           runlessWorkActive,
         });
+  const turnFoldRunIdsByEntryId = buildTurnFoldRunIdsByEntryId(foldsByAnchorEntryId);
+  turnFoldRunIdsCache.set(input.timelineEntries, {
+    key: turnFoldsCacheKey(input),
+    byEntryId: turnFoldRunIdsByEntryId,
+  });
+  const autoExpandedRunId =
+    input.autoExpandEntryId !== undefined
+      ? turnFoldRunIdsByEntryId.get(input.autoExpandEntryId)
+      : undefined;
+  const effectiveExpandedRunIds =
+    autoExpandedRunId !== undefined && !input.expandedRunIds?.has(autoExpandedRunId)
+      ? new Set(input.expandedRunIds).add(autoExpandedRunId)
+      : input.expandedRunIds;
   const timelineEntryById = new Map(timelineEntries.map((entry) => [entry.id, entry]));
   const collapsedEntryIds = new Set<string>();
   const collapsedFoldMemberIds = new Set<string>();
   for (const fold of foldsByAnchorEntryId.values()) {
-    if (!input.expandedRunIds?.has(fold.runId)) {
+    if (!effectiveExpandedRunIds?.has(fold.runId)) {
       for (const entryId of fold.hiddenEntryIds) {
         collapsedEntryIds.add(entryId);
       }
@@ -2133,7 +2199,7 @@ export function deriveMessagesTimelineRows(
 
     const turnFold = foldsByAnchorEntryId.get(timelineEntry.id);
     if (turnFold) {
-      const expanded = input.expandedRunIds?.has(turnFold.runId) ?? false;
+      const expanded = effectiveExpandedRunIds?.has(turnFold.runId) ?? false;
       const deferredWorkItemIds = [...turnFold.entryIds].flatMap((entryId) => {
         const entry = timelineEntryById.get(entryId);
         return entry?.kind === "work" &&
@@ -2667,7 +2733,7 @@ export function deriveMessagesTimelineRows(
   const result = attachTrailingToolGroupsToAssistant(
     attachCreatedThreadSummaries(nextRows, timelineEntries, collapsedFoldMemberIds),
   );
-  return result.map((row, index) => {
+  const finalRows = result.map((row, index) => {
     if (timelineRowIsWorkLog(row) && timelineRowIsWorkLog(result[index + 1])) {
       return { ...row, continuesWorkLog: true };
     }
@@ -2680,6 +2746,7 @@ export function deriveMessagesTimelineRows(
     if (!groupedWithNext && !groupedWithPrevious) return row;
     return { ...row, groupedWithNext, groupedWithPrevious, continuesSteer };
   });
+  return { rows: finalRows, turnFoldRunIdsByEntryId };
 }
 
 function timelineRowIsOwnUserMessage(
@@ -2760,9 +2827,10 @@ const WORKTREE_SETUP_ROW_ID = "worktree-setup-row";
 
 export type MessagesTimelineRowsInput = Parameters<typeof deriveMessagesTimelineRows>[0];
 
-interface MessagesTimelineRowsProjection {
+export interface MessagesTimelineRowsProjection {
   readonly input: MessagesTimelineRowsInput;
   readonly rows: MessagesTimelineRow[];
+  readonly turnFoldRunIdsByEntryId: ReadonlyMap<string, RunId>;
 }
 
 /**
@@ -2781,10 +2849,11 @@ export function timelineTurnFoldRunIdsByEntryId(
     | "revealedMessageId"
   >,
 ): ReadonlyMap<string, RunId> {
-  const byEntryId = new Map<string, RunId>();
-  for (const fold of deriveTimelineTurnFolds(input).values()) {
-    for (const entryId of fold.hiddenEntryIds) byEntryId.set(entryId, fold.runId);
-  }
+  const key = turnFoldsCacheKey(input);
+  const cached = turnFoldRunIdsCache.get(input.timelineEntries);
+  if (cached?.key === key) return cached.byEntryId;
+  const byEntryId = buildTurnFoldRunIdsByEntryId(deriveTimelineTurnFolds(input));
+  turnFoldRunIdsCache.set(input.timelineEntries, { key, byEntryId });
   return byEntryId;
 }
 
@@ -2910,42 +2979,63 @@ function replaceStreamingMessageRows(
     return patched;
   };
   const patchedLiveThoughtIds = new Set<string>();
-  const rows = previous.rows.map((row): MessagesTimelineRow => {
-    if (row.kind === "proposed-plan") {
+  let remainingMessages = replacements.size;
+  let remainingPlans = plans.size;
+  let rows: MessagesTimelineRow[] | null = null;
+  const setRow = (index: number, nextRow: MessagesTimelineRow) => {
+    rows ??= previous.rows.slice();
+    rows[index] = nextRow;
+  };
+  // Scan backwards from the tail: assistant-meta and expanded work details sit after their owner.
+  for (let index = previous.rows.length - 1; index >= 0; index -= 1) {
+    const row = previous.rows[index]!;
+    if (row.kind === "proposed-plan" && remainingPlans > 0) {
       const proposedPlan = plans.get(row.id);
-      return proposedPlan ? { ...row, proposedPlan } : row;
-    }
-    if (row.kind === "work-live") {
-      const groupedEntries = patchGroup(row.groupedEntries);
-      if (groupedEntries === row.groupedEntries) return row;
-      for (const entry of groupedEntries) {
-        if (thoughts.has(entry.id)) patchedLiveThoughtIds.add(entry.id);
+      if (proposedPlan) {
+        setRow(index, { ...row, proposedPlan });
+        remainingPlans -= 1;
       }
-      return {
-        ...row,
-        entry: patchThought(row.entry),
-        groupedEntries,
-        ...(row.thought ? { thought: patchThought(row.thought) } : {}),
-      };
-    }
-    if (row.kind === "work") {
+    } else if (row.kind === "work-live" && thoughts.size > 0) {
       const groupedEntries = patchGroup(row.groupedEntries);
-      return groupedEntries === row.groupedEntries ? row : { ...row, groupedEntries };
-    }
-    if (row.kind !== "message" && row.kind !== "assistant-meta") return row;
-    const entry = replacements.get(row.message);
-    return entry
-      ? {
+      if (groupedEntries !== row.groupedEntries) {
+        for (const entry of groupedEntries) {
+          if (thoughts.has(entry.id)) patchedLiveThoughtIds.add(entry.id);
+        }
+        setRow(index, {
+          ...row,
+          entry: patchThought(row.entry),
+          groupedEntries,
+          ...(row.thought ? { thought: patchThought(row.thought) } : {}),
+        });
+      }
+    } else if (row.kind === "work" && thoughts.size > 0) {
+      const groupedEntries = patchGroup(row.groupedEntries);
+      if (groupedEntries !== row.groupedEntries) {
+        setRow(index, { ...row, groupedEntries });
+      }
+    } else if ((row.kind === "message" || row.kind === "assistant-meta") && replacements.size > 0) {
+      const entry = replacements.get(row.message);
+      if (entry) {
+        setRow(index, {
           ...row,
           message: entry.message,
           ...(entry.projectedItem === undefined ? {} : { projectedItem: entry.projectedItem }),
-        }
-      : row;
-  });
+        });
+        if (row.kind === "message") remainingMessages -= 1;
+      }
+    }
+    if (
+      remainingMessages === 0 &&
+      remainingPlans === 0 &&
+      patchedLiveThoughtIds.size === thoughts.size
+    ) {
+      break;
+    }
+  }
   // Only a live row holds thinking without deriving a label from its text. Settled
   // groups, folded turns, and work toggles summarize it, so they need the full rebuild.
   for (const id of thoughts.keys()) if (!patchedLiveThoughtIds.has(id)) return null;
-  return rows;
+  return rows ?? previous.rows;
 }
 
 /**
@@ -2982,11 +3072,25 @@ export function deriveMessagesTimelineRowsWithState(
   previous: MessagesTimelineRowsProjection | null = null,
   resolve: MessageResolver = m,
 ): MessagesTimelineRowsProjection {
+  if (previous !== null) {
+    const patched = replaceStreamingMessageRows(input, previous);
+    if (patched !== null) {
+      turnFoldRunIdsCache.set(input.timelineEntries, {
+        key: turnFoldsCacheKey(input),
+        byEntryId: previous.turnFoldRunIdsByEntryId,
+      });
+      return {
+        input,
+        rows: patched,
+        turnFoldRunIdsByEntryId: previous.turnFoldRunIdsByEntryId,
+      };
+    }
+  }
+  const derived = deriveMessagesTimelineRowsAndFolds(input, resolve);
   return {
     input,
-    rows:
-      (previous === null ? null : replaceStreamingMessageRows(input, previous)) ??
-      deriveMessagesTimelineRows(input, resolve),
+    rows: derived.rows,
+    turnFoldRunIdsByEntryId: derived.turnFoldRunIdsByEntryId,
   };
 }
 
@@ -3017,6 +3121,12 @@ export function computeStableMessagesTimelineRows(
     byId: sameOrder ? previous.byId : new Map(rows.map((row, i) => [row.id, i])),
     result: shared ?? rows,
   };
+}
+
+// Reused entries keep their references; only redecoded or rebuilt entries need deep equality.
+function sameWorkEntries(a: ReadonlyArray<WorkLogEntry>, b: ReadonlyArray<WorkLogEntry>): boolean {
+  if (a.length === b.length && a.every((entry, index) => entry === b[index])) return true;
+  return Equal.equals(a, b);
 }
 
 function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean {
@@ -3131,7 +3241,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.isExpandedToolGroup === bw.isExpandedToolGroup &&
         a.displayLabel === bw.displayLabel &&
-        Equal.equals(a.groupedEntries, bw.groupedEntries)
+        sameWorkEntries(a.groupedEntries, bw.groupedEntries)
       );
     }
 
@@ -3143,7 +3253,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.expanded === bw.expanded &&
         a.active === bw.active &&
         Equal.equals(a.entry, bw.entry) &&
-        Equal.equals(a.groupedEntries, bw.groupedEntries)
+        sameWorkEntries(a.groupedEntries, bw.groupedEntries)
       );
     }
 

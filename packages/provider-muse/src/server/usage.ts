@@ -3,7 +3,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import { providerProbeEnvironment } from "@cheche/provider-core/server/snapshotProbe";
@@ -14,10 +17,7 @@ import {
   type TranscriptUsageFormat,
   type UsageRecord,
 } from "@cheche/provider-core/server/usage";
-import {
-  resolveEffectiveProviderBinary,
-  withInAppProviderEnvironment,
-} from "@cheche/shared/DataHome";
+import { resolveEffectiveProviderBinary } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import type { MuseSettings } from "../settings.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
@@ -136,15 +136,17 @@ export const museUsageReader: ProviderUsageReader<
     const platform = yield* HostProcess.Platform;
     const hostOption = yield* Effect.serviceOption(ProviderHost.ProviderHost);
     const usageHome = yield* MuseUsageHome.MuseUsageHome;
-    const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
-      Object.entries(environment).flatMap(([name, value]) =>
-        value === undefined ? [] : [{ name, value, sensitive: false }],
-      ),
-      yield* HostProcess.Environment,
+    const overrides = Object.entries(environment).flatMap(([name, value]) =>
+      value === undefined ? [] : [{ name, value, sensitive: false }],
     );
+    const hostEnvironment = yield* HostProcess.Environment;
     const processEnvironment = Option.isSome(hostOption)
-      ? withInAppProviderEnvironment(hostOption.value.paths.baseDir, mergedEnvironment)
-      : mergedEnvironment;
+      ? yield* resolveInAppProviderEnvironment(
+          hostOption.value.paths.baseDir,
+          overrides,
+          hostEnvironment,
+        )
+      : yield* mergeProviderInstanceEnvironment(overrides, hostEnvironment);
     const configuredBinary = config?.binaryPath?.trim() ?? "";
     const binaryPath = Option.isSome(hostOption)
       ? resolveEffectiveProviderBinary({

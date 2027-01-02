@@ -1,5 +1,4 @@
 import { type VcsStatusResult } from "@cheche/contracts";
-import { resolveAutoFeatureBranchName } from "@cheche/shared/git";
 import { assert, describe, it } from "vite-plus/test";
 import {
   buildMenuItems,
@@ -193,15 +192,5 @@ describe("resolveLiveThreadBranchUpdate", () => {
     assert.deepEqual(update, {
       branch: "effect-atom",
     });
-  });
-});
-
-describe("resolveAutoFeatureBranchName", () => {
-  it("increments suffix when the preferred ref name already exists", () => {
-    const ref = resolveAutoFeatureBranchName(
-      ["main", "feature/fix-toast-copy", "feature/fix-toast-copy-2"],
-      "fix toast copy",
-    );
-    assert.equal(ref, "feature/fix-toast-copy-3");
   });
 });

@@ -1,7 +1,14 @@
 import type { ContextMenuItem, ContextMenuSource } from "@cheche/contracts";
 import { msg } from "gt-react";
 
+import {
+  clearActiveContextMenuDismiss,
+  dismissContextMenu,
+  isContextMenuOpen,
+  setActiveContextMenuDismiss,
+} from "./contextMenuFallbackState";
 import { m } from "./i18n/messages";
+export { isContextMenuOpen };
 import { trackSafePolygon, type SafePolygonSide } from "./lib/safePolygon";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -132,6 +139,9 @@ const ICON_PATHS: Record<string, ReadonlyArray<{ tag: string; attrs: Record<stri
   ungroup: [
     { tag: "rect", attrs: { width: "8", height: "6", x: "5", y: "4", rx: "1" } },
     { tag: "rect", attrs: { width: "8", height: "6", x: "11", y: "14", rx: "1" } },
+  ],
+  download: [
+    { tag: "path", attrs: { d: "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" } },
   ],
   "user-plus": [
     { tag: "path", attrs: { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" } },
@@ -264,17 +274,6 @@ interface SubmenuSafePolygon {
   stop: () => void;
 }
 
-let activeContextMenuDismiss: ((restoreFocus?: boolean) => void) | null = null;
-
-export function isContextMenuOpen(): boolean {
-  return activeContextMenuDismiss !== null;
-}
-
-export function dismissContextMenu(restoreFocus = true): void {
-  activeContextMenuDismiss?.(restoreFocus);
-  activeContextMenuDismiss = null;
-}
-
 export function showContextMenuFallback<T extends string>(
   items: readonly ContextMenuItem<T>[],
   position?: { x: number; y: number },
@@ -311,9 +310,7 @@ export function showContextMenuFallback<T extends string>(
       }
       isDisposed = true;
       stopSafePolygonFromLevel(0);
-      if (activeContextMenuDismiss === dismiss) {
-        activeContextMenuDismiss = null;
-      }
+      clearActiveContextMenuDismiss(dismiss);
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
@@ -761,7 +758,7 @@ export function showContextMenuFallback<T extends string>(
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     openMenu(items, position?.x ?? 0, position?.y ?? 0, 0);
-    activeContextMenuDismiss = dismiss;
+    setActiveContextMenuDismiss(dismiss);
     // A keyboard-opened menu starts on its first action, a pointer-opened one on the menu itself.
     // Without a source, guess from :focus-visible, which screen reader browse mode does not set.
     // Text fields always match :focus-visible, so they say nothing about how the menu opened.

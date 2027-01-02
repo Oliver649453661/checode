@@ -90,6 +90,7 @@ function ConfiguredConnectOnboardingRouteScreen() {
       >
         {isSignedIn ? (
           <CloudEnvironmentRows
+            addRelayRoute
             connectedCloudEnvironments={connectedCloudEnvironments}
             onSetEnvironmentEnabled={onSetEnvironmentEnabled}
             onRemoveEnvironment={onRemoveEnvironmentPress}

@@ -82,6 +82,11 @@ const operationOf = (
   if (method === "POST" && path === "/api/session") return { type: "session.create", input: body };
   if (method === "GET" && path === "/api/session/active") return { type: "session.active" };
   if (method === "GET" && path === "/api/command") return { type: "command.list", input: query };
+  if (method === "GET" && path === "/api/mcp") return { type: "mcp.list", input: query };
+  const mcpConnect = /^\/api\/(?:experimental\/)?mcp\/([^/]+)\/connect$/.exec(path);
+  if (mcpConnect !== null && method === "POST") {
+    return { type: "mcp.connect", input: { server: mcpConnect[1], ...query } };
+  }
   const mcp = /^\/api\/experimental\/mcp\/([^/]+)$/.exec(path);
   if (mcp !== null && method === "PUT") {
     return { type: "mcp.add", input: { server: mcp[1], ...query, ...(body as object) } };
@@ -109,7 +114,9 @@ const operationOf = (
     if (method === "GET" && rest === "") return { type: "session.get", input };
     if (method === "DELETE" && rest === "") return { type: "session.remove", input };
     if (method === "PATCH" && rest === "") return { type: "session.update", input };
+    if (method === "PUT" && rest === "/environment") return { type: "session.environment", input };
     if (method === "POST" && rest === "/prompt") return { type: "session.prompt", input };
+    if (method === "POST" && rest === "/background") return { type: "session.background", input };
     if (method === "POST" && rest === "/command") return { type: "session.command", input };
     if (method === "POST" && rest === "/compact") return { type: "session.compact", input };
     if (method === "POST" && rest === "/interrupt") return { type: "session.interrupt", input };
@@ -154,8 +161,16 @@ const operationOf = (
   return { type: `${method} ${path}`, input: { ...query, body } };
 };
 
+const isEnvironmentClear = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("session.environment"),
+    input: Schema.Struct({ variables: Schema.Record(Schema.String, Schema.Never) }),
+  }),
+);
+
 const replayHttpClient = (
   controller: OpenCodeReplayController,
+  implicitClears: boolean,
   replayGate: ProviderReplayGate | undefined,
   onPrompt: ((input: unknown) => void) | undefined,
   beforeResponse: ((path: string) => Effect.Effect<void>) | undefined,
@@ -177,6 +192,9 @@ const replayHttpClient = (
           query,
           raw === undefined ? undefined : decodeJson(raw),
         );
+        // Older local recordings predate session registration and shutdown clears.
+        if (implicitClears && isEnvironmentClear(operation))
+          return new Response(null, { status: 204 });
         // HTTP streams and requests use separate connections; deliver prior recorded inbound data before matching requests.
         if (operation.type !== "event.subscribe") await controller.untilInboundDelivered();
         if (operation.type === "session.prompt") onPrompt?.(operation.input);
@@ -247,6 +265,10 @@ export const replayServer = (
         HttpClient.HttpClient,
         replayHttpClient(
           controller,
+          !options?.external &&
+            !transcript.entries.some(
+              (entry) => entry.type === "expect_outbound" && isEnvironmentClear(entry.frame),
+            ),
           options?.replayGate,
           options?.onPrompt,
           options?.beforeResponse,

@@ -79,22 +79,17 @@ function press(value: string, spec: string, caret?: number) {
     );
   }
   const event = chord(spec);
-  const before = editor.state.doc;
-  const handled = editor.extensionManager.plugins.some((plugin) =>
+  editor.extensionManager.plugins.some((plugin) =>
     plugin.props.handleKeyDown?.call(plugin, editor.view, event),
   );
-  return {
-    handled,
-    changed: !editor.state.doc.eq(before),
-    value: serializeEditorDoc(editor.state.doc).value,
-  };
+  return serializeEditorDoc(editor.state.doc).value;
 }
 
 describe("modified Backspace in a list", () => {
   it("joins a line after a numbered list into its last item, like Backspace", () => {
     // Position 8 is the start of "b", below the list.
-    expect(press("1. a\n\nb", "Backspace", 8).value).toBe("1. ab");
-    expect(press("1. a\n\nb", "Mod-Backspace", 8).value).toBe("1. ab");
+    expect(press("1. a\n\nb", "Backspace", 8)).toBe("1. ab");
+    expect(press("1. a\n\nb", "Mod-Backspace", 8)).toBe("1. ab");
   });
 });
 

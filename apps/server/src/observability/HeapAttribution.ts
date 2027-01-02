@@ -54,14 +54,29 @@ export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUse
         }
         const startHeap = heapUsed();
         open.set(span, { name: options.name, startHeap, startTick: tick });
+        let ignored = false;
+        const originalAttribute = span.attribute;
+        span.attribute = (key, value) => {
+          if (
+            !ignored &&
+            ((key === "che.trace.routine" && value === true) ||
+              (key === "db.system.name" && value === "sqlite"))
+          ) {
+            ignored = true;
+            open.delete(span);
+          }
+          originalAttribute.call(span, key, value);
+        };
         const originalEnd = span.end;
         span.end = (endTime, exit) => {
-          open.delete(span);
-          const growthBytes = heapUsed() - startHeap;
-          if (growthBytes >= SPAN_GROWTH_ATTRIBUTE_BYTES) {
-            span.attribute("memory.heap_growth_bytes", growthBytes);
-            recent.push({ name: options.name, growthBytes, endTick: tick });
-            if (recent.length > RECENT_SPANS) recent.shift();
+          const tracked = open.delete(span);
+          if (!ignored && tracked) {
+            const growthBytes = heapUsed() - startHeap;
+            if (growthBytes >= SPAN_GROWTH_ATTRIBUTE_BYTES) {
+              originalAttribute.call(span, "memory.heap_growth_bytes", growthBytes);
+              recent.push({ name: options.name, growthBytes, endTick: tick });
+              if (recent.length > RECENT_SPANS) recent.shift();
+            }
           }
           originalEnd.call(span, endTime, exit);
         };

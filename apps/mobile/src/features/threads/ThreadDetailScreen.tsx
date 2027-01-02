@@ -1,13 +1,11 @@
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
+import { FORK_UNAVAILABLE } from "@cheche/client-runtime/state/composer-dispatch";
+import { watchShownPage } from "./threadForkNavigation";
+import { useForkFromRun } from "./useForkFromRun";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
-import {
-  leaveWorkspaceThreadPosition,
-  workspaceThreadKeepsPosition,
-  workspaceThreadReturnPosition,
-} from "../layout/workspace/workspace-selection-store";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -26,10 +24,11 @@ import {
 } from "../../state/entities";
 import { MissingWorkspaceCard } from "./ThreadWorkspaceSheet";
 import type { useMissingWorkspace } from "./useThreadWorkspace";
+import { threadLimitNoticeResetAt } from "@cheche/client-runtime/state/usage";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { threadHandoffClosesComposer } from "@cheche/client-runtime/state/peerLinks";
 import { ThreadHandoffCard } from "./ThreadHandoffCard";
-import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useAppActive } from "../../lib/appState";
 import {
   effectiveSnoozed,
@@ -44,8 +43,10 @@ import { type EnvironmentConnectionPhase } from "@cheche/client-runtime/connecti
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
 import type { HandoffEndpoints } from "@cheche/client-runtime/handoff";
 import { queuedRunEditBlockedReason } from "@cheche/client-runtime/queued-run-edit";
+import { hasPendingMergeBack } from "@cheche/client-runtime/state/thread-workflows";
 import {
   childThreadInputsTitle,
+  resolveLatestForkTarget,
   type CodexFeedbackSubmission,
 } from "@cheche/client-runtime/state/threads";
 import { useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
@@ -94,7 +95,7 @@ import {
 } from "@cheche/client-runtime/state/thread-execution";
 import { formatModelSlugName, resolveSelectableModel } from "@cheche/shared/model";
 import { AuthOrchestrationOperateScope, isProviderNativeSubagentThread } from "@cheche/contracts";
-import type { QueuedRunEdit } from "../../state/queued-run-edit";
+import { getQueuedRunEdit, type QueuedRunEdit } from "../../state/queued-run-edit";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import type { ActiveTurnComposerAction } from "@cheche/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
@@ -102,7 +103,6 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
-  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -296,6 +296,7 @@ export interface ThreadDetailScreenProps {
   readonly activePendingApprovals: ReadonlyArray<PendingApproval>;
   readonly respondingApprovalId: RuntimeRequestId | null;
   readonly activePendingUserInput: PendingUserInput | null;
+  readonly pendingInputCount: number;
   readonly activePendingUserInputDrafts: Record<string, PendingUserInputDraftAnswer>;
   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
@@ -321,6 +322,7 @@ export interface ThreadDetailScreenProps {
   readonly usesAutomaticContentInsets?: boolean;
   readonly onHeaderMaterialVisibilityChange?: (visible: boolean) => void;
   readonly onOpenConnectionEditor: () => void;
+  readonly promptSuggestion?: string | null;
   readonly onChangeDraftMessage: (value: string) => void;
   readonly onPickDraftMedia: (source: ComposerMediaSource) => Promise<void>;
   readonly onPickDraftFiles: () => Promise<void>;
@@ -360,6 +362,10 @@ export interface ThreadDetailScreenProps {
   readonly onDismissUserInput: () => Promise<unknown>;
   readonly showContent?: boolean;
 }
+
+const NO_MERGE_BACK_DETAIL_ATOM = Atom.make<null>(null).pipe(
+  Atom.withLabel("mobile-thread-merge-back-detail:empty"),
+);
 
 // iOS questions overlay the controls; Android questions stack with child approvals.
 const ComposerPanels = Platform.OS === "android" ? Animated.ScrollView : Animated.View;
@@ -480,6 +486,15 @@ function ThreadDetailBody(
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+  const mergeBackDetail = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? NO_MERGE_BACK_DETAIL_ATOM
+      : environmentThreadDetails.quietThreadAtom(props.selectedThreadDetailRef),
+  );
+  // A message on its way is already taking the merged context along.
+  const mergeBackPending =
+    props.queuedMessages.length === 0 &&
+    hasPendingMergeBack(props.selectedThread.id, mergeBackDetail?.projection.contextTransfers);
   const deviceSupportEnabled =
     !props.draftMode && props.serverConfig?.settings.enableDeviceSupport === true;
   const devicePreviewCount = useThreadDevicePreviewCount({
@@ -579,29 +594,6 @@ function ThreadDetailBody(
     return () => cancelAnimationFrame(frame);
   }, [editingRunId, composerEditorRef]);
   const listRef = useRef<LegendListRef>(null);
-  // The workspace's own return to this chat, from another tab, opens it where it was read.
-  const [resumePosition] = useState(() =>
-    workspaceThreadReturnPosition(props.environmentId, props.selectedThread.id),
-  );
-  const leaveReadingPosition = useEffectEvent(() => {
-    const { environmentId, selectedThread } = props;
-    if (!workspaceThreadKeepsPosition(environmentId, selectedThread.id)) return;
-    const list = listRef.current;
-    const state = list?.getState();
-    const first =
-      !list || !state || state.isFollowingEnd || state.isAtEnd
-        ? undefined
-        : list.anchorVisibleContent({ hold: false });
-    leaveWorkspaceThreadPosition(
-      environmentId,
-      selectedThread.id,
-      first && state
-        ? { rowId: first.key, offsetWithinRow: first.offset, scrollOffset: state.scroll }
-        : undefined,
-    );
-  });
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- reads the native list's scroll position when the screen closes; a layout cleanup runs while the list is still attached
-  useLayoutEffect(() => () => leaveReadingPosition(), []);
   const feedTouchStartRef = useRef<{ pageX: number; pageY: number; timestamp: number } | null>(
     null,
   );
@@ -702,13 +694,22 @@ function ThreadDetailBody(
     useDeadlinePassed(statusRequest?.retryAt ?? null),
   );
   const [lifecycleNow, setLifecycleNow] = useState(() => new Date().toISOString());
-  useFocusEffect(
-    useCallback(() => {
-      setLifecycleNow(new Date().toISOString());
-      const timer = setInterval(() => setLifecycleNow(new Date().toISOString()), 60_000);
-      return () => clearInterval(timer);
-    }, []),
-  );
+  const lifecycleClockFocused = useIsFocused();
+  const lifecycleClockActive = useAppActive();
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- ticks the snooze/woke lifecycle clock only while focused and foregrounded
+  useEffect(() => {
+    if (!lifecycleClockFocused || !lifecycleClockActive) return;
+    const immediate = setTimeout(() => {
+      setLifecycleNow((prev) =>
+        Date.now() - Date.parse(prev) >= 1000 ? new Date().toISOString() : prev,
+      );
+    }, 0);
+    const timer = setInterval(() => setLifecycleNow(new Date().toISOString()), 60_000);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(timer);
+    };
+  }, [lifecycleClockFocused, lifecycleClockActive]);
   const configLoaded = props.serverConfig !== null;
   const snoozed = configLoaded && effectiveSnoozed(props.selectedThread, { now: lifecycleNow });
   const snoozedUntil = props.selectedThread.snoozedUntil;
@@ -731,7 +732,7 @@ function ThreadDetailBody(
         props.selectedThread.runtime.lastErrorClass === "usage_limit"
           ? props.selectedThread.latestRun?.runId
           : null,
-      resetAt: props.selectedThread.runtime?.usageLimitResetAt,
+      resetAt: threadLimitNoticeResetAt(props.selectedThread, Date.parse(lifecycleNow)),
       recovery: props.selectedThread.limitRecovery,
       snoozedUntil,
     });
@@ -1071,13 +1072,39 @@ function ThreadDetailBody(
     jumpMessageLoaded,
     selectedThreadKey,
   ]);
-  // A queued-run edit, question or approval owns the composer, and its send carries no fresh session.
-  const freshSessionAvailable =
+  const canRunThreadCommand =
     !props.draftMode &&
     props.canOperateThread &&
     props.queuedRunEdit === null &&
     props.activePendingApproval === null &&
-    props.activePendingUserInput === null &&
+    props.activePendingUserInput === null;
+  const { fork, busy: forking } = useForkFromRun(props.environmentId, props.selectedThread.title);
+  const forkTargetAtom = environmentThreadDetails.latestForkTargetAtom(
+    canRunThreadCommand ? props.selectedThreadDetailRef : null,
+  );
+  const hasForkTarget = useAtomValue(forkTargetAtom, (target) => target !== null);
+  const forkLatest = async (isCurrent: () => boolean, consume: () => void) => {
+    const stillOnSourcePage = watchShownPage();
+    const target = await resolveLatestForkTarget(
+      appAtomRegistry,
+      forkTargetAtom,
+      threadEnvironment.loadEarlierHistory,
+    );
+    if (
+      !stillOnSourcePage() ||
+      !props.selectedThreadDetailRef ||
+      getQueuedRunEdit(selectedThreadKey)
+    )
+      return;
+    const pending = appAtomRegistry.get(
+      environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
+    );
+    if (pending?.approvals.length || pending?.userInputs.length) return;
+    if (!target) Dialog.alert(messages(FORK_UNAVAILABLE));
+    else if (isCurrent()) await fork({ threadId: props.selectedThread.id, isCurrent, consume });
+  };
+  const freshSessionAvailable =
+    canRunThreadCommand &&
     props.selectedThread.latestRun != null &&
     props.serverConfig?.environment.capabilities.freshContext === true;
   const hasCompactableConversation =
@@ -1693,6 +1720,7 @@ function ThreadDetailBody(
                     workspaceRoot={props.threadCwd}
                     feed={props.selectedThreadFeed}
                     pendingHandoff={props.pendingHandoff}
+                    mergeBackPending={mergeBackPending}
                     statusLines={statusLines}
                     footer={
                       props.missingWorkspace ? (
@@ -1725,7 +1753,6 @@ function ThreadDetailBody(
                     listRef={listRef}
                     freeze={freeze}
                     anchorMessageId={anchorMessageId}
-                    resumePosition={resumePosition}
                     jumpToMessageId={jumpMessageLoaded ? jumpMessageId : null}
                     onJumpedToMessage={() => finishThreadMessageJump(selectedThreadKey)}
                     contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
@@ -1912,6 +1939,25 @@ function ThreadDetailBody(
                       <ThreadHandoffCard thread={props.selectedThread} />
                     </View>
                     <UsageLimitRecoveryCard
+                      canOperate={props.canOperateThread}
+                      onSwitchAccount={
+                        canRunThreadCommand &&
+                        props.canSwitchThreadProvider &&
+                        props.connectionStateLabel === "connected" &&
+                        (providerSubagentProvider?.driver === "codex" ||
+                          providerSubagentProvider?.driver === "claudeAgent")
+                          ? () => {
+                              const runId = props.selectedThread.latestRun?.runId;
+                              if (!runId) return;
+                              Keyboard.dismiss();
+                              navigation.navigate("ThreadUsageAccounts", {
+                                environmentId: props.environmentId,
+                                threadId: props.selectedThread.id,
+                                runId,
+                              });
+                            }
+                          : undefined
+                      }
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
@@ -2037,6 +2083,7 @@ function ThreadDetailBody(
                             workspaceRoot={props.threadCwd}
                             canOperateThread={props.canOperateThread}
                             pendingUserInput={props.activePendingUserInput}
+                            pendingInputCount={props.pendingInputCount}
                             maxHeight={pendingUserInputMaxHeight}
                             collapsed={userInputCollapsed}
                             onToggleCollapsed={handleToggleUserInputCollapsed}
@@ -2111,6 +2158,14 @@ function ThreadDetailBody(
                         canOperateThread={props.canOperateThread}
                         reportedModelSelection={reportedModelSelection}
                         editorRef={composerEditorRef}
+                        promptSuggestion={
+                          props.draftMode ||
+                          !props.canOperateThread ||
+                          props.activePendingApproval ||
+                          props.activePendingUserInput
+                            ? null
+                            : (props.promptSuggestion ?? null)
+                        }
                         placeholder={
                           props.activePendingApproval
                             ? props.activePendingApproval.supportsFeedback
@@ -2127,19 +2182,13 @@ function ThreadDetailBody(
                         hasCompactableConversation={
                           hasCompactableConversation && !props.isCompacting
                         }
+                        onForkLatest={hasForkTarget && !forking ? forkLatest : undefined}
                         {...(freshSessionAvailable
                           ? {
                               onFreshSession: () => setFreshSessionPending(selectedThreadKey, true),
                             }
                           : {})}
-                        offersSideChat={
-                          props.offersSideChat &&
-                          !props.draftMode &&
-                          props.canOperateThread &&
-                          props.queuedRunEdit === null &&
-                          props.activePendingApproval === null &&
-                          props.activePendingUserInput === null
-                        }
+                        offersSideChat={props.offersSideChat && canRunThreadCommand}
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
                         activeThreadBusy={props.activeThreadBusy}

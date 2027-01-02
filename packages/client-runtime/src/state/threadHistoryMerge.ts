@@ -178,13 +178,20 @@ export function mergeOlderHistoryIntoProjection(
   ) {
     return projection;
   }
-  const currentByKey = new Map(
-    projection.visibleTurnItems.map((row) => [projectedItemKey(row), row]),
-  );
+  const requestedIds = new Set(olderItems.map((row) => row.sourceItemId));
+  const currentByKey = new Map<string, OrchestrationV2ProjectedTurnItem>();
+  for (const row of projection.visibleTurnItems) {
+    if (requestedIds.has(row.sourceItemId)) currentByKey.set(projectedItemKey(row), row);
+  }
   const rolledBackRuns = new Set(
     projection.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
   );
-  const turnItemById = new Map(projection.turnItems.map((item) => [String(item.id), item]));
+  const turnItemIndex = new Map<string, number>();
+  const turnItems = projection.turnItems.slice();
+  for (let index = 0; index < turnItems.length; index++) {
+    const id = turnItems[index]!.id;
+    if (requestedIds.has(id) || id === anchor?.item.id) turnItemIndex.set(id, index);
+  }
   const pageKeys = new Set<string>();
   const page: OrchestrationV2ProjectedTurnItem[] = [];
   for (const pageRow of olderItems) {
@@ -199,12 +206,14 @@ export function mergeOlderHistoryIntoProjection(
       continue;
     const key = projectedItemKey(pageRow);
     if (pageKeys.has(key)) continue;
-    let row = currentByKey.get(key) ?? pageRow;
+    const current = currentByKey.get(key);
+    let row = current ?? pageRow;
     if (
-      !currentByKey.has(key) &&
+      current === undefined &&
       (row.visibility === "local" || row.sourceThreadId === projection.thread.id)
     ) {
-      const currentItem = turnItemById.get(String(row.sourceItemId));
+      const index = turnItemIndex.get(row.sourceItemId);
+      const currentItem = index === undefined ? undefined : turnItems[index];
       // Hidden live items stay hidden. Snapshots also retain interrupt requests and
       // pending request cards outside the visible window; their history page shows them.
       if (currentItem !== undefined) {
@@ -229,9 +238,11 @@ export function mergeOlderHistoryIntoProjection(
     page.push(row);
     if (
       (row.visibility === "local" || row.sourceThreadId === projection.thread.id) &&
-      !turnItemById.has(String(row.sourceItemId))
-    )
-      turnItemById.set(String(row.sourceItemId), row.item);
+      !turnItemIndex.has(row.sourceItemId)
+    ) {
+      turnItemIndex.set(row.sourceItemId, turnItems.length);
+      turnItems.push(row.item);
+    }
   }
   if (page.length === 0 && work === undefined) return projection;
   let visible: OrchestrationV2ProjectedTurnItem[];
@@ -265,7 +276,11 @@ export function mergeOlderHistoryIntoProjection(
       ...ordered,
       ...projection.visibleTurnItems.slice(end),
     ];
-    if (anchor.visibility === "local") turnItemById.set(String(updated.item.id), updated.item);
+    if (anchor.visibility === "local") {
+      const index = turnItemIndex.get(updated.item.id);
+      if (index === undefined) turnItems.push(updated.item);
+      else turnItems[index] = updated.item;
+    }
   } else {
     visible = detached
       ? placeByOrdinal(projection.visibleTurnItems, page)
@@ -278,7 +293,7 @@ export function mergeOlderHistoryIntoProjection(
     return projection;
   return {
     ...projection,
-    turnItems: [...turnItemById.values()],
+    turnItems,
     visibleTurnItems: renumberVisible(visible),
   };
 }
@@ -288,8 +303,9 @@ export function mergeOlderSubagentsIntoProjection(
   projection: OrchestrationV2ThreadProjection,
   olderSubagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
 ): OrchestrationV2ThreadProjection {
+  if (!olderSubagents?.length) return projection;
   const held = new Set(projection.subagents.map((agent) => agent.id));
-  const added = olderSubagents?.filter((agent) => !held.has(agent.id)) ?? [];
+  const added = olderSubagents.filter((agent) => !held.has(agent.id));
   if (added.length === 0) return projection;
   return { ...projection, subagents: [...added, ...projection.subagents] };
 }
@@ -754,6 +770,100 @@ export const EMPTY_EARLIER_HISTORY_CONTINUATION_BUDGET: EarlierHistoryContinuati
   bytes: 0,
 };
 
+const MAX_ESTIMATE_DEPTH = 16;
+
+function jsonStringLength(value: string): number {
+  let extra = 2;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0x20 && code !== 0x22 && code !== 0x5c && (code < 0xd800 || code > 0xdfff)) {
+      continue;
+    }
+    if (code === 0x22 || code === 0x5c || (code >= 0x08 && code <= 0x0d && code !== 0x0b)) {
+      extra += 1;
+    } else if (code < 0x20) {
+      extra += 5;
+    } else if (code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        index += 1;
+      } else {
+        extra += 5;
+      }
+    } else {
+      extra += 5;
+    }
+  }
+  return value.length + extra;
+}
+
+// Returns the exact JSON.stringify length (or -1 for values omitted as object properties),
+// stopping early once `limit` is reached so pagination never allocates multi-MB strings.
+function estimateJsonLength(value: unknown, limit: number, depth = 0): number {
+  switch (typeof value) {
+    case "string":
+      return jsonStringLength(value);
+    case "number": {
+      if (!Number.isFinite(value)) return 4;
+      if (Number.isInteger(value) && value >= 0 && value < 1_000_000_000) {
+        if (value < 10) return 1;
+        if (value < 100) return 2;
+        if (value < 1_000) return 3;
+        if (value < 10_000) return 4;
+        if (value < 100_000) return 5;
+        if (value < 1_000_000) return 6;
+        if (value < 10_000_000) return 7;
+        if (value < 100_000_000) return 8;
+        return 9;
+      }
+      return String(value).length;
+    }
+    case "boolean":
+      return value ? 4 : 5;
+    case "object": {
+      if (value === null) return 4;
+      if (DateTime.isDateTime(value)) return 26;
+      if (depth > MAX_ESTIMATE_DEPTH) return (JSON.stringify(value) ?? "").length;
+      if ("toJSON" in value && typeof value.toJSON === "function") {
+        return estimateJsonLength(value.toJSON(), limit, depth + 1);
+      }
+      if (Array.isArray(value)) {
+        let total = 2;
+        for (let index = 0; index < value.length; index += 1) {
+          if (index > 0) total += 1;
+          const entry: unknown = value[index];
+          const entryLen =
+            entry === undefined || typeof entry === "function" || typeof entry === "symbol"
+              ? 4
+              : estimateJsonLength(entry, limit - total, depth + 1);
+          total += entryLen < 0 ? 4 : entryLen;
+          if (total >= limit) return total;
+        }
+        return total;
+      }
+      let total = 2;
+      let first = true;
+      const record = value as Record<string, unknown>;
+      for (const key in record) {
+        if (!Object.hasOwn(record, key)) continue;
+        const entry = record[key];
+        if (entry === undefined || typeof entry === "function" || typeof entry === "symbol") {
+          continue;
+        }
+        const prefix = (first ? 0 : 1) + jsonStringLength(key) + 1;
+        const entryLen = estimateJsonLength(entry, limit - total - prefix, depth + 1);
+        if (entryLen < 0) continue;
+        first = false;
+        total += prefix + entryLen;
+        if (total >= limit) return total;
+      }
+      return total;
+    }
+    default:
+      return -1;
+  }
+}
+
 /**
  * Advances the per-click continuation budget with `page` and returns the next budget when
  * "Load earlier" should fetch another page to reach the preceding user message (or, when none
@@ -782,7 +892,12 @@ export function nextEarlierHistoryContinuationBudget(
   if (pages >= MAX_AUTO_CONTINUE_HISTORY_PAGES || items >= MAX_AUTO_CONTINUE_HISTORY_ITEMS) {
     return null;
   }
-  const bytes = budget.bytes + JSON.stringify(page.items).length;
+  const remaining = MAX_AUTO_CONTINUE_HISTORY_BYTES - budget.bytes;
+  if (remaining <= 0) {
+    return null;
+  }
+  const pageBytes = estimateJsonLength(page.items, remaining);
+  const bytes = budget.bytes + (pageBytes < 0 ? 0 : pageBytes);
   if (bytes >= MAX_AUTO_CONTINUE_HISTORY_BYTES) {
     return null;
   }

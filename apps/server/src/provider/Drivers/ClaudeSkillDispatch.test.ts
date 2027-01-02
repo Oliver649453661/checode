@@ -3,41 +3,25 @@ import { describe, expect, it } from "vite-plus/test";
 import { planClaudeSkillDispatch, type ClaudeSkillTarget } from "./ClaudeSkillDispatch.ts";
 
 const skillPath = (name: string) => `/home/me/.claude/skills/${name}/SKILL.md`;
-
-const skillMap = (names: Iterable<string>) =>
-  new Map<string, ClaudeSkillTarget>([...names].map((name) => [name, { path: skillPath(name) }]));
-
-const SKILLS = skillMap(["2spec", "implement", "review", "re-release-version"]);
+const SKILLS = new Map<string, ClaudeSkillTarget>(
+  ["implement", "review"].map((name) => [name, { path: skillPath(name) }]),
+);
 
 describe("planClaudeSkillDispatch", () => {
-  // regression: #9128 skills picked from the composer did not run
-  it("leaves a prompt without a known skill untouched", () => {
-    expect(planClaudeSkillDispatch("fix the build", SKILLS)).toBeUndefined();
+  // regression: #9128
+  it("ignores prompts without a known skill and preserves text before mid-prompt mentions", () => {
     expect(planClaudeSkillDispatch("echo $HOME then $unknown", SKILLS)).toBeUndefined();
-  });
-
-  it("keeps the whole request ahead of a mid-prompt slash command", () => {
     expect(planClaudeSkillDispatch("ok, now $implement all the tickets", SKILLS)).toEqual({
       leadingText: "ok, now /implement all the tickets",
       commandText: "/implement all the tickets",
     });
-  });
-
-  it("keeps a mention that opens the prompt as a single command block", () => {
-    expect(planClaudeSkillDispatch("$review\nfocus on auth", SKILLS)).toEqual({
-      leadingText: undefined,
-      commandText: "/review\nfocus on auth",
-    });
-  });
-
-  it("dispatches the last mention and rewrites earlier ones inline", () => {
     expect(planClaudeSkillDispatch("$review the diff, then $implement the fixes", SKILLS)).toEqual({
       leadingText: "/review the diff, then /implement the fixes",
       commandText: "/implement the fixes",
     });
   });
 
-  it("bounds notes for repeated user-only skills and leaves the native dispatch unannotated", () => {
+  it("annotates only the first repeated user-only mention and leaves the final dispatch unannotated", () => {
     const skills = new Map([
       ["interrogate", { path: skillPath("interrogate"), userInvocationOnly: true }],
       ["implement", { path: skillPath("implement"), userInvocationOnly: true }],

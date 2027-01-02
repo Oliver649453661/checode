@@ -22,6 +22,7 @@ import { renderRoot, Text, ViewController } from "nitro-ui-renderer";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { chePlatform } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
+import { serverEnvironment } from "../../state/server.ts";
 import { threadEnvironment } from "../../state/threads.ts";
 import { Button } from "../../ui/Button.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
@@ -29,11 +30,13 @@ import { useTheme } from "../../ui/theme.ts";
 import { impactHaptic } from "../../ui/uikit.ts";
 import { RequestError, RequestField } from "./RequestCards.tsx";
 
-interface McpSignInTarget {
-  readonly threadId: ThreadId;
-  readonly providerThreadId: ProviderThreadId;
-  readonly server: string;
-}
+type McpSignInTarget =
+  | { readonly gateway: true; readonly server: string }
+  | {
+      readonly threadId: ThreadId;
+      readonly providerThreadId: ProviderThreadId;
+      readonly server: string;
+    };
 
 const NOT_SIGNED_IN = Atom.make(false);
 
@@ -75,7 +78,7 @@ let native: CheUIKit | undefined;
 let sessions = 0;
 const uikit = () => (native ??= new CheUIKit());
 
-function openMcpSignInSheet(target: SheetTarget) {
+export function openMcpSignInSheet(target: SheetTarget) {
   const session = ++sessions;
   appAtomRegistry.set(sheetTargetAtom, { ...target, session });
   if (sheet === undefined) {
@@ -154,12 +157,20 @@ function McpSignIn(props: {
     setError(null);
     let page = url;
     if (page === null) {
-      const result = await runAtomCommand(
-        appAtomRegistry,
-        threadEnvironment.mcpSignInStart,
-        { environmentId: props.environmentId, input: props.target },
-        quiet,
-      );
+      const result =
+        "gateway" in props.target
+          ? await runAtomCommand(
+              appAtomRegistry,
+              serverEnvironment.mcpGatewaySignInStart,
+              { environmentId: props.environmentId, input: { server: props.target.server } },
+              quiet,
+            )
+          : await runAtomCommand(
+              appAtomRegistry,
+              threadEnvironment.mcpSignInStart,
+              { environmentId: props.environmentId, input: props.target },
+              quiet,
+            );
       if (closed()) return;
       if (result._tag === "Failure") {
         setBusy(false);
@@ -183,12 +194,23 @@ function McpSignIn(props: {
     if (pasted.length === 0) return;
     setBusy(true);
     setError(null);
-    const result = await runAtomCommand(
-      appAtomRegistry,
-      threadEnvironment.mcpSignInComplete,
-      { environmentId: props.environmentId, input: { ...props.target, callbackUrl: pasted } },
-      quiet,
-    );
+    const result =
+      "gateway" in props.target
+        ? await runAtomCommand(
+            appAtomRegistry,
+            serverEnvironment.mcpGatewaySignInComplete,
+            {
+              environmentId: props.environmentId,
+              input: { server: props.target.server, callbackUrl: pasted },
+            },
+            quiet,
+          )
+        : await runAtomCommand(
+            appAtomRegistry,
+            threadEnvironment.mcpSignInComplete,
+            { environmentId: props.environmentId, input: { ...props.target, callbackUrl: pasted } },
+            quiet,
+          );
     if (closed()) return;
     setBusy(false);
     if (result._tag === "Success") signedIn();

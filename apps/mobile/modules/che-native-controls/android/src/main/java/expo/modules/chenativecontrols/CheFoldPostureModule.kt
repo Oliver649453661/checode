@@ -65,11 +65,16 @@ class CheFoldPostureView(
           fold = info.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull {
             it.orientation == FoldingFeature.Orientation.VERTICAL
           }
-          listen(fold != null)
+          listen(fold != null && windowVisibility == VISIBLE)
           report()
         }
       }
     }
+  }
+
+  override fun onWindowVisibilityChanged(visibility: Int) {
+    super.onWindowVisibilityChanged(visibility)
+    listen(visibility == VISIBLE && fold != null)
   }
 
   override fun onDetachedFromWindow() {

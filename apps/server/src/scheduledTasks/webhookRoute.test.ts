@@ -6,6 +6,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
@@ -25,6 +26,7 @@ import {
   type WebhookTriggerRequest,
   type WebhookTriggerResult,
 } from "./ScheduledTaskService.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { CLOUD_MINT_PUBLIC_KEY, RELAY_ISSUER_SECRET } from "../cloud/config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -73,18 +75,49 @@ const relayProof = Effect.fn("relayProof")(function* (claims: {
 });
 
 const workflowDeliveries: Array<Parameters<Workflows.Workflows["Service"]["deliver"]>[0]> = [];
-const hooks = Layer.mock(Workflows.Workflows)({
-  deliver: (delivery) =>
-    Effect.sync(() => {
-      workflowDeliveries.push(delivery);
-      return delivery.token === "tok" ? Option.some({ runId: "run-1" }) : Option.none();
-    }).pipe(
-      Effect.filterOrFail(
-        () => delivery.token !== "busy",
-        () => new Workflows.WorkflowHookBusyError({ hook: "push" }),
+const hooks = Layer.effect(
+  Workflows.Workflows,
+  Effect.map(Workflows.Workflows, (base) => ({
+    ...base,
+    deliver: (delivery) =>
+      Effect.sync(() => {
+        workflowDeliveries.push(delivery);
+        return delivery.token === "tok" ? Option.some({ runId: "run-1" }) : Option.none();
+      }).pipe(
+        Effect.filterOrFail(
+          () => delivery.token !== "busy",
+          () => new Workflows.WorkflowHookBusyError({ hook: "push" }),
+        ),
       ),
-    ),
-});
+  })),
+).pipe(Layer.provide(Workflows.layerDisabled));
+
+const makeScheduledTaskService = (
+  trigger: (
+    request: WebhookTriggerRequest,
+  ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>,
+) => {
+  const unsupported = new ScheduledTaskError({ message: "Not used in webhook route test." });
+  return Layer.succeed(
+    ScheduledTaskService,
+    ScheduledTaskService.of({
+      list: () => Effect.fail(unsupported),
+      find: () => Effect.succeed(null),
+      findSettled: () => Effect.succeed(null),
+      subscribeList: () => Stream.empty,
+      upsert: () => Effect.fail(unsupported),
+      setEnabled: () => Effect.fail(unsupported),
+      delete: () => Effect.fail(unsupported),
+      deleteForThread: () => Effect.void,
+      moveThreadTasks: () => Effect.void,
+      runNow: () => Effect.fail(unsupported),
+      rotateWebhookToken: () => Effect.fail(unsupported),
+      listWebhookDeliveries: () => Effect.fail(unsupported),
+      getWebhookDelivery: () => Effect.fail(unsupported),
+      triggerWebhook: trigger,
+    }),
+  );
+};
 
 const handlerFor = (
   trigger: (
@@ -96,22 +129,36 @@ const handlerFor = (
     HttpApiBuilder.layer(WebhookTestApi).pipe(
       Layer.provide(WebhookRoute.layer),
       Layer.provide(RelayDeliveryProof.layer),
-      Layer.provide(Layer.mock(ScheduledTaskService)({ triggerWebhook: trigger })),
+      Layer.provide(makeScheduledTaskService(trigger)),
       Layer.provide([hooks, ManagedPolicy.layerTest()]),
       Layer.provide(
-        Layer.mock(ServerSecretStore.ServerSecretStore)({
-          get: (name) =>
-            Effect.succeed(
-              Option.map(Option.fromUndefinedOr(secrets.get(name)), (value) =>
-                new TextEncoder().encode(value),
-              ),
-            ),
-        }),
+        Layer.effectDiscard(
+          Effect.gen(function* () {
+            const store = yield* ServerSecretStore.ServerSecretStore;
+            for (const [name, value] of secrets) {
+              yield* store.set(name, new TextEncoder().encode(value));
+            }
+          }),
+        ).pipe(
+          Layer.provideMerge(ServerSecretStore.layer),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-webhook-route-" })),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
+        ),
       ),
       Layer.provide(
-        Layer.mock(ServerEnvironment.ServerEnvironment)({
-          getEnvironmentId: Effect.succeed(environmentId),
-        }),
+        Layer.succeed(
+          ServerEnvironment.ServerEnvironment,
+          ServerEnvironment.ServerEnvironment.of({
+            getEnvironmentId: Effect.succeed(environmentId),
+            getDescriptor: Effect.succeed({
+              environmentId,
+              label: "Webhook test",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: false },
+            }),
+          }),
+        ),
       ),
       Layer.provide(
         HttpPlatform.layer.pipe(

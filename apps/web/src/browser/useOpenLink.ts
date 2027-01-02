@@ -37,12 +37,13 @@ export function useOpenLink(threadRef: ScopedThreadRef | null | undefined): (
       canOpenInApp: canOpenLinksInApp(targetThreadRef),
     });
     if (target === "app" && targetThreadRef) {
-      const result = await openUrlInPreview({ threadRef: targetThreadRef, url, openPreview });
-      if (isAtomCommandInterrupted(result)) return;
-      if (result._tag === "Success") {
-        recordVisitForThread(targetThreadRef, url);
-        return;
-      }
+      const result = await openUrlInPreview({
+        threadRef: targetThreadRef,
+        url,
+        openPreview,
+        recordVisit: recordVisitForThread,
+      });
+      if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
       const failure = squashAtomCommandFailure(result);
       if (isBrowserSettingsReadError(failure)) throw failure;
       console.error(result.cause);

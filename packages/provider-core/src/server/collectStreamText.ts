@@ -12,7 +12,10 @@ export interface CollectedUint8StreamText {
 export const decodeUtf8 = (
   bytes: Uint8Array,
 ): Pick<CollectedUint8StreamText, "text" | "invalidUtf8"> => ({
-  text: Buffer.from(bytes).toString("utf8"),
+  text: (Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  ).toString("utf8"),
   invalidUtf8: !NodeBuffer.isUtf8(bytes),
 });
 

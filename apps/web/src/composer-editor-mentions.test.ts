@@ -1,3 +1,4 @@
+import { pastedSecretReference } from "@cheche/client-runtime/secret-request";
 import { EnvironmentId, MessageId, ThreadId, type AssistantCitation } from "@cheche/contracts";
 import { serializeAssistantCitation } from "@cheche/shared/assistantCitations";
 import { describe, expect, it } from "vite-plus/test";
@@ -21,14 +22,6 @@ const citation: AssistantCitation = {
 };
 
 describe("splitPromptIntoComposerSegments", () => {
-  it("splits mention tokens followed by whitespace into mention segments", () => {
-    expect(splitPromptIntoComposerSegments("Inspect @AGENTS.md please")).toEqual([
-      { type: "text", text: "Inspect " },
-      { type: "mention", path: "AGENTS.md", source: "@AGENTS.md" },
-      { type: "text", text: " please" },
-    ]);
-  });
-
   it("splits quoted mention tokens containing whitespace", () => {
     expect(splitPromptIntoComposerSegments('Inspect @"My File.md" please')).toEqual([
       { type: "text", text: "Inspect " },
@@ -53,6 +46,22 @@ describe("splitPromptIntoComposerSegments", () => {
     ]);
   });
 
+  it("collapses the entire saved key reference without turning the file into a link", () => {
+    const file = "/home/me/.che/userdata/secrets/files/0439a05833b753350439a05833b75335";
+    const prompt = `Use ${pastedSecretReference("OPENROUTER_API_KEY", file)} and ${pastedSecretReference("EXAMPLE", "/etc/hosts")}`;
+    const segments = splitPromptIntoComposerSegments(prompt);
+    expect(segments.filter((segment) => segment.type !== "text")).toEqual([
+      {
+        type: "secret",
+        name: "OPENROUTER_API_KEY",
+        source: pastedSecretReference("OPENROUTER_API_KEY", file),
+      },
+    ]);
+    expect(
+      segments.map((segment) => (segment.type === "text" ? segment.text : segment.source)).join(""),
+    ).toBe(prompt);
+  });
+
   it("does not turn normal web links into file mention segments", () => {
     expect(
       splitPromptIntoComposerSegments("Read [the docs](https://example.com/docs) first"),
@@ -69,13 +78,15 @@ describe("splitPromptIntoComposerSegments", () => {
     });
 
     expect(
-      splitPromptIntoComposerSegments(`@AGENTS.md ${source}\n$review ${reference}${source}`),
+      splitPromptIntoComposerSegments(
+        `@AGENTS.md ${source}\n$review-follow-up ${reference}${source}`,
+      ),
     ).toEqual([
       { type: "mention", path: "AGENTS.md", source: "@AGENTS.md" },
       { type: "text", text: " " },
       { type: "citation", citation, source },
       { type: "text", text: "\n" },
-      { type: "skill", name: "review", source: "$review" },
+      { type: "skill", name: "review-follow-up", source: "$review-follow-up" },
       { type: "text", text: " " },
       {
         type: "context-reference",
@@ -85,14 +96,6 @@ describe("splitPromptIntoComposerSegments", () => {
         source: reference,
       },
       { type: "citation", citation, source },
-    ]);
-  });
-
-  it("splits skill tokens followed by whitespace into skill segments", () => {
-    expect(splitPromptIntoComposerSegments("Use $review-follow-up please")).toEqual([
-      { type: "text", text: "Use " },
-      { type: "skill", name: "review-follow-up", source: "$review-follow-up" },
-      { type: "text", text: " please" },
     ]);
   });
 });

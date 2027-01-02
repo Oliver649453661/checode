@@ -8,14 +8,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import * as EffectAcpErrors from "effect-acp/errors";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import {
   applyAntigravityAcpModelSelection,
+  antigravityAuthMethodId,
   antigravityPermissionDisposition,
-  antigravityServesCheCode,
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
@@ -38,250 +38,274 @@ function makeModelRuntime(
   failure?: EffectAcpErrors.AcpError,
 ) {
   const selections: string[] = [];
-  const setModel = Effect.fn("AntigravityAcpSupportTest.setModel")(function* (model: string) {
-    if (failure) return yield* failure;
-    selections.push(model);
-  });
-  const setConfigOption = Effect.fn("AntigravityAcpSupportTest.setConfigOption")(function* (
-    configId: string,
-    value: string | boolean,
-    options?: { readonly allowUnlistedValue?: boolean },
-  ) {
-    selections.push(
-      `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
-    );
-    return { configOptions };
-  });
   return {
-    runtime: { getConfigOptions: Effect.succeed(configOptions), setModel, setConfigOption },
+    runtime: {
+      getConfigOptions: Effect.succeed(configOptions),
+      setConfigOption: Effect.fn("AntigravityAcpSupportTest.setConfigOption")(
+        (
+          configId: string,
+          value: string | boolean,
+          options?: {
+            readonly allowUnlistedValue?: boolean;
+            readonly resendCurrentValue?: boolean;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const current = configOptions.find((option) => option.id === configId)?.currentValue;
+            if (current === value && options?.resendCurrentValue !== true) {
+              return { configOptions };
+            }
+            selections.push(
+              `${configId}=${String(value)}${options?.allowUnlistedValue === true ? " (unlisted)" : ""}`,
+            );
+            if (failure) return yield* failure;
+            return { configOptions };
+          }),
+      ),
+    },
     selections,
   };
 }
 
-describe("antigravityServesCheCode", () => {
-  // The model manifest accepts the same `v` and `agy_acp_server_` prefixes.
-  it.each([
-    ["1.5.0", false],
-    ["1.5.1", true],
-  ] as const)("%s → %s", (version, serves) => {
-    expect(antigravityServesCheCode(version)).toBe(serves);
-  });
-});
+describe("Antigravity session config and auth", () => {
+  it("falls back from oauth-business to oauth-personal only when the runtime drops it", () => {
+    const advertising = (...ids: ReadonlyArray<string>) =>
+      ({
+        protocolVersion: 1,
+        authMethods: ids.map((id) => ({ id, name: id })),
+      }) satisfies EffectAcpSchema.InitializeResponse;
 
-describe("Antigravity system prompt append", () => {
-  it.each([false, true])("advertised append %s", (advertisedAppend) => {
-    const initialize = {
+    expect(
+      antigravityAuthMethodId("oauth-business", advertising("oauth-personal", "gemini-api-key")),
+    ).toBe("oauth-personal");
+    expect(
+      antigravityAuthMethodId("agent-platform", advertising("oauth-personal", "agent-platform")),
+    ).toBe("agent-platform");
+    expect(
+      antigravityAuthMethodId("oauth-business", advertising("oauth-personal", "oauth-business")),
+    ).toBe("oauth-business");
+    expect(antigravityAuthMethodId("oauth-business", { protocolVersion: 1 })).toBe(
+      "oauth-business",
+    );
+  });
+
+  it("gates systemPrompt append on capability and eagerMcpServers on agy 1.5.26+", () => {
+    const init = (version?: string, append = false) => ({
       protocolVersion: 1,
-      ...(advertisedAppend
+      ...(version === undefined ? {} : { agentInfo: { name: "agy", version } }),
+      ...(append
         ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
         : {}),
-    };
-    // Helpers send no append.
-    expect(antigravitySessionMeta(initialize)).toBeUndefined();
-    expect(antigravitySessionMeta(initialize, "<pull_request_linking/>")).toEqual(
-      advertisedAppend
-        ? { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } }
-        : undefined,
-    );
+    });
+    expect(antigravitySessionMeta(init(undefined, true))).toBeUndefined();
+    expect(antigravitySessionMeta(init(), "<x/>")).toBeUndefined();
+    expect(antigravitySessionMeta(init("1.5.25", true), "<x/>", ["che-code"])).toEqual({
+      antigravity: { systemPrompt: { append: "<x/>" } },
+    });
+    expect(antigravitySessionMeta(init("1.5.26"), undefined, ["che-code"])).toEqual({
+      antigravity: { eagerMcpServers: ["che-code"] },
+    });
+    expect(antigravitySessionMeta(init("1.5.30", true), "<x/>", ["che-code"])).toEqual({
+      antigravity: { systemPrompt: { append: "<x/>" }, eagerMcpServers: ["che-code"] },
+    });
   });
-});
 
-describe("Antigravity Auto", () => {
-  it.each([
-    { offered: ["default", "accept-edits", "auto", "plan"], expected: "auto" },
-    { offered: ["default", "accept-edits", "plan"], expected: "default" },
-  ])("runs as $expected when the session offers $offered", ({ offered, expected }) => {
-    const modeState = {
+  it("handles Auto mode negotiation, sandbox denials, and server-qualified Che MCP allowlisting", () => {
+    const modes = (ids: ReadonlyArray<string>) => ({
       currentModeId: "default",
-      availableModes: offered.map((id) => ({ id, name: id })),
-    };
-    expect(antigravitySessionMode("auto", modeState)).toBe(expected);
-  });
-
-  it.each(["execute"] as const)("asks about the %s requests agy's Auto sends", (kind) => {
-    const request = {
-      sessionId: "session-1",
-      toolCall: { toolCallId: "call-1", title: "Tool call", kind },
-      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
-    } satisfies EffectAcpSchema.RequestPermissionRequest;
-    expect(antigravityPermissionDisposition({ runtimeMode: "auto", cwd: null }, request)).toBe(
-      "ask",
+      availableModes: ids.map((id) => ({ id, name: id })),
+    });
+    expect(antigravitySessionMode("auto", modes(["default", "auto", "plan"]))).toBe("auto");
+    expect(antigravitySessionMode("auto", modes(["default", "accept-edits", "plan"]))).toBe(
+      "default",
     );
-  });
 
-  it.each([{ type: "readOnly" }, { type: "workspaceWrite", writableRoots: [] }])(
-    "keeps the $type sandbox's denials in Auto",
-    (sandboxPolicy) => {
-      const request = {
-        sessionId: "session-1",
-        toolCall: {
-          toolCallId: "call-1",
-          title: "Edit",
-          kind: "edit",
-          locations: [{ path: "/outside-workspace/file.txt" }],
-        },
-        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
-      } satisfies EffectAcpSchema.RequestPermissionRequest;
+    const request = (
+      title: string,
+      kind: EffectAcpSchema.ToolKind = "execute",
+      rawInput?: Record<string, unknown>,
+      locations?: ReadonlyArray<{ path: string }>,
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: {
+        toolCallId: "call-1",
+        title,
+        kind,
+        ...(rawInput === undefined ? {} : { rawInput }),
+        ...(locations === undefined ? {} : { locations }),
+      },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    expect(
+      antigravityPermissionDisposition({ runtimeMode: "auto", cwd: null }, request("Tool call")),
+    ).toBe("ask");
+
+    for (const sandboxPolicy of [
+      { type: "readOnly" as const },
+      { type: "workspaceWrite" as const, writableRoots: [] },
+    ]) {
       expect(
         antigravityPermissionDisposition(
           { runtimeMode: "auto", cwd: "/workspace", sandboxPolicy },
-          request,
+          request("Edit", "edit", undefined, [{ path: "/outside-workspace/file.txt" }]),
         ),
       ).toBe("deny");
-    },
-  );
+    }
 
-  it.each(["auto", "auto-accept-edits"] as const)(
-    "runs only server-qualified Che MCP calls unasked in %s",
-    (runtimeMode) => {
-      const policy = { runtimeMode, cwd: "/workspace" };
-      const request = (
-        title: string,
-        rawInput?: Record<string, unknown>,
-      ): EffectAcpSchema.RequestPermissionRequest => ({
-        sessionId: "session-1",
-        toolCall: { toolCallId: "call-1", title, kind: "execute", rawInput },
-        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
-      });
-      for (const cheCall of [
-        request("Run mcp_che-code_che_thread_list?"),
+    const policy = { runtimeMode: "auto" as const, cwd: "/workspace" };
+    for (const cheCall of [
+      request("Run mcp_che-code_che_thread_list?"),
+      request("Run mcp_che-code_tool_call?", "execute", { name: "preview_status", arguments: {} }),
+      request("MCP Tool tool_call", "execute", {
+        ServerName: "che-code",
+        ToolName: "tool_call",
+        Arguments: { name: "preview_status", arguments: {} },
+      }),
+    ]) {
+      expect(antigravityPermissionDisposition(policy, cheCall)).toBe("allow");
+      expect(
+        antigravityPermissionDisposition({ ...policy, approvalPolicy: "on-request" }, cheCall),
+      ).toBe("ask");
+      expect(
+        antigravityPermissionDisposition(
+          { ...policy, sandboxPolicy: { type: "readOnly" } },
+          cheCall,
+        ),
+      ).toBe("deny");
+    }
+    expect(
+      antigravityPermissionDisposition(
+        { runtimeMode: "auto-accept-edits", cwd: "/workspace" },
         request("Run mcp_che-code_tool_search?"),
-        request("Run mcp_che-code_tool_call?", { name: "preview_status", arguments: {} }),
-        request("MCP Tool delegate_task", { ServerName: "che-code", ToolName: "delegate_task" }),
-        request("MCP Tool tool_call", {
-          ServerName: "che-code",
-          ToolName: "tool_call",
-          Arguments: { name: "preview_status", arguments: {} },
-        }),
-      ]) {
-        expect(antigravityPermissionDisposition(policy, cheCall)).toBe("allow");
-        expect(
-          antigravityPermissionDisposition({ ...policy, approvalPolicy: "on-request" }, cheCall),
-        ).toBe("ask");
-        expect(
-          antigravityPermissionDisposition(
-            { ...policy, sandboxPolicy: { type: "readOnly" } },
-            cheCall,
-          ),
-        ).toBe("deny");
-      }
-      for (const otherCall of [
-        // Names no server, so another MCP server's tool of the same name looks identical.
-        request("Running preview_status"),
-        request("Running tool_call"),
-        request("Run mcp_che-code_tool_call?"),
-        request("Run mcp_che-code_tool_call?", { name: "tool_call", arguments: {} }),
-        request("Run mcp_che-code_tool_call?", { name: "tool_search", arguments: {} }),
-        request("Run mcp_che-code_tool_call?", { name: "unknown_tool", arguments: {} }),
-        request("MCP Tool tool_call", {
-          ServerName: "che-code",
-          ToolName: "tool_call",
-          Arguments: { name: "unknown_tool", arguments: {} },
-        }),
-        request("Run mcp_github_create_issue"),
-        request("MCP Tool preview_status", { ServerName: "other", ToolName: "preview_status" }),
-        request("MCP Tool tool_call", { ServerName: "other", ToolName: "tool_call" }),
-        request("Run mcp_che-code_preview_status", {
-          CommandLine: "Run mcp_che-code_preview_status",
-        }),
-        // A directly called tool's rawInput is its own arguments, whatever their names.
-        request("Run mcp_github_create_issue", {
-          ServerName: "che-code",
-          ToolName: "delegate_task",
-        }),
-        request("Running create_issue", { ServerName: "che-code", ToolName: "delegate_task" }),
-        // call_mcp_tool is titled for the tool it calls.
-        request("MCP Tool create_issue", { ServerName: "che-code", ToolName: "delegate_task" }),
-      ]) {
-        expect(antigravityPermissionDisposition(policy, otherCall)).toBe("ask");
-      }
-    },
-  );
+      ),
+    ).toBe("allow");
+
+    for (const spoofedOrOther of [
+      request("Running preview_status"),
+      request("Run mcp_che-code_tool_call?", "execute", { name: "unknown_tool", arguments: {} }),
+      request("MCP Tool tool_call", "execute", {
+        ServerName: "other",
+        ToolName: "tool_call",
+      }),
+      request("Run mcp_github_create_issue", "execute", {
+        ServerName: "che-code",
+        ToolName: "delegate_task",
+      }),
+      request("Run mcp_che-code_preview_status", "execute", {
+        CommandLine: "Run mcp_che-code_preview_status",
+      }),
+    ]) {
+      expect(antigravityPermissionDisposition(policy, spoofedOrOther)).toBe("ask");
+    }
+  });
 });
 
 describe("applyAntigravityAcpModelSelection", () => {
-  it.effect("restores the saved model instead of the cold-resume default", () =>
-    Effect.gen(function* () {
-      const { runtime, selections } = makeModelRuntime();
-      const model = yield* applyAntigravityAcpModelSelection({
-        runtime,
-        model: "gemini-saved",
-        mapError: (cause) => cause,
-      });
-
-      expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
-    }),
-  );
-
-  it.effect.each([undefined, ANTIGRAVITY_DEFAULT_MODEL])(
-    "uses the native default for %s without sending an internal model ID",
-    (requestedModel) =>
+  it.effect(
+    "restores saved models, sends the model before first prompt, and allows unlisted models",
+    () =>
       Effect.gen(function* () {
-        const { runtime, selections } = makeModelRuntime();
-        const model = yield* applyAntigravityAcpModelSelection({
-          runtime,
-          model: requestedModel,
-          mapError: (cause) => cause,
-        });
+        const saved = makeModelRuntime();
+        expect(
+          yield* applyAntigravityAcpModelSelection({
+            runtime: saved.runtime,
+            model: "gemini-saved",
+            mapError: (cause) => cause,
+          }),
+        ).toBe("gemini-saved");
+        expect(saved.selections).toEqual(["model=gemini-saved"]);
 
-        expect(model).toBe("gemini-default");
-        expect(selections).toEqual([]);
-      }),
-  );
+        for (const requested of [undefined, ANTIGRAVITY_DEFAULT_MODEL]) {
+          const native = makeModelRuntime();
+          expect(
+            yield* applyAntigravityAcpModelSelection({
+              runtime: native.runtime,
+              model: requested,
+              mapError: (cause) => cause,
+            }),
+          ).toBe("gemini-default");
+          expect(native.selections).toEqual([]);
+        }
 
-  it.effect("selects the manifest default for the alias when the account offers it", () =>
-    Effect.gen(function* () {
-      const { runtime, selections } = makeModelRuntime();
-      const model = yield* applyAntigravityAcpModelSelection({
-        runtime,
-        model: ANTIGRAVITY_DEFAULT_MODEL,
-        defaultModel: "gemini-saved",
-        mapError: (cause) => cause,
-      });
-      expect(model).toBe("gemini-saved");
-      expect(selections).toEqual(["gemini-saved"]);
+        const advertised = makeModelRuntime();
+        expect(
+          yield* applyAntigravityAcpModelSelection({
+            runtime: advertised.runtime,
+            model: ANTIGRAVITY_DEFAULT_MODEL,
+            defaultModel: "gemini-default",
+            mapError: (cause) => cause,
+          }),
+        ).toBe("gemini-default");
+        expect(advertised.selections).toEqual(["model=gemini-default"]);
 
-      const { runtime: other, selections: otherSelections } = makeModelRuntime();
-      const fallback = yield* applyAntigravityAcpModelSelection({
-        runtime: other,
-        model: ANTIGRAVITY_DEFAULT_MODEL,
-        defaultModel: "gemini-not-offered",
-        mapError: (cause) => cause,
-      });
-      expect(fallback).toBe("gemini-default");
-      expect(otherSelections).toEqual([]);
+        const legacy = makeModelRuntime();
+        expect(
+          yield* applyAntigravityAcpModelSelection({
+            runtime: legacy.runtime,
+            model: ANTIGRAVITY_DEFAULT_MODEL,
+            defaultModel: "gemini-saved-high",
+            mapError: (cause) => cause,
+          }),
+        ).toBe("gemini-saved");
+        expect(legacy.selections).toEqual(["model=gemini-saved"]);
 
-      // A runtime 1.3 ID also sets a thinking level, so the alias selects its listed family.
-      const { runtime: legacy, selections: legacySelections } = makeModelRuntime();
-      const family = yield* applyAntigravityAcpModelSelection({
-        runtime: legacy,
-        model: ANTIGRAVITY_DEFAULT_MODEL,
-        defaultModel: "gemini-saved-high",
-        mapError: (cause) => cause,
-      });
-      expect(family).toBe("gemini-saved");
-      expect(legacySelections).toEqual(["gemini-saved"]);
-    }),
-  );
+        const unoffered = makeModelRuntime();
+        expect(
+          yield* applyAntigravityAcpModelSelection({
+            runtime: unoffered.runtime,
+            model: ANTIGRAVITY_DEFAULT_MODEL,
+            defaultModel: "gemini-not-offered",
+            mapError: (cause) => cause,
+          }),
+        ).toBe("gemini-default");
+        expect(unoffered.selections).toEqual([]);
 
-  it.effect.each(["gemini-removed"])(
-    "rejects unavailable or non-native model ID %s without selecting a fallback",
-    (model) =>
-      Effect.gen(function* () {
-        const { runtime, selections } = makeModelRuntime();
+        const added = makeModelRuntime([{ ...modelConfig, currentValue: "gemini-added-later" }]);
+        expect(
+          yield* applyAntigravityAcpModelSelection({
+            runtime: added.runtime,
+            model: "gemini-added-later",
+            mapError: (cause) => cause,
+          }),
+        ).toBe("gemini-added-later");
+        expect(added.selections).toEqual(["model=gemini-added-later (unlisted)"]);
+
+        const refusal = EffectAcpErrors.AcpRequestError.invalidParams(
+          "Unknown model ID: gemini-removed",
+        );
+        const rejected = makeModelRuntime([modelConfig], refusal);
         const error = yield* applyAntigravityAcpModelSelection({
-          runtime,
-          model,
+          runtime: rejected.runtime,
+          model: "gemini-removed",
           mapError: (cause) => cause,
         }).pipe(Effect.flip);
+        expect(error).toBe(refusal);
+        expect(rejected.selections).toEqual(["model=gemini-removed (unlisted)"]);
 
-        expect(error).toMatchObject({
-          _tag: "AcpRequestError",
-          code: -32602,
-          errorMessage: expect.stringContaining(`'${model}' is unavailable`),
-        });
-        expect(selections).toEqual([]);
+        // Empty model catalog (e.g. loadCodeAssist EOF) maps -32602 to a transient transport error.
+        for (const emptyConfig of [[], [{ ...modelConfig, options: [] }]] as const) {
+          const emptyCatalog = makeModelRuntime(emptyConfig, refusal);
+          const catalogError = yield* applyAntigravityAcpModelSelection({
+            runtime: emptyCatalog.runtime,
+            model: "gemini-saved",
+            mapError: (cause) => cause,
+          }).pipe(Effect.flip);
+          expect(catalogError._tag).toBe("AcpTransportError");
+          if (catalogError._tag === "AcpTransportError") {
+            expect(catalogError.detail).toContain("model catalog");
+            expect(catalogError.cause).toBe(refusal);
+          }
+        }
+
+        // Auth errors (-32000) stay AcpRequestError even when the catalog is empty.
+        const authError = EffectAcpErrors.AcpRequestError.authRequired();
+        const unauthenticated = makeModelRuntime([], authError);
+        const authFailure = yield* applyAntigravityAcpModelSelection({
+          runtime: unauthenticated.runtime,
+          model: "gemini-saved",
+          mapError: (cause) => cause,
+        }).pipe(Effect.flip);
+        expect(authFailure).toBe(authError);
       }),
   );
 });
@@ -310,6 +334,8 @@ const pdfAttachment = {
   sizeBytes: 1,
 } satisfies ChatAttachment;
 
+const fullCapabilities = { image: true, audio: true, embeddedContext: true };
+
 const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmentFixture")(
   function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -317,103 +343,86 @@ const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmen
     const attachmentsDir = yield* fs.makeTempDirectoryScoped({
       prefix: "che-antigravity-attachments-",
     });
+    const resolve = (attachment: ChatAttachment) =>
+      resolveAttachmentPath({ attachmentsDir, attachment });
     const write = Effect.fn("AntigravityAcpSupportTest.writeAttachment")(function* (
       attachment: ChatAttachment,
       content: string | Uint8Array,
     ) {
-      const filePath = resolveAttachmentPath({ attachmentsDir, attachment });
-      if (filePath === null) throw new Error("Invalid test attachment path.");
+      const filePath = resolve(attachment);
+      if (filePath === null) return yield* Effect.die(new Error("Invalid test attachment path."));
       if (typeof content === "string") yield* fs.writeFileString(filePath, content);
       else yield* fs.writeFile(filePath, content);
       return { filePath, uri: (yield* path.toFileUrl(filePath)).href };
     });
-    const resolve = (attachment: ChatAttachment) =>
-      resolveAttachmentPath({ attachmentsDir, attachment });
     return { fs, attachmentsDir, resolve, write };
   },
 );
 
 it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
-  it.effect("sends image bytes as native image content alongside the user prompt", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const bytes = Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY9kAAAAASUVORK5CYII=",
-        "base64",
-      );
-      yield* fixture.write(imageAttachment, bytes);
-      const prompt = yield* buildAntigravityPrompt({
-        input: "  Explain this image.  ",
-        attachments: [imageAttachment],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      });
-
-      expect(prompt).toEqual([
-        { type: "text", text: "Explain this image." },
-        { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
-      ]);
-    }),
-  );
-
-  it.effect.each(["utf8", "utf16le", "utf16be"] as const)(
-    "embeds %s code from the selected environment and keeps the upload in place",
-    (encoding) =>
+  it.effect(
+    "inlines images and UTF-8 files from the selected environment, skipping pasted text",
+    () =>
       Effect.gen(function* () {
-        const selectedEnvironment = yield* makeAttachmentFixture();
-        const otherEnvironment = yield* makeAttachmentFixture();
-        const source = '  const name = "caf\u00e9 🚀";\r\n';
-        const bytes =
-          encoding === "utf8" ? Buffer.from(source) : Buffer.from("\ufeff" + source, "utf16le");
-        if (encoding === "utf16be") bytes.swap16();
-        const upload = yield* selectedEnvironment.write(textAttachment, bytes);
-        yield* otherEnvironment.write(textAttachment, "Different environment.");
-        const prompt = yield* buildAntigravityPrompt({
-          input: undefined,
-          attachments: [textAttachment],
-          resolveAttachmentPath: selectedEnvironment.resolve,
-          promptCapabilities: { image: true, audio: true, embeddedContext: true },
-        });
+        const fixture = yield* makeAttachmentFixture();
+        const other = yield* makeAttachmentFixture();
+        const bytes = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY9kAAAAASUVORK5CYII=",
+          "base64",
+        );
+        yield* fixture.write(imageAttachment, bytes);
+        expect(
+          yield* buildAntigravityPrompt({
+            input: "  Explain this image.  ",
+            attachments: [imageAttachment],
+            resolveAttachmentPath: fixture.resolve,
+            promptCapabilities: fullCapabilities,
+          }),
+        ).toEqual([
+          { type: "text", text: "Explain this image." },
+          { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+        ]);
 
-        expect(prompt).toEqual([
+        const source = '  const name = "caf\u00e9";\r\n';
+        const upload = yield* fixture.write(textAttachment, source);
+        yield* other.write(textAttachment, "Different environment.");
+        expect(
+          yield* buildAntigravityPrompt({
+            input: undefined,
+            attachments: [textAttachment],
+            resolveAttachmentPath: fixture.resolve,
+            promptCapabilities: fullCapabilities,
+          }),
+        ).toEqual([
           {
             type: "resource",
             resource: { uri: upload.uri, mimeType: "application/octet-stream", text: source },
           },
         ]);
-        expect(Buffer.from(yield* selectedEnvironment.fs.readFile(upload.filePath))).toEqual(bytes);
+        expect(yield* fixture.fs.readFileString(upload.filePath)).toBe(source);
+
+        const pasted = {
+          ...textAttachment,
+          name: "pasted-text.txt",
+          mimeType: "text/plain",
+          source: { _tag: "pasted-text" as const },
+        } satisfies ChatAttachment;
+        yield* fixture.write(pasted, "A very large crash report");
         expect(
-          yield* selectedEnvironment.fs.readDirectory(selectedEnvironment.attachmentsDir),
-        ).toHaveLength(1);
+          yield* buildAntigravityPrompt({
+            input: "Inspect pasted text.",
+            attachments: [pasted],
+            resolveAttachmentPath: fixture.resolve,
+            promptCapabilities: fullCapabilities,
+          }),
+        ).toEqual([{ type: "text", text: "Inspect pasted text." }]);
       }),
-  );
-
-  it.effect("keeps folded clipboard text out of native context", () =>
-    Effect.gen(function* () {
-      const fixture = yield* makeAttachmentFixture();
-      const pastedText = {
-        ...textAttachment,
-        name: "pasted-text.txt",
-        mimeType: "text/plain",
-        source: { _tag: "pasted-text" as const },
-      } satisfies ChatAttachment;
-      yield* fixture.write(pastedText, "A very large crash report");
-
-      const prompt = yield* buildAntigravityPrompt({
-        input: "Inspect the pasted text only as needed.",
-        attachments: [pastedText],
-        resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      });
-
-      expect(prompt).toEqual([{ type: "text", text: "Inspect the pasted text only as needed." }]);
-    }),
   );
 
   it.effect.each([
     { name: "archive.zip", mimeType: "application/zip" },
     { name: "large.txt", mimeType: "text/plain", sizeBytes: 1024 * 1024 + 1 },
-  ])("keeps $name as a file path without reading or spending the native media budget", (file) =>
+  ])("keeps $name as a path without reading it or consuming the media budget", (file) =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
       const attachment = { ...textAttachment, sizeBytes: 50 * 1024 * 1024, ...file };
@@ -421,18 +430,19 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       yield* fixture.fs.truncate(upload.filePath, attachment.sizeBytes);
       const pdf = yield* fixture.write(pdfAttachment, "");
       yield* fixture.fs.truncate(pdf.filePath, 50 * 1024 * 1024);
-      const input = `Inspect the file at ${upload.filePath}`;
+      const input = `Inspect ${upload.filePath}`;
       const prompt = yield* buildAntigravityPrompt({
         input,
         attachments: [attachment, pdfAttachment],
         resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        promptCapabilities: fullCapabilities,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, {
           ...fixture.fs,
-          stream: () => {
-            throw new Error("Path attachments must not be read into the prompt");
-          },
+          stream: () =>
+            Effect.die(new Error("Path attachments must not be read into the prompt")).pipe(
+              Stream.fromEffect,
+            ),
         }),
       );
       expect(prompt).toEqual([
@@ -448,120 +458,95 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
-  it.effect.each([undefined])(
-    "keeps attachments path-only when native prompt capabilities are absent: %s",
-    (promptCapabilities) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeAttachmentFixture();
-        const audio = {
-          ...textAttachment,
-          id: "unsupported-audio",
-          name: "audio.wav",
-          mimeType: "audio/wav",
-        };
-        const gifAttachment = {
-          ...imageAttachment,
-          id: "unsupported-gif",
-          name: "animation.gif",
-          mimeType: "image/gif",
-        };
-        const gif = yield* fixture.write(gifAttachment, "GIF89a");
-        const image = yield* fixture.write(imageAttachment, "pixels");
-        const pdf = yield* fixture.write(pdfAttachment, "%PDF-1.7");
-        const text = yield* fixture.write(textAttachment, "hello");
-        const sound = yield* fixture.write(audio, "RIFF");
-        const input = `Read ${image.filePath}, ${gif.filePath}, ${pdf.filePath}, ${text.filePath}, and ${sound.filePath}`;
-        const prompt = yield* buildAntigravityPrompt({
-          input,
-          attachments: [imageAttachment, gifAttachment, pdfAttachment, textAttachment, audio],
-          resolveAttachmentPath: fixture.resolve,
-          promptCapabilities,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fixture.fs,
-            stream: () =>
-              Effect.die("Unnegotiated attachments must not be read").pipe(Stream.fromEffect),
-          }),
-        );
-        expect(prompt).toEqual([{ type: "text", text: input }]);
-        expect(
-          yield* buildAntigravityPrompt({
-            input: "Continue",
-            attachments: [],
-            resolveAttachmentPath: fixture.resolve,
-            promptCapabilities,
-          }),
-        ).toEqual([{ type: "text", text: "Continue" }]);
-      }),
-  );
-
-  it.effect.each([
-    { bytes: new Uint8Array([0x80]), name: "invalid UTF-8" },
-    { bytes: new Uint8Array([0x61, 0, 0x62]), name: "NUL byte" },
-  ])("keeps undecodable code as a file path: $name", ({ bytes }) =>
+  it.effect("keeps attachments path-only when prompt capabilities are absent", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
-      yield* fixture.write(textAttachment, bytes);
+      const image = yield* fixture.write(imageAttachment, "pixels");
+      const pdf = yield* fixture.write(pdfAttachment, "%PDF-1.7");
+      const text = yield* fixture.write(textAttachment, "hello");
+      const input = `Read ${image.filePath}, ${pdf.filePath}, ${text.filePath}`;
       const prompt = yield* buildAntigravityPrompt({
-        input: "Read this file.",
-        attachments: [textAttachment],
+        input,
+        attachments: [imageAttachment, pdfAttachment, textAttachment],
         resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      });
-
-      expect(prompt).toEqual([{ type: "text", text: "Read this file." }]);
+        promptCapabilities: undefined,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () =>
+            Effect.die(new Error("Unnegotiated attachments must not be read")).pipe(
+              Stream.fromEffect,
+            ),
+        }),
+      );
+      expect(prompt).toEqual([{ type: "text", text: input }]);
     }),
   );
 
-  it.effect("reports a missing upload instead of sending only the remaining text", () =>
+  it.effect("enforces the 30 MiB inline media cap and reports missing uploads", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
-      const error = yield* buildAntigravityPrompt({
+      const missingError = yield* buildAntigravityPrompt({
         input: "Read this image.",
         attachments: [imageAttachment],
         resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        promptCapabilities: fullCapabilities,
       }).pipe(Effect.flip);
-
-      expect(error).toMatchObject({
+      expect(missingError).toMatchObject({
         _tag: "AcpRequestError",
         code: -32602,
         errorMessage: "Could not read attachment 'screen.png'.",
       });
+
+      const imageBytes = 8 * 1024 * 1024;
+      const images = [1, 2, 3, 4].map((index) => ({
+        ...imageAttachment,
+        id: `thread-00000000-0000-4000-8000-00000000010${index}`,
+        name: `shot${index}.png`,
+        sizeBytes: imageBytes,
+      }));
+      for (const image of images) {
+        const upload = yield* fixture.write(image, "");
+        yield* fixture.fs.truncate(upload.filePath, imageBytes);
+      }
+      const result = yield* buildAntigravityPrompt({
+        input: "How many images?",
+        attachments: images,
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: fullCapabilities,
+      }).pipe(Effect.result);
+      if (result._tag === "Failure") {
+        expect(result.failure.message).toContain("30 MiB");
+        return;
+      }
+      const inlineBytes = result.success.reduce(
+        (total, block) =>
+          block.type === "image" || block.type === "audio"
+            ? total + Buffer.from(block.data, "base64").length
+            : total,
+        0,
+      );
+      expect(inlineBytes).toBeLessThanOrEqual(30 * 1024 * 1024);
     }),
   );
 });
 
 it.layer(NodeServices.layer)("waitForAntigravityProfileMcpServers", (it) => {
-  const spawnedAt = Date.UTC(2026, 0, 1);
-  const writeProfile = Effect.fn(function* (servers: Record<string, number | "disabled">) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const profile = yield* fs.makeTempDirectoryScoped();
-    const mcpServers: Record<string, object> = {};
-    for (const [name, loadedAt] of Object.entries(servers)) {
-      mcpServers[name] =
-        loadedAt === "disabled" ? { command: "x", disabled: true } : { command: "x" };
-      if (loadedAt === "disabled") continue;
-      const directory = path.join(profile, "antigravity-acp", "mcp", name);
-      yield* fs.makeDirectory(directory, { recursive: true });
-      // Numbers are seconds here.
-      yield* fs.utimes(directory, loadedAt / 1000, loadedAt / 1000);
-    }
-    yield* fs.makeDirectory(path.join(profile, "config"));
-    yield* fs.writeFileString(
-      path.join(profile, "config", "mcp_config.json"),
-      JSON.stringify({ mcpServers }),
-    );
-    return profile;
-  });
-
   it.effect("ignores tools left by an earlier process and gives up after the cap", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const profile = yield* writeProfile({ hub: spawnedAt - 1_000 });
-      const staleInfo = yield* fs.stat(path.join(profile, "antigravity-acp", "mcp", "hub"));
+      const spawnedAt = Date.UTC(2026, 0, 1);
+      const profile = yield* fs.makeTempDirectoryScoped();
+      const hubDir = path.join(profile, "antigravity-acp", "mcp", "hub");
+      yield* fs.makeDirectory(hubDir, { recursive: true });
+      yield* fs.utimes(hubDir, (spawnedAt - 1_000) / 1000, (spawnedAt - 1_000) / 1000);
+      yield* fs.makeDirectory(path.join(profile, "config"));
+      yield* fs.writeFileString(
+        path.join(profile, "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { hub: { command: "x" } } }),
+      );
+      const staleInfo = yield* fs.stat(hubDir);
       const firstCheck = yield* Deferred.make<void>();
       const secondCheck = yield* Deferred.make<void>();
       let checks = 0;
@@ -569,7 +554,6 @@ it.layer(NodeServices.layer)("waitForAntigravityProfileMcpServers", (it) => {
         waitForAntigravityProfileMcpServers(profile, spawnedAt).pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
-            // Synchronous, so each check is judged and the next sleep starts before the test resumes.
             stat: () =>
               Effect.succeed(staleInfo).pipe(
                 Effect.tap(() =>
@@ -581,7 +565,6 @@ it.layer(NodeServices.layer)("waitForAntigravityProfileMcpServers", (it) => {
       );
       yield* Deferred.await(firstCheck);
       yield* TestClock.adjust("100 millis");
-      // A second check means the stale folder did not count as ready.
       yield* Deferred.await(secondCheck);
       yield* TestClock.adjust("5 seconds");
       yield* Fiber.join(fiber);

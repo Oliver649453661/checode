@@ -18,13 +18,7 @@ import {
   type PersistedComposerImageAttachment,
   useComposerDraftStore,
 } from "../../composerDraftStore";
-import {
-  LAST_USED_PROJECT_STORAGE_KEY,
-  lastUsedProjectKeySchema,
-  useHandleNewThread,
-} from "../../hooks/useHandleNewThread";
-import { scopedProjectKey } from "@cheche/client-runtime/environment";
-import { useLocalStorage } from "../../hooks/useLocalStorage";
+import type { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import { getClientSettings, useClientSettings } from "../../hooks/useSettings";
@@ -222,8 +216,11 @@ export async function deliverSnapShot(
       : await readFileAsDataUrl(image.file),
     ...(image.source ? { source: image.source } : {}),
   };
-  await store.appendPersistedAttachments(target, [image], [persisted]);
-  if (!store.getComposerDraft(target)?.persistedAttachments.some(({ id }) => id === capture.id)) {
+  const confirmed = await store.appendPersistedAttachments(target, [image], [persisted]);
+  if (
+    !confirmed ||
+    !store.getComposerDraft(target)?.persistedAttachments.some(({ id }) => id === capture.id)
+  ) {
     throw new Error(m(msg("The captured window could not be saved to the draft.")));
   }
 
@@ -238,35 +235,15 @@ export async function deliverSnapShot(
   dispatchSnapShotComposerFocus();
 }
 
-export function SnapShotCoordinator() {
-  const {
-    activeDraftThread,
-    activeThread,
-    defaultProjectRef,
-    defaultProjectFallbackReady,
-    handleNewThread,
-    routeDraftId,
-    routeThreadRef,
-  } = useHandleNewThread();
-  const [lastUsedProjectKey, setLastUsedProjectKey] = useLocalStorage(
-    LAST_USED_PROJECT_STORAGE_KEY,
-    null,
-    lastUsedProjectKeySchema,
-  );
-  const currentProject = activeThread ?? activeDraftThread;
-  const currentProjectKey = currentProject
-    ? scopedProjectKey({
-        environmentId: currentProject.environmentId,
-        projectId: currentProject.projectId,
-      })
-    : null;
-  const rememberProject = useEffectEvent((projectKey: string) => {
-    if (projectKey !== lastUsedProjectKey) setLastUsedProjectKey(projectKey);
-  });
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- Persist route changes without overwriting project choices from other tabs.
-  useEffect(() => {
-    if (currentProjectKey) rememberProject(currentProjectKey);
-  }, [currentProjectKey]);
+export function SnapShotCoordinator({
+  activeDraftThread,
+  activeThread,
+  defaultProjectRef,
+  defaultProjectFallbackReady,
+  handleNewThread,
+  routeDraftId,
+  routeThreadRef,
+}: ReturnType<typeof useHandleNewThread>) {
   const captureSound = useClientSettings((settings) =>
     settings.snapShotPlaySound ? settings.snapShotSound : null,
   );

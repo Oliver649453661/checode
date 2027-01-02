@@ -153,9 +153,30 @@ interface SelectedElement {
   element: Element;
   outline: HTMLDivElement;
   label: HTMLDivElement;
-  baselineStyles: Map<string, string>;
+  baselineStyles: Map<string, { value: string; priority: string }>;
   // Last rect measured while connected; a detached node reports 0x0.
   rect: PreviewAnnotationRect;
+}
+
+function rememberInlineStyle(
+  baseline: SelectedElement["baselineStyles"],
+  style: CSSStyleDeclaration,
+  property: string,
+): void {
+  if (baseline.has(property)) return;
+  const remember = (name: string) => {
+    const value = style.getPropertyValue(name);
+    baseline.set(name, { value, priority: style.getPropertyPriority(name) });
+    return value;
+  };
+  if (remember(property) || style.length === 0) return;
+  // A shorthand can read as empty when only some sides are set or their priorities differ.
+  // Ask the browser which longhands it changes, leaving unrelated page edits alone.
+  const expanded = document.createElement("div").style;
+  expanded.setProperty(property, "initial");
+  for (const name of Array.from(expanded)) {
+    if (!baseline.has(name)) remember(name);
+  }
 }
 
 interface AnnotationSession {
@@ -1046,13 +1067,16 @@ function startAnnotation(
     document.documentElement.setAttribute("data-checode-annotation-tool", tool);
   };
 
-  const removeSelected = (target: SelectedElement): void => {
-    if (target.element instanceof HTMLElement || target.element instanceof SVGElement) {
-      for (const [property, baseline] of target.baselineStyles) {
-        if (baseline) target.element.style.setProperty(property, baseline);
-        else target.element.style.removeProperty(property);
-      }
+  const restoreStyles = ({ element, baselineStyles }: SelectedElement): void => {
+    if (!(element instanceof HTMLElement || element instanceof SVGElement)) return;
+    for (const [property, { value, priority }] of baselineStyles) {
+      if (value) element.style.setProperty(property, value, priority);
+      else element.style.removeProperty(property);
     }
+  };
+
+  const removeSelected = (target: SelectedElement): void => {
+    restoreStyles(target);
     selected.delete(target.element);
     target.outline.remove();
     target.label.remove();
@@ -1097,9 +1121,7 @@ function startAnnotation(
     for (const target of selected.values()) {
       if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement))
         continue;
-      if (!target.baselineStyles.has(property)) {
-        target.baselineStyles.set(property, target.element.style.getPropertyValue(property));
-      }
+      rememberInlineStyle(target.baselineStyles, target.element.style, property);
       const key = `${target.id}:${property}`;
       const previousValue =
         styleChanges.get(key)?.previousValue ??
@@ -1765,22 +1787,11 @@ function startAnnotation(
     clearHoverOutline();
   };
 
-  const restoreStyles = (): void => {
-    for (const target of selected.values()) {
-      if (!(target.element instanceof HTMLElement || target.element instanceof SVGElement))
-        continue;
-      for (const [property, baseline] of target.baselineStyles) {
-        if (baseline) target.element.style.setProperty(property, baseline);
-        else target.element.style.removeProperty(property);
-      }
-    }
-  };
-
   const teardown = (notifyMain: boolean): void => {
     if (finished) return;
     finished = true;
     rootResizeObserver.disconnect();
-    restoreStyles();
+    for (const target of selected.values()) restoreStyles(target);
     window.removeEventListener("pointermove", onPointerMove, true);
     window.removeEventListener("pointerdown", onPointerDown, true);
     window.removeEventListener("pointerup", onPointerUp, true);

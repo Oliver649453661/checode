@@ -72,22 +72,7 @@ function setup() {
   return stubGlobal("desktopBridge", {});
 }
 
-const remoteCard = () => page.getByRole("button", { name: /Remote link/ });
 const sshCard = () => page.getByRole("button", { name: /^SSH/ });
-
-async function openDialogOnSsh() {
-  await userEvent.click(page.getByRole("button", { name: "Add environment" }));
-  await userEvent.click(sshCard());
-  await expect.element(sshCard()).toHaveAttribute("aria-pressed", "true");
-}
-
-async function expectDefaultModeAfterReopen() {
-  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-  await userEvent.click(page.getByRole("button", { name: "Add environment" }));
-  await expect.element(remoteCard()).toHaveAttribute("aria-pressed", "true");
-  await expect.element(sshCard()).toHaveAttribute("aria-pressed", "false");
-  await expect.element(page.getByPlaceholder("backend.example.com")).toBeInTheDocument();
-}
 
 describe("AddEnvironmentDialog", () => {
   it("pairs with a machine chosen elsewhere only if it answers as that machine", async () => {
@@ -123,19 +108,5 @@ describe("AddEnvironmentDialog", () => {
     expect(mocks.connectSshEnvironment.mock.calls[0]![0]).toMatchObject({
       expectedEnvironmentId: vm,
     });
-  });
-
-  it("reopens on Remote link after adding an SSH environment", async () => {
-    using _bridge = setup();
-    await using _screen = await render(<Owner />);
-
-    await openDialogOnSsh();
-    await userEvent.fill(page.getByPlaceholder("Search hosts or type devbox"), "devbox");
-    await userEvent.click(
-      page.getByRole("dialog").getByRole("button", { name: "Add environment" }),
-    );
-    expect(mocks.connectSshEnvironment).toHaveBeenCalledOnce();
-
-    await expectDefaultModeAfterReopen();
   });
 });

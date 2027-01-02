@@ -16,6 +16,7 @@ import {
   type IssueTrackerApi,
 } from "@cheche/source-control-core/server/IssueTracker";
 
+import type { PullRequestProviderApi } from "@cheche/source-control-core/server/PullRequestProvider";
 import * as GitHubRest from "./GitHubRest.ts";
 import { readIssueTemplates } from "./gitHubIssueTemplates.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
@@ -25,6 +26,8 @@ import { AddReaction, RemoveReaction } from "./pullRequestMutations.graphql.ts";
 import { gitHubReactionContent } from "./gitHubPullRequestJson.ts";
 import {
   ISSUE_STATES,
+  issueBlockers,
+  toLabels,
   planningStatusesOf,
   toPlanningState,
   decodeCreatedIssueJson,
@@ -59,7 +62,9 @@ const isResponseError = Schema.is(GitHubRequestPolicy.GitHubApiResponseError);
 const statusesRefused = (error: IssueTrackerError) =>
   isResponseError(error.cause) &&
   (error.cause.githubErrors ?? []).some((message) =>
-    /planningStatus|viewerCanSetStatus|\bstatus\b/i.test(message),
+    /planningStatus|viewerCanSetStatus|issueDependenciesSummary|blockedBy|\bstatus\b/i.test(
+      message,
+    ),
   );
 
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
@@ -96,9 +101,8 @@ function searchQuery(
     "is:issue",
     `repo:${input.scope.trim()}`,
     ...(input.state === "all" ? [] : [`is:${input.state}`]),
-    ...(input.involvement === "all"
-      ? []
-      : [`${INVOLVEMENT_QUALIFIER[input.involvement]}:${input.viewer}`]),
+    // A host can have a different viewer for each repository.
+    ...(input.involvement === "all" ? [] : [`${INVOLVEMENT_QUALIFIER[input.involvement]}:@me`]),
     ...(input.labels ?? []).map((label) => `label:${quotedTerm(label)}`),
     ...(input.assignee === undefined ? [] : [`assignee:${quotedTerm(input.assignee)}`]),
     `sort:${input.sort}-desc`,
@@ -141,6 +145,7 @@ const group = GraphQLGroup.merge(
 
 export const make = Effect.gen(function* () {
   const api = yield* GitHubRest.GitHubRest;
+  const policy = yield* GitHubRequestPolicy.GitHubRequestPolicy;
   const client = yield* GraphQLClient.make(group).pipe(Effect.provide(GitHubGraphQlClient.layer));
 
   const fail =
@@ -232,14 +237,17 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  return {
+  const tracker = {
     kind: KIND,
     capabilities: CAPABILITIES,
 
     getViewer: (input) =>
-      client.IssueViewer({}).pipe(
-        graphql(input.host, "getViewer"),
-        Effect.map(({ viewer }) => viewer.login),
+      api.withRepositoryAccount(
+        { host: input.host, repository: input.scope ?? null },
+        client.IssueViewer({}).pipe(
+          graphql(input.host, "getViewer"),
+          Effect.map(({ viewer }) => viewer.login),
+        ),
       ),
 
     listIssues: (input) =>
@@ -389,12 +397,33 @@ export const make = Effect.gen(function* () {
 
     getIssueLink: Effect.fn("GitHubIssueTracker.getIssueLink")(function* (input) {
       const { owner, name, number } = yield* issue(input, "getIssue");
-      const result = yield* client
-        .IssueLinkMetadata({ owner, name, number })
-        .pipe(graphql(input.host, "getIssue"));
-      const found = result.repository?.issue;
+      const variables = { owner, name, number };
+      const legacy = client.IssueLinkMetadata(variables).pipe(
+        graphql(input.host, "getIssue"),
+        Effect.map((result) => ({ found: result.repository?.issue, blockers: {} })),
+      );
+      const { found, blockers } = yield* asksStatuses(input.host)
+        ? client.IssueLinkWithDependencies(variables).pipe(
+            graphql(input.host, "getIssue"),
+            Effect.map((result) => {
+              const found = result.repository?.issue;
+              return {
+                found,
+                blockers: issueBlockers(found?.issueDependenciesSummary.blockedBy, found?.state),
+              };
+            }),
+            Effect.catchIf(statusesRefused, () => legacy),
+          )
+        : legacy;
       if (found == null) return yield* notFound("getIssue");
-      return { displayKey: `#${found.number}`, title: found.title, url: found.url };
+      return {
+        displayKey: "#" + found.number,
+        title: found.title,
+        url: found.url,
+        kind: "issue" as const,
+        labels: toLabels(found.labels?.nodes),
+        ...blockers,
+      };
     }),
 
     getComments: (input) =>
@@ -598,4 +627,27 @@ export const make = Effect.gen(function* () {
         ),
       ),
   } satisfies IssueTrackerApi;
+
+  const inRepository =
+    <I extends { readonly host: string; readonly scope: string }, A>(
+      operation: (input: I) => Effect.Effect<A, IssueTrackerError>,
+    ) =>
+    (input: I) =>
+      api.withRepositoryAccount({ host: input.host, repository: input.scope }, operation(input));
+
+  return {
+    ...tracker,
+    credentialScope: ({ host, repository }) => policy.credentialScope(host, repository),
+    listIssues: inRepository(tracker.listIssues),
+    getIssue: inRepository(tracker.getIssue),
+    getIssueLink: inRepository(tracker.getIssueLink),
+    getComments: inRepository(tracker.getComments),
+    create: inRepository(tracker.create),
+    comment: inRepository(tracker.comment),
+    update: inRepository(tracker.update),
+    setState: inRepository(tracker.setState),
+    setReaction: inRepository(tracker.setReaction),
+    listTemplates: inRepository(tracker.listTemplates),
+    listCandidates: inRepository(tracker.listCandidates),
+  } satisfies IssueTrackerApi & Pick<PullRequestProviderApi, "credentialScope">;
 });

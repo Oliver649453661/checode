@@ -133,6 +133,15 @@ const nodeBinDirOf = (nodePath: string): string => {
 const backendChildEnvPatch = (): Record<string, string | undefined> =>
   Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
 
+// Windows can add its Detectors* layers to the app's own process. Inherited by an agent's commands,
+// they make headless Edge relaunch itself under another PID. Other layers are the user's choice.
+const withoutWindowsDetectorLayers = (compatLayer: string | undefined): string | undefined =>
+  compatLayer
+    ?.trim()
+    .split(/\s+/)
+    .filter((layer) => layer.length > 0 && !/^Detectors/i.test(layer))
+    .join(" ") || undefined;
+
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
   return slashIndex === -1 ? entry : entry.slice(0, slashIndex);
@@ -147,11 +156,11 @@ const mergeWslEnv = (
   const seenNames = new Set(
     existing
       .split(":")
-      .map((entry) => getWslEnvEntryName(entry.trim()))
+      .map((entry) => getWslEnvEntryName(entry.trim()).toUpperCase())
       .filter((name) => name.length > 0),
   );
 
-  const additions = forwardedEnvNames.filter((name) => !seenNames.has(name));
+  const additions = forwardedEnvNames.filter((name) => !seenNames.has(name.toUpperCase()));
 
   // Preserve empty segments and duplicates in the user's WSLENV; only append required variables.
   const parts = [existing, ...additions].filter((part) => part.length > 0);
@@ -342,15 +351,6 @@ const runWslPreflight = Effect.fn("desktop.backendConfiguration.wslPreflight")(f
   const wslServerTree = yield* DesktopWslServerTree.DesktopWslServerTree;
   const fileSystem = yield* FileSystem.FileSystem;
 
-  const wslAvailable = yield* wslEnv.isAvailable;
-  if (!wslAvailable) {
-    return {
-      _tag: "Failed",
-      reason: "WSL is not available on this system",
-      fatal: false,
-    } as const;
-  }
-
   const distroProbe = yield* wslEnv.probeDistros.pipe(
     Effect.map((distros) => ({ _tag: "Success", distros }) as const),
     Effect.catch((error) => Effect.succeed({ _tag: "Failure", error } as const)),
@@ -540,6 +540,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const hostEnv = yield* HostProcess.Environment;
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -577,6 +578,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       cwd: environment.backendCwd,
       env: {
         ...backendChildEnvPatch(),
+        __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
         CHECODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         CHECODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
@@ -657,24 +659,34 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     );
   }
 
-  const preflight = yield* runWslPreflight({
-    distro: input.distro,
-    runtimeArchive:
-      archiveHash === null
-        ? null
-        : {
-            windowsPath: archivePath,
-            runtimeId: `sha256-${archiveHash}`,
-            sha256: archiveHash,
-          },
-    allowBuild: !environment.isPackaged,
-  });
+  // Rechecked on every start: each step below runs wsl.exe, which prompts to install a missing WSL.
+  const wslAvailable = yield* wslEnvironment.recheckAvailability;
+  const preflight = wslAvailable
+    ? yield* runWslPreflight({
+        distro: input.distro,
+        runtimeArchive:
+          archiveHash === null
+            ? null
+            : {
+                windowsPath: archivePath,
+                runtimeId: `sha256-${archiveHash}`,
+                sha256: archiveHash,
+              },
+        allowBuild: !environment.isPackaged,
+      })
+    : ({
+        _tag: "Failed",
+        reason: "WSL is not available on this system",
+        fatal: false,
+      } satisfies WslPreflightFailure);
 
   // Pin the preflight distro so a default change cannot race backend startup.
   const runningDistro = preflight._tag === "Ready" ? preflight.runningDistro : null;
   const distroForConfig = runningDistro ?? input.distro;
 
-  const distroIp = yield* wslEnvironment.getDistroIp(distroForConfig);
+  const distroIp = wslAvailable
+    ? yield* wslEnvironment.getDistroIp(distroForConfig)
+    : Option.none<string>();
   const usesSharedNetworkStack = Option.match(distroIp, {
     onNone: () => false,
     onSome: (ip) => isLocalHostIpv4(ip),
@@ -696,11 +708,23 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   }
 
   const parentEnvWithoutCheHome: Record<string, string | undefined> = {};
+  let existingWslEnv: string | undefined;
   for (const [key, value] of Object.entries(env)) {
-    if (key === "CHECODE_DATA_HOME" || key === "CHECODE_HOME" || key === "CHE_HOME") continue;
+    const upperKey = key.toUpperCase();
+    if (
+      upperKey === "CHECODE_DATA_HOME" ||
+      upperKey === "CHECODE_HOME" ||
+      upperKey === "CHE_HOME"
+    ) {
+      continue;
+    }
+    if (upperKey === "WSLENV") {
+      existingWslEnv = value;
+      continue;
+    }
     parentEnvWithoutCheHome[key] = value;
   }
-  const wslEnv = mergeWslEnv(parentEnvWithoutCheHome.WSLENV, forwardedEnvNames);
+  const wslEnv = mergeWslEnv(existingWslEnv, forwardedEnvNames);
 
   const baseConfig = {
     executablePath: "wsl.exe",
@@ -767,6 +791,8 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "~",
       "--exec",
       "env",
+      "-u",
+      "SHELL",
       `PATH=${launchPath}`,
       ...(preflight.cheHome === null ? [] : [`CHECODE_HOME=${preflight.cheHome}`]),
       ...command,
@@ -860,7 +886,9 @@ export const make = Effect.gen(function* () {
       [serverExposure.backendConfig, settings.get, sharedInputs, makeLaunchReadiness],
       { concurrency: "unbounded" },
     );
-    yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
+    if (yield* wslEnvironment.recheckAvailability) {
+      yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
+    }
     return yield* resolveWslStartConfig({
       ...shared,
       port: backendExposure.port,
@@ -913,7 +941,7 @@ export const make = Effect.gen(function* () {
     const persistedSettings = yield* settings.get;
     const wslRequested = persistedSettings.wslOnly && persistedSettings.wslBackendEnabled;
     // When WSL is unavailable its controls are hidden; fall back to Windows to keep recovery possible.
-    const useWsl = wslRequested && (yield* wslEnvironment.isAvailable);
+    const useWsl = wslRequested && (yield* wslEnvironment.recheckAvailability);
     return { useWsl, wslRequested, distro: persistedSettings.wslDistro };
   });
   // The window bootstrap reads labels in synchronous IPC. Probe only when WSL is requested,

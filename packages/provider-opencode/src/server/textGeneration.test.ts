@@ -206,15 +206,6 @@ const layerOpenCodeTextGenerationTest = Layer.succeed(
   Layer.provideMerge(NodeServices.layer),
 );
 
-const layerOpenCodeTextGenerationExistingServerTest = Layer.succeed(
-  OpenCodeRuntime.OpenCodeRuntime,
-  OpenCodeRuntimeTestDouble,
-).pipe(
-  Layer.provideMerge(TestProviderHost.layer()),
-  Layer.provideMerge(NetService.layer),
-  Layer.provideMerge(NodeServices.layer),
-);
-
 const DEFAULT_OPENCODE_SETTINGS = Schema.decodeSync(OpenCodeSettings)({
   binaryPath: "fake-opencode",
 });
@@ -384,13 +375,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
           },
         };
 
-        const result = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/opencode-reuse",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-        });
+        const result = yield* textGeneration.generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT);
 
         expect(result).toEqual({
           subject: "Tighten OpenCode parsing",
@@ -401,7 +386,7 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
   );
 });
 
-it.layer(layerOpenCodeTextGenerationExistingServerTest)(
+it.layer(layerOpenCodeTextGenerationTest)(
   "OpenCodeTextGeneration with configured server URL",
   (it) => {
     it.effect("does not send a local environment password to a configured server", () =>
@@ -419,20 +404,8 @@ it.layer(layerOpenCodeTextGenerationExistingServerTest)(
     it.effect("reuses a configured OpenCode server URL without spawning or applying idle TTL", () =>
       withOpenCodeTextGeneration(EXISTING_SERVER_OPENCODE_SETTINGS, (textGeneration) =>
         Effect.gen(function* () {
-          yield* textGeneration.generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/opencode-reuse",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-          });
-          yield* textGeneration.generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/opencode-reuse",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-          });
+          yield* textGeneration.generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT);
+          yield* textGeneration.generateCommitMessage(DEFAULT_COMMIT_MESSAGE_INPUT);
 
           expect(runtimeMock.state.startCalls).toEqual([]);
           expect(runtimeMock.state.sessionCalls).toEqual([

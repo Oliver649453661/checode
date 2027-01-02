@@ -1,39 +1,17 @@
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@cheche/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@cheche/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
+import { type Thread } from "./types";
 import { makeThreadFixture } from "./test-fixtures";
 import { getOrphanedWorktreePathForThread } from "./worktreeCleanup";
 
-const localEnvironmentId = EnvironmentId.make("environment-local");
-
-function makeThread(overrides: Partial<Thread> = {}): Thread {
-  return makeThreadFixture({
+const makeThread = (overrides: Partial<Thread> = {}): Thread =>
+  makeThreadFixture({
     id: ThreadId.make("thread-1"),
-    environmentId: localEnvironmentId,
+    environmentId: EnvironmentId.make("environment-local"),
     projectId: ProjectId.make("project-1"),
-    title: "Thread",
-    modelSelection: {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "gpt-5.3-codex",
-    },
-    runtimeMode: DEFAULT_RUNTIME_MODE,
-    interactionMode: DEFAULT_INTERACTION_MODE,
-    runtime: null,
-    messages: [],
-    proposedPlans: [],
-    createdAt: "2026-02-13T00:00:00.000Z",
-    updatedAt: "2026-02-13T00:00:00.000Z",
-    archivedAt: null,
-    settledOverride: null,
-    settledAt: null,
-    deletedAt: null,
-    latestRun: null,
-    branch: null,
-    worktreePath: null,
     ...overrides,
   });
-}
 
 describe("getOrphanedWorktreePathForThread", () => {
   it("returns null when another thread links to the same worktree", () => {

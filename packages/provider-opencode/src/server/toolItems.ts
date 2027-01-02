@@ -94,6 +94,14 @@ function recordText(input: Record<string, unknown>, ...keys: ReadonlyArray<strin
   return undefined;
 }
 
+function singlePatchPath(input: Record<string, unknown>) {
+  const patch = recordText(input, "patchText");
+  if (!patch || /^\*\*\* Move to:/m.test(patch)) return undefined;
+  const [first, second] = patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:(.*)/gm);
+  if (second) return undefined;
+  return first?.[1]?.trim() || undefined;
+}
+
 // Native apply_patch takes only patch text; the changed paths arrive in completed metadata.
 function applyPatchChanges(metadata: unknown) {
   const files = (metadata as { readonly files?: unknown } | null | undefined)?.files;
@@ -315,14 +323,21 @@ export function openCodeToolTurnItem(
       const diffStr =
         recordString(tool.completedMetadata, "diff", "patch") ??
         (base.status === "failed" && output?.trim() ? output : undefined);
-      const files = tool.name === "apply_patch" ? applyPatchChanges(tool.completedMetadata) : [];
+      const isPatch = tool.name === "apply_patch" || tool.name === "patch";
+      const files = isPatch ? applyPatchChanges(tool.completedMetadata) : [];
       // Clients read the diff of a lone add or delete change as raw file contents.
       const lone = files.length === 1 && ["add", "delete"].includes(files[0]?.operation ?? "");
       const changes = lone ? [] : files;
       return {
         ...base,
         type: "file_change",
-        fileName: recordString(input, "filePath", "path", "file") ?? files[0]?.path ?? tool.name,
+        fileName:
+          recordString(input, "filePath", "path", "file") ??
+          files[0]?.path ??
+          (isPatch && (base.status === "running" || base.status === "failed")
+            ? singlePatchPath(input)
+            : undefined) ??
+          tool.name,
         ...(oldStr === undefined ? {} : { oldStr }),
         ...(newStr === undefined ? {} : { newStr }),
         ...(diffStr === undefined ? {} : { diffStr }),

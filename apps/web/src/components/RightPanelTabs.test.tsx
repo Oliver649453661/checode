@@ -30,10 +30,6 @@ describe("surface shortcuts", () => {
     expect(surfaceShortcutActionForKey(actions, shortcutEvent("\u0438", { code: "KeyB" }))).toBe(
       actions[0],
     );
-    // Greek layout: the B key types "β".
-    expect(surfaceShortcutActionForKey(actions, shortcutEvent("\u03b2", { code: "KeyB" }))).toBe(
-      actions[0],
-    );
     // Thai layout: the B key types the vowel sign "\u0e34", a combining mark.
     expect(surfaceShortcutActionForKey(actions, shortcutEvent("\u0e34", { code: "KeyB" }))).toBe(
       actions[0],

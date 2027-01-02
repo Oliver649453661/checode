@@ -7,6 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -58,6 +59,8 @@ const clerkRequest = Effect.fn(function* (
 describe("Clerk webhook", () => {
   it.effect("records a deletion only for a signed user.deleted event", () => {
     const requested: Array<string> = [];
+    const pending: Array<{ readonly userId: string; readonly notifyEmail?: string | undefined }> =
+      [];
     const respond = (request: ReturnType<typeof clerkRequest>) =>
       request.pipe(
         Effect.flatMap(AccountDeletion.handleClerkWebhook),
@@ -98,12 +101,26 @@ describe("Clerk webhook", () => {
       Effect.provideService(RelayConfiguration.RelayConfiguration, config),
       Effect.provide(
         Layer.mergeAll(
-          Layer.mock(AccountDeletion.AccountDeletion, {
-            request: ({ userId, notifyEmail }) =>
-              Effect.sync(
-                () => void requested.push([userId, notifyEmail].filter(Boolean).join(" ")),
-              ),
-          }),
+          Layer.succeed(
+            AccountDeletion.AccountDeletion,
+            AccountDeletion.AccountDeletion.of({
+              request: (input) =>
+                Effect.sync(() => {
+                  pending.push(input);
+                  requested.push([input.userId, input.notifyEmail].filter(Boolean).join(" "));
+                }),
+              deleteAccount: ({ userId }) =>
+                Effect.sync(() => {
+                  const index = pending.findIndex((entry) => entry.userId === userId);
+                  if (index !== -1) pending.splice(index, 1);
+                }),
+              processPending: Effect.sync(() => {
+                const completed = pending.length;
+                pending.length = 0;
+                return { completed, failed: 0 };
+              }),
+            }),
+          ),
           Mac.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto)),
         ),
       ),
@@ -111,12 +128,17 @@ describe("Clerk webhook", () => {
   });
 });
 
-const layerAccountDeletionTest = (fakeDb: RelayDb.RelayDb["Service"], calls: Array<string>) =>
-  AccountDeletion.layer.pipe(
+const layerAccountDeletionTest = (fakeDb: RelayDb.RelayDb["Service"], calls: Array<string>) => {
+  const links = new Map<string, EnvironmentLinks.RelayLinkedEnvironmentRecord>();
+  const credentials = new Map<string, { environmentId: string; environmentPublicKey: string }>();
+  const held = new Map<string, Array<unknown>>();
+  const allocations = new Map<string, { userId: string; environmentId: string }>();
+  return AccountDeletion.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.mock(AccountEmails.AccountEmails, {
-          sendDeletionNotice: ({ to }) =>
+        AccountEmails.layer({
+          from: "noreply@mail.example.test",
+          send: ({ to }) =>
             to.startsWith("bounce")
               ? Effect.fail(new AccountEmails.AccountEmailFailed({ cause: new Error("rejected") }))
               : Effect.sync(() => void calls.push(`notice ${to}`)),
@@ -124,24 +146,115 @@ const layerAccountDeletionTest = (fakeDb: RelayDb.RelayDb["Service"], calls: Arr
         Layer.succeed(RelayDb.RelayDb, fakeDb),
         Layer.succeed(RelayDb.RelayTransactions, { withTransaction: (effect) => effect }),
         Layer.succeed(RelayConfiguration.RelayConfiguration, config),
-        Layer.mock(EnvironmentLinks.EnvironmentLinks, {
-          getForUser: () => Effect.succeed(null),
-        }),
-        Layer.mock(EnvironmentCredentials.EnvironmentCredentials, {}),
-        Layer.mock(HookInbox.HookInbox, {
-          clear: ({ endpointKey }) => Effect.sync(() => void calls.push(`clear ${endpointKey}`)),
-        }),
-        Layer.mock(ManagedEndpointProvider.ManagedEndpointProvider, {
-          prepareDeprovision: () => Effect.succeed(null),
-          deprovision: ({ environmentId }) =>
-            Effect.sync(() => {
-              calls.push(`deprovision ${environmentId}`);
-              return true;
-            }),
-        }),
+        Layer.succeed(
+          EnvironmentLinks.EnvironmentLinks,
+          EnvironmentLinks.EnvironmentLinks.of({
+            upsert: ({ userId, proof, endpoint }) =>
+              Effect.sync(() => {
+                links.set(`${userId}:${proof.environmentId}`, {
+                  environmentId: proof.environmentId,
+                  label: proof.descriptor.label,
+                  endpoint,
+                  environmentPublicKey: proof.environmentPublicKey,
+                  linkedAt: "2026-11-24T11:00:00.000Z",
+                });
+              }),
+            listDeliveryUsersForEnvironment: () => Effect.succeed([]),
+            listForUser: ({ userId }) =>
+              Effect.succeed(
+                [...links.entries()]
+                  .filter(([key]) => key.startsWith(`${userId}:`))
+                  .map(([, link]) => link),
+              ),
+            getForUser: ({ userId, environmentId }) =>
+              Effect.succeed(links.get(`${userId}:${environmentId}`) ?? null),
+            findActiveManagedForEnvironment: () => Effect.succeed([]),
+            setHoldWebhooksWhileOffline: () => Effect.void,
+            updateLiveActivityPreference: ({ userId, environmentId }) =>
+              Effect.succeed(links.has(`${userId}:${environmentId}`)),
+            revokeForUser: ({ userId, environmentId }) =>
+              Effect.sync(() => links.delete(`${userId}:${environmentId}`)),
+          }),
+        ),
+        Layer.succeed(
+          EnvironmentCredentials.EnvironmentCredentials,
+          EnvironmentCredentials.EnvironmentCredentials.of({
+            create: ({ environmentId, environmentPublicKey }) =>
+              Effect.sync(() => {
+                const token = `t3env_${credentials.size + 1}`;
+                credentials.set(token, { environmentId, environmentPublicKey });
+                return token;
+              }),
+            authenticate: (token) =>
+              Effect.sync(() => {
+                const found = credentials.get(token);
+                return Option.fromNullishOr(found ? { credentialId: token, ...found } : null);
+              }),
+            revokeForEnvironmentPublicKey: ({ environmentId, environmentPublicKey }) =>
+              Effect.sync(() => {
+                let removed = false;
+                for (const [token, entry] of credentials) {
+                  if (
+                    entry.environmentId === environmentId &&
+                    entry.environmentPublicKey === environmentPublicKey
+                  ) {
+                    credentials.delete(token);
+                    removed = true;
+                  }
+                }
+                return removed;
+              }),
+          }),
+        ),
+        Layer.succeed(
+          HookInbox.HookInbox,
+          HookInbox.HookInbox.of({
+            hold: ({ endpointKey, hook }) =>
+              Effect.sync(() => {
+                const entries = held.get(endpointKey) ?? [];
+                entries.push(hook);
+                held.set(endpointKey, entries);
+                return true;
+              }),
+            wake: ({ endpointKey }) => Effect.sync(() => (held.get(endpointKey)?.length ?? 0) > 0),
+            clear: ({ endpointKey }) =>
+              Effect.sync(() => {
+                calls.push(`clear ${endpointKey}`);
+                held.delete(endpointKey);
+              }),
+          }),
+        ),
+        Layer.succeed(
+          ManagedEndpointProvider.ManagedEndpointProvider,
+          ManagedEndpointProvider.ManagedEndpointProvider.of({
+            provision: ({ userId, environmentId }) =>
+              Effect.sync(() => {
+                allocations.set(`${userId}:${environmentId}`, { userId, environmentId });
+                return {
+                  endpoint: {
+                    httpBaseUrl: `https://${environmentId}.example.test/`,
+                    wsBaseUrl: `wss://${environmentId}.example.test/ws`,
+                    providerKind: "cloudflare_tunnel",
+                  },
+                  runtime: { providerKind: "cloudflare_tunnel", connectorToken: "token" },
+                };
+              }),
+            reconcileOrigin: () => Effect.succeed("ready"),
+            prepareDeprovision: () => Effect.succeed(null),
+            deprovision: ({ userId, environmentId }) =>
+              Effect.sync(() => {
+                calls.push(`deprovision ${environmentId}`);
+                allocations.delete(`${userId}:${environmentId}`);
+                return true;
+              }),
+            release: ({ userId, environmentId }) =>
+              Effect.sync(() => allocations.delete(`${userId}:${environmentId}`)),
+          }),
+        ),
       ),
     ),
   );
+};
 
 const dialect = new PgDialect();
 const params = (condition: SQL | undefined) =>

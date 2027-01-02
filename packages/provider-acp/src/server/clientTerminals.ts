@@ -1,4 +1,3 @@
-import * as Channel from "effect/Channel";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -30,39 +29,94 @@ const terminalRequestError = (message: string, cause?: unknown) =>
     cause === undefined ? {} : { cause },
   );
 
+const CHUNK_COMPACT_HEAD_THRESHOLD = 64;
+const EMPTY_BYTES = new Uint8Array(0);
+
 interface OutputBufferState {
   chunks: Array<Uint8Array>;
+  head: number;
   bytes: number;
   truncated: boolean;
   readonly limit: number;
 }
 
-function trimOutputStart(state: OutputBufferState, bytes: number): void {
+function utf8ExpectedLength(leadByte: number): number {
+  if ((leadByte & 0xe0) === 0xc0) return leadByte >= 0xc2 ? 2 : 1;
+  if ((leadByte & 0xf0) === 0xe0) return 3;
+  if ((leadByte & 0xf8) === 0xf0) return leadByte <= 0xf4 ? 4 : 1;
+  return 1;
+}
+
+/** Keeps each pipe's multi-byte UTF-8 sequences whole without UTF-16 decode/encode round-trips. */
+function splitCompleteUtf8(
+  pending: Uint8Array,
+  chunk: Uint8Array,
+): { readonly emit: Uint8Array; readonly nextPending: Uint8Array } {
+  const bytes = pending.byteLength === 0 ? chunk : NodeBuffer.Buffer.concat([pending, chunk]);
+  const length = bytes.byteLength;
+  if (length === 0 || bytes[length - 1]! < 0x80) {
+    return { emit: bytes, nextPending: EMPTY_BYTES };
+  }
+  // Walk back over at most 3 continuation bytes to inspect the trailing lead byte.
+  let leadIndex = length - 1;
+  const minIndex = Math.max(0, length - 4);
+  while (leadIndex > minIndex && (bytes[leadIndex]! & 0xc0) === 0x80) {
+    leadIndex -= 1;
+  }
+  const lead = bytes[leadIndex]!;
+  if ((lead & 0xc0) === 0x80 || lead < 0x80) {
+    return { emit: bytes, nextPending: EMPTY_BYTES };
+  }
+  const expected = utf8ExpectedLength(lead);
+  if (length - leadIndex < expected) {
+    return {
+      emit: bytes.subarray(0, leadIndex),
+      nextPending: bytes.slice(leadIndex),
+    };
+  }
+  return { emit: bytes, nextPending: EMPTY_BYTES };
+}
+
+function trimOutputStart(state: OutputBufferState, bytes: number): number {
   let remaining = Math.min(bytes, state.bytes);
-  while (remaining > 0) {
-    const head = state.chunks[0]!;
+  const trimmed = remaining;
+  while (remaining > 0 && state.head < state.chunks.length) {
+    const head = state.chunks[state.head]!;
     if (head.byteLength <= remaining) {
-      state.chunks.shift();
+      state.head += 1;
       state.bytes -= head.byteLength;
       remaining -= head.byteLength;
     } else {
-      state.chunks[0] = head.subarray(remaining);
+      state.chunks[state.head] = head.subarray(remaining);
       state.bytes -= remaining;
       remaining = 0;
     }
     state.truncated = true;
   }
+  if (state.head >= state.chunks.length) {
+    state.chunks = [];
+    state.head = 0;
+  } else if (state.head > CHUNK_COMPACT_HEAD_THRESHOLD && state.head * 2 >= state.chunks.length) {
+    state.chunks = state.chunks.slice(state.head);
+    state.head = 0;
+  }
+  return trimmed;
 }
 
-function appendOutput(state: OutputBufferState, chunk: Uint8Array): void {
+function appendOutput(state: OutputBufferState, chunk: Uint8Array): number {
+  if (chunk.byteLength === 0) return 0;
   state.chunks.push(chunk);
   state.bytes += chunk.byteLength;
   // The spec requires truncation from the beginning of the output.
-  if (state.bytes > state.limit) trimOutputStart(state, state.bytes - state.limit);
+  if (state.bytes > state.limit) {
+    return chunk.byteLength - trimOutputStart(state, state.bytes - state.limit);
+  }
+  return chunk.byteLength;
 }
 
 function readOutput(state: OutputBufferState): string {
-  let combined: Uint8Array = NodeBuffer.Buffer.concat(state.chunks, state.bytes);
+  const activeChunks = state.head === 0 ? state.chunks : state.chunks.slice(state.head);
+  let combined: Uint8Array = NodeBuffer.Buffer.concat(activeChunks, state.bytes);
   if (state.truncated) {
     // The spec requires truncation at a UTF-8 character boundary.
     let start = 0;
@@ -71,7 +125,11 @@ function readOutput(state: OutputBufferState): string {
     }
     combined = combined.subarray(start);
   }
-  return NodeBuffer.Buffer.from(combined).toString("utf8");
+  return (
+    NodeBuffer.Buffer.isBuffer(combined)
+      ? combined
+      : NodeBuffer.Buffer.from(combined.buffer, combined.byteOffset, combined.byteLength)
+  ).toString("utf8");
 }
 
 function terminalExitSignal(error: unknown): string | null {
@@ -95,6 +153,7 @@ interface ManagedAcpTerminal {
   readonly exit: Deferred.Deferred<EffectAcpSchema.WaitForTerminalExitResponse>;
   readonly kill: Effect.Effect<void>;
   readonly dispose: Effect.Effect<void>;
+  pumps: readonly [Fiber.Fiber<void, never>, Fiber.Fiber<void, never>] | undefined;
   exitStatus: EffectAcpSchema.TerminalExitStatus | undefined;
   released: boolean;
 }
@@ -194,30 +253,43 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
   const creationPermit = yield* Semaphore.make(1);
   const terminals = new Map<string, ManagedAcpTerminal>();
   let nextTerminalNumber = 1;
+  let totalBufferedBytes = 0;
+  let cachedWindowsGit:
+    | { readonly pathKey: string; readonly executable: string | undefined }
+    | undefined;
 
   const enforceTotalOutputLimit = (): void => {
-    let excess =
-      Array.from(terminals.values()).reduce((total, terminal) => total + terminal.buffer.bytes, 0) -
-      MAX_RETAINED_OUTPUT_BYTES;
+    let excess = totalBufferedBytes - MAX_RETAINED_OUTPUT_BYTES;
     if (excess <= 0) return;
     for (const terminal of terminals.values()) {
-      const before = terminal.buffer.bytes;
-      trimOutputStart(terminal.buffer, excess);
-      excess -= before - terminal.buffer.bytes;
+      const trimmed = trimOutputStart(terminal.buffer, excess);
+      totalBufferedBytes -= trimmed;
+      excess -= trimmed;
       if (excess <= 0) return;
     }
   };
 
-  const pruneReleasedSnapshots = (): void => {
-    const released = Array.from(terminals.values()).filter((terminal) => terminal.released);
-    let retainedBytes = released.reduce((total, terminal) => total + terminal.buffer.bytes, 0);
-    while (released.length > MAX_RETAINED_TERMINALS || retainedBytes > MAX_RETAINED_OUTPUT_BYTES) {
-      const terminal = released.shift();
-      if (terminal === undefined) break;
-      retainedBytes -= terminal.buffer.bytes;
-      terminals.delete(terminal.terminalId);
-    }
-  };
+  const pruneReleasedSnapshots = (): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const released = Array.from(terminals.values()).filter((terminal) => terminal.released);
+      let retainedBytes = released.reduce((total, terminal) => total + terminal.buffer.bytes, 0);
+      const evictedPumps: Array<Fiber.Fiber<void, never>> = [];
+      while (
+        released.length > MAX_RETAINED_TERMINALS ||
+        retainedBytes > MAX_RETAINED_OUTPUT_BYTES
+      ) {
+        const terminal = released.shift();
+        if (terminal === undefined) break;
+        retainedBytes -= terminal.buffer.bytes;
+        totalBufferedBytes -= terminal.buffer.bytes;
+        terminals.delete(terminal.terminalId);
+        if (terminal.pumps !== undefined) {
+          evictedPumps.push(...terminal.pumps);
+          terminal.pumps = undefined;
+        }
+      }
+      return evictedPumps.length === 0 ? Effect.void : Fiber.interruptAll(evictedPumps);
+    });
 
   const requireTerminal = (
     sessionId: string,
@@ -264,10 +336,20 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
               .map(({ name, value }) => [name, value] as const),
           ]);
           // Agents that send shell source write bash; Node's shell on Windows is cmd.exe.
-          const gitExecutable =
-            isWindows && options.shellCommands === true
-              ? yield* Effect.promise(async () => resolveExecutable("git", "win32", environment))
-              : undefined;
+          let gitExecutable: string | undefined;
+          if (isWindows && options.shellCommands === true) {
+            const pathKey = (
+              Object.entries(environment).find(([name]) => name.toUpperCase() === "PATH")?.[1] ?? ""
+            ).toLowerCase();
+            if (cachedWindowsGit?.pathKey === pathKey) {
+              gitExecutable = cachedWindowsGit.executable;
+            } else {
+              gitExecutable = yield* Effect.promise(async () =>
+                resolveExecutable("git", "win32", environment),
+              );
+              cachedWindowsGit = { pathKey, executable: gitExecutable };
+            }
+          }
           const posixShell =
             gitExecutable === undefined ? undefined : gitForWindowsBash(gitExecutable);
           const terminalScope = yield* Scope.make();
@@ -306,6 +388,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             commandLine: [request.command, ...(request.args ?? [])].join(" "),
             buffer: {
               chunks: [],
+              head: 0,
               bytes: 0,
               truncated: false,
               limit: Math.min(
@@ -318,26 +401,43 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             // an explicit kill must pass it or a SIGTERM-ignoring command never exits.
             kill: child.kill({ forceKillAfter }).pipe(Effect.ignore),
             dispose: Scope.close(terminalScope, Exit.void).pipe(Effect.ignore),
+            pumps: undefined,
             exitStatus: undefined,
             released: false,
           };
           terminals.set(terminalId, record);
 
           const pump = (stream: typeof child.stdout) =>
-            stream.pipe(
-              // Keep each pipe's UTF-8 decoder independent and preserve literal BOMs.
-              Stream.pipeThroughChannel(Channel.decodeText("utf-8", { ignoreBOM: true })),
-              Stream.encodeText,
-              Stream.runForEach((chunk) =>
-                Effect.sync(() => {
-                  appendOutput(record.buffer, chunk);
-                  enforceTotalOutputLimit();
-                }),
-              ),
-              Effect.ignore,
-            );
+            Effect.suspend(() => {
+              let pending: Uint8Array = EMPTY_BYTES;
+              const pushBytes = (bytes: Uint8Array) => {
+                if (bytes.byteLength === 0 || terminals.get(terminalId) !== record) return;
+                totalBufferedBytes += appendOutput(record.buffer, bytes);
+                enforceTotalOutputLimit();
+              };
+              return stream.pipe(
+                Stream.runForEach((chunk) =>
+                  Effect.sync(() => {
+                    const { emit, nextPending } = splitCompleteUtf8(pending, chunk);
+                    pending = nextPending;
+                    pushBytes(emit);
+                  }),
+                ),
+                Effect.andThen(
+                  Effect.sync(() => {
+                    if (pending.byteLength > 0) {
+                      const tail = pending;
+                      pending = EMPTY_BYTES;
+                      pushBytes(tail);
+                    }
+                  }),
+                ),
+                Effect.ignore,
+              );
+            });
           const stdoutPump = yield* Effect.forkDetach(pump(child.stdout));
           const stderrPump = yield* Effect.forkDetach(pump(child.stderr));
+          record.pumps = [stdoutPump, stderrPump];
           yield* Effect.forkDetach(
             child.exitCode.pipe(
               Effect.match({
@@ -394,7 +494,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
           }).pipe(
             Effect.andThen(terminal.dispose),
             Effect.andThen(Deferred.await(terminal.exit)),
-            Effect.andThen(Effect.sync(pruneReleasedSnapshots)),
+            Effect.andThen(pruneReleasedSnapshots()),
           ),
         ),
         Effect.as({}),
@@ -423,7 +523,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             terminal.released = true;
           }).pipe(Effect.andThen(terminal.dispose), Effect.andThen(Deferred.await(terminal.exit))),
         { concurrency: "unbounded", discard: true },
-      ).pipe(Effect.andThen(Effect.sync(pruneReleasedSnapshots))),
+      ).pipe(Effect.andThen(pruneReleasedSnapshots())),
     ),
   );
 

@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import { msg } from "gt-i18n";
 import { translatableError } from "./errors/translatable.ts";
 import { decodeFilePreviewText, FILE_TEXT_PREVIEW_MAX_BYTES } from "@cheche/shared/filePreview";
@@ -31,15 +32,62 @@ export async function readFilePreviewSize(
   }
 }
 
+const RETRY_DELAY_MS = 2_000;
+
+const decodeErrors = new WeakSet<Error>();
+const refusals = new WeakSet<Error>();
+
+export function downloadError<E extends Error>(
+  response: { readonly status?: number | undefined },
+  error: E,
+): E {
+  const { status = 0 } = response;
+  if (status >= 400 && status < 500) refusals.add(error);
+  return error;
+}
+
+export async function downloadWithRetry<T>(
+  download: (newUrl: string | null, isRetry: boolean) => Promise<T>,
+  options: {
+    readonly signal: AbortSignal;
+    readonly canRetry?: (cause: unknown) => boolean;
+    readonly refresh?: () => Promise<string | null>;
+  },
+): Promise<T> {
+  const { signal, canRetry = () => true, refresh } = options;
+  let refusal: Error | null = null;
+  try {
+    return await download(null, false);
+  } catch (cause) {
+    if (signal.aborted || (cause instanceof Error && decodeErrors.has(cause)) || !canRetry(cause))
+      throw cause;
+    if (cause instanceof Error && refusals.has(cause)) refusal = cause;
+    if (refusal !== null && refresh === undefined) throw refusal;
+  }
+  const newUrl = await Effect.runPromise(
+    Effect.promise(async () => refresh?.().catch(() => null) ?? null).pipe(
+      Effect.timeoutOrElse({ duration: RETRY_DELAY_MS, orElse: () => Effect.succeed(null) }),
+      Effect.delay(RETRY_DELAY_MS),
+    ),
+    { signal },
+  );
+  if (refusal !== null && newUrl === null) throw refusal;
+  return download(newUrl, true);
+}
+
 /** Consume only a bounded prefix, even when a host ignores the requested HTTP range. */
 export async function readFilePreviewResponse(
-  response: Pick<Response, "ok" | "body">,
+  response: Pick<Response, "ok" | "body"> & Partial<Pick<Response, "status">>,
   signal: AbortSignal,
+  sizeBytes = 0,
 ) {
   if (!response.ok) {
     // A streamed error body holds the connection open until GC otherwise.
     void response.body?.cancel().catch(() => undefined);
-    throw translatableError(msg("The file could not be loaded. Reconnect and try again."));
+    throw downloadError(
+      response,
+      translatableError(msg("The file could not be loaded. Reconnect and try again.")),
+    );
   }
   if (signal.aborted) throw translatableError(msg("Preview cancelled."));
   const limit = FILE_TEXT_PREVIEW_MAX_BYTES + 1;
@@ -66,11 +114,19 @@ export async function readFilePreviewResponse(
     await reader.cancel();
   }
   if (signal.aborted) throw translatableError(msg("Preview cancelled."));
+  // React Native ends the body of a dropped connection without an error.
+  if (length < Math.min(sizeBytes, limit))
+    throw translatableError(msg("The file could not be loaded. Reconnect and try again."));
   const bytes = new Uint8Array(length);
   let offset = 0;
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return decodeFilePreviewText(bytes);
+  try {
+    return decodeFilePreviewText(bytes);
+  } catch (cause) {
+    if (cause instanceof Error) decodeErrors.add(cause);
+    throw cause;
+  }
 }

@@ -71,7 +71,7 @@ const GREASE_VERSIONS = ["8", "99", "24"];
  * The low-entropy User-Agent client hints the renderer sends on fetches. Mirrors Chromium's
  * GenerateBrandVersionList with no embedder brand, as Electron builds it.
  */
-export const lowEntropyClientHints = (
+const lowEntropyClientHints = (
   chromeVersion: string,
   platform: NodeJS.Platform,
 ): Record<string, string> => {
@@ -86,7 +86,7 @@ export const lowEntropyClientHints = (
 };
 
 /** Chrome's reduced User-Agent on this engine: Electron's own without its app and `Electron/` tokens. */
-export const chromeUserAgent = (nativeUserAgent: string, chromeVersion: string): string =>
+const chromeUserAgent = (nativeUserAgent: string, chromeVersion: string): string =>
   nativeUserAgent.replace(
     /\(KHTML, like Gecko\) .* Safari\/537\.36$/,
     `(KHTML, like Gecko) Chrome/${Number.parseInt(chromeVersion, 10)}.0.0.0 Safari/537.36`,
@@ -288,14 +288,6 @@ export const BrowserSessionGetSessionError = Schema.Union([
 ]);
 export type BrowserSessionGetSessionError = typeof BrowserSessionGetSessionError.Type;
 
-export const BrowserSessionError = Schema.Union([
-  BrowserSessionPartitionDerivationError,
-  BrowserSessionCreationError,
-  BrowserSessionStorageClearError,
-  BrowserSessionCacheClearError,
-]);
-export type BrowserSessionError = typeof BrowserSessionError.Type;
-
 export class BrowserSession extends Context.Service<
   BrowserSession,
   {
@@ -386,7 +378,7 @@ export const make = Effect.gen(function* BrowserSessionMake() {
     const settle = (answer: boolean | undefined) =>
       Effect.sync(() => {
         permissionPromptOpen = false;
-        requester?.off("destroyed", abandon);
+        if (requester && !requester.isDestroyed()) requester.off("destroyed", abandon);
         callback(dismiss.signal.aborted || requester?.isDestroyed() ? undefined : answer);
       });
     runFork(

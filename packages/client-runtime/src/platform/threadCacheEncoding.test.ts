@@ -1,9 +1,14 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import {
+  CheckpointId,
+  CheckpointScopeId,
   EnvironmentId,
+  MessageId,
+  ProviderDriverKind,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,8 +31,12 @@ const encodeOriginal = Schema.encodeEffect(
   Schema.fromJsonString(StoredOrchestrationThreadSnapshot),
 );
 
-const notice = (index: number, threadId = v2ThreadId) => ({
-  id: TurnItemId.make(`notice-${threadId}-${index}`),
+const decodeOriginal = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(StoredOrchestrationThreadSnapshot),
+);
+
+const itemBase = (index: number, threadId = v2ThreadId) => ({
+  id: TurnItemId.make(`item-${threadId}-${index}`),
   threadId,
   runId: null,
   nodeId: null,
@@ -41,14 +50,82 @@ const notice = (index: number, threadId = v2ThreadId) => ({
   startedAt: DateTime.add(v2Now, { seconds: index }),
   completedAt: index % 3 === 0 ? null : v2Now,
   updatedAt: v2Now,
+});
+
+const notice = (index: number, threadId = v2ThreadId) => ({
+  ...itemBase(index, threadId),
   type: "system_notice" as const,
   message: `Notice ${index}`,
 });
 
+const everydayItems = (count: number): OrchestrationV2TurnItem[] =>
+  Array.from({ length: count }, (_, index) => {
+    const base = {
+      ...itemBase(index),
+      nativeItemRef: {
+        driver: ProviderDriverKind.make("codex"),
+        nativeId: `native-${index}`,
+        strength: "strong" as const,
+      },
+    };
+    const messageId = MessageId.make(`message-${index}`);
+    switch (index % 6) {
+      case 0:
+        return {
+          ...base,
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "web",
+          messageId,
+          inputIntent: "turn_start",
+          text: "Question",
+          attachments: [],
+        };
+      case 1:
+        return { ...base, type: "assistant_message", messageId, text: "Answer", streaming: false };
+      case 2:
+        return { ...base, type: "reasoning", text: "Why", textOmitted: true, streaming: false };
+      case 3:
+        return { ...base, type: "command_execution", input: "ls", outputOmitted: true };
+      case 4:
+        return { ...base, type: "file_change", fileName: "src/a.ts", additions: 1, deletions: 0 };
+      default:
+        return {
+          ...base,
+          type: "checkpoint",
+          checkpointId: CheckpointId.make(`checkpoint-${index}`),
+          scopeId: CheckpointScopeId.make("scope"),
+          files: [{ path: " a.ts", kind: "modified", additions: 1, deletions: 0 }],
+        };
+    }
+  });
+
+const everydayMessages = (count: number): OrchestrationV2ThreadProjection["messages"] =>
+  Array.from({ length: count }, (_, index) => ({
+    createdBy: "user",
+    creationSource: "web",
+    id: MessageId.make(`message-${index}`),
+    threadId: v2ThreadId,
+    runId: null,
+    nodeId: null,
+    role: index % 2 === 0 ? "user" : "assistant",
+    text: "Hello",
+    attachments: [],
+    streaming: false,
+    createdAt: v2Now,
+    updatedAt: v2Now,
+  }));
+
 // Inherited rows come first, as in a fork, then local rows whose items alias turnItems.
-function projectionWith(count: number): OrchestrationV2ThreadProjection {
+function projectionWith(
+  noticeCount: number,
+  ...previews: OrchestrationV2TurnItem[]
+): OrchestrationV2ThreadProjection {
   const inherited = Array.from({ length: 5 }, (_, index) => notice(index, otherThreadId));
-  const turnItems = Array.from({ length: count }, (_, index) => notice(index));
+  const turnItems = [
+    ...previews,
+    ...Array.from({ length: noticeCount }, (_, index) => notice(index + previews.length)),
+  ];
   return {
     ...v2Projection,
     turnItems,
@@ -112,14 +189,18 @@ describe("cooperative thread cache encoding", () => {
     }),
   );
 
-  it.effect("round-trips the compact format", () =>
+  it.effect("keeps preview and expired output markers in both formats", () =>
     Effect.gen(function* () {
-      const projection = projectionWith(40);
-      const encoded = yield* makeStoredThreadSnapshotEncoder({ format: "compact" })(
-        stored(projection),
+      const projection = projectionWith(
+        40,
+        { ...itemBase(0), type: "reasoning", text: "Preview", textOmitted: true, streaming: false },
+        { ...itemBase(1), type: "dynamic_tool", toolName: "test", input: {}, outputExpired: true },
       );
-      const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(encoded));
-      expect(decoded.snapshot.projection).toEqual(projection);
+      for (const format of ["compact", "full"] as const) {
+        const encoded = yield* makeStoredThreadSnapshotEncoder({ format })(stored(projection));
+        const decoded = yield* decodeStoredThreadSnapshot(Option.getOrThrow(encoded));
+        expect(decoded.snapshot.projection).toEqual(projection);
+      }
     }),
   );
 
@@ -141,6 +222,80 @@ describe("cooperative thread cache encoding", () => {
           schemaVersion: format === "full" ? 5 : 6,
         });
         expect((yield* decodeStoredThreadSnapshot(legacy)).snapshot.projection).toEqual(projection);
+      }
+    }),
+  );
+
+  it.effect("reads cached item rows without a codec pass per row", () =>
+    Effect.gen(function* () {
+      for (const format of ["full", "compact"] as const) {
+        // The codec trims every id it decodes; the rest of the record is the same in both.
+        // The first decode may also check a driver that the second one reuses.
+        const trims: number[] = [];
+        for (const count of [6, 60]) {
+          const raw = Option.getOrThrow(
+            yield* makeStoredThreadSnapshotEncoder({ format })(
+              stored({
+                ...projectionWith(0, ...everydayItems(count)),
+                messages: everydayMessages(count),
+              }),
+            ),
+          );
+          using trim = vi.spyOn(String.prototype, "trim");
+          yield* decodeStoredThreadSnapshot(raw);
+          trims.push(trim.mock.calls.length);
+        }
+        expect(
+          trims[1]! - trims[0]!,
+          "ids the codec decoded in 54 added cached rows",
+        ).toBeLessThanOrEqual(0);
+      }
+    }),
+  );
+
+  it.effect("decodes edited item rows exactly as the contract codec does", () =>
+    Effect.gen(function* () {
+      const raw = Option.getOrThrow(
+        yield* makeStoredThreadSnapshotEncoder({ format: "full" })(
+          stored({
+            ...projectionWith(1, ...everydayItems(6)),
+            messages: everydayMessages(2),
+          }),
+        ),
+      );
+      const deferredWork = { cursor: "c", itemCount: 1, lastOrdinal: 0, deferredTurn: true };
+      const accepted = [
+        {},
+        { id: " padded ", runId: "\u00a0run" },
+        { updatedAt: "2026-06-20T02:00:00+02:00", startedAt: "2026-06-20" },
+        { extra: 1 },
+        { deferredWork },
+        { type: "future_item" },
+      ];
+      const rejected = [
+        { id: "  " },
+        { updatedAt: "2026-13-01T00:00:00.000Z" },
+        { ordinal: -1 },
+        { status: "future_status" },
+        { runId: undefined },
+        { deferredWork: { ...deferredWork, itemCount: 0 } },
+      ];
+      for (const [table, edits, outcome] of [
+        ["turnItems", accepted, "Some"],
+        ["turnItems", rejected, "None"],
+        ["visibleTurnItems", [{ sourceItemId: " padded " }], "Some"],
+        ["visibleTurnItems", [{ position: -1 }], "None"],
+        ["messages", [{}, { id: " padded " }, { extra: 1 }, { workflowScript: true }], "Some"],
+        ["messages", [{ role: "future_role" }], "None"],
+      ] as const) {
+        for (const edit of edits) {
+          const record = JSON.parse(raw);
+          Object.assign(record.snapshot.projection[table][1], edit);
+          const edited = JSON.stringify(record);
+          const decoded = yield* Effect.option(decodeStoredThreadSnapshot(edited));
+          expect(decoded._tag, JSON.stringify(edit)).toBe(outcome);
+          expect(decoded).toEqual(yield* Effect.option(decodeOriginal(edited)));
+        }
       }
     }),
   );

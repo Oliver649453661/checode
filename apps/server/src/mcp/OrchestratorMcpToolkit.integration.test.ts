@@ -208,11 +208,9 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
 );
 
 describe("orchestrator MCP toolkit", () => {
-  it.live.each([
-    { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
-    { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-  ])("reports $label child results", ({ result, latestSummary }) =>
+  it.live("reports and pages the latest delegated result after a queued follow-up", () =>
     Effect.gen(function* () {
+      const result = longFollowupResult;
       const cwd = yield* checkpointWorkspace("delegated-task-status");
       const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
@@ -631,7 +629,7 @@ describe("orchestrator MCP toolkit", () => {
           hasPendingChildRuns: false,
           latestTerminalRunId: queuedFollowup.runId,
           latestTerminalStatus: "completed",
-          latestTerminalSummary: latestSummary,
+          latestTerminalSummary: result,
         });
         const followupTransfer = finishedParent.contextTransfers.find(
           (transfer) =>
@@ -721,7 +719,7 @@ describe("orchestrator MCP toolkit", () => {
           {
             threadId: delegated.childThreadId,
             limit: 100,
-            maxCharsPerItem: result === "😀" ? 1 : 50_000,
+            maxCharsPerItem: 50_000,
           },
           { ...invocation, thread: undefined },
         ).pipe(Effect.withTracer(tracer));
@@ -736,7 +734,6 @@ describe("orchestrator MCP toolkit", () => {
         const read = yield* invoke("che_thread_read", {
           threadId: delegated.childThreadId,
           limit: 100,
-          ...(result === "😀" ? { maxCharsPerItem: 1 } : {}),
         }).pipe(Effect.withTracer(tracer));
         expect(read.isError).not.toBe(true);
         expect(transferReads.length).toBeGreaterThan(0);

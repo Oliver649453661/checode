@@ -1,124 +1,130 @@
+import * as NodeNet from "node:net";
+import * as Duration from "effect/Duration";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { it as effectIt } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import { CommandAvailability, WindowsShellEnvironment } from "@cheche/shared/shell";
+import {
+  CommandAvailability,
+  PosixProbeTimeoutError,
+  WindowsShellEnvironment,
+} from "@cheche/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
+import * as Layer from "effect/Layer";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe Windows child process launches.
 import * as NodeChildProcess from "node:child_process";
 import { assert, vi } from "vite-plus/test";
 
-import { fixPath, refreshWindowsPath } from "./os-jank.ts";
+import { fixPath, PosixAccountShell, PosixShellProbe, refreshWindowsPath } from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
 
-effectIt.effect("hydrates PATH when the desktop handoff is absent", () =>
-  Effect.acquireUseRelease(
-    Effect.sync(() =>
-      vi
-        .spyOn(NodeChildProcess, "execFileSync")
-        .mockReturnValue("__CHECODE_ENV_PATH_START__\n/opt/tools/bin\n__CHECODE_ENV_PATH_END__\n"),
-    ),
-    (probe) =>
-      Effect.gen(function* () {
-        const env: NodeJS.ProcessEnv = { SHELL: "/bin/bash", PATH: "/usr/bin" };
-
-        yield* fixPath().pipe(
-          Effect.provideService(HostProcess.Platform, "linux"),
-          Effect.provideService(HostProcess.Environment, env),
-          Effect.provide(NodeServices.layer),
-        );
-
-        assert.equal(probe.mock.calls.length, 1);
-        assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
-      }),
-    (probe) => Effect.sync(() => probe.mockRestore()),
-  ),
+effectIt.effect("hydrates a missing WSL shell without overriding user or disabled shells", () =>
+  Effect.gen(function* () {
+    for (const [initial, account, expected] of [
+      [undefined, "/bin/zsh", "/bin/zsh"],
+      ["/bin/bash", "/bin/zsh", "/bin/bash"],
+      [undefined, "/usr/sbin/nologin", undefined],
+      [undefined, "/bin/false", undefined],
+    ] as const) {
+      const env: NodeJS.ProcessEnv = { SHELL: initial, PATH: "/usr/bin" };
+      yield* fixPath({ shellEnvironmentPrepared: true }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            Layer.succeed(HostProcess.Platform, "linux"),
+            Layer.succeed(HostProcess.Environment, env),
+            Layer.succeed(PosixAccountShell, () => account),
+          ),
+        ),
+      );
+      assert.equal(env.SHELL, expected);
+    }
+  }),
 );
 
-// The inherited PATH already holds the absolute fallback dirs, so each case only
-// depends on whether the fixture HOME has ~/.local/bin, not on this host.
+effectIt.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "keeps the event loop free while the login shell runs",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const directory = yield* fileSystem.makeTempDirectoryScoped();
+      const node = yield* HostProcess.ExecutablePath;
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeNet.createServer((socket) => socket.end("answer"))),
+        (server) => Effect.sync(() => server.close()),
+      );
+      yield* Effect.callback<void>((resume) => {
+        server.listen(0, "127.0.0.1", () => resume(Effect.void));
+      });
+      const { port } = server.address() as NodeNet.AddressInfo;
+      const shell = `${directory}/login-shell`;
+      yield* fileSystem.writeFileString(
+        shell,
+        `#!/bin/sh
+"${node}" -e 'require("node:net").connect(${port}, "127.0.0.1").resume()' || exit 1
+PATH="/opt/tools/bin:$PATH"
+export PATH
+eval "$2"
+`,
+        { mode: 0o755 },
+      );
+      const env: NodeJS.ProcessEnv = { HOME: "/home/user", SHELL: shell, PATH: "/usr/bin" };
+
+      yield* fixPath().pipe(Effect.provideService(HostProcess.Environment, env));
+
+      assert.equal(env.PATH?.split(":")[0], "/opt/tools/bin");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 effectIt.effect("falls back to existing CLI dirs when probes return no PATH", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const cases = [
-      {
-        localBin: true,
-        inherited: (home: string) =>
-          `${home}/.nvm/bin:/usr/local/bin:/usr/bin:/opt/homebrew/bin:/usr/bin`,
-        probe: "",
-        expected: (home: string) =>
-          `${home}/.nvm/bin:/usr/local/bin:/usr/bin:/opt/homebrew/bin:${home}/.local/bin`,
-      },
-      {
-        localBin: false,
-        inherited: () => "/usr/local/bin:/opt/homebrew/bin:/usr/bin",
-        probe: "",
-        expected: () => "/usr/local/bin:/opt/homebrew/bin:/usr/bin",
-      },
-      {
-        localBin: true,
-        inherited: () => "/usr/bin",
-        probe: "__CHECODE_ENV_PATH_START__\n/opt/tools/bin\n__CHECODE_ENV_PATH_END__\n",
-        expected: () => "/opt/tools/bin:/usr/bin",
-      },
-    ];
-
-    for (const testCase of cases) {
+    for (const localBin of [true, false]) {
       const home = yield* fileSystem.makeTempDirectoryScoped();
-      if (testCase.localBin) {
-        yield* fileSystem.makeDirectory(`${home}/.local/bin`, { recursive: true });
-      }
-      const env: NodeJS.ProcessEnv = {
-        HOME: home,
-        SHELL: "/bin/zsh",
-        PATH: testCase.inherited(home),
-      };
+      if (localBin) yield* fileSystem.makeDirectory(`${home}/.local/bin`, { recursive: true });
+      const inherited = `${home}/.nvm/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin`;
+      const env: NodeJS.ProcessEnv = { HOME: home, SHELL: "/bin/zsh", PATH: inherited };
 
-      yield* Effect.acquireUseRelease(
-        Effect.sync(() =>
-          vi.spyOn(NodeChildProcess, "execFileSync").mockReturnValue(testCase.probe),
-        ),
-        () =>
-          fixPath().pipe(
-            Effect.provideService(HostProcess.Platform, "darwin"),
-            Effect.provideService(HostProcess.Environment, env),
+      yield* fixPath().pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "darwin"),
+            Layer.succeed(HostProcess.Environment, env),
+            Layer.succeed(PosixShellProbe, () => Effect.succeed("")),
           ),
-        (probe) => Effect.sync(() => probe.mockRestore()),
+        ),
       );
 
-      assert.equal(env.PATH, testCase.expected(home));
+      assert.equal(env.PATH, localBin ? `${inherited}:${home}/.local/bin` : inherited);
     }
-  }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
+  }).pipe(Effect.provide(posixFixtureServices)),
 );
 
-const timedOut = (file: string) =>
-  Object.assign(new Error(`spawnSync ${file} ETIMEDOUT`), { code: "ETIMEDOUT" });
-
 effectIt.effect("waits longer for a login shell that times out at startup", () =>
-  Effect.acquireUseRelease(
-    Effect.sync(() =>
-      vi.spyOn(NodeChildProcess, "execFileSync").mockImplementation((file, _args, options) => {
-        // This profile takes 8 seconds while the machine is under load.
-        if ((options?.timeout ?? 0) < 8_000) throw timedOut(String(file));
-        return "__CHECODE_ENV_PATH_START__\n/opt/tools/bin\n__CHECODE_ENV_PATH_END__\n";
-      }),
-    ),
-    () =>
-      Effect.gen(function* () {
-        const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
+  Effect.gen(function* () {
+    const env: NodeJS.ProcessEnv = { SHELL: "/bin/zsh", PATH: "/usr/bin" };
 
-        yield* fixPath().pipe(
-          Effect.provideService(HostProcess.Platform, "linux"),
-          Effect.provideService(HostProcess.Environment, env),
-          Effect.provide(NodeServices.layer),
-        );
+    yield* fixPath().pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.succeed(HostProcess.Platform, "linux"),
+          Layer.succeed(HostProcess.Environment, env),
+          Layer.succeed(PosixShellProbe, (file, _args, timeout) =>
+            Duration.toSeconds(timeout) < 8
+              ? Effect.fail(new PosixProbeTimeoutError({ file }))
+              : Effect.succeed(
+                  "__CHECODE_ENV_PATH_START__\n/opt/tools/bin\n__CHECODE_ENV_PATH_END__\n",
+                ),
+          ),
+        ),
+      ),
+    );
 
-        assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
-      }),
-    (probe) => Effect.sync(() => probe.mockRestore()),
-  ),
+    assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
+  }),
 );
 
 effectIt.effect("replaces a Path-spelled Windows PATH instead of adding a second key", () =>
@@ -126,30 +132,41 @@ effectIt.effect("replaces a Path-spelled Windows PATH instead of adding a second
     const env: NodeJS.ProcessEnv = { Path: "C:\\Windows" };
 
     yield* fixPath().pipe(
-      Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.provideService(HostProcess.Environment, env),
-      Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({ PATH: "C:\\Tools" })),
-      Effect.provideService(CommandAvailability, () => Effect.succeed(true)),
-      Effect.provide(NodeServices.layer),
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.succeed(HostProcess.Platform, "win32"),
+          Layer.succeed(HostProcess.Environment, env),
+          Layer.succeed(WindowsShellEnvironment, () => Effect.succeed({ PATH: "C:\\Tools" })),
+          Layer.succeed(CommandAvailability, () => Effect.succeed(true)),
+        ),
+      ),
     );
 
     assert.deepEqual(env, { PATH: "C:\\Tools;C:\\Windows" });
   }),
 );
 
-effectIt.effect("adds a directory an installer wrote to the registry after launch", () =>
-  Effect.gen(function* () {
-    const env: NodeJS.ProcessEnv = { Path: "C:\\Tools;C:\\Windows" };
-    const installed = "C:\\Users\\me\\AppData\\Local\\cursor-agent";
-
-    yield* refreshWindowsPath().pipe(
-      Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.provideService(HostProcess.Environment, env),
-      Effect.provideService(WindowsShellEnvironment, () =>
-        Effect.succeed({ PATH: `C:\\Windows;${installed}` }),
-      ),
-    );
-
-    assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
-  }),
+effectIt.live.runIf(HostProcess.Platform.defaultValue() === "win32")(
+  "refreshes Windows PATH from the registry via koffi without spawning PowerShell",
+  () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { Path: "C:\\CheCodeTestOnly" };
+      const execSpy = vi.spyOn(NodeChildProcess, "execFile");
+      try {
+        const changed = yield* refreshWindowsPath().pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "win32"),
+              Layer.succeed(HostProcess.Environment, env),
+            ),
+          ),
+        );
+        assert.isTrue(changed);
+        assert.include(env.PATH ?? "", "C:\\CheCodeTestOnly");
+        assert.equal(execSpy.mock.calls.length, 0);
+      } finally {
+        execSpy.mockRestore();
+      }
+    }),
 );

@@ -191,15 +191,13 @@ describe("GitCafePullRequestProvider changed paths", () => {
     }).pipe(Effect.provide(server.layer));
   });
 
-  // getDiff cases guard parity with the existing patch path; getDiffFilePaths must refuse the same pages.
-  it.effect.each(
-    (["getDiff", "getDiffFilePaths"] as const).flatMap((method) =>
-      [{ version: 5 }, { headOid: baseOid }, { comparisonBaseOid: headOid }].map((changed) => ({
-        method,
-        changed,
-      })),
-    ),
-  )(
+  // getDiff guards all three revision fields; getDiffFilePaths shares the same continuation check.
+  it.effect.each([
+    { method: "getDiff", changed: { version: 5 } },
+    { method: "getDiff", changed: { headOid: baseOid } },
+    { method: "getDiff", changed: { comparisonBaseOid: headOid } },
+    { method: "getDiffFilePaths", changed: { version: 5 } },
+  ] as const)(
     "$method refuses a continuation from a different revision ($changed)",
     ({ method, changed }) => {
       const server = fakeGitCafe({

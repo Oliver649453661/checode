@@ -55,9 +55,12 @@ export const selfInvocationArgs = (
 export const resolveNodeExecutable = Effect.fn("nodeRuntime.resolveNodeExecutable")(function* (
   feature: typeof NodeRuntimeFeature.Type,
   environment?: NodeJS.ProcessEnv,
+  options?: { readonly preferStandalone?: boolean | undefined },
 ) {
   const executablePath = yield* HostProcess.ExecutablePath;
-  if (!(yield* HostProcess.IsExecutable)) return executablePath;
+  const isExecutable = yield* HostProcess.IsExecutable;
+  const searchPath = isExecutable || options?.preferStandalone === true;
+  if (!searchPath) return executablePath;
 
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -90,5 +93,6 @@ export const resolveNodeExecutable = Effect.fn("nodeRuntime.resolveNodeExecutabl
     // Launchers such as Vite+ dispatch by argv[0]; keep the node name intact.
     return nodePath;
   }
+  if (!isExecutable) return executablePath;
   return yield* new NodeRuntimeUnavailableError({ feature });
 });

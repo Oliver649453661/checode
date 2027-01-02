@@ -1,5 +1,7 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
 import { ServerSettings, SourceControlProviderKind } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -7,12 +9,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+import * as GitHubQuota from "./GitHubQuota.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
 
@@ -22,19 +26,53 @@ const unknownContext = (baseUrl: string) => ({
   remoteUrl: "git@code.example.test:team/project.git",
 });
 
+const emptyHttp = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }))),
+  ),
+);
+
 // The default host dies on any command, so refinement never reaches `gh`.
-const makeDiscovery = (credential: GitHubRest.GitHubRest["Service"]["credential"]) =>
-  GitHubSourceControlProvider.makeDiscovery.pipe(
+const makeDiscovery = (
+  credential: (
+    host: string,
+  ) => Effect.Effect<
+    { readonly token: Redacted.Redacted<string>; readonly fingerprint: string },
+    GitHubCredentials.GitHubCredentialUnavailableError
+  >,
+) => {
+  const host = TestSourceControlHost.layer();
+  const credentials = Layer.succeed(
+    GitHubCredentials.GitHubCredentials,
+    GitHubCredentials.GitHubCredentials.of({
+      get: (hostName) =>
+        credential(hostName).pipe(
+          Effect.map((held) => ({ host: hostName, source: "gh" as const, ...held })),
+        ),
+      saved: () => Effect.succeedNone,
+      fingerprint: (hostName, token) => Effect.succeed(`${hostName}:${token}`),
+      invalidate: () => Effect.void,
+    }),
+  );
+  return GitHubSourceControlProvider.makeDiscovery.pipe(
     Effect.provide(
-      Layer.mergeAll(
-        Layer.mock(GitHubRest.GitHubRest)({ credential }),
-        Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({ enabled: false }),
-        TestSourceControlHost.layer(),
-        FileSystem.layerNoop({}),
+      GitHubRest.layer.pipe(
+        Layer.provideMerge(
+          GitHubAppSignIn.layer.pipe(
+            Layer.provide(Layer.mergeAll(host, FeatureFlags.layerTest(), emptyHttp)),
+          ),
+        ),
+        Layer.provideMerge(
+          Layer.mergeAll(credentials, emptyHttp, GitHubQuota.layer, SourceControlRateLimit.layer),
+        ),
+        Layer.provideMerge(host),
+        Layer.provideMerge(FileSystem.layerNoop({})),
       ),
     ),
     Effect.provideService(HostProcess.Environment, {}),
   );
+};
 
 it.effect.each([
   { name: "a credential", credential: "found", claimed: true },
@@ -117,57 +155,82 @@ it.effect.each([
 ])("reports $name saved GitHub token instead of another credential", (scenario) =>
   Effect.gen(function* () {
     const paths: Array<string> = [];
+    const host = Layer.effect(
+      SourceControlHost.SourceControlHost,
+      Effect.gen(function* () {
+        const base = yield* SourceControlHost.SourceControlHost;
+        return {
+          ...base,
+          settings: {
+            ...base.settings,
+            getWithSecrets: () =>
+              Effect.succeed(
+                decodeSettings({
+                  sourceControlHosts: {
+                    github: { tokens: { "github.com": scenario.token } },
+                  },
+                }),
+              ),
+          },
+        };
+      }),
+    ).pipe(
+      Layer.provide(
+        TestSourceControlHost.layer({
+          settings: referencedTokenSettings,
+          process: {
+            run: () =>
+              Effect.succeed(
+                TestSourceControlHost.processOutput("", {
+                  exitCode: ChildProcessSpawner.ExitCode(1),
+                }),
+              ),
+          },
+        }),
+      ),
+    );
+    const http = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) => {
+        paths.push(new URL(request.url).pathname.replace(/^\//, ""));
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(JSON.stringify({ login: "octocat" }), {
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+        );
+      }),
+    );
+    const credentials = Layer.succeed(
+      GitHubCredentials.GitHubCredentials,
+      GitHubCredentials.GitHubCredentials.of({
+        get: (hostName) =>
+          Effect.succeed({
+            host: hostName,
+            token: Redacted.make("resolved-token"),
+            source: "settings" as const,
+            fingerprint: `${hostName}:resolved`,
+          }),
+        saved: () => Effect.succeedNone,
+        fingerprint: (hostName, token) => Effect.succeed(`${hostName}:${token}`),
+        invalidate: () => Effect.void,
+      }),
+    );
     const discovery = yield* GitHubSourceControlProvider.makeDiscovery.pipe(
       Effect.provide(
-        Layer.mergeAll(
-          Layer.mock(GitHubRest.GitHubRest)({
-            rest: (input) => {
-              paths.push(input.path);
-              return Effect.succeed({
-                status: 200,
-                headers: {},
-                body: JSON.stringify({ login: "octocat" }),
-                truncated: false,
-                invalidUtf8: false,
-              });
-            },
-          }),
-          Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({ enabled: false }),
-          FileSystem.layerNoop({}),
-          Layer.effect(
-            SourceControlHost.SourceControlHost,
-            Effect.gen(function* () {
-              const host = yield* SourceControlHost.SourceControlHost;
-              return {
-                ...host,
-                settings: {
-                  ...host.settings,
-                  getWithSecrets: () =>
-                    Effect.succeed(
-                      decodeSettings({
-                        sourceControlHosts: {
-                          github: { tokens: { "github.com": scenario.token } },
-                        },
-                      }),
-                    ),
-                },
-              };
-            }),
-          ).pipe(
-            Layer.provide(
-              TestSourceControlHost.layer({
-                settings: referencedTokenSettings,
-                process: {
-                  run: () =>
-                    Effect.succeed(
-                      TestSourceControlHost.processOutput("", {
-                        exitCode: ChildProcessSpawner.ExitCode(1),
-                      }),
-                    ),
-                },
-              }),
+        GitHubRest.layer.pipe(
+          Layer.provideMerge(
+            GitHubAppSignIn.layer.pipe(
+              Layer.provide(Layer.mergeAll(host, FeatureFlags.layerTest(), http)),
             ),
           ),
+          Layer.provideMerge(
+            Layer.mergeAll(credentials, http, GitHubQuota.layer, SourceControlRateLimit.layer),
+          ),
+          Layer.provideMerge(host),
+          Layer.provideMerge(FileSystem.layerNoop({})),
         ),
       ),
       Effect.provideService(HostProcess.Environment, { GH_TOKEN: "environment-token" }),

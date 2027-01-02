@@ -5,28 +5,23 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import { vi } from "vite-plus/test";
 
-import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-
-const reports = vi.hoisted((): Array<ClientActivityReportInput> => []);
-
-vi.mock("./client.ts", async (importOriginal) => {
-  const { void: sent } = await import("effect/Effect");
-  return {
-    ...(await importOriginal<typeof import("./client.ts")>()),
-    request: (_method: string, input: ClientActivityReportInput) => {
-      reports.push(input);
-      return sent;
-    },
-  };
-});
-
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import type { WsRpcProtocolClient } from "./protocol.ts";
+import type * as RpcSession from "./session.ts";
 import { makeBackgroundActivity } from "./backgroundActivity.ts";
 
 function makeAppState() {
@@ -51,12 +46,113 @@ function makeAppState() {
   };
 }
 
-const makeActivity = (appState = makeAppState()) =>
+const makeActivity = (
+  appState = makeAppState(),
+  clientId: Effect.Effect<string> = Effect.succeed("mobile-device"),
+) =>
   makeBackgroundActivity({
     clientKind: "mobile",
-    clientId: Effect.succeed("mobile-device"),
+    clientId,
     appState: appState.source,
   });
+
+const connectedState = (generation: number): SupervisorConnectionState => ({
+  ...AVAILABLE_CONNECTION_STATE,
+  desired: true,
+  phase: "connected",
+  generation,
+});
+
+const makeSupervisorFor = Effect.fn("TestBackgroundActivity.makeSupervisorFor")(function* (
+  environmentId: EnvironmentId,
+  onReport: (payload: ClientActivityReportInput) => Effect.Effect<void, string>,
+) {
+  const target = new PrimaryConnectionTarget({
+    environmentId,
+    label: environmentId,
+    httpBaseUrl: "https://environment.example.test",
+    wsBaseUrl: "wss://environment.example.test",
+  });
+  const session: RpcSession.RpcSession = {
+    client: {
+      [WS_METHODS.serverReportClientActivity]: onReport,
+    } as unknown as WsRpcProtocolClient,
+    initialConfig: Effect.never,
+    subscribeServerConfig: () => Stream.never,
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    awaitingReply: Effect.succeed(false),
+    closed: Effect.never,
+  };
+  return EnvironmentSupervisor.EnvironmentSupervisor.of({
+    target,
+    state: yield* SubscriptionRef.make(connectedState(1)),
+    session: yield* SubscriptionRef.make(Option.some(session)),
+    prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+    connect: Effect.void,
+    disconnect: Effect.void,
+    retryNow: Effect.void,
+  });
+});
+
+const makeReporterHarness = Effect.fn("TestBackgroundActivity.makeReporterHarness")(function* (
+  environments: ReadonlyArray<readonly [EnvironmentId, { readonly enabled: boolean }]>,
+  options?: {
+    readonly clientId?: Effect.Effect<string>;
+    readonly onReport?: (
+      environmentId: EnvironmentId,
+      payload: ClientActivityReportInput,
+    ) => Effect.Effect<void, string>;
+    readonly state?: EnvironmentRegistry.EnvironmentRegistry["Service"]["state"];
+    readonly stateChanges?: EnvironmentRegistry.EnvironmentRegistry["Service"]["stateChanges"];
+    readonly scope?: Scope.Scope;
+  },
+) {
+  const appState = makeAppState();
+  const activity = makeActivity(appState, options?.clientId);
+  const reports: Array<ClientActivityReportInput> = [];
+  const entries = yield* SubscriptionRef.make<
+    ReadonlyMap<EnvironmentId, { readonly enabled: boolean }>
+  >(new Map(environments));
+  const supervisors = new Map<
+    EnvironmentId,
+    EnvironmentSupervisor.EnvironmentSupervisor["Service"]
+  >();
+  const supervisorFor = (environmentId: EnvironmentId) =>
+    Effect.gen(function* () {
+      const existing = supervisors.get(environmentId);
+      if (existing !== undefined) return existing;
+      const created = yield* makeSupervisorFor(environmentId, (payload) => {
+        reports.push(payload);
+        return options?.onReport?.(environmentId, payload) ?? Effect.void;
+      });
+      supervisors.set(environmentId, created);
+      return created;
+    });
+  const registry = EnvironmentRegistry.EnvironmentRegistry.of({
+    entries,
+    ...(options?.state === undefined ? {} : { state: options.state }),
+    ...(options?.stateChanges === undefined ? {} : { stateChanges: options.stateChanges }),
+    run: <A, E, R>(environmentId: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+      supervisorFor(environmentId).pipe(
+        Effect.flatMap((supervisor) =>
+          effect.pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          ),
+        ),
+      ),
+  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+  const layer = activity.layerReporter.pipe(
+    Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
+  );
+  if (options?.scope !== undefined) {
+    yield* Layer.buildWithScope(layer, options.scope);
+  } else {
+    yield* Layer.build(layer);
+  }
+  return { appState, activity, reports, entries };
+});
 
 describe("mobile background activity", () => {
   it.effect("retains VCS demand only while the mobile subscription is active", () =>
@@ -141,46 +237,29 @@ describe("mobile background activity", () => {
 
   it.effect("ignores inactive and skips periodic reports while backgrounded", () =>
     Effect.gen(function* () {
-      reports.length = 0;
-      const appState = makeAppState();
-      const activity = makeActivity(appState);
-      const entries = yield* SubscriptionRef.make(
-        new Map([[EnvironmentId.make("environment-reporter-test"), { enabled: true }]]),
-      );
-      let calls = 0;
-      const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-        entries,
-        run: () => {
-          calls += 1;
-          return Effect.void;
-        },
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-      yield* Layer.build(
-        activity.layerReporter.pipe(
-          Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-        ),
-      );
+      const { appState, reports } = yield* makeReporterHarness([
+        [EnvironmentId.make("environment-reporter-test"), { enabled: true }],
+      ]);
       yield* TestClock.adjust("1 second");
-      expect(calls).toBe(1);
+      expect(reports).toHaveLength(1);
 
       appState.change("background");
       yield* TestClock.adjust("1 second");
-      expect(calls).toBe(2);
+      expect(reports).toHaveLength(2);
 
       yield* TestClock.adjust("150 seconds");
-      expect(calls).toBe(2);
+      expect(reports).toHaveLength(2);
 
       appState.change("active");
       yield* TestClock.adjust("1 second");
-      expect(calls).toBe(3);
+      expect(reports).toHaveLength(3);
 
       yield* TestClock.adjust("75 seconds");
-      expect(calls).toBe(4);
+      expect(reports).toHaveLength(4);
 
       appState.change("inactive");
       yield* TestClock.adjust("75 seconds");
-      expect(calls).toBe(5);
+      expect(reports).toHaveLength(5);
       expect(reports.at(-1)).toMatchObject({
         appState: "inactive",
         visible: true,
@@ -191,37 +270,26 @@ describe("mobile background activity", () => {
 
       appState.change("active");
       yield* TestClock.adjust("1 second");
-      expect(calls).toBe(5);
+      expect(reports).toHaveLength(5);
 
       appState.change("background");
       yield* TestClock.adjust("1 second");
-      expect(calls).toBe(6);
+      expect(reports).toHaveLength(6);
       expect(reports.at(-1)).toMatchObject({ appState: "background", visible: false });
 
       appState.change("unknown");
       yield* TestClock.adjust("90 seconds");
-      expect(calls).toBe(6);
+      expect(reports).toHaveLength(6);
     }),
   );
 
   // The test clock never advances on its own, like Android's JS timers in the background.
   it.effect("tells hosts about backgrounding without waiting on a timer", () =>
     Effect.gen(function* () {
-      reports.length = 0;
-      const appState = makeAppState();
       const sent = yield* Queue.unbounded<ClientActivityReportInput>();
-      const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-        entries: yield* SubscriptionRef.make(
-          new Map([[EnvironmentId.make("environment-reporter-test"), { enabled: true }]]),
-        ),
-        // The mocked request records its input as the report builds the call it passes here.
-        run: () => Queue.offer(sent, reports.at(-1)!),
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-      yield* Layer.build(
-        makeActivity(appState).layerReporter.pipe(
-          Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-        ),
+      const { appState } = yield* makeReporterHarness(
+        [[EnvironmentId.make("environment-reporter-test"), { enabled: true }]],
+        { onReport: (_environmentId, payload) => Queue.offer(sent, payload) },
       );
 
       appState.change("background");
@@ -235,31 +303,15 @@ describe("mobile background activity", () => {
 
   it.effect("defers options.clientId until the first activity report and caches it", () =>
     Effect.gen(function* () {
-      reports.length = 0;
-      const appState = makeAppState();
       let clientIdCalls = 0;
-      const activity = makeBackgroundActivity({
-        clientKind: "mobile",
+      const { appState, reports, entries } = yield* makeReporterHarness([], {
         clientId: Effect.sync(() => {
           clientIdCalls += 1;
           return `mobile-device-${clientIdCalls}`;
         }),
-        appState: appState.source,
       });
-      const entries = yield* SubscriptionRef.make(new Map<EnvironmentId, object>());
-      const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-        entries,
-        run: () => Effect.void,
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-      yield* Layer.build(
-        activity.layerReporter.pipe(
-          Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-        ),
-      );
       expect(clientIdCalls).toBe(0);
 
-      // No environments yet, so a debounced flush should not resolve clientId either.
       yield* TestClock.adjust("1 second");
       expect(clientIdCalls).toBe(0);
       expect(reports).toHaveLength(0);
@@ -298,27 +350,12 @@ describe("mobile background activity", () => {
     "skips unchanged environments on scope edits and stays within the 120s lease TTL over 5 minutes",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
         const envA = EnvironmentId.make("mobile-env-a");
         const envB = EnvironmentId.make("mobile-env-b");
-        const entries = yield* SubscriptionRef.make(
-          new Map([
-            [envA, { enabled: true }],
-            [envB, { enabled: true }],
-          ]),
-        );
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
+        const { activity, reports } = yield* makeReporterHarness([
+          [envA, { enabled: true }],
+          [envB, { enabled: true }],
+        ]);
         yield* TestClock.adjust("1 second");
         expect(reports.map((report) => report.environmentId)).toEqual([envA, envB]);
         expect(reports[0]?.ttlMs).toBe(120_000);
@@ -335,7 +372,7 @@ describe("mobile background activity", () => {
         yield* TestClock.adjust("1 second");
 
         // Advance 5 minutes from steady state and confirm every renewal stays within 120s TTL
-        // at 75s spacing (>=60% fewer steady-state calls vs the prior 25s interval).
+        // at 75s spacing.
         reports.length = 0;
         yield* TestClock.adjust("300 seconds");
         const envBReports = reports.filter((report) => report.environmentId === envB);
@@ -352,48 +389,26 @@ describe("mobile background activity", () => {
     "re-reports immediately on WebSocket reconnect even within the unchanged-skip window",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
         const environmentId = EnvironmentId.make("mobile-reconnect-env");
-        const entries = yield* SubscriptionRef.make(new Map([[environmentId, { enabled: true }]]));
-        const connectionState = yield* SubscriptionRef.make<SupervisorConnectionState>({
-          ...AVAILABLE_CONNECTION_STATE,
-          desired: true,
-          phase: "connected",
-          generation: 1,
-        });
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
+        const connectionState = yield* SubscriptionRef.make<SupervisorConnectionState>(
+          connectedState(1),
+        );
+        const { reports } = yield* makeReporterHarness([[environmentId, { enabled: true }]], {
           state: () => SubscriptionRef.get(connectionState),
           stateChanges: () => SubscriptionRef.changes(connectionState),
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
+        });
         yield* TestClock.adjust("1 second");
         expect(reports).toHaveLength(1);
 
         // Drop and reconnect 5s later (inside the 15s unchanged-skip window).
         yield* TestClock.adjust("5 seconds");
-        const backoffState: SupervisorConnectionState = {
+        yield* SubscriptionRef.set(connectionState, {
           ...AVAILABLE_CONNECTION_STATE,
           desired: true,
-          phase: "backoff",
+          phase: "backoff" as const,
           generation: 1,
-        };
-        const reconnectedState: SupervisorConnectionState = {
-          ...AVAILABLE_CONNECTION_STATE,
-          desired: true,
-          phase: "connected",
-          generation: 2,
-        };
-        yield* SubscriptionRef.set(connectionState, backoffState);
-        yield* SubscriptionRef.set(connectionState, reconnectedState);
+        });
+        yield* SubscriptionRef.set(connectionState, connectedState(2));
         yield* TestClock.adjust("1 second");
         expect(reports).toHaveLength(2);
       }),
@@ -403,42 +418,28 @@ describe("mobile background activity", () => {
     "reports quick foreground resume promptly while a slow background report is in flight and prevents late acks from clobbering newer state",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
         const envA = EnvironmentId.make("mobile-quick-resume-a");
         const envB = EnvironmentId.make("mobile-quick-resume-b");
-        const entries = yield* SubscriptionRef.make(
-          new Map([
-            [envA, { enabled: true }],
-            [envB, { enabled: true }],
-          ]),
-        );
         const delivered: Array<{
           readonly atMs: number;
           readonly payload: ClientActivityReportInput;
         }> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: (environmentId: EnvironmentId) => {
-            const payload = reports.at(-1)!;
-            return Effect.gen(function* () {
-              if (environmentId === envA && !payload.visible) {
-                yield* Effect.sleep("2 seconds");
-              }
-              const atMs = yield* Clock.currentTimeMillis;
-              delivered.push({ atMs, payload });
-            });
+        const { appState, activity } = yield* makeReporterHarness(
+          [
+            [envA, { enabled: true }],
+            [envB, { enabled: true }],
+          ],
+          {
+            onReport: (environmentId, payload) =>
+              Effect.gen(function* () {
+                if (environmentId === envA && !payload.visible) {
+                  yield* Effect.sleep("2 seconds");
+                }
+                delivered.push({ atMs: yield* Clock.currentTimeMillis, payload });
+              }),
           },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
         );
 
-        // t = 0.25s: initial foreground report completes.
         yield* TestClock.adjust("1 second");
         const envADelivered = () =>
           delivered.filter((entry) => entry.payload.environmentId === envA);
@@ -446,21 +447,17 @@ describe("mobile background activity", () => {
           [250, true],
         ]);
 
-        // t = 1.00s: app backgrounds; envA background RPC is delayed 2s (completes at t = 3.00s).
+        // Background envA RPC takes 2s (settles at t = 3.00s); user resumes at t = 1.50s.
         appState.change("background");
         yield* TestClock.adjust("500 millis");
-
-        // t = 1.50s: user quickly resumes while envA's background RPC is still in flight.
         appState.change("active");
-        // t = 1.75s: foreground resume must be sent promptly (not dropped until the 75s heartbeat).
         yield* TestClock.adjust("500 millis");
         expect(envADelivered().map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
           [250, true],
           [1750, true],
         ]);
 
-        // t = 3.00s: delayed background RPC settles on the server; client must not let it clobber
-        // foreground state and must re-assert foreground promptly (well before 75s) only for envA.
+        // Late background ack must re-assert foreground promptly only for envA.
         yield* TestClock.adjust("1500 millis");
         expect(envADelivered().map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
           [250, true],
@@ -478,8 +475,7 @@ describe("mobile background activity", () => {
           [1750, true],
         ]);
 
-        // A subsequent scope edit on envB must skip envA, proving the late background ack did not
-        // clobber envA's last-sent foreground state.
+        // Scope edit on envB must skip envA, proving the late ack did not clobber envA's state.
         const envACountBeforeScopeEdit = envADelivered().length;
         const releaseEnvBScope = yield* activity.observeSubscription({
           environmentId: envB,
@@ -496,58 +492,36 @@ describe("mobile background activity", () => {
     "does not stall foreground resume or rapid oscillations behind a slow background reconnect report and still re-asserts on late ack",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
         const environmentId = EnvironmentId.make("mobile-bg-reconnect-env");
-        const entries = yield* SubscriptionRef.make(new Map([[environmentId, { enabled: true }]]));
-        const connectionState = yield* SubscriptionRef.make<SupervisorConnectionState>({
-          ...AVAILABLE_CONNECTION_STATE,
-          desired: true,
-          phase: "connected",
-          generation: 1,
-        });
+        const connectionState = yield* SubscriptionRef.make<SupervisorConnectionState>(
+          connectedState(1),
+        );
         let backgroundDelay: "none" | "timeout" | "late-ack" = "none";
         const delivered: Array<{
           readonly atMs: number;
           readonly payload: ClientActivityReportInput;
         }> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
+        const { appState } = yield* makeReporterHarness([[environmentId, { enabled: true }]], {
           state: () => SubscriptionRef.get(connectionState),
           stateChanges: () => SubscriptionRef.changes(connectionState),
-          run: () => {
-            const payload = reports.at(-1)!;
+          onReport: (_environmentId, payload) => {
             const mode = !payload.visible ? backgroundDelay : "none";
             if (!payload.visible && backgroundDelay !== "none") {
               backgroundDelay = "none";
             }
             return Effect.gen(function* () {
-              if (mode === "timeout") {
-                return yield* Effect.never;
-              }
-              if (mode === "late-ack") {
-                yield* Effect.sleep("3 seconds");
-              }
-              const atMs = yield* Clock.currentTimeMillis;
-              delivered.push({ atMs, payload });
+              if (mode === "timeout") return yield* Effect.never;
+              if (mode === "late-ack") yield* Effect.sleep("3 seconds");
+              delivered.push({ atMs: yield* Clock.currentTimeMillis, payload });
             });
           },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        });
 
-        yield* Layer.build(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
-
-        // t = 0.25s: initial foreground report on generation 1.
         yield* TestClock.adjust("1 second");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
           [250, true],
         ]);
 
-        // t = 1.00s: app backgrounds normally.
         appState.change("background");
         yield* TestClock.adjust("400 millis");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
@@ -555,26 +529,18 @@ describe("mobile background activity", () => {
           [1000, false],
         ]);
 
-        const setConnectionState = (
-          phase: SupervisorConnectionState["phase"],
-          generation: number,
-        ) => {
-          const nextState: SupervisorConnectionState = {
+        const reconnect = (generation: number) =>
+          SubscriptionRef.set(connectionState, {
             ...AVAILABLE_CONNECTION_STATE,
             desired: true,
-            phase,
-            generation,
-          };
-          return SubscriptionRef.set(connectionState, nextState);
-        };
+            phase: "backoff" as const,
+            generation: generation - 1,
+          }).pipe(Effect.andThen(SubscriptionRef.set(connectionState, connectedState(generation))));
 
-        // t = 1.40s: reconnect while backgrounded with a stalled (never-settling) background RPC.
+        // Reconnect while backgrounded with a stalled RPC; resume and oscillation must not stall.
         backgroundDelay = "timeout";
-        yield* setConnectionState("backoff", 1);
-        yield* setConnectionState("connected", 2);
+        yield* reconnect(2);
         yield* TestClock.adjust("250 millis");
-
-        // t = 1.65s: user resumes; foreground report must go out promptly (not after the 15s timeout).
         appState.change("active");
         yield* TestClock.adjust("500 millis");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
@@ -583,8 +549,6 @@ describe("mobile background activity", () => {
           [1900, true],
         ]);
 
-        // t = 2.15s: rapid oscillation back to background while the generation-2 reconnect RPC is
-        // still stalled must also deliver immediately without waiting on the stalled attempt.
         appState.change("background");
         yield* TestClock.adjust("100 millis");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
@@ -594,13 +558,10 @@ describe("mobile background activity", () => {
           [2150, false],
         ]);
 
-        // t = 2.25s: reconnect again while backgrounded, this time with a 3s delayed background RPC
-        // (settles at t = 5.25s), then resume at t = 2.50s.
+        // Reconnect again with a 3s delayed ack; foreground must re-assert promptly at t = 5.50s.
         backgroundDelay = "late-ack";
-        yield* setConnectionState("backoff", 2);
-        yield* setConnectionState("connected", 3);
+        yield* reconnect(3);
         yield* TestClock.adjust("250 millis");
-
         appState.change("active");
         yield* TestClock.adjust("500 millis");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
@@ -611,8 +572,6 @@ describe("mobile background activity", () => {
           [2750, true],
         ]);
 
-        // t = 5.25s: delayed reconnect background RPC settles late; client must re-assert foreground
-        // promptly at t = 5.50s without waiting for the 75s heartbeat.
         yield* TestClock.adjust("3 seconds");
         expect(delivered.map((entry) => [entry.atMs, entry.payload.visible])).toEqual([
           [250, true],
@@ -625,37 +584,25 @@ describe("mobile background activity", () => {
         ]);
       }),
   );
+
   it.effect(
     "re-asserts once and then goes quiet when every report takes longer than the debounce",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
-        const environmentId = EnvironmentId.make("mobile-slow-link-env");
-        const entries = yield* SubscriptionRef.make(new Map([[environmentId, { enabled: true }]]));
         const sent: Array<readonly [number, boolean]> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => {
-            const payload = reports.at(-1)!;
-            return Effect.gen(function* () {
-              sent.push([yield* Clock.currentTimeMillis, payload.visible]);
-              yield* Effect.sleep("500 millis");
-            });
+        const { appState } = yield* makeReporterHarness(
+          [[EnvironmentId.make("mobile-slow-link-env"), { enabled: true }]],
+          {
+            onReport: (_environmentId, payload) =>
+              Effect.gen(function* () {
+                sent.push([yield* Clock.currentTimeMillis, payload.visible]);
+                yield* Effect.sleep("500 millis");
+              }),
           },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
         );
         yield* TestClock.adjust("1 second");
         expect(sent).toEqual([[250, true]]);
 
-        // Background sends at 1.0s (acks 1.5s); resume sends at 1.35s (acks 1.85s). The background
-        // ack lands while the resume is in flight, so one re-assert goes out at 1.75s.
         appState.change("background");
         yield* TestClock.adjust("100 millis");
         appState.change("active");
@@ -673,57 +620,36 @@ describe("mobile background activity", () => {
     "does not stall a healthy environment behind a hanging state lookup on another environment and cleanly interrupts lookups on shutdown",
     () =>
       Effect.gen(function* () {
-        reports.length = 0;
-        const appState = makeAppState();
-        const activity = makeActivity(appState);
         const envA = EnvironmentId.make("mobile-stalled-state-a");
         const envB = EnvironmentId.make("mobile-healthy-state-b");
-        const entries = yield* SubscriptionRef.make(
-          new Map([
-            [envA, { enabled: true }],
-            [envB, { enabled: true }],
-          ]),
-        );
         let envAStateCalls = 0;
         let stallEnvA = true;
         const sent: Array<readonly [number, EnvironmentId, boolean]> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          state: (environmentId: EnvironmentId) => {
-            if (environmentId === envA) {
-              envAStateCalls += 1;
-              if (stallEnvA) return Effect.never;
-            }
-            return Effect.succeed({
-              ...AVAILABLE_CONNECTION_STATE,
-              desired: true,
-              phase: "connected" as const,
-              generation: 1,
-            });
-          },
-          run: (environmentId: EnvironmentId) => {
-            const payload = reports.at(-1)!;
-            return Effect.gen(function* () {
-              sent.push([yield* Clock.currentTimeMillis, environmentId, payload.visible]);
-            });
-          },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
         const layerScope = yield* Scope.make();
-        yield* Layer.buildWithScope(
-          activity.layerReporter.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-          layerScope,
+        const { appState, activity } = yield* makeReporterHarness(
+          [
+            [envA, { enabled: true }],
+            [envB, { enabled: true }],
+          ],
+          {
+            scope: layerScope,
+            state: (environmentId) => {
+              if (environmentId === envA) {
+                envAStateCalls += 1;
+                if (stallEnvA) return Effect.never;
+              }
+              return Effect.succeed(connectedState(1));
+            },
+            onReport: (environmentId, payload) =>
+              Effect.gen(function* () {
+                sent.push([yield* Clock.currentTimeMillis, environmentId, payload.visible]);
+              }),
+          },
         );
 
-        // t = 0.25s: envA's state lookup hangs for 2s (until t = 2.25s), while healthy envB
-        // reports foreground immediately without waiting for envA.
         yield* TestClock.adjust("1 second");
         expect(sent).toEqual([[250, envB, true]]);
 
-        // t = 1.00s: background then resume while envA's state lookup is still hanging; envB must
-        // keep reporting immediately instead of stalling behind envA.
         appState.change("background");
         yield* TestClock.adjust("50 millis");
         appState.change("active");
@@ -734,14 +660,11 @@ describe("mobile background activity", () => {
           [1000, envB, false],
           [1300, envB, true],
         ]);
-        // Duplicate lookups must not pile up for envA while its state lookup is already in flight.
         expect(envAStateCalls).toBe(1);
 
-        // t = 2.25s: envA's hanging lookup times out after 2s, falls back to undefined, and sends CURRENT foreground state.
         yield* TestClock.adjust("1 second");
         expect(sent.filter(([, env]) => env === envA)).toEqual([[2250, envA, true]]);
 
-        // Closing the layer scope while a new lookup is hanging interrupts it without leaking sends.
         const releaseEnvA = yield* activity.observeSubscription({
           environmentId: envA,
           method: WS_METHODS.subscribeVcsStatus,
@@ -762,45 +685,32 @@ describe("mobile background activity", () => {
     "retries a failed or timed-out foreground renewal once within 2s before the 120s lease expires without looping",
     () =>
       Effect.gen(function* () {
-        // Immediate RPC failure at t = 150.25s after a t = 61.25s active report (lease expires 181.25s).
         yield* Effect.scoped(
           Effect.gen(function* () {
-            reports.length = 0;
-            const appState = makeAppState();
-            const activity = makeActivity(appState);
             const environmentId = EnvironmentId.make("mobile-retry-immediate");
-            const entries = yield* SubscriptionRef.make(
-              new Map([[environmentId, { enabled: true }]]),
-            );
             const startMs = yield* Clock.currentTimeMillis;
             const attempts: Array<number> = [];
             let failMode: "none" | "once" | "always" = "none";
-            const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-              entries,
-              run: () =>
-                Effect.gen(function* () {
-                  attempts.push((yield* Clock.currentTimeMillis) - startMs);
-                  if (failMode === "once") {
-                    failMode = "none";
-                    return yield* Effect.fail("transient-transport-failure");
-                  }
-                  if (failMode === "always") {
-                    return yield* Effect.fail("server-offline");
-                  }
-                }),
-            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-            yield* Layer.build(
-              activity.layerReporter.pipe(
-                Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-              ),
+            const { appState, activity } = yield* makeReporterHarness(
+              [[environmentId, { enabled: true }]],
+              {
+                onReport: () =>
+                  Effect.gen(function* () {
+                    attempts.push((yield* Clock.currentTimeMillis) - startMs);
+                    if (failMode === "once") {
+                      failMode = "none";
+                      return yield* Effect.fail("transient-transport-failure");
+                    }
+                    if (failMode === "always") {
+                      return yield* Effect.fail("server-offline");
+                    }
+                  }),
+              },
             );
 
-            // t = 0.25s: initial foreground report.
             yield* TestClock.adjust("61 seconds");
             expect(attempts).toEqual([250]);
 
-            // t = 61.00s -> 61.25s: active report succeeds (lease expires at 181.25s), suppressing 75.25s.
             const release = yield* activity.observeSubscription({
               environmentId,
               method: WS_METHODS.subscribeVcsStatus,
@@ -809,22 +719,18 @@ describe("mobile background activity", () => {
             yield* TestClock.adjust("1 second");
             expect(attempts).toEqual([250, 61250]);
 
-            // Advance past 75.25s (skipped because 14s < 15s) to just before 150.25s.
             yield* TestClock.adjust("88 seconds");
             expect(attempts).toEqual([250, 61250]);
 
-            // t = 150.25s: periodic renewal fails -> single bounded retry succeeds at 152.25s (< 181.25s).
             failMode = "once";
             yield* TestClock.adjust("10 seconds");
             expect(attempts).toEqual([250, 61250, 150250, 152250]);
             expect(attempts.at(-1)! - 61250).toBeLessThan(120_000);
 
-            // If both the 225.25s renewal and its 227.25s retry fail, stop retrying until 300.25s.
             failMode = "always";
             yield* TestClock.adjust("139 seconds");
             expect(attempts).toEqual([250, 61250, 150250, 152250, 225250, 227250]);
 
-            // Backgrounding while a retry is pending cancels the retry.
             failMode = "once";
             yield* TestClock.adjust("2 seconds");
             expect(attempts.at(-1)).toBe(300250);
@@ -835,38 +741,24 @@ describe("mobile background activity", () => {
           }),
         );
 
-        // Worst-case renewal: 150.25s hits 2s lookup stall + 15s RPC timeout (167.25s) ->
-        // 169.25s retry hits 2s lookup stall -> retry dispatches at 171.25s (110s after 61.25s,
-        // leaving 10s before the 181.25s lease expiry).
+        // Worst-case renewal: 2s lookup stall + 15s RPC timeout + 2s retry delay + 2s lookup stall = 110s < 120s.
         yield* Effect.scoped(
           Effect.gen(function* () {
-            reports.length = 0;
-            const appState = makeAppState();
-            const activity = makeActivity(appState);
             const environmentId = EnvironmentId.make("mobile-retry-timeout");
-            const entries = yield* SubscriptionRef.make(
-              new Map([[environmentId, { enabled: true }]]),
-            );
             const startMs = yield* Clock.currentTimeMillis;
             const attempts: Array<number> = [];
             let stallLookup = false;
             let stalledLookupCount = 0;
             let hangNext = false;
-            const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-              entries,
+            const { activity } = yield* makeReporterHarness([[environmentId, { enabled: true }]], {
               state: () => {
                 if (stallLookup) {
                   stalledLookupCount += 1;
                   return Effect.never;
                 }
-                return Effect.succeed({
-                  ...AVAILABLE_CONNECTION_STATE,
-                  desired: true,
-                  phase: "connected" as const,
-                  generation: 1,
-                });
+                return Effect.succeed(connectedState(1));
               },
-              run: () =>
+              onReport: () =>
                 Effect.gen(function* () {
                   attempts.push((yield* Clock.currentTimeMillis) - startMs);
                   if (hangNext) {
@@ -874,13 +766,7 @@ describe("mobile background activity", () => {
                     return yield* Effect.never;
                   }
                 }),
-            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-            yield* Layer.build(
-              activity.layerReporter.pipe(
-                Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-              ),
-            );
+            });
 
             yield* TestClock.adjust("61 seconds");
             const release = yield* activity.observeSubscription({

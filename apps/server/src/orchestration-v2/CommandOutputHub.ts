@@ -36,10 +36,28 @@ const COMMAND_OUTPUT_REPLACE_INTERVAL_MS = 500;
 /** Raw text a subscriber may accumulate before it is sent the tail instead. */
 const COMMAND_OUTPUT_MAX_APPEND_CHARS = 16 * 1024;
 /** Evict the least recently written command beyond this limit. */
-const MAX_LIVE_COMMANDS = 64;
+const MAX_LIVE_COMMANDS = 256;
 /** Retain finished tails for settlements that omit output. */
-const MAX_FINISHED_COMMANDS = 16;
+const MAX_FINISHED_COMMANDS = 64;
 const MAX_FINAL_SOURCE_CHARS = TERMINAL_OUTPUT_TAIL_CHARS * 4;
+/** Cap unmaterialized raw stdout chunks before folding lazily into the terminal screen. */
+const MAX_PENDING_RAW_CHARS = TERMINAL_OUTPUT_TAIL_CHARS * 2;
+
+interface TailEntry {
+  screen: TerminalOutputScreenState;
+  readonly pendingChunks: Array<string>;
+  pendingChars: number;
+}
+
+function materializeTail(entry: TailEntry): TerminalOutputScreenState {
+  if (entry.pendingChunks.length === 0) return entry.screen;
+  const combined =
+    entry.pendingChunks.length === 1 ? entry.pendingChunks[0]! : entry.pendingChunks.join("");
+  entry.pendingChunks.length = 0;
+  entry.pendingChars = 0;
+  entry.screen = appendTerminalOutputScreen(entry.screen, combined);
+  return entry.screen;
+}
 
 interface Subscriber {
   pendingAppend: string;
@@ -52,7 +70,13 @@ interface Subscriber {
 export type CommandOutputTarget = OrchestrationV2SubscribeCommandOutputInput;
 
 export interface CommandOutputHubShape {
-  readonly append: (input: CommandOutputTarget & { readonly chunk: string }) => Effect.Effect<void>;
+  readonly append: (
+    input: CommandOutputTarget & {
+      readonly chunk: string;
+      readonly replace?: boolean | undefined;
+      readonly snapshot?: (() => string) | undefined;
+    },
+  ) => Effect.Effect<void>;
   /** Retains the tail briefly for settlements without output; otherwise rows use persisted output. */
   readonly finish: (input: CommandOutputTarget) => Effect.Effect<void>;
   readonly subscribe: (
@@ -109,15 +133,19 @@ function setBounded<V>(
 export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const tails = new Map<string, TerminalOutputScreenState>();
-  const finished = new Map<string, TerminalOutputScreenState>();
+  const tails = new Map<string, TailEntry>();
+  const finished = new Map<string, TailEntry>();
   const subscribers = new Map<string, Set<Subscriber>>();
 
-  const wakeAll = (key: string, chunk: string) =>
+  const wakeAll = (key: string, chunk: string, replace: boolean) =>
     Effect.forEach(
       subscribers.get(key) ?? [],
       (subscriber) => {
-        if (!subscriber.needsReplace) {
+        if (replace) {
+          subscriber.needsReplace = true;
+          subscriber.overflowed = false;
+          subscriber.pendingAppend = "";
+        } else if (!subscriber.needsReplace) {
           subscriber.pendingAppend += chunk;
           if (subscriber.pendingAppend.length > COMMAND_OUTPUT_MAX_APPEND_CHARS) {
             subscriber.needsReplace = true;
@@ -130,31 +158,58 @@ export const make = Effect.gen(function* () {
       { discard: true },
     );
 
-  const append: CommandOutputHubShape["append"] = ({ chunk, ...target }) =>
+  const append: CommandOutputHubShape["append"] = (input) =>
     Effect.suspend(() => {
-      if (chunk.length === 0) return Effect.void;
-      const key = commandKey(target);
-      const tail = appendTerminalOutputScreen(
-        tails.get(key) ?? EMPTY_TERMINAL_OUTPUT_SCREEN,
-        chunk,
-      );
-      setBounded(tails, key, tail, MAX_LIVE_COMMANDS, (oldest) => {
+      if (input.chunk.length === 0 && !input.replace) return Effect.void;
+      const key = commandKey(input);
+      const previous = tails.get(key);
+      const recover = !input.replace && previous === undefined ? input.snapshot : undefined;
+      const replace = input.replace === true || recover !== undefined;
+      const chunk = recover === undefined ? input.chunk : recover();
+      const entry: TailEntry =
+        replace || previous === undefined
+          ? {
+              screen: EMPTY_TERMINAL_OUTPUT_SCREEN,
+              pendingChunks: [],
+              pendingChars: 0,
+            }
+          : previous;
+      const keySubscribers = subscribers.get(key);
+      const hasSubscribers = keySubscribers !== undefined && keySubscribers.size > 0;
+      if (chunk.length > 0) {
+        if (hasSubscribers) {
+          if (entry.pendingChunks.length > 0) {
+            entry.pendingChunks.push(chunk);
+            entry.pendingChars += chunk.length;
+            materializeTail(entry);
+          } else {
+            entry.screen = appendTerminalOutputScreen(entry.screen, chunk);
+          }
+        } else {
+          entry.pendingChunks.push(chunk);
+          entry.pendingChars += chunk.length;
+          if (entry.pendingChars > MAX_PENDING_RAW_CHARS) {
+            materializeTail(entry);
+          }
+        }
+      }
+      setBounded(tails, key, entry, MAX_LIVE_COMMANDS, (oldest) => {
         // Eviction invalidates viewers' state; resync on their next frame.
         for (const subscriber of subscribers.get(oldest) ?? []) {
           subscriber.needsReplace = true;
           subscriber.pendingAppend = "";
         }
       });
-      return wakeAll(key, chunk);
+      return hasSubscribers ? wakeAll(key, chunk, replace) : Effect.void;
     });
 
   const finish: CommandOutputHubShape["finish"] = (target) =>
     Effect.sync(() => {
       const key = commandKey(target);
-      const tail = tails.get(key);
-      if (tail === undefined) return;
+      const entry = tails.get(key);
+      if (entry === undefined) return;
       tails.delete(key);
-      setBounded(finished, key, tail, MAX_FINISHED_COMMANDS);
+      setBounded(finished, key, entry, MAX_FINISHED_COMMANDS);
     });
 
   const subscribe: CommandOutputHubShape["subscribe"] = (target) =>
@@ -172,6 +227,10 @@ export const make = Effect.gen(function* () {
         const keySubscribers = subscribers.get(key) ?? new Set<Subscriber>();
         keySubscribers.add(subscriber);
         subscribers.set(key, keySubscribers);
+        const liveEntry = tails.get(key);
+        if (liveEntry !== undefined && liveEntry.pendingChunks.length > 0) {
+          materializeTail(liveEntry);
+        }
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             keySubscribers.delete(subscriber);
@@ -250,7 +309,8 @@ export const make = Effect.gen(function* () {
           }
           lastFrameAt = yield* Clock.currentTimeMillis;
           throttle = COMMAND_OUTPUT_FRAME_INTERVAL_MS;
-          const tail = tails.get(key) ?? finished.get(key);
+          const entry = tails.get(key) ?? finished.get(key);
+          const tail = entry === undefined ? undefined : materializeTail(entry);
           if (settled !== undefined) {
             if (settled.output === undefined && tail !== undefined) {
               const formatted = formatTerminalOutput(tail);

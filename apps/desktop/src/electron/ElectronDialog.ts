@@ -66,14 +66,6 @@ export class ElectronDialogShowErrorBoxError extends Schema.TaggedError<Electron
   }
 }
 
-export const ElectronDialogError = Schema.Union([
-  ElectronDialogPickFolderError,
-  ElectronDialogPickFilesError,
-  ElectronDialogShowMessageBoxError,
-  ElectronDialogShowErrorBoxError,
-]);
-export type ElectronDialogError = typeof ElectronDialogError.Type;
-
 export interface ElectronDialogPickFolderInput {
   readonly owner: Option.Option<Electron.BrowserWindow>;
   readonly defaultPath: Option.Option<string>;
@@ -104,12 +96,17 @@ export class ElectronDialog extends Context.Service<
   }
 >()("@cheche/desktop/electron/ElectronDialog") {}
 
+const liveOwner = (
+  owner: Option.Option<Electron.BrowserWindow>,
+): Option.Option<Electron.BrowserWindow> => Option.filter(owner, (window) => !window.isDestroyed());
+
 /** @public */
 export const make = ElectronDialog.of({
   pickFolder: Effect.fn("desktop.electron.dialog.pickFolder")(function* (input) {
-    const ownerWindowId = Option.match(input.owner, {
+    const owner = liveOwner(input.owner);
+    const ownerWindowId = Option.match(owner, {
       onNone: () => null,
-      onSome: (owner) => owner.id,
+      onSome: (window) => window.id,
     });
     const defaultPath = Option.getOrNull(input.defaultPath);
     const openDialogOptions: Electron.OpenDialogOptions = Option.match(input.defaultPath, {
@@ -123,9 +120,9 @@ export const make = ElectronDialog.of({
     });
     const result = yield* Effect.tryPromise({
       try: () =>
-        Option.match(input.owner, {
+        Option.match(owner, {
           onNone: () => Electron.dialog.showOpenDialog(openDialogOptions),
-          onSome: (owner) => Electron.dialog.showOpenDialog(owner, openDialogOptions),
+          onSome: (window) => Electron.dialog.showOpenDialog(window, openDialogOptions),
         }),
       catch: (cause) =>
         new ElectronDialogPickFolderError({
@@ -141,9 +138,10 @@ export const make = ElectronDialog.of({
     return Option.fromNullishOr(result.filePaths[0]);
   }),
   pickFiles: Effect.fn("desktop.electron.dialog.pickFiles")(function* (input) {
-    const ownerWindowId = Option.match(input.owner, {
+    const owner = liveOwner(input.owner);
+    const ownerWindowId = Option.match(owner, {
       onNone: () => null,
-      onSome: (owner) => owner.id,
+      onSome: (window) => window.id,
     });
     const defaultPath = Option.getOrNull(input.defaultPath);
     const openDialogOptions: Electron.OpenDialogOptions = {
@@ -153,9 +151,9 @@ export const make = ElectronDialog.of({
     };
     const result = yield* Effect.tryPromise({
       try: () =>
-        Option.match(input.owner, {
+        Option.match(owner, {
           onNone: () => Electron.dialog.showOpenDialog(openDialogOptions),
-          onSome: (owner) => Electron.dialog.showOpenDialog(owner, openDialogOptions),
+          onSome: (window) => Electron.dialog.showOpenDialog(window, openDialogOptions),
         }),
       catch: (cause) =>
         new ElectronDialogPickFilesError({
@@ -167,11 +165,12 @@ export const make = ElectronDialog.of({
     return result.canceled ? [] : result.filePaths;
   }),
   showMessageBox: Effect.fn("ElectronDialog.showMessageBox")(function (options, owner) {
+    const activeOwner = owner !== undefined && !owner.isDestroyed() ? owner : undefined;
     return Effect.tryPromise({
       try: () =>
-        owner === undefined
+        activeOwner === undefined
           ? Electron.dialog.showMessageBox(options)
-          : Electron.dialog.showMessageBox(owner, options),
+          : Electron.dialog.showMessageBox(activeOwner, options),
       catch: (cause) =>
         new ElectronDialogShowMessageBoxError({
           type: options.type ?? null,

@@ -10,16 +10,12 @@ export {
   normalizeDevinSessionUpdate,
   normalizeDevinToolCall,
 } from "./server/devinAcp.ts";
-export { extractCopilotSubagentUpdate, makeCopilotSubagentRouting } from "./server/copilotAcp.ts";
+export { makeCopilotSubagentRouting } from "./server/copilotAcp.ts";
 export {
   acpRegistryProbeFailure,
   acpRegistryProbeResult,
-  listAcpRegistrySessions,
-  logoutAcpRegistry,
   normalizeAcpRegistryAuthMethods,
   normalizeAcpRegistryCommands,
-  probeAcpRegistryConfiguration,
   type AcpRegistryAvailableCommands,
   type AcpRegistryLiveConfiguration,
 } from "./server/probe.ts";
-export { makeAcpRegistryTextGeneration } from "./server/textGeneration.ts";

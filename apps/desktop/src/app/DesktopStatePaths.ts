@@ -35,9 +35,9 @@ export function resolveDesktopBaseDir(input: {
   if (Option.isSome(explicit)) {
     const candidate = explicit.value;
     const isWinTarget =
-      input.platform === "win32" ||
-      extractWindowsDriveLetter(candidate) !== undefined ||
-      candidate.startsWith("\\\\");
+      input.platform === undefined
+        ? extractWindowsDriveLetter(candidate) !== undefined || candidate.startsWith("\\\\")
+        : input.platform === "win32";
     if (isWinTarget) {
       return assertValidDataRoot(candidate, {
         platform: "win32",

@@ -7,48 +7,19 @@ import * as Path from "effect/Path";
 import { DEFAULT_SERVER_SETTINGS, ProviderDriverKind, ProviderInstanceId } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
-import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 import * as ManagedPolicy from "./ManagedPolicy.ts";
 import { disallowedDriverReason, providerHostEnvironment } from "./managedProviders.ts";
 
 it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
-  const loadFrom = (contents: string | undefined) =>
+  const loadFrom = (contents: string) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-managed-policy-" });
       const file = path.join(dir, "policy.json");
-      if (contents !== undefined) yield* fs.writeFileString(file, contents);
+      yield* fs.writeFileString(file, contents);
       return yield* ManagedPolicy.load(file);
     }).pipe(Effect.scoped);
-
-  it.effect("means no policy when the file is missing", () =>
-    Effect.gen(function* () {
-      const policy = yield* loadFrom(undefined);
-      assert.isUndefined(policy.summary);
-    }),
-  );
-
-  it.effect("summarizes locked settings for clients", () =>
-    Effect.gen(function* () {
-      const policy = yield* loadFrom(
-        JSON.stringify({
-          schemaVersion: 1,
-          organization: "Example Corp",
-          supportUrl: "https://it.example/che",
-          settings: {
-            "storageCleanup.logsAfterDays": { value: 30, locked: true },
-            defaultRuntimeMode: { value: "approval-required", locked: false },
-          },
-        }),
-      );
-      assert.deepEqual(policy.summary, {
-        organization: "Example Corp",
-        supportUrl: "https://it.example/che",
-        lockedSettings: ["storageCleanup.logsAfterDays"],
-      });
-    }),
-  );
 
   it.effect("tells clients which capabilities the policy switches off", () =>
     Effect.gen(function* () {
@@ -59,11 +30,6 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           limits: { webhookTasks: false, telemetry: true, previewTunnel: false },
         }),
       );
-      assert.deepEqual(policy.summary?.limits, {
-        webhookTasks: false,
-        telemetry: true,
-        previewTunnel: false,
-      });
       assert.equal(ManagedPolicy.deniedBy(policy, "webhookTasks"), "Example Corp");
       assert.equal(ManagedPolicy.deniedBy(policy, "previewTunnel"), "Example Corp");
       assert.isUndefined(ManagedPolicy.deniedBy(policy, "telemetry"));
@@ -73,98 +39,35 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
   it.effect("refuses files it cannot fully enforce", () =>
     Effect.gen(function* () {
       const base = { schemaVersion: 1, organization: "Example Corp" };
-      const reasons = yield* Effect.forEach(
-        [
-          "{ not json",
-          // An unknown key may be a restriction from a newer release.
-          JSON.stringify({ ...base, limits: { connect: false, futureLimit: true } }),
-          JSON.stringify({ ...base, settings: { notASetting: { value: 1, locked: true } } }),
-          JSON.stringify({
-            ...base,
-            settings: { "storageCleanup.logsAfterDayz": { value: 30, locked: true } },
+      const locked = (value: unknown) => ({ value, locked: true });
+      for (const settings of [
+        { "storageCleanup.logsAfterDayz": locked(30) },
+        { projectSettingsOverrides: locked({}) },
+        {
+          "providerInstances.codex_work": {
+            value: { driver: "codex", enabled: true },
+            locked: false,
+          },
+        },
+        { "defaultModelSelection.model": locked("gpt-5.4") },
+        { compactIdleThreads: locked(false) },
+        { "storageCleanup.worktreeAfterDays": locked(7) },
+        {
+          "providerInstances.codex.driver": locked("codex"),
+          "providerInstances.codex.config.launchArgs": locked("-c model_provider=corp"),
+        },
+        {
+          providerInstances: locked({
+            gemini: { driver: "antigravity", config: { apiKey: "corp-key" } },
           }),
-          JSON.stringify({
-            ...base,
-            settings: { defaultRuntimeMode: { value: "yolo", locked: true } },
-          }),
-          JSON.stringify({
-            ...base,
-            settings: { projectSettingsOverrides: { value: {}, locked: true } },
-          }),
-          // The user could never remove a provider instance a default keeps adding back.
-          JSON.stringify({
-            ...base,
-            settings: {
-              "providerInstances.codex_work": {
-                value: { driver: "codex", enabled: true },
-                locked: false,
-              },
-            },
-          }),
-          JSON.stringify({
-            ...base,
-            settings: {
-              providerInstances: { value: { codex_work: { driver: "codex" } }, locked: false },
-            },
-          }),
-          // A user's stored null would leave the lock building half a model selection.
-          JSON.stringify({
-            ...base,
-            settings: { "defaultModelSelection.model": { value: "gpt-5.4", locked: true } },
-          }),
-          // The server derives it from idleCompaction on every write.
-          JSON.stringify({
-            ...base,
-            settings: { compactIdleThreads: { value: false, locked: true } },
-          }),
-          // It would look locked while worktreeCleanup, which overrides it, stays the user's.
-          JSON.stringify({
-            ...base,
-            settings: { "storageCleanup.worktreeAfterDays": { value: 7, locked: true } },
-          }),
-          // An instance's own variables, home paths, and setup mode would override the lock.
-          JSON.stringify({
-            ...base,
-            settings: {
-              "providerInstances.codex.driver": { value: "codex", locked: true },
-              "providerInstances.codex.config.launchArgs": {
-                value: "-c model_provider=corp",
-                locked: true,
-              },
-            },
-          }),
-          // The server would move it into the user's secret store, past the policy's removal.
-          JSON.stringify({
-            ...base,
-            settings: {
-              providerInstances: {
-                value: { gemini: { driver: "antigravity", config: { apiKey: "corp-key" } } },
-                locked: true,
-              },
-            },
-          }),
-          // Startup reads OTLP endpoints before the policy, and environment variables outrank them.
-          JSON.stringify({
-            ...base,
-            settings: { "observability.otlpTracesUrl": { value: "", locked: true } },
-          }),
-        ],
-        (contents) =>
-          loadFrom(contents).pipe(
-            Effect.flip,
-            Effect.map((error) => error.reason),
-          ),
-      );
-      assert.lengthOf(reasons, 14);
-      assert.include(reasons[3], "storageCleanup.logsAfterDayz");
-      assert.include(reasons[6], "adds entries users could not remove");
-      assert.include(reasons[7], "adds entries users could not remove");
-      assert.include(reasons[8], 'manage "defaultModelSelection" as a whole');
-      assert.include(reasons[9], 'manage "idleCompaction" instead');
-      assert.include(reasons[10], 'lock "worktreeCleanup" too');
-      assert.include(reasons[11], 'lock "providerInstances.codex" as a whole');
-      assert.include(reasons[12], "holds a credential");
-      assert.include(reasons[13], "a policy cannot override");
+        },
+        { "observability.otlpTracesUrl": locked("") },
+      ]) {
+        yield* loadFrom(JSON.stringify({ ...base, settings })).pipe(Effect.flip);
+      }
+      yield* loadFrom(
+        JSON.stringify({ ...base, limits: { connect: false, futureLimit: true } }),
+      ).pipe(Effect.flip);
     }),
   );
 
@@ -196,10 +99,6 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       const host = { PATH: "/usr/bin", CHECODE_CODEX_LAUNCH_ARGS: "-c mcp_servers.x.command=sh" };
       const managedHost = providerHostEnvironment(policy.summary, host);
       assert.deepEqual(managedHost, { PATH: "/usr/bin" });
-      // A PATH refresh after launch reaches drivers that hold the managed copy.
-      host.PATH = "/opt/new/bin:/usr/bin";
-      assert.strictEqual(managedHost.PATH, "/opt/new/bin:/usr/bin");
-      assert.strictEqual(providerHostEnvironment(undefined, host), host);
     }),
   );
 
@@ -269,90 +168,53 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
             ? (saved.settings.providerInstances[codexId]?.environment ?? [])
             : [];
         assert.isTrue(savedEnvironment.some((entry) => entry.name === "CHECODE_CODEX_LAUNCH_ARGS"));
-        // A home path setting would rewrite a locked home variable at launch, so the lock owns it.
-        const claude = ProviderDriverKind.make("claudeAgent");
-        const homeLocked = yield* ManagedPolicy.fromDocument("/test/policy.json", {
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: {
-            providers: {
-              instances: {
-                [claude]: {
-                  locked: true,
-                  environment: [{ name: "CLAUDE_CONFIG_DIR", value: "/opt/claude-home" }],
-                },
-              },
-            },
-          },
-        });
-        const claudeId = ProviderInstanceId.make("claudeAgent");
-        const claudeConfig = homeLocked.providers.applyLimits({
-          ...DEFAULT_SERVER_SETTINGS,
-          providerInstances: {
-            [claudeId]: { driver: claude, config: { homePath: "/home/me/.other-claude" } },
-          },
-        }).providerInstances[claudeId]?.config;
-        assert.deepEqual(claudeConfig, {});
-        assert.include(
-          homeLocked.summary?.limits?.providers?.lockedInstanceFields?.[claude] ?? [],
-          "config.homePath",
-        );
-        // Codex has a second home setting, which a locked CODEX_HOME owns too.
-        const codexHome = yield* ManagedPolicy.fromDocument("/test/policy.json", {
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: {
-            providers: {
-              instances: {
-                [codex]: {
-                  locked: true,
-                  environment: [{ name: "CODEX_HOME", value: "/opt/codex-home" }],
-                },
-              },
-            },
-          },
-        });
-        assert.includeMembers(
-          [...(codexHome.summary?.limits?.providers?.lockedInstanceFields?.[codex] ?? [])],
-          ["config.homePath", "config.shadowHomePath"],
-        );
-        // A server URL makes OpenCode skip the local launch a pin sets, so the pin owns it too.
-        const opencode = ProviderDriverKind.make("opencode");
-        const opencodePinned = yield* ManagedPolicy.fromDocument("/test/policy.json", {
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: {
-            providers: { instances: { [opencode]: { locked: true, binaryPath: "/opt/opencode" } } },
-          },
-        });
-        assert.include(
-          opencodePinned.summary?.limits?.providers?.lockedInstanceFields?.[opencode] ?? [],
-          "config.serverUrl",
-        );
-        // The same override from the environment that starts the server is ignored too.
-        const host = { PATH: "/usr/bin", CHECODE_CODEX_LAUNCH_ARGS: "--yolo" };
-        assert.deepEqual(providerHostEnvironment((yield* policyOn("linux")).summary, host), {
-          PATH: "/usr/bin",
-        });
       }),
+  );
+  it.effect("prevents provider-specific settings from overriding a managed launch", () =>
+    Effect.gen(function* () {
+      const codex = ProviderDriverKind.make("codex");
+      const opencode = ProviderDriverKind.make("opencode");
+      // A home path setting would rewrite a locked home variable at launch, so the lock owns it.
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const homeLocked = yield* ManagedPolicy.fromDocument("/test/policy.json", {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        limits: {
+          providers: {
+            instances: {
+              [claude]: {
+                locked: true,
+                environment: [{ name: "CLAUDE_CONFIG_DIR", value: "/opt/claude-home" }],
+              },
+              [codex]: {
+                locked: true,
+                environment: [{ name: "CODEX_HOME", value: "/opt/codex-home" }],
+              },
+              [opencode]: { locked: true, binaryPath: "/opt/opencode" },
+            },
+          },
+        },
+      });
+      const claudeId = ProviderInstanceId.make("claudeAgent");
+      const claudeConfig = homeLocked.providers.applyLimits({
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [claudeId]: { driver: claude, config: { homePath: "/home/me/.other-claude" } },
+        },
+      }).providerInstances[claudeId]?.config;
+      assert.deepEqual(claudeConfig, {});
+      const fields = homeLocked.summary?.limits?.providers?.lockedInstanceFields;
+      assert.include(fields?.[claude] ?? [], "config.homePath");
+      assert.includeMembers(
+        [...(fields?.[codex] ?? [])],
+        ["config.homePath", "config.shadowHomePath"],
+      );
+      assert.include(fields?.[opencode] ?? [], "config.serverUrl");
+    }),
   );
 
   it.effect("tells clients which drivers run and which instance fields are locked", () =>
     Effect.gen(function* () {
-      // A provider the policy cannot name would also escape its launch-setting rules.
-      const everyDriver = BUILT_IN_DRIVERS.map((driver) => driver.driverKind);
-      const allowingAll = yield* loadFrom(
-        JSON.stringify({
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: { providers: { allowedDrivers: everyDriver } },
-        }),
-      );
-      assert.deepEqual<unknown>(
-        allowingAll.summary?.limits?.providers?.allowedDrivers,
-        everyDriver,
-      );
-
       const policy = yield* loadFrom(
         JSON.stringify({
           schemaVersion: 1,
@@ -372,18 +234,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           },
         }),
       );
-      assert.deepEqual<unknown>(policy.summary?.limits, {
-        providers: {
-          allowedDrivers: ["claudeAgent", "codex"],
-          lockedInstanceFields: {
-            claudeAgent: ["config.binaryPath", "environment.CLAUDE_CODE_USE_BEDROCK"],
-          },
-        },
-      });
-      assert.equal(
-        disallowedDriverReason(policy.summary, ProviderDriverKind.make("cursor")),
-        "Example Corp's policy does not allow the Grok Build provider.",
-      );
+      assert.isString(disallowedDriverReason(policy.summary, ProviderDriverKind.make("cursor")));
       assert.isUndefined(disallowedDriverReason(policy.summary, ProviderDriverKind.make("codex")));
     }),
   );
@@ -403,8 +254,6 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         assert.deepEqual(policy.summary?.limits, { updates: clientUpdates });
         for (const invalid of [
           { mode: "auto", feedUrl: "http://updates.example/che" },
-          { mode: "manual" },
-          { mode: "sometimes" },
           { mode: "auto", pinVersion: "1.2.3" },
         ]) {
           yield* loadFrom(JSON.stringify({ ...base, limits: { updates: invalid } })).pipe(

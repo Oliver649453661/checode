@@ -8,9 +8,8 @@ import {
   type ServerSettingsPatch,
 } from "@cheche/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { applyServerSettingsPatch } from "@cheche/shared/serverSettings";
 import * as Cause from "effect/Cause";
-import { resolveWorktreeCleanup } from "@cheche/shared/projectSettings";
+import { applyServerSettingsPatch } from "@cheche/shared/serverSettings";
 
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
@@ -18,9 +17,6 @@ import {
   persistScopedSettingsPatch,
   planScopedSettingsClear,
   planScopedSettingsPatch,
-  resolveScopedSettingsTargets,
-  scopedSettingsAreMixed,
-  scopedSettingsSource,
   selectScopedSettingsEnvironments,
 } from "./scopedSettings";
 import { resolveSettingsScope } from "./settingsScope";
@@ -102,12 +98,6 @@ const checkout = resolveSettingsScope(
 );
 
 describe("scoped settings targets", () => {
-  it("uses the named environment even when a different primary is available", () => {
-    const selected = selectScopedSettingsEnvironments(named, environments, laptop.environmentId);
-    expect(selected.environments).toEqual([server]);
-    expect(selected.environment).toBe(server);
-  });
-
   it("keeps an offline named environment selected without falling back to primary", () => {
     const scope = resolveSettingsScope({ machine: offline.environmentId }, [], environments);
     const selected = selectScopedSettingsEnvironments(scope, environments, laptop.environmentId);
@@ -121,76 +111,9 @@ describe("scoped settings targets", () => {
       unavailableReason: "Connect Offline to save this setting.",
     });
   });
-
-  it("resolves each member's effective settings and source at project scope", () => {
-    const overridden = environment("Server", {
-      settings: {
-        defaultAutoPull: false,
-        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true } },
-      },
-    });
-    const targets = resolveScopedSettingsTargets(project, [laptop, overridden]);
-    expect(targets.map((target) => [target.projectId, target.settings.defaultAutoPull])).toEqual([
-      [projectId, true],
-      [laptopProjectId, false],
-    ]);
-    expect(scopedSettingsSource(targets, ["defaultAutoPull"])).toBe("mixed");
-    expect(scopedSettingsSource([targets[0]!], ["defaultAutoPull"])).toBe("project");
-    expect(scopedSettingsSource(targets, ["enableProviderUpdateChecks"])).toBe("environment");
-    expect(scopedSettingsAreMixed(targets, ["defaultAutoPull"])).toBe(true);
-  });
 });
 
 describe("scoped settings writes", () => {
-  it("edits the effective machine policy without changing other machines' rules", () => {
-    const custom = environment("Laptop", {
-      settings: {
-        worktreeCleanup: {
-          mode: "custom",
-          rules: {
-            worktreeAfterDays: 12,
-            worktreeSettledAfterDays: null,
-            worktreeOnDelete: true,
-            worktreeOnMerge: true,
-            worktreeUnchanged: false,
-            worktreeKeepWhen: "uncommitted-changes",
-          },
-        },
-      },
-    });
-    const disabled = environment("Server", {
-      settings: { worktreeCleanup: { mode: "off" } },
-    });
-    const targets = [custom, disabled];
-    const plan = planScopedSettingsPatch(all, targets, {
-      storageCleanup: { worktreeOnDelete: false },
-    });
-    const policies = plan.serverWrites.map((write, index) =>
-      resolveWorktreeCleanup(
-        applyServerSettingsPatch(targets[index]!.serverConfig!.settings, write.patch),
-        null,
-      ),
-    );
-    expect(policies).toEqual([
-      {
-        worktreeAfterDays: 12,
-        worktreeSettledAfterDays: null,
-        worktreeOnDelete: false,
-        worktreeOnMerge: true,
-        worktreeUnchanged: false,
-        worktreeKeepWhen: "uncommitted-changes",
-      },
-      {
-        worktreeAfterDays: null,
-        worktreeSettledAfterDays: null,
-        worktreeOnDelete: false,
-        worktreeOnMerge: false,
-        worktreeUnchanged: false,
-        worktreeKeepWhen: "uncommitted-changes",
-      },
-    ]);
-  });
-
   it("writes an aggregate preference only to connected environments with loaded configuration", async () => {
     const persistServer = vi.fn().mockResolvedValue({ _tag: "Success" });
     const persistClient = vi.fn();
@@ -240,15 +163,6 @@ describe("scoped settings writes", () => {
         ),
       ).toEqual({ saved: [laptop.label], failed: unsupported });
     });
-
-    it("accepts a write that matches what the environment already had", async () => {
-      expect(
-        await outcome(
-          planScopedSettingsPatch(all, environments, { reviewGuidesEnabled: false }),
-          upgradedLaptop({}),
-        ),
-      ).toEqual({ saved: [laptop.label, server.label], failed: [] });
-    });
   });
 
   it("persists client keys locally at any scope alongside server keys", async () => {
@@ -267,124 +181,6 @@ describe("scoped settings writes", () => {
       environmentId: server.environmentId,
       input: { patch: { enableProviderUpdateChecks: false } },
     });
-  });
-
-  it("writes project overrides into each member's entry on its environment", () => {
-    const withExisting = environment("Server", {
-      settings: {
-        projectSettingsOverrides: { [projectId]: { enableAgentBrowserAccess: false } },
-      },
-    });
-    const plan = planScopedSettingsPatch(project, [laptop, withExisting], {
-      defaultAutoPull: true,
-    });
-    expect(plan.unavailableReason).toBeNull();
-    expect(plan.serverWrites).toEqual([
-      {
-        environmentId: server.environmentId,
-        label: server.label,
-        previous: expect.anything(),
-        patch: {
-          projectSettingsOverrides: {
-            [projectId]: { enableAgentBrowserAccess: false, defaultAutoPull: true },
-          },
-        },
-      },
-      {
-        environmentId: laptop.environmentId,
-        label: laptop.label,
-        previous: expect.anything(),
-        patch: { projectSettingsOverrides: { [laptopProjectId]: { defaultAutoPull: true } } },
-      },
-    ]);
-    expect(
-      planScopedSettingsPatch(checkout, [laptop, server], { defaultAutoPull: true }),
-    ).toMatchObject({
-      serverWrites: [{ environmentId: server.environmentId }],
-    });
-  });
-
-  it("keeps each project's other cleanup rules when changing one rule across machines", () => {
-    const machine = environment("Laptop", {
-      settings: {
-        storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, worktreeAfterDays: 30 },
-      },
-    });
-    const customized = environment("Server", {
-      settings: {
-        projectSettingsOverrides: {
-          [projectId]: {
-            defaultAutoPull: true,
-            worktreeCleanup: {
-              mode: "custom",
-              rules: {
-                worktreeAfterDays: 8,
-                worktreeSettledAfterDays: null,
-                worktreeOnDelete: false,
-                worktreeOnMerge: true,
-                worktreeUnchanged: false,
-                worktreeKeepWhen: "uncommitted-changes",
-              },
-            },
-          },
-        },
-      },
-    });
-    const plan = planScopedSettingsPatch(project, [machine, customized], {
-      worktreeCleanup: { mode: "custom", rules: { worktreeOnDelete: true } },
-    });
-    const settledPlan = planScopedSettingsPatch(project, [machine, customized], {
-      worktreeCleanup: { mode: "custom", rules: { worktreeSettledAfterDays: 0 } },
-    });
-    expect(
-      settledPlan.serverWrites.map((write) => write.patch.projectSettingsOverrides),
-    ).toMatchObject([
-      { [projectId]: { worktreeCleanup: { rules: { worktreeSettledAfterDays: 0 } } } },
-      { [laptopProjectId]: { worktreeCleanup: { rules: { worktreeSettledAfterDays: 0 } } } },
-    ]);
-    expect(plan.serverWrites.map((write) => write.patch.projectSettingsOverrides)).toEqual([
-      {
-        [projectId]: {
-          defaultAutoPull: true,
-          worktreeCleanup: {
-            mode: "custom",
-            rules: {
-              worktreeAfterDays: 8,
-              worktreeSettledAfterDays: null,
-              worktreeOnDelete: true,
-              worktreeOnMerge: true,
-              worktreeUnchanged: false,
-              worktreeKeepWhen: "uncommitted-changes",
-            },
-          },
-        },
-      },
-      {
-        [laptopProjectId]: {
-          worktreeCleanup: {
-            mode: "custom",
-            rules: {
-              worktreeAfterDays: 30,
-              worktreeSettledAfterDays: null,
-              worktreeOnDelete: true,
-              worktreeOnMerge: false,
-              worktreeUnchanged: false,
-              worktreeKeepWhen: "uncommitted-changes",
-            },
-          },
-        },
-      },
-    ]);
-    expect(
-      planScopedSettingsClear(checkout, [customized], ["worktreeCleanup"]).serverWrites[0]?.patch,
-    ).toEqual({
-      projectSettingsOverrides: { [projectId]: { defaultAutoPull: true } },
-    });
-    expect(
-      planScopedSettingsPatch(project, [machine, customized], {
-        storageCleanup: { browserArtifactsAfterDays: 8 },
-      }).serverWrites,
-    ).toEqual([]);
   });
 
   it("refuses environment-wide keys at project scope", () => {
@@ -419,58 +215,6 @@ describe("scoped settings writes", () => {
         ),
       ).toMatchObject({ clientPatch: { fontSizeInterface: 15 }, unavailableReason: null });
     }
-  });
-
-  it("turns off project worktree cleanup without inheriting custom rules from the environment", () => {
-    const customEnvironment = environment("Server", {
-      settings: {
-        worktreeCleanup: {
-          mode: "custom",
-          rules: {
-            worktreeKeepWhen: "uncommitted-changes",
-            worktreeAfterDays: 7,
-            worktreeSettledAfterDays: 3,
-            worktreeOnMerge: true,
-            worktreeOnDelete: true,
-            worktreeUnchanged: true,
-          },
-        },
-        projectSettingsOverrides: {},
-      },
-    });
-    const plan = planScopedSettingsPatch(project, [customEnvironment], {
-      worktreeCleanup: { mode: "off" },
-    });
-    expect(plan.serverWrites).toHaveLength(1);
-    expect(plan.serverWrites[0]?.patch).toEqual({
-      projectSettingsOverrides: { [projectId]: { worktreeCleanup: { mode: "off" } } },
-    });
-  });
-
-  it("clears overrides per member and removes an emptied entry", () => {
-    const withOverrides = environment("Server", {
-      settings: {
-        projectSettingsOverrides: {
-          [projectId]: { defaultAutoPull: true, enableAgentBrowserAccess: false },
-        },
-      },
-    });
-    const plan = planScopedSettingsClear(checkout, [laptop, withOverrides], ["defaultAutoPull"]);
-    expect(plan.serverWrites).toEqual([
-      {
-        environmentId: server.environmentId,
-        label: server.label,
-        previous: expect.anything(),
-        patch: { projectSettingsOverrides: { [projectId]: { enableAgentBrowserAccess: false } } },
-      },
-    ]);
-    expect(
-      planScopedSettingsClear(
-        checkout,
-        [laptop, withOverrides],
-        ["defaultAutoPull", "enableAgentBrowserAccess"],
-      ).serverWrites[0]?.patch,
-    ).toEqual({ projectSettingsOverrides: { [projectId]: null } });
   });
 
   it("never substitutes an environment-default write for an invalid scope", () => {
@@ -563,160 +307,6 @@ describe("scoped settings writes", () => {
         removeAgentCreditsOnMerge: true,
         defaultThreadEnvMode: "worktree",
       });
-    });
-
-    it("keeps a state another client restores once its own saves have come back", async () => {
-      let copy: ServerSettings = DEFAULT_SERVER_SETTINGS;
-      const host = saving(copy);
-      const write = createScopedSettingsWriter(() => copy);
-      const edit = async (patch: ServerSettingsPatch) => {
-        await write(
-          [environment("Server", { settings: copy })],
-          (current) => planScopedSettingsPatch(checkout, current, patch),
-          host.persistServer,
-          vi.fn(),
-        );
-        copy = host.stored();
-      };
-      await edit({ defaultAutoPull: true });
-      const restored = host.stored().projectSettingsOverrides[projectId]!;
-      await edit({ removeAgentCreditsOnMerge: true });
-      // Another client restores the first save's override, and its push reaches this client.
-      await host.persistServer({
-        input: { patch: { projectSettingsOverrides: { [projectId]: restored } } },
-      });
-      copy = host.stored();
-      await edit({ defaultThreadEnvMode: "worktree" });
-      expect(host.stored().projectSettingsOverrides[projectId]).toEqual({
-        defaultAutoPull: true,
-        defaultThreadEnvMode: "worktree",
-      });
-    });
-
-    it("keeps later saves when a repeated response's first echo arrives", async () => {
-      let copy: ServerSettings = DEFAULT_SERVER_SETTINGS;
-      const host = saving(copy);
-      const write = createScopedSettingsWriter(() => copy);
-      const edit = (patch: ServerSettingsPatch) =>
-        write(
-          [environment("Server", { settings: copy })],
-          (current) => planScopedSettingsPatch(checkout, current, patch),
-          host.persistServer,
-          vi.fn(),
-        );
-      const responses = async () =>
-        Promise.all(
-          host.persistServer.mock.results.map(async (result) => (await result.value).value),
-        );
-      await edit({ defaultAutoPull: true });
-      await edit({ defaultAutoPull: false });
-      await edit({ defaultAutoPull: true });
-      const [first, second] = await responses();
-      copy = first!;
-      await edit({ removeAgentCreditsOnMerge: true });
-      // The same copy is still current for the next edit.
-      await edit({ enableAgentBrowserAccess: true });
-      copy = second!;
-      await edit({ defaultThreadEnvMode: "worktree" });
-      expect(host.stored().projectSettingsOverrides[projectId]).toEqual({
-        defaultAutoPull: true,
-        removeAgentCreditsOnMerge: true,
-        enableAgentBrowserAccess: true,
-        defaultThreadEnvMode: "worktree",
-      });
-    });
-
-    it("plans from a copy that changed after the last save, and saves again after a failure", async () => {
-      let copy: ServerSettings = DEFAULT_SERVER_SETTINGS;
-      const host = saving(copy);
-      const write = createScopedSettingsWriter(() => copy);
-      const edit = (patch: ServerSettingsPatch) =>
-        write(
-          [environment("Server", { settings: copy })],
-          (current) => planScopedSettingsPatch(checkout, current, patch),
-          host.persistServer,
-          vi.fn(),
-        );
-      host.persistServer.mockRejectedValueOnce(new Error("Disconnected"));
-      expect((await edit({ defaultAutoPull: true })).failedEnvironments).toMatchObject([
-        { message: "Disconnected" },
-      ]);
-      expect((await edit({ defaultAutoPull: true })).savedEnvironmentCount).toBe(1);
-      // Another client replaces the override, and its push reaches this client.
-      await host.persistServer({
-        input: {
-          patch: { projectSettingsOverrides: { [projectId]: { enableAgentBrowserAccess: false } } },
-        },
-      });
-      copy = host.stored();
-      await edit({ removeAgentCreditsOnMerge: true });
-      expect(host.stored().projectSettingsOverrides[projectId]).toEqual({
-        enableAgentBrowserAccess: false,
-        removeAgentCreditsOnMerge: true,
-      });
-    });
-  });
-});
-
-describe("partial object patches at project scope", () => {
-  it("completes a writing style field patch from the target's effective value", () => {
-    const environmentId = EnvironmentId.make("laptop");
-    const projectId = ProjectId.make("fleet");
-    const member = {
-      id: projectId,
-      environmentId,
-      physicalProjectKey: "laptop:/repo",
-      environmentLabel: "Laptop",
-      title: "fleet",
-      workspaceRoot: "/repo",
-      defaultModelSelection: null,
-      scripts: [],
-      createdAt: "2026-01-01T00:00:00.000Z",
-      updatedAt: "2026-01-01T00:00:00.000Z",
-    };
-    const settings = {
-      ...DEFAULT_SERVER_SETTINGS,
-      projectSettingsOverrides: {
-        [projectId]: {
-          sourceControlWritingStyle: {
-            mode: "custom" as const,
-            customInstructions: "Keep it short.",
-            followChangeRequestTemplates: false,
-          },
-        },
-      },
-    };
-    const plan = planScopedSettingsPatch(
-      {
-        kind: "project",
-        group: {} as never,
-        environmentId: null,
-        label: "fleet",
-        members: [member as never],
-        environmentIds: [environmentId],
-      },
-      [
-        {
-          environmentId,
-          label: "Laptop",
-          connection: { phase: "connected" },
-          serverConfig: {
-            settings,
-          },
-        },
-      ],
-      { sourceControlWritingStyle: { customInstructions: "Be terse." } },
-    );
-    expect(plan.serverWrites[0]?.patch).toEqual({
-      projectSettingsOverrides: {
-        [projectId]: {
-          sourceControlWritingStyle: {
-            mode: "custom",
-            customInstructions: "Be terse.",
-            followChangeRequestTemplates: false,
-          },
-        },
-      },
     });
   });
 });

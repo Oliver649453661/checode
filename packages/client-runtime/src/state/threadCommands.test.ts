@@ -10,8 +10,8 @@ import {
   ThreadId,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ThreadFamily,
 } from "@cheche/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -95,9 +95,6 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
   readonly connected?: boolean;
   /** Shared between harnesses to stand in for a restart. */
   readonly storage?: { value: string | null };
-  readonly family?: (input: {
-    threadId: ThreadId;
-  }) => Effect.Effect<OrchestrationV2ThreadFamily, Error>;
 }) {
   const requests = yield* Queue.unbounded<{
     command: OrchestrationV2Command;
@@ -112,14 +109,11 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
           yield* Queue.offer(requests, { command, reply });
           return yield* Deferred.await(reply);
         }),
-      [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input: { threadId: ThreadId }) =>
-        options?.family?.(input) ?? Effect.die("unused"),
     },
   } as unknown as RpcSession);
   const session = yield* SubscriptionRef.make(
     options?.connected === false ? Option.none<RpcSession>() : liveSession,
   );
-  const connectionFollowed = yield* Deferred.make<void>();
   const connection = yield* SubscriptionRef.make<SupervisorConnectionState>({
     ...AVAILABLE_CONNECTION_STATE,
     desired: true,
@@ -146,11 +140,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
         run: (_environmentId, effect) =>
           Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         followStream: (_environmentId, stream) =>
-          Stream.provideService(
-            stream,
-            EnvironmentSupervisor.EnvironmentSupervisor,
-            supervisor,
-          ).pipe(Stream.onStart(Deferred.succeed(connectionFollowed, undefined))),
+          Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
       Layer.succeed(
         SecureRandom.SecureRandom,
@@ -200,8 +190,6 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     store,
     requests,
     reconciled,
-    connection,
-    connectionFollowed,
   };
 });
 
@@ -387,6 +375,8 @@ describe("remote thread lifecycle commands", () => {
     ["setAutoSettle", { enabled: false }, { autoSettleDisabledAt: expect.any(Object) }],
     ["reorderPin", { orderKey: "b" }, { pinOrderKey: "b" }],
     ["reorderActive", { orderKey: "b" }, { activeOrderKey: "b" }],
+    // Hidden, not deleted: `deletedAt` closes the open thread, and the server can still refuse.
+    ["delete", {}, { archivedAt: expect.any(Object), deletedAt: null }],
   ] as const;
 
   it.effect.each(actions)(
@@ -439,7 +429,34 @@ describe("remote thread lifecycle commands", () => {
       }),
   );
 
-  it.effect.each(["resume"])("shows restored placement after %s", (when) =>
+  // The socket can close before the reply. Callers stay silent about an interrupt, so an action whose
+  // row would come back without a word fails with a reason.
+  it.effect.each([
+    ["archive", "EnvironmentRpcUnavailableError"],
+    ["pin", undefined],
+  ] as const)("rolls back %s when the connection drops, with the error %s", ([action, error]) =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const result = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands[action].run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, orderKey: "a" },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      expect(h.registry.get(h.visibleAtom)).not.toBe(SNAPSHOT);
+      yield* Deferred.interrupt((yield* Queue.take(h.requests)).reply);
+      const exit = yield* Fiber.join(result);
+      expect(
+        Exit.isFailure(exit) && Option.getOrUndefined(Cause.findErrorOption(exit.cause))?._tag,
+      ).toBe(error);
+      expect(h.registry.get(h.visibleAtom)).toBe(SNAPSHOT);
+    }),
+  );
+
+  it.effect("shows restored placement after resume", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const h = yield* makeHarness();
@@ -454,13 +471,11 @@ describe("remote thread lifecycle commands", () => {
         );
         const request = yield* Queue.take(h.requests);
         expect(h.registry.get(h.visibleAtom)?.threads[0]?.settledOverride).toBe("settled");
-        if (when === "late") h.registry.set(source, SNAPSHOT);
         yield* Deferred.succeed(request.reply, { sequence: 11 });
         yield* Fiber.join(settle);
 
         h.registry.set(h.statusAtom(ENVIRONMENT_ID), "synchronizing");
-        if (when !== "resume") h.registry.set(source, SNAPSHOT);
-        else h.registry.set(h.history(ENVIRONMENT_ID), { synchronizedSession: {} as RpcSession });
+        h.registry.set(h.history(ENVIRONMENT_ID), { synchronizedSession: {} as RpcSession });
         h.registry.set(h.statusAtom(ENVIRONMENT_ID), "live");
 
         expect(h.registry.get(h.visibleAtom)?.threads[0]?.settledOverride).toBeNull();
@@ -587,22 +602,16 @@ describe("settle and snooze while the environment is offline", () => {
     }),
   );
 
-  it.effect.each([
-    ["new work arrived", {}, { latestRunId: RunId.make("run-2"), itemCount: 3 }],
-  ] as const)("drops a queued settle when %s on the server meanwhile", ([, before, after]) =>
+  it.effect("drops a queued settle when new work arrived on the server meanwhile", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({ connected: false });
-      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
-        ...SNAPSHOT,
-        threads: [{ ...SNAPSHOT.threads[0]!, ...before }],
-      });
       yield* Effect.exit(h.commands.settle.run(h.registry, target));
       expect(yield* queued(h)).toHaveLength(1);
       yield* h.reconnect("synchronizing");
       const changed = {
         ...SNAPSHOT,
         snapshotSequence: 5,
-        threads: [{ ...SNAPSHOT.threads[0]!, ...after }],
+        threads: [{ ...SNAPSHOT.threads[0]!, latestRunId: RunId.make("run-2"), itemCount: 3 }],
       };
       h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), changed);
       h.registry.set(h.statusAtom(ENVIRONMENT_ID), "live");

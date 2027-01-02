@@ -74,6 +74,20 @@ it("reads shortcut symbols as key names, leaving arrows in prose to the voice", 
   expect(readAloudText("Press ⌘K or `⌥⇧↓`, then ⎋. A → B.", true)).toBe(
     "Press Command K or Option Shift Down, then Escape. A → B.",
   );
+  expect(readAloudText("Press ⌘↩ or ⇪, then ⌤.", true)).toBe(
+    "Press Command Return or Caps Lock, then Enter.",
+  );
+  expect(readAloudText("Hello<br>world<br/>again", true)).toBe("Hello.\nworld.\nagain.");
+});
+
+it("handles long unbroken code tokens without overflowing the call stack", () => {
+  const token = "A".repeat(150_000);
+  const speech = readAloudSpeech(`\`\`\`\n${token}\n\`\`\``, false);
+  expect(speech.sources.length).toBe(token.length + 1);
+  expect(readAloudPosition(speech, 0, token.length)?.word).toMatchObject({
+    start: 4,
+    end: 4 + token.length,
+  });
 });
 
 it("reads emoji by the names it is given, mapped back to the emoji", () => {
@@ -374,6 +388,14 @@ it("maps a place in the text a renderer shows to the block reading starts from",
   );
   expect(readAloudSourceAtShown(markdown, shown, shown.length)).toBeNull();
   expect(readAloudBlockFrom(speech, markdown.length)).toBeUndefined();
+});
+
+it("uses the same quoted sentence boundary for chunking and seeking", () => {
+  const first = "「完成。」";
+  const text = `${first}接下来检查结果。`;
+  expect(splitReadAloudSpans(text, first.length + 1)[0]?.text).toBe(first);
+  expect(readAloudSentenceStart(text, first.length + 2)).toBe(first.length);
+  expect(readAloudText(first, true)).toBe(first);
 });
 
 it("splits long replies without losing content or cutting surrogate pairs", () => {

@@ -1,5 +1,7 @@
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -97,6 +99,8 @@ export function makeLocalBinaryProbeCache<T = string>(input: {
   >();
   let generation = 0;
 
+  const inFlight = new Map<string, Deferred.Deferred<T | null>>();
+
   const readPersisted = (executablePath: string, fingerprint: string) =>
     fs.readFileString(probePath).pipe(
       Effect.flatMap(decodePersistedLocalProbe),
@@ -125,38 +129,69 @@ export function makeLocalBinaryProbeCache<T = string>(input: {
       ) {
         return cached.value;
       }
-      const persisted = persists ? yield* readPersisted(executablePath, fingerprint) : null;
-      if (persisted !== null) {
-        if (generation === startGeneration) {
-          cache.set(cacheKey, { fingerprint, value: persisted, expiresAt: null });
+      const inFlightKey = `${startGeneration}\0${cacheKey}\0${fingerprint}`;
+      const execute = Effect.gen(function* () {
+        const persisted = persists ? yield* readPersisted(executablePath, fingerprint) : null;
+        if (persisted !== null) {
+          if (generation === startGeneration) {
+            cache.set(cacheKey, { fingerprint, value: persisted, expiresAt: null });
+          }
+          return persisted;
         }
-        return persisted;
-      }
-      const value = yield* run;
-      if (generation !== startGeneration) {
+        const value = yield* run;
+        if (generation !== startGeneration) {
+          return value;
+        }
+        const persistedVersion = value !== null && persists ? toPersisted(value) : null;
+        // Only successful probes persist, so a slow or failed one is retried on the next start.
+        if (persistedVersion !== null) {
+          yield* fs.makeDirectory(path.dirname(probePath), { recursive: true }).pipe(
+            Effect.andThen(
+              encodePersistedLocalProbe({ executablePath, fingerprint, version: persistedVersion }),
+            ),
+            Effect.flatMap((record) => fs.writeFileString(probePath, record)),
+            Effect.ignore,
+          );
+        }
+        if (generation === startGeneration) {
+          const ttlMs = shouldRetry?.(value) ? retryAfterMs : persists ? null : launcherTtlMs;
+          const expiresAt = ttlMs === null ? null : (yield* Clock.currentTimeMillis) + ttlMs;
+          cache.set(cacheKey, { fingerprint, value, expiresAt });
+        }
         return value;
-      }
-      const persistedVersion = value !== null && persists ? toPersisted(value) : null;
-      // Only successful probes persist, so a slow or failed one is retried on the next start.
-      if (persistedVersion !== null) {
-        yield* fs.makeDirectory(path.dirname(probePath), { recursive: true }).pipe(
-          Effect.andThen(
-            encodePersistedLocalProbe({ executablePath, fingerprint, version: persistedVersion }),
-          ),
-          Effect.flatMap((record) => fs.writeFileString(probePath, record)),
-          Effect.ignore,
-        );
-      }
-      if (generation === startGeneration) {
-        const ttlMs = shouldRetry?.(value) ? retryAfterMs : persists ? null : launcherTtlMs;
-        const expiresAt = ttlMs === null ? null : (yield* Clock.currentTimeMillis) + ttlMs;
-        cache.set(cacheKey, { fingerprint, value, expiresAt });
-      }
-      return value;
+      });
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const existing = inFlight.get(inFlightKey);
+          if (existing !== undefined) return { deferred: existing, owner: false } as const;
+          const deferred = Deferred.makeUnsafe<T | null>();
+          inFlight.set(inFlightKey, deferred);
+          return { deferred, owner: true } as const;
+        }),
+        (claim) =>
+          claim.owner
+            ? execute.pipe(
+                Effect.onExit((exit) =>
+                  Deferred.succeed(claim.deferred, Exit.isSuccess(exit) ? exit.value : null).pipe(
+                    Effect.asVoid,
+                  ),
+                ),
+              )
+            : Deferred.await(claim.deferred),
+        (claim) =>
+          claim.owner
+            ? Effect.sync(() => {
+                if (inFlight.get(inFlightKey) === claim.deferred) {
+                  inFlight.delete(inFlightKey);
+                }
+              })
+            : Effect.void,
+      );
     }),
     clear: () => {
       generation += 1;
       cache.clear();
+      inFlight.clear();
     },
   };
 }

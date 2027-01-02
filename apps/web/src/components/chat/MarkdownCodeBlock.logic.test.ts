@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { markdownTree } from "../../markdown/wordsHast";
-import { isClosedCodeFence } from "./MarkdownCodeBlock.logic";
+import { extractFenceTitle, isClosedCodeFence } from "./MarkdownCodeBlock.logic";
+
+it("recognizes home-relative filenames and dotfiles in fence metadata", () => {
+  expect(extractFenceTitle("sh ~/.config/che/config.json")).toBe("~/.config/che/config.json");
+  expect(extractFenceTitle("bash ~/.bashrc")).toBe("~/.bashrc");
+  expect(extractFenceTitle("sh ~/src/")).toBeNull();
+});
 
 describe("isClosedCodeFence", () => {
-  it.each(["\n"])("tells closed from unclosed fences with %j line endings", (eol) => {
+  it("tells closed from unclosed fences", () => {
     for (const closed of [false, true]) {
-      const source = ["```sh", "echo hi", ...(closed ? ["```"] : [])].join(eol);
+      const source = ["```sh", "echo hi", ...(closed ? ["```"] : [])].join("\n");
       const [pre] = markdownTree(source).children;
       const code = pre?.type === "element" ? pre.children[0] : undefined;
       const content = code?.type === "element" ? code.children[0] : undefined;

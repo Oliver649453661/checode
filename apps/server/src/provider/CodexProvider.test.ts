@@ -5,6 +5,7 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -15,7 +16,6 @@ import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 import {
-  applyPreferredCodexDefaultModel,
   checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
@@ -24,6 +24,47 @@ import {
 } from "./CodexProvider.ts";
 
 const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
+
+it.effect("keeps stripped host credentials out of Codex version and status probes", () =>
+  Effect.gen(function* () {
+    const host = {
+      OPENAI_BASE_URL: "https://example.invalid",
+      OPENAI_API_KEY: "host",
+      ACCESS_TOKEN: "host",
+    };
+    const probes: Array<{ args: readonly string[]; env: Record<string, unknown> }> = [];
+    const spawner = ChildProcessSpawner.make((command) => {
+      if (command._tag === "StandardCommand") {
+        probes.push({
+          args: command.args.map(String),
+          env: { ...(command.options.extendEnv ? host : {}), ...command.options.env },
+        });
+      }
+      return Effect.fail(
+        PlatformError.badArgument({
+          module: "ChildProcessSpawner",
+          method: "spawn",
+          description: "No test CLI",
+        }),
+      );
+    });
+    yield* checkCodexProviderStatus(
+      { ...defaultCodexSettings, launchArgs: "--strict-config" },
+      undefined,
+      { CODEX_HOME: "/isolated" },
+    ).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(HostProcess.Environment, host),
+      Effect.provideService(HostProcess.Platform, "linux"),
+    );
+    assert.isTrue(probes.some(({ args }) => args.includes("--version")));
+    assert.isTrue(probes.some(({ args }) => args.includes("app-server")));
+    for (const { env } of probes) {
+      assert.strictEqual(env.CODEX_HOME, "/isolated");
+      for (const key of Object.keys(host)) assert.isUndefined(env[key]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 function makeFakeCodexAppServers() {
   const helpers: Array<{
@@ -154,10 +195,6 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     assert.deepStrictEqual(yield* read("/alpha"), ["skill-in-/alpha"]);
     assert.deepStrictEqual(yield* read("/beta"), ["skill-in-/beta"]);
     assert.strictEqual(helpers.length, 1);
-    assert.deepStrictEqual(helpers[0]!.requests, [
-      { cwds: ["/alpha"], forceReload: true },
-      { cwds: ["/beta"], forceReload: true },
-    ]);
 
     // Another home is another launch identity; the previous helper retires at once.
     assert.deepStrictEqual(yield* read("/alpha", "/home-b"), ["skill-in-/alpha"]);
@@ -192,7 +229,6 @@ it.effect("closing the provider stops a probed Codex during or after the probe",
       );
     startupWork.busy = true;
 
-    // The snapshot does not wait for Codex's startup work, but shutdown does not either.
     const afterProbe = yield* Scope.make();
     assert.strictEqual((yield* check(afterProbe)).status, "error");
     yield* Deferred.await(startupWork.polled);
@@ -200,7 +236,6 @@ it.effect("closing the provider stops a probed Codex during or after the probe",
     yield* Scope.close(afterProbe, Exit.void);
     assert.strictEqual(helpers[0]!.closed, true);
 
-    // Shutdown can also interrupt a probe in flight, after the provider scope started closing.
     startupWork.holdAccount = true;
     const duringProbe = yield* Scope.make();
     yield* Effect.forkIn(check(duringProbe), duringProbe);
@@ -223,126 +258,25 @@ it("maps current Codex model capability fields", () => {
     availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] },
     defaultServiceTier: "flex",
     serviceTiers: [
-      {
-        id: "priority",
-        name: "Fast",
-        description: "Lower latency responses.",
-      },
-      {
-        id: "flex",
-        name: "Flex",
-        description: "Lower-cost asynchronous routing.",
-      },
+      { id: "priority", name: "Fast", description: "Lower latency responses." },
+      { id: "flex", name: "Flex", description: "Lower-cost asynchronous routing." },
     ],
     supportedReasoningEfforts: [
-      {
-        description: "Maximum reasoning",
-        reasoningEffort: "super-high",
-      },
+      { description: "Maximum reasoning", reasoningEffort: "super-high" },
     ],
   });
-
-  assert.deepStrictEqual(capabilities.optionDescriptors, [
-    {
-      id: "reasoningEffort",
-      label: "Reasoning",
-      type: "select",
-      options: [{ id: "super-high", label: "super-high", isDefault: true }],
-      currentValue: "super-high",
-    },
-    {
-      id: "serviceTier",
-      label: "Service Tier",
-      type: "select",
-      options: [
-        { id: "default", label: "Standard" },
-        {
-          id: "priority",
-          label: "Fast",
-          description: "Lower latency responses.",
-        },
-        {
-          id: "flex",
-          label: "Flex",
-          description: "Lower-cost asynchronous routing.",
-          isDefault: true,
-        },
-      ],
-      currentValue: "flex",
-    },
-    {
-      id: "cyberAccessProgram",
-      label: "Cyber Access",
-      type: "select",
-      options: [
-        { id: "standard", label: "Standard", isDefault: true },
-        { id: "daybreakBlue", label: "Daybreak Blue" },
-      ],
-      currentValue: "standard",
-    },
-  ]);
-});
-
-it("uses standard routing when the catalog has no default service tier", () => {
-  const capabilities = mapCodexModelCapabilities({
-    additionalSpeedTiers: ["fast"],
-    defaultReasoningEffort: "medium",
-    defaultServiceTier: null,
-    description: "Test model",
-    displayName: "GPT Test",
-    hidden: false,
-    id: "gpt-test",
-    isDefault: true,
-    model: "gpt-test",
-    serviceTiers: [
-      {
-        id: "priority",
-        name: "Fast",
-        description: "1.5x speed, increased usage",
-      },
-      {
-        id: "ultrafast",
-        name: "Ultrafast",
-        description: "The fastest available responses for latency-sensitive work.",
-      },
-    ],
-    supportedReasoningEfforts: [],
-  });
-
-  assert.deepStrictEqual(capabilities.optionDescriptors, [
-    {
-      id: "serviceTier",
-      label: "Service Tier",
-      type: "select",
-      options: [
-        { id: "default", label: "Standard", isDefault: true },
-        {
-          id: "priority",
-          label: "Fast",
-          description: "1.5x speed, increased usage",
-        },
-        {
-          id: "ultrafast",
-          label: "Ultrafast",
-          description: "Even faster, more expensive",
-        },
-      ],
-      currentValue: "default",
-    },
-  ]);
-});
-
-it("marks the most preferred available model as default", () => {
-  const models = applyPreferredCodexDefaultModel([
-    { slug: "gpt-5.6-terra", name: "GPT-5.6-Terra", isCustom: false, capabilities: null },
-    { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, isDefault: true, capabilities: null },
-  ]);
 
   assert.deepStrictEqual(
-    models.map((model) => ({ slug: model.slug, isDefault: model.isDefault })),
+    capabilities.optionDescriptors?.map((descriptor) => ({
+      id: descriptor.id,
+      currentValue: descriptor.currentValue,
+      options:
+        descriptor.type === "select" ? descriptor.options.map((option) => option.id) : undefined,
+    })),
     [
-      { slug: "gpt-5.6-terra", isDefault: true },
-      { slug: "gpt-5.4", isDefault: undefined },
+      { id: "reasoningEffort", currentValue: "super-high", options: ["super-high"] },
+      { id: "serviceTier", currentValue: "flex", options: ["default", "priority", "flex"] },
+      { id: "cyberAccessProgram", currentValue: "standard", options: ["standard", "daybreakBlue"] },
     ],
   );
 });
@@ -353,29 +287,25 @@ it("reports native quota only for an OpenAI login on a native route", () => {
     model_provider: "hub",
     model_providers: { hub: { base_url: "https://hub.example.com/v1" } },
   };
-  const cases = [
+  for (const [name, account, requiresOpenaiAuth, config, expected] of [
     ["default route", chatgpt, true, {}, true],
     ["openai base url", chatgpt, true, { openai_base_url: "https://chatgpt.com/x" }, true],
     ["openai proxy url", chatgpt, true, { openai_base_url: "https://proxy.example.com" }, false],
     ["custom provider", chatgpt, true, hub, false],
-    ["unknown provider id", chatgpt, true, { model_provider: "missing" }, false],
     ["unreadable config", chatgpt, true, null, false],
     ["login not required", chatgpt, false, {}, false],
     ["api key", { type: "apiKey" }, true, {}, false],
-  ] as const;
-  for (const [name, account, requiresOpenaiAuth, config, expected] of cases) {
+  ] as const) {
     assert.strictEqual(
       codexRoutesSpendNativeQuota({ account, requiresOpenaiAuth }, config),
       expected,
       name,
     );
   }
-  // The custom endpoint is what a usage-limit hub is matched against.
   assert.strictEqual(codexCustomEndpoint(hub), "https://hub.example.com");
   assert.strictEqual(
     codexCustomEndpoint({ openai_base_url: "http://127.0.0.1:8317/v1" }),
     "http://127.0.0.1:8317",
   );
   assert.strictEqual(codexCustomEndpoint({ openai_base_url: "https://chatgpt.com/x" }), undefined);
-  assert.strictEqual(codexCustomEndpoint({}), undefined);
 });

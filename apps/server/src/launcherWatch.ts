@@ -1,5 +1,8 @@
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 const DEFAULT_POLL_INTERVAL = Duration.seconds(2);
@@ -8,6 +11,12 @@ const DEFAULT_SHUTDOWN_GRACE = Duration.seconds(5);
 
 // Capture before config and bootstrap reads to detect launcher loss during startup.
 const startupParentPid = process.ppid;
+
+/** Signals launcher loss from an inherited parent channel (used on Windows via telemetry EOF). */
+export const LauncherLossTrigger = Context.Reference<(() => void) | undefined>(
+  "che/launcherWatch/LauncherLossTrigger",
+  { defaultValue: () => undefined },
+);
 
 interface LauncherWatchOptions {
   readonly launcherPid?: number;
@@ -18,16 +27,22 @@ interface LauncherWatchOptions {
 /**
  * Any parent change signals launcher loss, including adoption by a Linux subreaper;
  * otherwise an orphan backend keeps its ownership lock and blocks replacement launches.
- * Skip init-launched backends and Windows, which retains the exited parent's id.
+ * On Windows, parent pid is retained after exit, so wait on the inherited telemetry pipe signal.
  */
 const awaitLauncherLoss = Effect.fn("launcherWatch.awaitLauncherLoss")(function* (
-  options?: LauncherWatchOptions,
+  options: LauncherWatchOptions | undefined,
+  externalLoss: Deferred.Deferred<void>,
 ): Effect.fn.Return<void> {
   const platform = yield* HostProcess.Platform;
+  if (platform === "win32") {
+    yield* Deferred.await(externalLoss);
+    yield* Effect.logWarning("desktop launcher telemetry pipe closed; shutting down the backend");
+    return;
+  }
   const launcherPid = options?.launcherPid ?? startupParentPid;
   const getParentPid = options?.getParentPid ?? (() => process.ppid);
   const interval = options?.interval ?? DEFAULT_POLL_INTERVAL;
-  if (platform === "win32" || launcherPid <= 1) return yield* Effect.never;
+  if (launcherPid <= 1) return yield* Effect.never;
   const poll: Effect.Effect<void> = Effect.suspend(() => {
     const parentPid = getParentPid();
     return parentPid === launcherPid
@@ -51,18 +66,24 @@ export const stopOnLauncherLoss = <A, E, R>(
     readonly exit?: () => void;
   },
 ) =>
-  Effect.raceFirst(
-    run,
-    awaitLauncherLoss(options).pipe(
-      Effect.andThen(
-        Effect.forkDetach(
-          Effect.sleep(options?.shutdownGrace ?? DEFAULT_SHUTDOWN_GRACE).pipe(
-            Effect.andThen(Effect.logWarning("backend shutdown timed out after launcher loss")),
-            Effect.andThen(Effect.sync(options?.exit ?? (() => process.exit(1)))),
+  Effect.suspend(() => {
+    const externalLoss = Deferred.makeUnsafe<void>();
+    const triggerLoss = () => {
+      Deferred.doneUnsafe(externalLoss, Exit.void);
+    };
+    return Effect.raceFirst(
+      Effect.provideService(run, LauncherLossTrigger, triggerLoss),
+      awaitLauncherLoss(options, externalLoss).pipe(
+        Effect.andThen(
+          Effect.forkDetach(
+            Effect.sleep(options?.shutdownGrace ?? DEFAULT_SHUTDOWN_GRACE).pipe(
+              Effect.andThen(Effect.logWarning("backend shutdown timed out after launcher loss")),
+              Effect.andThen(Effect.sync(options?.exit ?? (() => process.exit(1)))),
+            ),
           ),
         ),
+        // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
+        Effect.andThen(Effect.interrupt),
       ),
-      // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
-      Effect.andThen(Effect.interrupt),
-    ),
-  );
+    );
+  });

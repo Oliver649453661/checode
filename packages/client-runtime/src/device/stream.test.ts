@@ -38,6 +38,16 @@ describe("AvccDemuxer", () => {
   });
 });
 
+function createStreamEvents() {
+  return {
+    onStatus: vi.fn(),
+    onScreen: vi.fn(),
+    onUnauthorized: vi.fn(),
+    onMjpegFallback: vi.fn(),
+    onInputConnected: vi.fn(),
+  };
+}
+
 describe("native device stream transport", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -49,11 +59,9 @@ describe("native device stream transport", () => {
     vi.stubGlobal("VideoDecoder", vi.fn());
     vi.stubGlobal("EncodedVideoChunk", vi.fn());
     let resolveOpened!: (socket: FakeSocket) => void;
-    const waitForSocket = () =>
-      new Promise<FakeSocket>((resolve) => {
-        resolveOpened = resolve;
-      });
-    const opened = waitForSocket();
+    const opened = new Promise<FakeSocket>((resolve) => {
+      resolveOpened = resolve;
+    });
     class FakeSocket {
       static OPEN = 1;
       readyState = 1;
@@ -70,15 +78,11 @@ describe("native device stream transport", () => {
       }
     }
     vi.stubGlobal("WebSocket", FakeSocket);
-    const fetch = vi.fn(() => Promise.resolve(Response.json({})));
-    vi.stubGlobal("fetch", fetch);
-    const events = {
-      onStatus: vi.fn(),
-      onScreen: vi.fn(),
-      onUnauthorized: vi.fn(),
-      onMjpegFallback: vi.fn(),
-      onInputConnected: vi.fn(),
-    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(Response.json({}))),
+    );
+    const events = createStreamEvents();
     const client = createDeviceStreamClient(
       {
         platform,
@@ -94,7 +98,7 @@ describe("native device stream transport", () => {
       { getContext: () => null } as unknown as HTMLCanvasElement,
       events,
     );
-    return { client, opened, waitForSocket, events, fetch };
+    return { client, opened, events };
   }
 
   it("renews an expired Android ticket when the HTTP upgrade is rejected instead of retrying it forever", async () => {
@@ -250,11 +254,7 @@ class MjpegImage extends EventTarget {
   }
 }
 
-function recoveryFixture(
-  platform: "ios" | "android" = "ios",
-  preferMjpeg = true,
-  serveSimOnly = false,
-) {
+function serveSimOnlyFixture() {
   vi.useFakeTimers();
   const sockets: Socket[] = [];
   class Socket {
@@ -281,27 +281,19 @@ function recoveryFixture(
     configure() {
       this.state = "configured";
     }
-    reset = vi.fn(() => {
-      this.state = "unconfigured";
-      this.decodeQueueSize = 0;
-    });
     close() {
       this.state = "closed";
     }
     decode = vi.fn();
-    readonly callbacks: { output: (frame: VideoFrame) => void; error: () => void };
-    constructor(callbacks: { output: (frame: VideoFrame) => void; error: () => void }) {
-      this.callbacks = callbacks;
+    constructor() {
       decoders.push(this);
     }
   }
   vi.stubGlobal("VideoDecoder", Decoder);
   vi.stubGlobal("EncodedVideoChunk", vi.fn());
   const videoBodies: ReadableStreamDefaultController<Uint8Array>[] = [];
-  const signals: AbortSignal[] = [];
   const fetch = vi.fn((url: string, init: RequestInit) => {
     const signal = init.signal!;
-    signals.push(signal);
     if (url.includes("/api?")) return Promise.resolve(Response.json({}));
     if (!url.includes("stream.avcc")) return Promise.resolve(new Response("prime"));
     return Promise.resolve(
@@ -318,20 +310,12 @@ function recoveryFixture(
     );
   });
   vi.stubGlobal("fetch", fetch);
-  const events = {
-    onStatus: vi.fn(),
-    onScreen: vi.fn(),
-    onUnauthorized: vi.fn(),
-    onMjpegFallback: vi.fn(),
-    onInputConnected: vi.fn(),
-  };
-  const drawImage = vi.fn();
-  const image = new MjpegImage();
+  const events = createStreamEvents();
   const client = createDeviceStreamClient(
     {
-      platform,
-      preferMjpeg,
-      serveSimOnly,
+      platform: "android",
+      preferMjpeg: false,
+      serveSimOnly: true,
       deviceId: "test-device",
       access: {
         httpBase: "https://test/api/device-hub",
@@ -340,40 +324,10 @@ function recoveryFixture(
         query: {},
       },
     },
-    { getContext: () => ({ drawImage }) } as unknown as HTMLCanvasElement,
+    { getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement,
     events,
   );
-  client.setMjpegImage(image as unknown as HTMLImageElement);
-  const imageReady = () => {
-    image.naturalWidth = 400;
-    image.naturalHeight = 800;
-    image.dispatchEvent(new Event("load"));
-  };
-  const decodedFrame = (index = decoders.length - 1) => {
-    const close = vi.fn();
-    decoders[index]!.callbacks.output({
-      displayWidth: 400,
-      displayHeight: 800,
-      close,
-    } as unknown as VideoFrame);
-    return close;
-  };
-  const sps = new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 1, 0x65]).buffer;
-  return {
-    client,
-    events,
-    image,
-    imageReady,
-    sockets,
-    signals,
-    fetch,
-    videoBodies,
-    decoders,
-    Decoder,
-    drawImage,
-    decodedFrame,
-    sps,
-  };
+  return { client, events, sockets, fetch, videoBodies, decoders };
 }
 
 describe("shared device stream readiness and recovery", () => {
@@ -383,11 +337,7 @@ describe("shared device stream readiness and recovery", () => {
   });
 
   it("streams and drives a serve-sim-only Android device over serve-sim's AVCC and input socket", async () => {
-    const { client, events, fetch, sockets, videoBodies, decoders } = recoveryFixture(
-      "android",
-      false,
-      true,
-    );
+    const { client, events, fetch, sockets, videoBodies, decoders } = serveSimOnlyFixture();
     client.start();
     await vi.advanceTimersByTimeAsync(0);
     // No MJPEG priming: Simlock serves only the AVCC stream and the input socket.
@@ -514,14 +464,7 @@ describe("WebRTC device streams", () => {
       ),
     );
     vi.stubGlobal("fetch", fetch);
-    const events = {
-      onStatus: vi.fn(),
-      onScreen: vi.fn(),
-      onUnauthorized: vi.fn(),
-      onMjpegFallback: vi.fn(),
-      onCanvasVideo: vi.fn(),
-      onInputConnected: vi.fn(),
-    };
+    const events = { ...createStreamEvents(), onCanvasVideo: vi.fn() };
     const present = vi.fn(() => true);
     const client = createDeviceStreamClient(
       {

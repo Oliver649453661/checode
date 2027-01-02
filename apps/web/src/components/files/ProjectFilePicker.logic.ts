@@ -11,7 +11,7 @@ export interface ProjectFilePickerMatch {
 }
 
 // Accents only: Indic and Thai vowel signs are letters and still have to match.
-const COMBINING_ACCENTS = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2f]/g;
+const COMBINING_ACCENTS = /(?:[\u0300-\u036f]|[\u1ab0-\u1aff]|[\u1dc0-\u1dff]|[\ufe20-\ufe2f])/g;
 
 function foldCharacter(char: string) {
   return char.normalize("NFD").replace(COMBINING_ACCENTS, "");

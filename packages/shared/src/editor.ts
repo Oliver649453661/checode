@@ -7,7 +7,13 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "./HostProcess.ts";
-import { isCommandAvailable, resolveCommandPath, resolveCommandPaths } from "./shell.ts";
+import { routineSpan } from "./routineSpan.ts";
+import {
+  isCommandAvailable,
+  readCachedDirectoryEntries,
+  resolveCommandPath,
+  resolveCommandPaths,
+} from "./shell.ts";
 
 type Editor = (typeof EDITORS)[number];
 
@@ -74,10 +80,9 @@ const isKiroIdeLauncher = Effect.fn("editor.isKiroIdeLauncher")(function* (comma
     .pipe(Effect.orElseSucceed(() => false));
 });
 
-export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(function* (
-  editor: Editor,
-  env: NodeJS.ProcessEnv,
-) {
+export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand", {
+  attributes: routineSpan,
+})(function* (editor: Editor, env: NodeJS.ProcessEnv) {
   if (editor.commands === null) return Option.none();
   const baseArgs = "baseArgs" in editor ? editor.baseArgs : [];
   const platform = yield* HostProcess.Platform;
@@ -114,7 +119,6 @@ export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(fun
   }
 
   const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
   const home = env.HOME;
   const names = installNames[editor.id] ?? [editor.label];
   const command = editor.commands[0];
@@ -126,7 +130,7 @@ export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(fun
     const roots = [...(home ? [path.join(home, "Applications")] : []), "/Applications"];
     for (const root of roots) {
       // JetBrains Toolbox appends versions to bundle names; accept exact and versioned names.
-      const entries = yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []));
+      const entries = yield* readCachedDirectoryEntries(root);
       const bundles = new Set(names.map((name) => `${name}.app`));
       for (const entry of entries) {
         if (names.some((name) => entry === `${name}.app` || isVersionedBundle(entry, name))) {
@@ -165,7 +169,7 @@ export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(fun
         candidates.push(path.join(toolbox.dir, `${command}.cmd`));
       }
       for (const directory of roots.flatMap((root) => [root, path.join(root, "JetBrains")])) {
-        const entries = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
+        const entries = yield* readCachedDirectoryEntries(directory);
         for (const entry of entries) {
           if (names.some((name) => entry === name || entry.startsWith(`${name} `))) {
             candidates.push(path.join(directory, entry, "bin", `${command}64.exe`));
@@ -224,7 +228,7 @@ export const resolveEditorCommand = Effect.fn("editor.resolveEditorCommand")(fun
     // Toolbox names a launch script `idea1`, `idea2`, ... while `idea` is taken, and keeps that
     // name after the other install is removed. Try these only after every canonical candidate.
     const { dir, suffix } = toolbox;
-    const entries = yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+    const entries = yield* readCachedDirectoryEntries(dir);
     candidates.push(
       ...entries
         .filter(

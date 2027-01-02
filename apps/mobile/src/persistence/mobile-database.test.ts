@@ -27,6 +27,9 @@ describe("offline pull request cache", () => {
         sqlite.prepare(sql).get(...args),
       getAllAsync: async (sql: string, ...args: Array<string | number>) =>
         sqlite.prepare(sql).all(...args),
+      withTransactionAsync: async (run: () => Promise<void>) => {
+        await run();
+      },
       withExclusiveTransactionAsync: async (run: (transaction: unknown) => Promise<void>) => {
         await run(database);
       },

@@ -5,7 +5,6 @@ import {
 } from "@cheche/contracts";
 import { splitsSurrogatePair } from "@cheche/shared/assistantCitations";
 import { markdownDestinationHostPath } from "@cheche/shared/markdownLinks";
-import { chatMarkdownImageSources } from "@cheche/shared/markdownPipeline";
 import { isAbsolutePath, isNetworkPath } from "@cheche/shared/path";
 
 /** A file from a guest's message request, saved by the multipart parser to a temporary path. */
@@ -74,17 +73,23 @@ export function guestHostImageType(path: string): string | null {
  * Whether an agent reply shows the image at `path`, so the guest already sees it. `imageSources`
  * lets the caller reuse a reply's parse across requests.
  */
-export function repliesShowImage<Reply extends { readonly text: string }>(
+export async function repliesShowImage<Reply extends { readonly text: string }>(
   path: string,
   replies: ReadonlyArray<Reply>,
-  imageSources: (reply: Reply) => ReadonlyArray<string> = (reply) =>
-    chatMarkdownImageSources(reply.text),
-) {
+  imageSources?: (reply: Reply) => ReadonlyArray<string>,
+): Promise<boolean> {
   // Parsing is the slow part; a reply with no image syntax shows no image.
-  return replies.some(
-    (reply) =>
-      (reply.text.includes("![") || /<img/i.test(reply.text)) &&
-      imageSources(reply).some((source) => markdownDestinationHostPath(source) === path),
+  const candidates = replies.filter(
+    (reply) => reply.text.includes("![") || /<img/i.test(reply.text),
+  );
+  if (candidates.length === 0) return false;
+  let resolveSources = imageSources;
+  if (resolveSources === undefined) {
+    const { chatMarkdownImageSources } = await import("@cheche/shared/markdownPipeline");
+    resolveSources = (reply) => chatMarkdownImageSources(reply.text);
+  }
+  return candidates.some((reply) =>
+    resolveSources(reply).some((source) => markdownDestinationHostPath(source) === path),
   );
 }
 

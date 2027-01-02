@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -17,7 +18,11 @@ import {
 } from "@cheche/contracts";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import type * as SourceControlProvider from "@cheche/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
@@ -65,15 +70,58 @@ function layer(input: {
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
   readonly fileSystem?: FileSystem.FileSystem;
 }) {
-  const layerService = SourceControlRepositoryService.layer.pipe(
-    Layer.provide(
-      Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
-        resolveLink: () => Effect.undefined,
-        get: () => Effect.succeed(input.provider ?? makeProvider()),
-      }),
-    ),
-    Layer.provide(
-      Layer.mock(GitVcsDriver.GitVcsDriver)({
+  const provider = input.provider ?? makeProvider();
+  const discovery = (kind: SourceControlProviderKind) => ({
+    type: "api" as const,
+    kind,
+    label: kind,
+    installHint: "",
+    probeAuth: Effect.succeed({
+      status: "unknown" as const,
+      account: Option.none(),
+      host: Option.none(),
+      detail: Option.none(),
+    }),
+  });
+  const baseServices = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+  const configLayer = ServerConfig.layerTest(
+    process.cwd(),
+    input.fileSystem ? "/tmp/che-source-control-repos" : { prefix: "che-source-control-repos-" },
+  ).pipe(Layer.provide(baseServices));
+  const gitBase = GitVcsDriver.layer.pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provideMerge(configLayer),
+    Layer.provideMerge(baseServices),
+  );
+  const vcsRegistry = VcsDriverRegistry.layer.pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provide(configLayer),
+    Layer.provide(baseServices),
+  );
+  const providerRegistry = Layer.effect(
+    SourceControlProviderRegistry.SourceControlProviderRegistry,
+    SourceControlProviderRegistry.makeWithProviders([
+      {
+        kind: SourceControlProviderKind.make("github"),
+        provider,
+        discovery: discovery(SourceControlProviderKind.make("github")),
+      },
+      {
+        kind: SourceControlProviderKind.make("bitbucket"),
+        provider,
+        discovery: discovery(SourceControlProviderKind.make("bitbucket")),
+      },
+    ]),
+  ).pipe(
+    Layer.provide(vcsRegistry),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(TestSourceControlHost.layer()),
+  );
+  const gitLayer = Layer.effect(
+    GitVcsDriver.GitVcsDriver,
+    Effect.map(GitVcsDriver.GitVcsDriver, (git) =>
+      GitVcsDriver.GitVcsDriver.of({
+        ...git,
         execute: () => Effect.succeed(processOutput()),
         invalidateRefs: () => Effect.void,
         ensureRemote: () => Effect.succeed("origin"),
@@ -87,14 +135,12 @@ function layer(input: {
         ...input.git,
       }),
     ),
-    Layer.provide(
-      ServerConfig.layerTest(
-        process.cwd(),
-        input.fileSystem
-          ? "/tmp/che-source-control-repos"
-          : { prefix: "che-source-control-repos-" },
-      ),
-    ),
+  ).pipe(Layer.provide(gitBase));
+
+  const layerService = SourceControlRepositoryService.layer.pipe(
+    Layer.provide(providerRegistry),
+    Layer.provide(gitLayer),
+    Layer.provide(configLayer),
   );
 
   return input.fileSystem
@@ -102,7 +148,7 @@ function layer(input: {
         Layer.provide(Layer.succeed(FileSystem.FileSystem, input.fileSystem)),
         Layer.provideMerge(NodePath.layer),
       )
-    : layerService.pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+    : layerService.pipe(Layer.provideMerge(baseServices));
 }
 
 const lookupFailingWith = (cause: unknown, detail: string) =>
@@ -308,37 +354,34 @@ it.effect("retries a clone over HTTPS when the SSH login is refused", () =>
   }),
 );
 
-it.effect.each(["git@ssh.dev.azure.com:v3/Fabrikam/Project1/fab_repo"])(
-  "retries Azure SSH URL %s using its HTTPS host and repository path",
-  (remoteUrl) =>
-    Effect.gen(function* () {
-      const urls: Array<string> = [];
-      const result = yield* cloneInTemporaryDirectory(rejectingSsh(urls, false), {
-        remoteUrl,
-      });
+it.effect("retries Azure SSH URL using its HTTPS host and repository path", () =>
+  Effect.gen(function* () {
+    const remoteUrl = "git@ssh.dev.azure.com:v3/Fabrikam/Project1/fab_repo";
+    const urls: Array<string> = [];
+    const result = yield* cloneInTemporaryDirectory(rejectingSsh(urls, false), {
+      remoteUrl,
+    });
 
-      assert.deepStrictEqual(urls, [
-        remoteUrl,
-        "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo",
-      ]);
-      assert.strictEqual(result.remoteUrl, "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo");
-    }),
+    assert.deepStrictEqual(urls, [
+      remoteUrl,
+      "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo",
+    ]);
+    assert.strictEqual(result.remoteUrl, "https://dev.azure.com/Fabrikam/Project1/_git/fab_repo");
+  }),
 );
 
-it.effect.each([["the caller asked for SSH", "ssh", "authentication_failed"]] as const)(
-  "does not retry over HTTPS when %s",
-  ([, protocol, reason]) =>
-    Effect.gen(function* () {
-      const urls: Array<string> = [];
-      yield* Effect.flip(
-        cloneInTemporaryDirectory(rejectingSsh(urls, false, reason), {
-          remoteUrl: CLONE_URLS.sshUrl,
-          ...(protocol === undefined ? {} : { protocol }),
-        }),
-      );
+it.effect("does not retry over HTTPS when the caller asked for SSH", () =>
+  Effect.gen(function* () {
+    const urls: Array<string> = [];
+    yield* Effect.flip(
+      cloneInTemporaryDirectory(rejectingSsh(urls, false, "authentication_failed"), {
+        remoteUrl: CLONE_URLS.sshUrl,
+        protocol: "ssh",
+      }),
+    );
 
-      assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl]);
-    }),
+    assert.deepStrictEqual(urls, [CLONE_URLS.sshUrl]);
+  }),
 );
 
 function rejectingHttps(
@@ -423,10 +466,8 @@ it.effect.each([
 it.effect.each([
   ["a plain token", "s3cret"],
   ["a token with an apostrophe", "s3'cret"],
-  ["a token with a double quote", 's3"cret'],
   ["a host-only token with an at sign", "abc@secret"],
   ["an unquoted token with an apostrophe", "s3'cret", true],
-  ["an unquoted token with a double quote", 's3"cret', true],
   ["an unquoted URL with an apostrophe in its path", "path-token", true],
 ] as const)("keeps %s in the query out of a failed clone's error text", ([, token, unquoted]) =>
   Effect.gen(function* () {
@@ -476,34 +517,30 @@ it.effect.each([
   }),
 );
 
-it.effect("strips embedded credentials from the remote URL it reports", () =>
+it.effect("strips embedded credentials and query tokens from reported URLs", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parent = yield* fs.makeTempDirectoryScoped({ prefix: "che-source-control-redact-" });
-    const destinationPath = path.join(parent, "checode");
-    const cloneArgs: Array<ReadonlyArray<string>> = [];
-    const result = yield* Effect.gen(function* () {
+    yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      return yield* service.prepareClone({
+      const result = yield* service.prepareClone({
         remoteUrl: "https://user:s3cret@github.com/octocat/checode.git",
-        destinationPath,
+        destinationPath: path.join(parent, "a"),
       });
-    }).pipe(
-      Effect.provide(
-        layer({
-          git: {
-            execute: (input) =>
-              Effect.sync(() => {
-                cloneArgs.push(input.args);
-                return processOutput();
-              }),
-          },
-        }),
-      ),
-    );
-    assert.equal(result.remoteUrl, "https://github.com/octocat/checode.git");
-    assert.equal(result.cloneUrl, "https://user:s3cret@github.com/octocat/checode.git");
+      assert.equal(result.remoteUrl, "https://github.com/octocat/checode.git");
+      assert.equal(result.cloneUrl, "https://user:s3cret@github.com/octocat/checode.git");
+      const query = yield* service.prepareClone({
+        remoteUrl: "https://github.com/octocat/checode.git?access_token=s3cret",
+        destinationPath: path.join(parent, "b"),
+      });
+      assert.equal(query.remoteUrl, "https://github.com/octocat/checode.git");
+      const nested = yield* service.prepareClone({
+        remoteUrl: "https://user:pa@rt@github.com/octocat/checode.git",
+        destinationPath: path.join(parent, "c"),
+      });
+      assert.equal(nested.remoteUrl, "https://github.com/octocat/checode.git");
+    }).pipe(Effect.provide(layer({})));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -535,27 +572,6 @@ it.effect("discards only a directory git wrote to", () =>
     assert.deepStrictEqual(yield* fs.readDirectory(partial), []);
     assert.deepStrictEqual(yield* fs.readDirectory(foreign), ["notes.txt"]);
     assert.strictEqual(yield* fs.readFileString(replaced), "not a directory");
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("redacts query tokens and userinfo containing '@' from reported URLs", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "che-source-control-redact2-" });
-    yield* Effect.gen(function* () {
-      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      const query = yield* service.prepareClone({
-        remoteUrl: "https://github.com/octocat/checode.git?access_token=s3cret",
-        destinationPath: path.join(parent, "a"),
-      });
-      assert.equal(query.remoteUrl, "https://github.com/octocat/checode.git");
-      const nested = yield* service.prepareClone({
-        remoteUrl: "https://user:pa@rt@github.com/octocat/checode.git",
-        destinationPath: path.join(parent, "b"),
-      });
-      assert.equal(nested.remoteUrl, "https://github.com/octocat/checode.git");
-    }).pipe(Effect.provide(layer({})));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

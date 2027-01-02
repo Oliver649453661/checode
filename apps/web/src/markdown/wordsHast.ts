@@ -11,7 +11,10 @@ import { resolveCodexArtifactTemplate } from "@cheche/shared/codexArtifactTempla
 import { resolveCodexFileCitationLink } from "@cheche/shared/codexFileCitations";
 import type { ReferenceAutolink } from "@cheche/client-runtime/source-control-clients";
 import { expandGithubEmojiAliases } from "@cheche/client-runtime/pull-request-markdown";
-import { resolveChangeRequestMediaUrl } from "@cheche/client-runtime/pull-request-references";
+import {
+  resolveChangeRequestMediaUrl,
+  resolveRelativeArtifactLink,
+} from "@cheche/client-runtime/pull-request-references";
 import { expandIndentedCodeTabs } from "@cheche/shared/markdownListIndentation";
 import { GITHUB_ALERT_MARKER } from "@cheche/shared/markdownGithubAlerts";
 import { absoluteFilePathMatches } from "@cheche/shared/markdownLinks";
@@ -43,6 +46,8 @@ export interface MarkdownExtensions {
     readonly repositoryUrl: string;
     readonly autolinks: ((text: string) => ReadonlyArray<ReferenceAutolink>) | null;
   };
+  /** Relative links in PR reports belong to the report page on the forge. */
+  readonly artifactUrl?: string;
   /** Expand GitHub `:alias:` emoji shortcodes in prose outside code. */
   readonly githubEmoji?: boolean;
   /**
@@ -805,13 +810,17 @@ function transform(node: Root | Element, walk: Walk, inLink: boolean, inCode: bo
       });
     } else if (tagName === "a" && typeof props.href === "string") {
       // remarkNormalizeLinksAndTagInlineCode: a Windows drive path links as a file URL.
-      const path = windowsPath(props.href);
-      props.href = path ? `file:///${path.replaceAll("\\", "/")}` : normalizeUri(props.href);
+      const href =
+        resolveRelativeArtifactLink(props.href, walk.options.extensions.artifactUrl) ?? props.href;
+      const path = windowsPath(href);
+      props.href = path ? `file:///${path.replaceAll("\\", "/")}` : normalizeUri(href);
     } else if (tagName === "img" && typeof props.src === "string") {
-      const changeRequest = walk.options.extensions.changeRequest;
-      const src = changeRequest
-        ? resolveChangeRequestMediaUrl(props.src, changeRequest.repositoryUrl)
-        : props.src;
+      const { changeRequest, artifactUrl } = walk.options.extensions;
+      const src =
+        resolveRelativeArtifactLink(props.src, artifactUrl) ??
+        (changeRequest
+          ? resolveChangeRequestMediaUrl(props.src, changeRequest.repositoryUrl)
+          : props.src);
       props.src = windowsPath(src) ?? normalizeUri(src);
     } else if (tagName === "code" && isElement(node, "pre")) {
       if (props.dataMeta !== undefined) {
@@ -1536,7 +1545,7 @@ const markdownMathRangesCache = new Map<string, ReadonlyArray<{ start: number; e
 
 /** The formulas Words reads in `text`, as source offsets, for editors that keep math as source. */
 export function markdownMathRanges(text: string): Array<{ start: number; end: number }> {
-  if (!/[$\\]|(?:`{3,}|~{3,})[ \t]*math\b/.test(text)) return [];
+  if (!/[$\\]|(?:(?<!`)`{3,}|(?<!~)~{3,})[ \t]*math\b/.test(text)) return [];
   const cached = markdownMathRangesCache.get(text);
   if (cached !== undefined) {
     markdownMathRangesCache.delete(text);

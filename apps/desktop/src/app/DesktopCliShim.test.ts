@@ -47,7 +47,7 @@ const run = (shim: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv =
 const REPORTER =
   '#!/bin/sh\necho "node=$ELECTRON_RUN_AS_NODE cli=$CHECODE_CLI_PATH home=$CHECODE_HOME appimage=$APPIMAGE"\nprintf "%s\\n" "$@"\nexit 3\n';
 
-const fakeAppImage = (canMount = true, app = REPORTER) => {
+const fakeAppImage = (app = REPORTER) => {
   const root = tempRoot();
   const image = scriptPath(root, "image");
   writeExecutable(NodePath.join(image, "checode"), app);
@@ -59,12 +59,8 @@ const fakeAppImage = (canMount = true, app = REPORTER) => {
       `if [ "$1" = --appimage-extract ]; then cp -R '${image}' squashfs-root; exit 0; fi`,
       '[ "$1" = --appimage-mount ] || exit 9',
       '[ -n "$APPIMAGE_EXTRACT_AND_RUN" ] && exit 8',
-      // Like the FUSE runtime, any of these unmounts. fd 3 reports to the test when it is open.
-      // Trapped before the mount is announced, or the test's probe can arrive first and be lost.
-      "trap 'echo unmounted >&3 2>/dev/null; exit 0' TERM HUP INT",
-      "trap 'echo mounted >&3 2>/dev/null' WINCH",
-      `echo $$ >'${root}/mounter.pid'`,
-      canMount ? `echo '${image}'` : 'echo "Cannot mount AppImage"; exit 1',
+      "trap 'exit 0' TERM HUP INT",
+      `echo '${image}'`,
       "while :; do sleep 0.05; done",
       "",
     ].join("\n"),

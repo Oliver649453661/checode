@@ -1,3 +1,9 @@
+import {
+  type AttachmentAddition,
+  beginAttachmentAddition,
+  endAttachmentAddition,
+  insertInAddedOrder,
+} from "@cheche/client-runtime/state/attachments";
 import { MobileSharedReview } from "./MobileSharedReview";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { TextInputWrapper } from "expo-paste-input";
@@ -69,13 +75,16 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
     };
   }, []);
 
-  function appendImages(images: ReadonlyArray<DraftComposerImageAttachment>): void {
+  function appendImages(
+    images: ReadonlyArray<DraftComposerImageAttachment>,
+    addition: AttachmentAddition,
+  ): void {
     if (!isMountedRef.current) {
       scheduleUnusedComposerAttachmentCleanup(images);
       return;
     }
     if (images.length > 0) {
-      replaceAttachments([...attachmentsRef.current, ...images]);
+      replaceAttachments(insertInAddedOrder(attachmentsRef.current, images, addition));
     }
   }
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
@@ -122,6 +131,7 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
     navigation.goBack();
   };
   const handleNativePaste = useNativePaste((uris) => {
+    const addition = beginAttachmentAddition();
     void (async () => {
       const result = await convertPastedImagesToAttachments({
         uris,
@@ -132,22 +142,27 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
         return null;
       });
       if (result === null) return;
-      appendImages(result.attachments);
+      appendImages(result.attachments, addition);
       if (result.error && isMountedRef.current) {
         Dialog.alert(gt`Could not paste image`, result.error);
       }
-    })();
+    })().finally(() => endAttachmentAddition(addition));
   });
 
-  async function handlePickImages(): Promise<void> {
-    const result = await pickComposerImages({
-      existingCount: attachmentsRef.current.length,
-      resizeImages: await loadResizeImageAttachments(),
+  function handlePickImages(): Promise<void> {
+    const addition = beginAttachmentAddition();
+    return (async () => {
+      const result = await pickComposerImages({
+        existingCount: attachmentsRef.current.length,
+        resizeImages: await loadResizeImageAttachments(),
+      });
+      appendImages(result.images, addition);
+      if (result.error && isMountedRef.current) {
+        setPendingConnectionError(result.error);
+      }
+    })().finally(() => {
+      endAttachmentAddition(addition);
     });
-    appendImages(result.images);
-    if (result.error && isMountedRef.current) {
-      setPendingConnectionError(result.error);
-    }
   }
 
   const commitReviewComment = (text: string) => {
@@ -236,8 +251,8 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
         ) : (
           <View className="min-h-0 flex-1 gap-4">
             <View className="gap-1 px-1">
-              <Text className="text-2xs font-che-bold uppercase text-foreground-muted">
-                {selectionLabel}
+              <Text className="text-2xs font-che-bold text-foreground-muted">
+                {selectionLabel.toUpperCase()}
               </Text>
               <Text
                 className="font-mono text-xs leading-snug text-foreground-muted"

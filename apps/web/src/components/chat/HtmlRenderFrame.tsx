@@ -3,7 +3,7 @@ import {
   HTML_RENDER_COLUMN_WIDTH,
   HTML_RENDER_FULLSCREEN_PARAM,
   htmlRenderFileName,
-  htmlRenderFrameHeight,
+  htmlRenderFitHeight,
   type HtmlRenderReference,
 } from "@cheche/shared/htmlRender";
 import { T, useGT, Var } from "gt-react";
@@ -16,24 +16,12 @@ import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
 import { HtmlRenderDocument } from "../files/BrowserDocumentFrame";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
+import { readRenderHeight, rememberRenderHeight, renderHeightKey } from "./htmlRenderHeights";
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const MIN_URL_LIFE_MS = 5 * 60_000;
-const MAX_MEASURED_CONTENT_HEIGHTS = 200;
-
-// The height each render's page last reported, so a remounted frame opens at it before its page loads.
-const measuredContentHeights = new Map<string, number>();
-
-function rememberContentHeight(attachmentId: string, height: number) {
-  measuredContentHeights.delete(attachmentId);
-  measuredContentHeights.set(attachmentId, height);
-  if (measuredContentHeights.size > MAX_MEASURED_CONTENT_HEIGHTS) {
-    const oldest = measuredContentHeights.keys().next().value;
-    if (oldest !== undefined) measuredContentHeights.delete(oldest);
-  }
-}
 
 export function HtmlRenderFrame(props: {
   readonly environmentId: EnvironmentId;
@@ -45,16 +33,23 @@ export function HtmlRenderFrame(props: {
   const { attachmentId, title } = props.htmlRender;
   const [width, setWidth] = useState(HTML_RENDER_COLUMN_WIDTH);
   const observeBox = (box: HTMLDivElement) => {
-    setWidth(box.clientWidth);
+    if (box.clientWidth > 0) setWidth(box.clientWidth);
     return observeResize(box, ([entry]) => {
-      if (entry) setWidth(entry.contentRect.width);
+      if (entry && entry.contentRect.width > 0) setWidth(entry.contentRect.width);
     });
   };
-  // Client fonts can exceed the server-measured height and cause nested scrolling.
-  const [contentHeight, setContentHeight] = useState(() =>
-    measuredContentHeights.get(attachmentId),
-  );
-  const height = htmlRenderFrameHeight(props.htmlRender, width, contentHeight);
+  const roundedWidth = Math.round(width);
+  const [contentHeight, setContentHeight] = useState<{
+    readonly width: number;
+    readonly height: number;
+  }>();
+  const measuredHeight =
+    contentHeight?.width === roundedWidth
+      ? contentHeight.height
+      : roundedWidth > 0
+        ? readRenderHeight(renderHeightKey(props.environmentId, attachmentId, roundedWidth))
+        : undefined;
+  const height = htmlRenderFitHeight(props.htmlRender, width, measuredHeight);
   const fileName = htmlRenderFileName(title);
   const resource = {
     _tag: "attachment" as const,
@@ -94,9 +89,16 @@ export function HtmlRenderFrame(props: {
             threadRef={props.threadRef}
             className="block size-full"
             containScroll
-            onContentHeight={(height) => {
-              rememberContentHeight(attachmentId, height);
-              setContentHeight(height);
+            onContentHeight={(displayHeight, measured) => {
+              // Older published pages only send a height.
+              const measuredWidth = measured.width ?? width;
+              if (measuredWidth <= 0) return;
+              const roundedMeasuredWidth = Math.round(measuredWidth);
+              rememberRenderHeight(
+                renderHeightKey(props.environmentId, attachmentId, roundedMeasuredWidth),
+                measured.height,
+              );
+              setContentHeight({ width: roundedMeasuredWidth, height: displayHeight });
             }}
             onFullscreenChange={onFullscreenChange}
           />

@@ -1235,7 +1235,7 @@ const SPEECH_ALIGNER_FILE: SpeechModelStore.ModelFile = {
 };
 
 /** Picks the language a model declares for a setting such as `en-US`; `auto` picks none. */
-export function localSynthesisLanguage(setting: string, languages: readonly string[]) {
+function localSynthesisLanguage(setting: string, languages: readonly string[]) {
   const wanted = setting.toLowerCase();
   const base = wanted.split("-")[0];
   return (

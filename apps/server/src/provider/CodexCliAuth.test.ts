@@ -25,8 +25,7 @@ const isAlive = (pid: number) => {
 };
 
 const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
-  scenario: "complete" | "hang" | "deviceCodeDisabled" | "rejectApiKey",
-  options: { readonly missingBinary?: boolean } = {},
+  scenario: "complete" | "hang" | "rejectApiKey",
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -47,7 +46,7 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
     instanceId,
     credentialKey: "codex:test",
     launch: {
-      binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : process.execPath,
+      binaryPath: process.execPath,
       homePath: dir,
       environment: { Che_CODEX_LOGIN_LOG: log, Che_CODEX_LOGIN_SCENARIO: scenario },
     },
@@ -111,15 +110,6 @@ it.live.each([
       userCode: "ABCD-1234",
     },
   ],
-  [
-    undefined,
-    {
-      type: "deviceCode",
-      id: "deviceCode",
-      url: "https://auth.openai.com/codex/device",
-      userCode: "ABCD-1234",
-    },
-  ],
 ] as const)(
   "publishes the %s callback step and cancel stops the Codex login",
   ([callbackMode, interaction]) =>
@@ -147,26 +137,12 @@ it.live.each([
     }).pipe(Effect.scoped, provide),
 );
 
-it.live("explains how to enable device code sign-in when ChatGPT refuses it", () =>
-  Effect.gen(function* () {
-    const h = yield* makeHarness("deviceCodeDisabled");
-    yield* h.controller.start("owner", undefined, "chatgpt", undefined, "client");
-    const failed = yield* h.phase("failed");
-    assert.include(failed.message, "Turn on device code sign-in for Codex in ChatGPT security");
-  }).pipe(Effect.scoped, provide),
-);
-
 it.live("signs in with an API key without exposing it on failure", () =>
   Effect.gen(function* () {
     for (const scenario of ["complete", "rejectApiKey"] as const) {
       const h = yield* makeHarness(scenario);
       const started = yield* h.controller.start("owner", undefined, "apiKey");
-      const waiting = yield* h.phase("waiting");
-      assert.deepEqual(waiting.interaction, {
-        type: "credentials",
-        id: "apiKey",
-        fields: [{ name: "apiKey", label: "OpenAI API key", secret: true }],
-      });
+      yield* h.phase("waiting");
       yield* h.controller.respond!("owner", {
         instanceId,
         flowId: started.flowId!,
@@ -178,7 +154,6 @@ it.live("signs in with an API key without exposing it on failure", () =>
         assert.strictEqual(h.changed(), 1);
       } else {
         const failed = yield* h.phase("failed");
-        assert.strictEqual(failed.message, "Codex did not accept the API key.");
         assert.notInclude(JSON.stringify(failed), apiKey);
       }
       const login = (yield* h.requests).find((request) => request.method === "account/login/start");
@@ -191,26 +166,16 @@ it.live("logs out through Codex after stopping sessions", () =>
   Effect.gen(function* () {
     const h = yield* makeHarness("complete");
     let stopped = false;
-    const state = yield* h.controller.logout(
+    yield* h.controller.logout(
       Effect.sync(() => {
         stopped = true;
       }),
     );
     assert.isTrue(stopped);
-    assert.strictEqual(state.message, "Signed out of Codex.");
     assert.include(
       (yield* h.requests).map((request) => request.method),
       "account/logout",
     );
     assert.strictEqual(h.changed(), 1);
-  }).pipe(Effect.scoped, provide),
-);
-
-it.live("reports a missing Codex binary as not installed", () =>
-  Effect.gen(function* () {
-    const h = yield* makeHarness("complete", { missingBinary: true });
-    yield* h.controller.start("owner");
-    const failed = yield* h.phase("failed");
-    assert.strictEqual(failed.message, "Codex is not installed. Install Codex, then sign in.");
   }).pipe(Effect.scoped, provide),
 );

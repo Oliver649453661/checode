@@ -25,9 +25,12 @@ export interface UpdatePolicy {
   readonly message: string | null;
 }
 
-export class DesktopUpdatePolicy extends Context.Service<DesktopUpdatePolicy, UpdatePolicy>()(
-  "@cheche/desktop/updates/DesktopUpdatePolicy",
-) {}
+export class DesktopUpdatePolicy extends Context.Service<
+  DesktopUpdatePolicy,
+  {
+    readonly get: Effect.Effect<UpdatePolicy>;
+  }
+>()("@cheche/desktop/updates/DesktopUpdatePolicy") {}
 
 export const unmanagedUpdatePolicy: UpdatePolicy = {
   mode: "auto",
@@ -50,40 +53,44 @@ function resolveUpdatePolicy(document: ManagedPolicyDocument | undefined): Updat
 const { logInfo, logError } = DesktopObservability.makeComponentLogger("desktop-update-policy");
 
 const make = Effect.gen(function* () {
-  return yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
-    Effect.map((found) => ({
-      source: found?.source,
-      policy: resolveUpdatePolicy(found?.document),
-    })),
-    Effect.tap(({ source, policy }) =>
-      policy.message === null
-        ? Effect.void
-        : logInfo("managed policy restricts updates", {
-            source,
-            mode: policy.mode,
-            customFeed: policy.feedUrl !== undefined,
-            allowNightly: policy.allowNightly,
-          }),
+  const managedPolicy = yield* DesktopManagedPolicy.DesktopManagedPolicy;
+  const get = yield* Effect.cached(
+    managedPolicy.read.pipe(
+      Effect.map((found) => ({
+        source: found?.source,
+        policy: resolveUpdatePolicy(found?.document),
+      })),
+      Effect.tap(({ source, policy }) =>
+        policy.message === null
+          ? Effect.void
+          : logInfo("managed policy restricts updates", {
+              source,
+              mode: policy.mode,
+              customFeed: policy.feedUrl !== undefined,
+              allowNightly: policy.allowNightly,
+            }),
+      ),
+      Effect.map(({ policy }) => policy),
+      Effect.catchTags({
+        ManagedPolicyFileError: (error) =>
+          logError("updates are off because the managed policy cannot be used", {
+            path: error.path,
+            reason: error.reason,
+          }).pipe(
+            Effect.as<UpdatePolicy>({
+              mode: "off",
+              feedUrl: undefined,
+              allowNightly: false,
+              message: `Updates are off because CheCode cannot use the managed policy at ${error.path}. Contact your administrator.`,
+            }),
+          ),
+      }),
     ),
-    Effect.map(({ policy }) => policy),
-    Effect.catchTags({
-      ManagedPolicyFileError: (error) =>
-        logError("updates are off because the managed policy cannot be used", {
-          path: error.path,
-          reason: error.reason,
-        }).pipe(
-          Effect.as<UpdatePolicy>({
-            mode: "off",
-            feedUrl: undefined,
-            allowNightly: false,
-            message: `Updates are off because CheCode cannot use the managed policy at ${error.path}. Contact your administrator.`,
-          }),
-        ),
-    }),
   );
+  return DesktopUpdatePolicy.of({ get });
 });
 
 export const layer = Layer.effect(DesktopUpdatePolicy, make);
 
 export const layerTest = (policy: UpdatePolicy = unmanagedUpdatePolicy) =>
-  Layer.succeed(DesktopUpdatePolicy, policy);
+  Layer.succeed(DesktopUpdatePolicy, DesktopUpdatePolicy.of({ get: Effect.succeed(policy) }));

@@ -18,6 +18,8 @@ public final class CheKeyboardCommandsView: ExpoView {
   let onCommand = EventDispatcher()
   private var enabledCommands = Set<String>()
   private let shortcutInputView = UIView(frame: .zero)
+  private var jumpModifierMonitor: CheJumpModifierMonitor?
+  private var jumpModifierReported = false
 
   public override var canBecomeFirstResponder: Bool { true }
 
@@ -73,7 +75,12 @@ public final class CheKeyboardCommandsView: ExpoView {
   }
 
   func setEnabledCommands(_ commands: [String]) {
-    enabledCommands = Set(commands)
+    let next = Set(commands)
+    if jumpModifierReported && !next.contains("thread.jump.1") {
+      jumpModifierReported = false
+      emit("threadJumpRelease")
+    }
+    enabledCommands = next
     if isFirstResponder {
       resignFirstResponder()
     }
@@ -93,6 +100,11 @@ public final class CheKeyboardCommandsView: ExpoView {
 
   public required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
+    if UIDevice.current.userInterfaceIdiom == .pad {
+      jumpModifierMonitor = CheJumpModifierMonitor { [weak self] held in
+        self?.jumpModifierChanged(held)
+      }
+    }
     inputAssistantItem.leadingBarButtonGroups = []
     inputAssistantItem.trailingBarButtonGroups = []
     NotificationCenter.default.addObserver(
@@ -159,6 +171,13 @@ public final class CheKeyboardCommandsView: ExpoView {
   @objc private func handleToggleSidebar() { emit("toggleSidebar") }
   @objc private func cycleHost() { emit("cycleHost") }
 
+  private func jumpModifierChanged(_ held: Bool) {
+    if held, !enabledCommands.contains("thread.jump.1") { return }
+    if held == jumpModifierReported { return }
+    jumpModifierReported = held
+    emit(held ? "threadJumpHold" : "threadJumpRelease")
+  }
+
   private func emit(_ command: String) {
     onCommand(["command": command])
   }
@@ -178,5 +197,82 @@ private extension UIView {
       if let responder = subview.cheFirstResponder { return responder }
     }
     return nil
+  }
+}
+
+/// Reports ⌘ held on its own. It reads every key press in `UIApplication.sendEvent`, because a
+/// focused text field takes presses before any responder of ours would see them.
+final class CheJumpModifierMonitor {
+  private static let monitors = NSHashTable<CheJumpModifierMonitor>.weakObjects()
+  private static let digitKeys: Set<UIKeyboardHIDUsage> = [
+    .keyboard1, .keyboard2, .keyboard3, .keyboard4, .keyboard5, .keyboard6, .keyboard7,
+    .keyboard8, .keyboard9,
+  ]
+  private static let installSendEventHook: Void = {
+    guard
+      let original = class_getInstanceMethod(
+        UIApplication.self, #selector(UIApplication.sendEvent(_:))),
+      let hook = class_getInstanceMethod(
+        UIApplication.self, #selector(UIApplication.cheJumpModifierSendEvent(_:)))
+    else { return }
+    method_exchangeImplementations(original, hook)
+  }()
+
+  private let onChange: (Bool) -> Void
+  private var held = false
+  private var observer: NSObjectProtocol?
+
+  init(onChange: @escaping (Bool) -> Void) {
+    self.onChange = onChange
+    _ = CheJumpModifierMonitor.installSendEventHook
+    CheJumpModifierMonitor.monitors.add(self)
+    // A release while another app is in front never arrives.
+    observer = NotificationCenter.default.addObserver(
+      forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.set(false)
+    }
+  }
+
+  deinit {
+    if let observer { NotificationCenter.default.removeObserver(observer) }
+  }
+
+  fileprivate static func observe(_ event: UIPressesEvent) {
+    for monitor in monitors.allObjects { monitor.observe(event) }
+  }
+
+  private func observe(_ event: UIPressesEvent) {
+    for press in event.allPresses {
+      guard let key = press.key else { continue }
+      let isCommand = key.keyCode == .keyboardLeftGUI || key.keyCode == .keyboardRightGUI
+      switch press.phase {
+      case .began:
+        if isCommand {
+          set(key.modifierFlags.subtracting([.command, .alphaShift, .numericPad]).isEmpty)
+        } else if !CheJumpModifierMonitor.digitKeys.contains(key.keyCode) {
+          // Any key but a digit makes this another shortcut; a digit keeps the hints up.
+          set(false)
+        }
+      case .ended, .cancelled:
+        if isCommand { set(false) }
+      default:
+        break
+      }
+    }
+  }
+
+  private func set(_ next: Bool) {
+    guard held != next else { return }
+    held = next
+    onChange(next)
+  }
+}
+
+extension UIApplication {
+  /// Swapped with `sendEvent(_:)`, so this call runs the original.
+  @objc fileprivate func cheJumpModifierSendEvent(_ event: UIEvent) {
+    cheJumpModifierSendEvent(event)
+    if let presses = event as? UIPressesEvent { CheJumpModifierMonitor.observe(presses) }
   }
 }

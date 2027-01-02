@@ -3,7 +3,7 @@ import { createOrchestrationEnvironmentAtoms } from "@cheche/client-runtime/stat
 import { connectionAtomRuntime } from "../connection/runtime.ts";
 import { environmentShell } from "./environments.ts";
 
-/** Thread reads beyond the live projection: a work row's full output, as apps/mobile fetches it. */
+/** Shared queries for full work output, thread search and archived thread snapshots. */
 export const orchestrationEnvironment = createOrchestrationEnvironmentAtoms(connectionAtomRuntime, {
   shellState: environmentShell.stateValueAtom,
 });

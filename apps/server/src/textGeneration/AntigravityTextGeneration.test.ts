@@ -1,10 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import {
-  ANTIGRAVITY_DEFAULT_MODEL,
-  ProviderInstanceId,
-  ProviderSetupError,
-} from "@cheche/contracts";
+import { ProviderInstanceId, ProviderSetupError } from "@cheche/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -15,7 +11,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { type AcpError, AcpRequestError } from "effect-acp/errors";
+import { type AcpError, AcpRequestError, AcpTransportError } from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/compat";
 import { expect } from "vite-plus/test";
 
@@ -55,14 +51,11 @@ interface PromptContext {
 
 const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* (
   options: {
-    readonly outputs?: ReadonlyArray<string>;
     readonly prompt?: (context: PromptContext) => Effect.Effect<AcpSchema.PromptResponse, AcpError>;
-    readonly startError?: AcpError;
-    readonly rejectAdmission?: boolean;
     readonly sessionId?: string;
-    readonly startupSkills?: boolean;
-    readonly initialModel?: string;
-    readonly rejectThinkingUpdate?: boolean;
+    readonly configOptions?: ReadonlyArray<AcpSchema.SessionConfigOption>;
+    readonly setConfigOptionError?: AcpError;
+    readonly startError?: AcpError;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -83,15 +76,9 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     workspaces: [] as Array<string>,
     closed: [] as Array<string>,
     prompts: [] as Array<Parameters<TextRuntime["prompt"]>[0]>,
-    selectedModels: [] as Array<string>,
-    selectedModes: [] as Array<string>,
-    promptThinkingLevels: [] as Array<string>,
-    thinkingUpdates: [] as Array<string>,
-    nativeFilesAtClose: [] as Array<boolean>,
     cancellations: 0,
-    stop: undefined as Effect.Effect<void> | undefined,
   };
-  const outputs = [...(options.outputs ?? ['{"title":"Repair login"}'])];
+
   const incoming: Omit<PromptContext, "cwd" | "emit"> = {
     permission: () => Effect.die("No permission handler."),
     question: () => Effect.die("No question handler."),
@@ -100,23 +87,10 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     extension: () => Effect.die("No extension handler."),
   };
 
-  const withProcess: AntigravityTextGenerationOptions["withProcess"] = (stop, task) =>
+  const withProcess: AntigravityTextGenerationOptions["withProcess"] = (_stop, task) =>
     Effect.gen(function* () {
-      if (options.rejectAdmission) {
-        return yield* new ProviderSetupError({
-          instanceId: modelSelection.instanceId,
-          operation: "launch",
-          detail: "Sign in before starting Antigravity.",
-        });
-      }
       const scope = yield* Scope.Scope;
       const child = yield* Effect.forkIn(task, scope);
-      state.stop = Fiber.interrupt(child).pipe(Effect.andThen(stop));
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          state.stop = undefined;
-        }),
-      );
       return yield* Fiber.await(child).pipe(
         Effect.flatten,
         Effect.ensuring(Fiber.interrupt(child)),
@@ -129,98 +103,58 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
       state.workspaces.push(cwd);
       expect(yield* fs.readDirectory(cwd).pipe(Effect.orDie)).toEqual([]);
       yield* Effect.addFinalizer(() =>
-        Effect.gen(function* () {
-          state.nativeFilesAtClose.push(yield* fs.exists(`${sessionBase}.db`).pipe(Effect.orDie));
+        Effect.sync(() => {
           state.closed.push(cwd);
         }),
       );
       let sessionUpdate: Parameters<TextRuntime["handleSessionUpdate"]>[0] = () => Effect.void;
-      let currentModel = options.initialModel ?? modelSelection.model;
-      let thinkingLevel = "high";
 
       return {
         start: () =>
-          Effect.gen(function* () {
-            if (options.startError) return yield* options.startError;
-            if (options.startupSkills) {
-              for (const directory of [".agents", ".gemini"]) {
-                yield* fs
-                  .makeDirectory(path.join(cwd, directory, "skills"), { recursive: true })
-                  .pipe(Effect.orDie);
-              }
-            }
-            yield* fs.makeDirectory(brainDirectory, { recursive: true }).pipe(Effect.orDie);
-            yield* fs.writeFileString(`${sessionBase}.db`, "helper session").pipe(Effect.orDie);
-            yield* fs.writeFileString(`${sessionBase}.db-wal`, "helper journal").pipe(Effect.orDie);
-            const metadata = yield* encodeMetadata({ cwd }).pipe(Effect.orDie);
-            yield* fs.writeFileString(`${sessionBase}.meta`, metadata).pipe(Effect.orDie);
-            yield* fs
-              .writeFileString(path.join(brainDirectory, "output.txt"), "helper artifact")
-              .pipe(Effect.orDie);
-            return {
-              sessionId: nativeSessionId,
-              initializeResult: { protocolVersion: 1 },
-              sessionSetupResult: { sessionId: nativeSessionId },
-              modelConfigId: "model",
-            };
-          }),
-        setMode: (mode) =>
-          Effect.sync(() => {
-            state.selectedModes.push(mode);
-            return {};
-          }),
-        getConfigOptions: Effect.sync(() => {
-          const config: Array<AcpSchema.SessionConfigOption> = [
-            {
-              id: "model",
-              name: "Model",
-              category: "model",
-              type: "select",
-              currentValue: currentModel,
-              options: [
-                { value: modelSelection.model, name: "Gemini test" },
-                { value: "gemini-native-default", name: "Gemini native default" },
-              ],
-            },
-          ];
-          if (currentModel === modelSelection.model) {
-            config.push({
-              id: "thinking_level",
-              name: "Thinking level",
-              category: "thought_level",
-              type: "select",
-              currentValue: thinkingLevel,
-              options: [
-                { value: "low", name: "Low" },
-                { value: "high", name: "High" },
-              ],
-            });
-          }
-          return config;
-        }),
-        getEvents: () => Stream.fromQueue(events),
-        setModel: (model) =>
-          Effect.sync(() => {
-            state.selectedModels.push(model);
-            currentModel = model;
-          }),
-        setConfigOption: (id, value) =>
-          Effect.gen(function* () {
-            if (id === "thinking_level" && typeof value === "string") {
-              state.thinkingUpdates.push(value);
-              if (options.rejectThinkingUpdate) {
-                return yield* AcpRequestError.invalidParams(
-                  "Thinking level is no longer available.",
+          options.startError !== undefined
+            ? Effect.fail(options.startError)
+            : Effect.gen(function* () {
+                yield* fs.makeDirectory(brainDirectory, { recursive: true });
+                yield* fs.writeFileString(`${sessionBase}.db`, "helper session");
+                yield* fs.writeFileString(`${sessionBase}.db-wal`, "helper journal");
+                const metadata = yield* encodeMetadata({ cwd });
+                yield* fs.writeFileString(`${sessionBase}.meta`, metadata);
+                yield* fs.writeFileString(
+                  path.join(brainDirectory, "output.txt"),
+                  "helper artifact",
                 );
-              }
-              thinkingLevel = value;
-            }
-            return { configOptions: [] };
-          }),
+                return {
+                  sessionId: nativeSessionId,
+                  initializeResult: { protocolVersion: 1 },
+                  sessionSetupResult: { sessionId: nativeSessionId },
+                  modelConfigId: "model",
+                };
+              }).pipe(Effect.orDie),
+        setMode: () => Effect.succeed({}),
+        getConfigOptions: Effect.sync(
+          () =>
+            options.configOptions ?? [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: modelSelection.model,
+                options: [
+                  { value: modelSelection.model, name: "Gemini test" },
+                  { value: "gemini-native-default", name: "Gemini native default" },
+                ],
+              } satisfies AcpSchema.SessionConfigOption,
+            ],
+        ),
+        getEvents: () => Stream.fromQueue(events),
+        setConfigOption: () =>
+          options.setConfigOptionError
+            ? Effect.fail(options.setConfigOptionError)
+            : Effect.succeed({ configOptions: [] }),
         prompt: (request) =>
           Effect.gen(function* () {
             state.prompts.push(request);
-            state.promptThinkingLevels.push(thinkingLevel);
             yield* Deferred.succeed(enteredPrompt, undefined);
             const emit: PromptContext["emit"] = (update, sessionId = nativeSessionId) =>
               sessionUpdate({ sessionId, update });
@@ -231,7 +165,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
                 cwd,
               });
             }
-            const output = outputs.shift() ?? '{"title":"Repair login"}';
+            const output = '{"title":"Repair Google login"}';
             yield* emit({
               sessionUpdate: "agent_thought_chunk",
               content: { type: "text", text: "Choose concise text." },
@@ -326,81 +260,31 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
 });
 
 it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
-  it.effect.each([true])(
-    "generates all helper types and cleans up with startupSkills=%s",
-    (startupSkills) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeFixture({
-          startupSkills,
-          outputs: [
-            '{"subject":"  Repair Google login.\\nExtra line","body":"  Keep the remote callback.  ","branch":"Repair Login"}',
-            '```json\n{"title":" Repair Google login\\nExtra line","body":"  ## Summary\\nSupport remote callbacks.  "}\n```',
-            '{"branch":" Repair Google Login "}',
-            '{"title":"  \\"Repair Google login\\"  "}',
-          ],
-        });
-        const common = { cwd: fixture.projectDirectory, modelSelection };
-        expect(
-          yield* fixture.textGeneration.generateCommitMessage({
-            ...common,
-            branch: "feature/login",
-            stagedSummary: "M login.ts",
-            stagedPatch: "+handleRemoteCallback()",
-            includeBranch: true,
-          }),
-        ).toEqual({
-          subject: "Repair Google login",
-          body: "Keep the remote callback.",
-          branch: "feature/repair-login",
-        });
-        expect(
-          yield* fixture.textGeneration.generatePrContent({
-            ...common,
-            baseBranch: "main",
-            headBranch: "feature/login",
-            commitSummary: "Repair login",
-            diffSummary: "M login.ts",
-            diffPatch: "+handleRemoteCallback()",
-          }),
-        ).toEqual({ title: "Repair Google login", body: "## Summary\nSupport remote callbacks." });
-        expect(
-          yield* fixture.textGeneration.generateBranchName({
-            ...common,
-            message: "Repair Google login",
-          }),
-        ).toEqual({ branch: "repair-google-login" });
-        expect(yield* fixture.textGeneration.generateThreadTitle(fixture.titleInput)).toEqual({
-          title: "Repair Google login",
-        });
-        expect(new Set(fixture.state.workspaces).size).toBe(4);
-        expect(fixture.state.workspaces).not.toContain(fixture.projectDirectory);
-        expect(fixture.state.nativeFilesAtClose).toEqual([true, true, true, true]);
-        expect(fixture.state.selectedModes).toEqual(["default", "default", "default", "default"]);
-        expect(fixture.state.selectedModels).toEqual(Array(4).fill(modelSelection.model));
-        expect(fixture.state.prompts[0]?.prompt).toEqual([
-          { type: "text", text: expect.stringContaining("+handleRemoteCallback()") },
-        ]);
-        yield* fixture.assertCleaned;
-      }),
+  it.effect("assembles only the helper session response and removes its files", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture();
+      expect(yield* fixture.textGeneration.generateThreadTitle(fixture.titleInput)).toEqual({
+        title: "Repair Google login",
+      });
+      yield* fixture.assertCleaned;
+    }),
   );
 
-  it.effect.each(["tool_call"] as const)(
-    "aborts on %s even without a permission request",
-    (sessionUpdate) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeFixture({
-          prompt: ({ emit }) =>
-            emit({ sessionUpdate, toolCallId: "tool-1", title: "Read files" }).pipe(
-              Effect.andThen(Effect.never),
-            ),
-        });
-        const error = yield* fixture.textGeneration
-          .generateThreadTitle(fixture.titleInput)
-          .pipe(Effect.flip);
-        expect(error.detail).toContain("tool work");
-        expect(fixture.state.cancellations).toBe(1);
-        yield* fixture.assertCleaned;
-      }),
+  it.effect("aborts on tool calls even without a permission request", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({
+        prompt: ({ emit }) =>
+          emit({ sessionUpdate: "tool_call", toolCallId: "tool-1", title: "Read files" }).pipe(
+            Effect.andThen(Effect.never),
+          ),
+      });
+      const error = yield* fixture.textGeneration
+        .generateThreadTitle(fixture.titleInput)
+        .pipe(Effect.flip);
+      expect(error.detail).toContain("tool work");
+      expect(fixture.state.cancellations).toBe(1);
+      yield* fixture.assertCleaned;
+    }),
   );
 
   it.effect("rejects native permission and choice requests instead of answering them", () =>
@@ -435,69 +319,23 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.forkChild);
       yield* Deferred.await(fixture.enteredPrompt);
-      const request =
+      const isFailure =
         kind === "file"
-          ? fixture.incoming.readFile(
-              { sessionId: SESSION_ID, path: "/not-allowed" },
-              requestContext,
+          ? Exit.isFailure(
+              yield* fixture.incoming
+                .readFile({ sessionId: SESSION_ID, path: "/not-allowed" }, requestContext)
+                .pipe(Effect.exit),
             )
-          : kind === "terminal"
-            ? fixture.incoming.createTerminal(
-                { sessionId: SESSION_ID, command: "not-allowed" },
-                requestContext,
-              )
-            : fixture.incoming.extension("_ask_user", {}, requestContext);
-      const denied = yield* request.pipe(Effect.exit);
-      expect(Exit.isFailure(denied)).toBe(true);
+          : Exit.isFailure(
+              yield* fixture.incoming
+                .createTerminal({ sessionId: SESSION_ID, command: "not-allowed" }, requestContext)
+                .pipe(Effect.exit),
+            );
+      expect(isFailure).toBe(true);
       const error = yield* Fiber.join(child).pipe(Effect.flip);
       expect(error.detail).toContain("tool or user input");
       yield* fixture.assertCleaned;
     }),
-  );
-
-  it.effect.each([
-    { name: "native default", selected: undefined, expected: "high", updates: [] },
-    {
-      name: "after switching models",
-      selected: "low",
-      expected: "low",
-      updates: ["low"],
-      initialModel: "gemini-native-default",
-    },
-    { name: "when not advertised", selected: "medium", expected: "high", updates: [] },
-    {
-      name: "when rejected",
-      selected: "low",
-      expected: "high",
-      updates: ["low"],
-      rejectThinkingUpdate: true,
-    },
-  ])(
-    "generates a title with the thinking level $name",
-    ({ selected, expected, updates, initialModel, rejectThinkingUpdate }) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeFixture({
-          initialModel: initialModel ?? modelSelection.model,
-          rejectThinkingUpdate: rejectThinkingUpdate === true,
-        });
-        const result = yield* fixture.textGeneration.generateThreadTitle({
-          ...fixture.titleInput,
-          modelSelection: {
-            ...modelSelection,
-            model: initialModel === undefined ? ANTIGRAVITY_DEFAULT_MODEL : modelSelection.model,
-            ...(selected === undefined
-              ? {}
-              : { options: [{ id: "thinking_level", value: selected }] }),
-          },
-        });
-        expect(result).toEqual({ title: "Repair login" });
-        expect(fixture.state.selectedModels).toEqual(
-          initialModel === undefined ? [] : [modelSelection.model],
-        );
-        expect(fixture.state.thinkingUpdates).toEqual(updates);
-        expect(fixture.state.promptThinkingLevels).toEqual([expected]);
-        yield* fixture.assertCleaned;
-      }),
   );
 
   it.effect.each([
@@ -528,20 +366,14 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
     }),
   );
 
-  it.effect.each(["caller"] as const)("closes all helper resources when stopped by %s", (source) =>
+  it.effect("closes all helper resources on interruption", () =>
     Effect.gen(function* () {
       const fixture = yield* makeFixture({ prompt: () => Effect.never });
       const child = yield* fixture.textGeneration
         .generateThreadTitle(fixture.titleInput)
         .pipe(Effect.forkChild);
       yield* Deferred.await(fixture.enteredPrompt);
-      if (source === "caller") {
-        yield* Fiber.interrupt(child);
-      } else {
-        if (!fixture.state.stop) return yield* Effect.die("No tracked helper to stop.");
-        yield* fixture.state.stop;
-        yield* Fiber.await(child);
-      }
+      yield* Fiber.interrupt(child);
       expect(fixture.state.cancellations).toBe(1);
       yield* fixture.assertCleaned;
     }),
@@ -575,6 +407,33 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
         "keep this session",
       );
       expect(yield* fixture.fs.readFileString(`${fixture.sessionBase}.meta`)).toBe(metadata);
+    }),
+  );
+
+  it.effect("classifies empty-catalog, invalid-model, and wrapped ProviderSetupError", () =>
+    Effect.gen(function* () {
+      const refusal = AcpRequestError.invalidParams("Unknown model ID: gemini-test");
+      const { instanceId } = modelSelection;
+      const setup = new ProviderSetupError({
+        instanceId,
+        operation: "start",
+        detail: "Bad runtime.",
+      });
+      const wrapped = new AcpTransportError({ detail: setup.detail, cause: setup });
+      for (const [opts, detail, tag] of [
+        [
+          { configOptions: [], setConfigOptionError: refusal },
+          "model catalog",
+          "AcpTransportError",
+        ],
+        [{ setConfigOptionError: refusal }, "did not accept the model", "AcpRequestError"],
+        [{ startError: wrapped }, setup.detail, "AcpTransportError"],
+      ] as const) {
+        const f = yield* makeFixture(opts);
+        const err = yield* f.textGeneration.generateThreadTitle(f.titleInput).pipe(Effect.flip);
+        expect(err.detail).toContain(detail);
+        expect((err.cause as { _tag?: string } | undefined)?._tag).toBe(tag);
+      }
     }),
   );
 });

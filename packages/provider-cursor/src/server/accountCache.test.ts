@@ -1,6 +1,13 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { cursorFetchRange, isCursorCacheFresh, mergeCursorFetch } from "./accountCache.ts";
+import {
+  cursorFetchRange,
+  decodeCursorAccountCaches,
+  encodeCursorAccountCaches,
+  encodeCursorAccountCachesChunks,
+  isCursorCacheFresh,
+  mergeCursorFetch,
+} from "./accountCache.ts";
 import type { UsageRecord } from "@cheche/provider-core/server/usage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -62,5 +69,18 @@ describe("cursorAccountCache", () => {
       sinceMs: nowMs - 60 * 60 * 1000,
       untilMs: nowMs + DAY_MS,
     });
+
+    const caches = new Map([
+      ["api-key:1", cache],
+      ["api-key:2", { ...cache, accountKey: "b", records: [record(7 * DAY_MS)] }],
+    ]);
+    const chunks = [...encodeCursorAccountCachesChunks(caches)];
+    const joined = chunks.join("");
+    assert.isAbove(chunks.length, 2);
+    assert.strictEqual(joined, encodeCursorAccountCaches(caches));
+    const decoded = decodeCursorAccountCaches(JSON.parse(joined));
+    assert.deepStrictEqual([...decoded.keys()], ["api-key:1", "api-key:2"]);
+    assert.strictEqual(decoded.get("api-key:1")?.records[0]?.totals.outputTokens, 1);
+    assert.strictEqual(decoded.get("api-key:2")?.accountKey, "b");
   });
 });

@@ -1,13 +1,27 @@
+import { useRef } from "react";
+import type { SnoozePresetSetting } from "@cheche/contracts/settings";
+import { appAtomRegistry } from "../../state/registry.ts";
+import { environmentThreadShells } from "../../state/threads.ts";
+import { ContextMenu, type MenuEntry } from "../../ui/ContextMenu.tsx";
+import { alert } from "../../ui/uikit.ts";
+import * as Actions from "./threadListActions.ts";
+import { ThreadGroupIcon } from "./ThreadGroupEditSheet.tsx";
+import { rowSnoozeMenu } from "./ThreadListRow.tsx";
 import type { HomeProjectScope } from "@cheche/client-runtime/state/home-project-scopes";
 import { groupIconFallbacks } from "@cheche/client-runtime/state/project-grouping";
 import {
   THREAD_LIST_SETTLED_PAGE_COUNT,
+  resolveThreadGroupHeadingAction,
+  threadListMinute,
+  resolveThreadListV2SnoozeMenuSelection,
+  type ThreadGroupHeadingAction,
+  type ThreadListGroupHeading,
   type ProjectFolderDot,
 } from "@cheche/client-runtime/state/thread-list";
 import { msg, plural, part } from "gt-i18n";
 import { Text, View } from "nitro-ui-renderer";
 
-import { useMessages } from "../../i18n/messages.ts";
+import { m, useMessages } from "../../i18n/messages.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
@@ -320,5 +334,156 @@ export function HomeEmptyState(props: {
         )}
       </View>
     </View>
+  );
+}
+
+async function runThreadGroupHeadingAction(
+  heading: ThreadListGroupHeading,
+  choice: Exclude<ThreadGroupHeadingAction, "snooze"> | { readonly snoozedUntil: string },
+) {
+  const plan = resolveThreadGroupHeadingAction({
+    heading,
+    action: typeof choice === "string" ? choice : "snooze",
+    threads: appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+    now: new Date().toISOString(),
+  });
+  switch (plan.kind) {
+    case "pin":
+      return void (await Actions.pinThreads(plan.threads));
+    case "unpin":
+      return void (await Actions.unpinThreads(plan.threads));
+    case "settle":
+      return void (await Actions.settleThreads(plan.threads));
+    case "unsettle":
+      return void (await Actions.unsettleThreads(plan.threads));
+    case "unsnooze":
+      return void (await Actions.unsnoozeThreads(plan.threads));
+    case "snooze":
+      if (typeof choice !== "string")
+        await Actions.snoozeThreads(plan.threads, choice.snoozedUntil);
+      return;
+    case "cannot-snooze":
+      alert(m(msg("Could not snooze group")), m(plan.reason));
+  }
+}
+
+export interface GroupHeaderProps {
+  readonly heading: ThreadListGroupHeading;
+  readonly wake: string | undefined;
+  readonly presets: ReadonlyArray<SnoozePresetSetting> | undefined;
+  readonly canPin: boolean;
+  readonly canSettle: boolean;
+  readonly canSnooze: boolean;
+  readonly sidebarPane?: boolean;
+  readonly onToggle: () => void;
+}
+
+export function ThreadGroupHeader(props: GroupHeaderProps) {
+  const theme = useTheme();
+  const resolve = useMessages();
+  const { heading } = props;
+  const sidebarPane = props.sidebarPane === true;
+  const titleColor = sidebarPane ? theme.drawerForeground : theme.foreground;
+  const secondaryColor = sidebarPane ? theme.drawerForegroundMuted : theme.secondary;
+  const shown = useRef<{
+    readonly key: string;
+    readonly menu: ReturnType<typeof rowSnoozeMenu>;
+  } | null>(null);
+  const items = () => {
+    const entries: MenuEntry[] = [];
+    if (props.canPin)
+      entries.push({
+        id: "pin",
+        title: heading.section === "pinned" ? resolve(msg("Unpin")) : resolve(msg("Pin")),
+      });
+    if (props.canSettle)
+      entries.push({
+        id: "settle",
+        title: heading.section === "settled" ? resolve(msg("Reopen")) : resolve(msg("Settle")),
+      });
+    if (props.canSnooze) {
+      if (heading.section === "snoozed") entries.push({ id: "wake", title: resolve(msg("Wake")) });
+      else {
+        const menu = rowSnoozeMenu(
+          threadListMinute(new Date().toISOString()),
+          props.presets,
+          resolve,
+        );
+        shown.current = { key: heading.key, menu };
+        entries.push({
+          id: "snooze",
+          title: resolve(msg("Snooze until")),
+          children: menu.entries,
+        });
+      }
+    }
+    return entries;
+  };
+  const select = async (id: string) => {
+    if (
+      (id === "pin" && props.canPin) ||
+      (id === "settle" && props.canSettle) ||
+      (id === "wake" && props.canSnooze)
+    )
+      return runThreadGroupHeadingAction(heading, id);
+    if (!props.canSnooze) return;
+    if (id === "snooze:custom") {
+      const snoozedUntil = await Actions.chooseCustomSnooze();
+      if (snoozedUntil) await runThreadGroupHeadingAction(heading, { snoozedUntil });
+      return;
+    }
+    const choice = resolveThreadListV2SnoozeMenuSelection({
+      event: id,
+      displayedPresets: shown.current?.key === heading.key ? shown.current.menu.presets : [],
+      now: new Date(),
+      presets: props.presets,
+      resolve,
+    });
+    if (choice._tag === "selected")
+      await runThreadGroupHeadingAction(heading, { snoozedUntil: choice.preset.snoozedUntil });
+    if (choice._tag === "expired")
+      alert(
+        resolve(msg("Could not snooze group")),
+        resolve(msg("That snooze time has passed. Choose another time.")),
+      );
+  };
+  return (
+    <ContextMenu items={items} onSelect={(id) => void select(id)}>
+      <Pressable
+        onPress={props.onToggle}
+        layout={{
+          minHeight: 44,
+          paddingHorizontal: 18,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <Icon
+          name={heading.collapsed ? "chevron.right" : "chevron.down"}
+          size={13}
+          color={secondaryColor}
+        />
+        <ThreadGroupIcon id={heading.group.id} />
+        <Text
+          fontSize={15}
+          fontWeight="medium"
+          color={titleColor}
+          numberOfLines={1}
+          layout={{ flex: 1 }}
+        >
+          {heading.group.name}
+        </Text>
+        {props.wake ? (
+          <Text fontSize={13} color={secondaryColor}>
+            {props.wake}
+          </Text>
+        ) : null}
+        <Text
+          fontSize={14}
+          color={secondaryColor}
+        >{`${heading.count}${heading.partial ? "+" : ""}`}</Text>
+      </Pressable>
+    </ContextMenu>
   );
 }

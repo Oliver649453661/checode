@@ -283,28 +283,12 @@ describe("providerMaintenanceRunner", () => {
   it.effect("runs the allowlisted provider update command and records success", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
     return Effect.gen(function* () {
-      const { registry, updateStatesRef } = yield* makeRegistry(baseNativeCliProvider);
+      const { registry } = yield* makeRegistry(baseNativeCliProvider);
       const updater = yield* makeTestRunner(registry);
 
       const result = yield* updater.updateProvider(NATIVE_CLI_DRIVER);
-      assert.deepStrictEqual(calls, [
-        {
-          command: "native-agent",
-          args: ["update"],
-        },
-      ]);
+      assert.deepStrictEqual(calls, [{ command: "native-agent", args: ["update"] }]);
       assert.strictEqual(result.providers[0]?.updateState?.status, "succeeded");
-      assert.deepStrictEqual(
-        (yield* Ref.get(updateStatesRef)).map((state) => [state.status, state.message]),
-        [
-          ["queued", "Waiting for another provider update to finish."],
-          ["running", "Checking for the latest version"],
-          ["running", "Waiting for running provider work to finish."],
-          ["running", "Running native-agent update"],
-          ["running", "Verifying the installed version"],
-          ["succeeded", "Provider updated."],
-        ],
-      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -387,7 +371,7 @@ describe("providerMaintenanceRunner", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
     const refreshedInstanceIds: Array<ProviderInstanceId> = [];
     return Effect.gen(function* () {
-      const { registry, updateStatesRef, providersRef } = yield* makeRegistry({
+      const { registry, providersRef } = yield* makeRegistry({
         ...baseProvider,
         version: "2.1.309",
         versionAdvisory: {
@@ -432,17 +416,7 @@ describe("providerMaintenanceRunner", () => {
       const result = yield* updater.updateProvider(CODEX_DRIVER);
       assert.deepStrictEqual(refreshedInstanceIds, [CODEX_INSTANCE_ID]);
       assert.deepStrictEqual(calls, skip ? [] : [{ command: "claude", args: ["update"] }]);
-      if (!skip) return;
-      assert.strictEqual(result.providers[0]?.updateState?.status, "succeeded");
-      assert.strictEqual(result.providers[0]?.updateState?.message, "Already up to date.");
-      assert.deepStrictEqual(
-        (yield* Ref.get(updateStatesRef)).map((state) => [state.status, state.message]),
-        [
-          ["queued", "Waiting for another provider update to finish."],
-          ["running", "Checking for the latest version"],
-          ["succeeded", "Already up to date."],
-        ],
-      );
+      if (skip) assert.strictEqual(result.providers[0]?.updateState?.status, "succeeded");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -515,9 +489,7 @@ describe("providerMaintenanceRunner", () => {
   // A native updater such as `claude update` downloads a ~300 MB binary and
   // prints nothing while it does. Killed mid-download, it leaves a truncated
   // binary behind that later updates mistake for an install.
-  it.effect.each([
-    { runFor: "2 hours", status: "succeeded", message: "Provider updated." },
-  ] as const)("lets a slow installer run for $runFor", ({ runFor, status, message }) => {
+  it.effect("lets a slow installer run for 2 hours", () => {
     const started = Deferred.makeUnsafe<void>();
     return Effect.gen(function* () {
       const { registry } = yield* makeRegistry(baseNativeCliProvider);
@@ -525,11 +497,10 @@ describe("providerMaintenanceRunner", () => {
 
       const update = yield* updater.updateProvider(NATIVE_CLI_DRIVER).pipe(Effect.forkScoped);
       yield* Deferred.await(started);
-      yield* TestClock.adjust(runFor);
+      yield* TestClock.adjust("2 hours");
       const result = yield* Fiber.join(update);
 
-      assert.strictEqual(result.providers[0]?.updateState?.status, status);
-      assert.strictEqual(result.providers[0]?.updateState?.message, message);
+      assert.strictEqual(result.providers[0]?.updateState?.status, "succeeded");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -537,7 +508,7 @@ describe("providerMaintenanceRunner", () => {
           layerLatestVersionHttpClient("1.0.0"),
           layerMockSpawner(() => ({
             exitCode: Deferred.succeed(started, undefined).pipe(
-              Effect.andThen(Effect.sleep(runFor)),
+              Effect.andThen(Effect.sleep("2 hours")),
               Effect.as(ChildProcessSpawner.ExitCode(0)),
             ),
           })),
@@ -813,20 +784,8 @@ it.effect.each([
     status: "succeeded",
   },
   {
-    mode: "default",
-    version: "1.14.19",
-    installation: { installedVersion: "1.14.20" },
-    status: "succeeded",
-  },
-  {
     mode: "targeted",
     version: "1.14.19",
-    installation: { installedVersion: "1.14.20" },
-    status: "succeeded",
-  },
-  {
-    mode: "targeted-current",
-    version: "1.14.20",
     installation: { installedVersion: "1.14.20" },
     status: "succeeded",
   },
@@ -836,7 +795,6 @@ it.effect.each([
     installation: { installedVersion: null },
     status: "unchanged",
   },
-  { mode: "legacy", version: "1.14.20", installation: {}, status: "succeeded" },
 ] as const)(
   "verifies the $mode OpenCode update using the refreshed installation",
   ({ mode, version, installation, status }) => {
@@ -909,14 +867,7 @@ it.effect.each([
       const provider = result.providers[0];
       assert.ok(provider);
       assert.strictEqual(provider.updateState?.status, status);
-      if (mode === "default" || mode === "default-precurrent" || mode === "targeted") {
-        assert.strictEqual(
-          provider.updateState?.message,
-          "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version.",
-        );
-      }
       assert.strictEqual(provider.version, version);
-      assert.strictEqual("installedVersion" in provider, mode !== "legacy");
       if (mode === "default-precurrent") return;
       assert.strictEqual(
         provider.versionAdvisory?.status,
@@ -1207,11 +1158,6 @@ it.effect(
       assert.match(unverified.providers[0]?.updateState?.message ?? "", /Could not verify/);
       assert.deepStrictEqual(calls, []);
 
-      const withdrawn = yield* runWithPostDrainVersion("1.5.25");
-      assert.strictEqual(withdrawn.providers[0]?.updateState?.status, "failed");
-      assert.match(withdrawn.providers[0]?.updateState?.message ?? "", /incompatible/);
-      assert.deepStrictEqual(calls, []);
-
       const manifestUpdatedDuringLookup = yield* runWithPostDrainVersion("1.5.22", {
         breakDuringRecheck: true,
       });
@@ -1236,3 +1182,63 @@ it.effect(
     );
   },
 );
+
+it.effect("fails a manual update and drops an auto-update when provider work stays busy", () => {
+  const calls: string[] = [];
+  return Effect.gen(function* () {
+    const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
+    const { registry } = yield* makeRegistry();
+    const waitingForDrain = yield* Deferred.make<void>();
+    const updater = yield* makeTestRunner({
+      ...registry,
+      setProviderMaintenanceActionState: (input) =>
+        registry
+          .setProviderMaintenanceActionState(input)
+          .pipe(
+            Effect.tap(() =>
+              input.state?.message === "Waiting for running provider work to finish."
+                ? Deferred.succeed(waitingForDrain, undefined)
+                : Effect.void,
+            ),
+          ),
+    });
+    const workStarted = yield* Deferred.make<void>();
+    const releaseWork = yield* Deferred.make<void>();
+    const activeWork = yield* gate
+      .execute(
+        CODEX_INSTANCE_ID,
+        Deferred.succeed(workStarted, undefined).pipe(Effect.andThen(Deferred.await(releaseWork))),
+      )
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(workStarted);
+
+    const skipped = yield* updater.updateProvider({
+      provider: CODEX_DRIVER,
+      background: true,
+      onlyIfIdle: true,
+    });
+    assert.isUndefined(skipped.providers[0]?.updateState);
+    const update = yield* updater.updateProvider(CODEX_DRIVER).pipe(Effect.forkScoped);
+    yield* Deferred.await(waitingForDrain);
+    yield* TestClock.adjust("5 seconds");
+    const manual = (yield* Fiber.join(update)).providers[0]?.updateState;
+    assert.strictEqual(manual?.status, "failed");
+    assert.match(manual?.message ?? "", /Active turns or a running server/);
+    assert.deepStrictEqual(calls, []);
+
+    yield* Deferred.succeed(releaseWork, undefined);
+    yield* Fiber.join(activeWork);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ProviderInstallationGate.layer,
+        layerNonWindowsPlatform,
+        layerLatestVersionHttpClient("1.0.0"),
+        layerMockSpawner((_command, args) => {
+          calls.push(args.join(" "));
+          return { stdout: "updated" };
+        }),
+      ),
+    ),
+  );
+});

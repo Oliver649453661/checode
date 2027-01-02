@@ -1,3 +1,4 @@
+import type { ScheduledTaskTemplate } from "@cheche/client-runtime/scheduled-task-templates";
 import type { IssueCandidatesTarget } from "@cheche/client-runtime/state/issues";
 import type { DefaultBranchConfirmableAction } from "@cheche/client-runtime/state/vcs";
 import type {
@@ -9,7 +10,9 @@ import type {
   PullRequestReviewPosition,
   PullRequestSummary,
   SourceControlProviderKind,
+  RunId,
   ThreadId,
+  ThreadGroup,
   TurnItemId,
 } from "@cheche/contracts";
 
@@ -145,6 +148,9 @@ export type DetailRoutes = AddProjectRoutes & {
   ThreadReview: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
+    /** A turn's diff to open on, at its changed file `path`, from a chat file link's Open diff. */
+    readonly turnCount?: number;
+    readonly path?: string;
   };
   /** An agent's HTML render full screen. */
   HtmlRender: {
@@ -234,6 +240,12 @@ export type DetailRoutes = AddProjectRoutes & {
     readonly confirmAction: DefaultBranchConfirmableAction;
   };
   /** apps/mobile's thread sheets, pushed: this turn's agents, background work, linked PRs, guest link. */
+  ThreadUsageAccounts: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  };
+  ThreadGroupEdit: ThreadGroup;
   ThreadAgents: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadBackgroundWork: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   ThreadPullRequests: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -334,7 +346,16 @@ export type SettingsRoutes = {
     readonly accountId?: string;
   };
   ScheduledTasks: undefined;
-  ScheduledTask: { readonly environmentId: EnvironmentId; readonly taskId: string | null };
+  Tools: undefined;
+  /** The MCP server form, on the draft `startMcpServerEditor` made. */
+  McpServer: undefined;
+  McpServerVariable: { readonly variableId: number };
+  ScheduledTask: {
+    readonly environmentId: EnvironmentId;
+    readonly taskId: string | null;
+    /** A new task prefilled from this example. */
+    readonly templateId?: ScheduledTaskTemplate["id"];
+  };
   ScheduledTaskBranch: undefined;
   ScheduledTaskThread: undefined;
   Projects: undefined;

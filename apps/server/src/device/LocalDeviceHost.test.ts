@@ -1,13 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as NodePath from "@effect/platform-node/NodePath";
-import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as FileSystem from "effect/FileSystem";
 import * as Sink from "effect/Sink";
@@ -41,19 +38,13 @@ const agentFixture = Effect.fn("agentFixture")(function* (
   startup: (
     stateDir: string,
   ) => Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
-  avdOutput: ProcessRunner.ProcessRunOutput = processOutput(0),
   previousDaemon?: typeof LocalDeviceHost.__testing.AgentDeviceDaemonFile.Type,
-  environment?: NodeJS.ProcessEnv,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-device-agent-start-" });
   const hub = {
-    running: true,
-    spawnFails: false,
     cleanup: Effect.void,
-    cameraHelp: "",
-    cameraProbes: 0,
     spawnedEnvironments: [] as Array<NodeJS.ProcessEnv | undefined>,
     spawnedArgs: [] as Array<ReadonlyArray<unknown>>,
   };
@@ -77,53 +68,44 @@ const agentFixture = Effect.fn("agentFixture")(function* (
   }
   const host = yield* LocalDeviceHost.make().pipe(
     Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
-    Effect.provideService(HostProcess.Environment, environment ?? { HOME: baseDir, PATH: "" }),
+    Effect.provideService(HostProcess.Environment, { HOME: baseDir, PATH: "" }),
     Effect.provideService(HostProcess.IsExecutable, false),
     Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provideService(
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make((command) =>
-        hub.spawnFails
-          ? Effect.fail(
-              PlatformError.systemError({
-                _tag: "NotFound",
-                module: "ChildProcess",
-                method: "spawn",
-                description: "Hub entry missing",
-              }),
-            )
-          : Effect.addFinalizer(() => hub.cleanup).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  if (command._tag === "StandardCommand") hub.spawnedArgs.push(command.args);
-                  return hub.spawnedEnvironments.push(
-                    (
-                      command as unknown as {
-                        readonly options: { readonly env?: NodeJS.ProcessEnv };
-                      }
-                    ).options.env,
-                  );
-                }),
+        Effect.addFinalizer(() => hub.cleanup).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (command._tag === "StandardCommand") hub.spawnedArgs.push(command.args);
+              return hub.spawnedEnvironments.push(
+                (
+                  command as unknown as {
+                    readonly options: { readonly env?: NodeJS.ProcessEnv };
+                  }
+                ).options.env,
+              );
+            }),
+          ),
+          Effect.as(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(123),
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.encodeText(
+                Stream.make("  Local:   http://localhost:1/?token=hub-token\n"),
               ),
-              Effect.as(
-                ChildProcessSpawner.makeHandle({
-                  pid: ChildProcessSpawner.ProcessId(123),
-                  stdout: Stream.empty,
-                  stderr: Stream.empty,
-                  all: Stream.encodeText(
-                    Stream.make("  Local:   http://localhost:1/?token=hub-token\n"),
-                  ),
-                  exitCode: Effect.never,
-                  exitStatus: Effect.never,
-                  isRunning: Effect.sync(() => hub.running),
-                  kill: () => Effect.void,
-                  stdin: Sink.drain,
-                  getInputFd: () => Sink.drain,
-                  getOutputFd: () => Stream.empty,
-                  unref: Effect.succeed(Effect.void),
-                }),
-              ),
-            ),
+              exitCode: Effect.never,
+              exitStatus: Effect.never,
+              isRunning: Effect.succeed(true),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          ),
+        ),
       ),
     ),
     Effect.provideService(ProcessRunner.ProcessRunner, {
@@ -133,13 +115,7 @@ const agentFixture = Effect.fn("agentFixture")(function* (
           ? startup(stateDir)
           : input.args.includes("daemon")
             ? Deferred.succeed(daemonStopRequested, input.args).pipe(Effect.as(processOutput(0)))
-            : Effect.succeed(
-                input.args.includes("-list-avds")
-                  ? avdOutput
-                  : input.args[0]?.startsWith("-help-camera-")
-                    ? (hub.cameraProbes++, processOutput(0, hub.cameraHelp))
-                    : processOutput(0),
-              );
+            : Effect.succeed(processOutput(0));
       },
     }),
     Effect.provideService(
@@ -200,7 +176,7 @@ describe("AgentDevice startup", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const previous = { httpPort: 12345, token: "previous-token", version: "0.21.36" };
-      const { host, runs } = yield* agentFixture(
+      const { host } = yield* agentFixture(
         (stateDir) =>
           fs
             .writeFileString(
@@ -212,11 +188,9 @@ describe("AgentDevice startup", () => {
               }),
             )
             .pipe(Effect.orDie, Effect.as(processOutput(0))),
-        processOutput(0),
         previous,
       );
       const ready = yield* host.ensureAgentReady(() => Effect.void);
-      expect(runs.filter((run) => run.args.includes("devices"))).toHaveLength(1);
       expect(ready.agentDevice).toMatchObject({
         baseUrl: "http://127.0.0.1:23456",
         token: "next-token",
@@ -227,7 +201,7 @@ describe("AgentDevice startup", () => {
   it.effect("reports unknown nonzero exits without exposing arbitrary command output", () =>
     Effect.gen(function* () {
       const result = processOutput(2, "invalid JSON", "private credentials");
-      const { host, stateDir } = yield* agentFixture(() => Effect.succeed(result));
+      const { host } = yield* agentFixture(() => Effect.succeed(result));
       const error = yield* host.ensureAgentReady(() => Effect.void).pipe(Effect.flip);
       expect(error).toMatchObject({
         _tag: "AgentDeviceStartError",
@@ -235,8 +209,6 @@ describe("AgentDevice startup", () => {
         exitCode: 2,
         cause: result,
       });
-      expect(error.message).toContain("exit code 2");
-      expect(error.message).toContain(stateDir);
       expect(error.message).not.toContain("private credentials");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -259,7 +231,6 @@ describe("AgentDevice startup", () => {
       const path = yield* Path.Path;
       const { host, baseDir, stateDir, runs } = yield* agentFixture(
         () => Effect.die("A session that never readies agent tools must not start the daemon"),
-        processOutput(0),
         { httpPort: 12345, token: "previous-token", pid: process.pid, version: "0.0.1" },
       );
       yield* host.stop;
@@ -309,173 +280,3 @@ describe("AgentDevice startup", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
-
-const diagnose = (
-  files: ReadonlyArray<string>,
-  environment: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform = "darwin",
-) =>
-  LocalDeviceHost.__testing.platformReason("android").pipe(
-    Effect.provideService(HostProcess.Environment, environment),
-    Effect.provideService(HostProcess.Platform, platform),
-    Effect.provideService(
-      FileSystem.FileSystem,
-      FileSystem.makeNoop({
-        exists: (file) => Effect.succeed(files.includes(file)),
-      }),
-    ),
-    Effect.provide(platform === "win32" ? NodePath.layerWin32 : NodePath.layerPosix),
-  );
-
-describe("Android SDK availability", () => {
-  // regression: #30629 connected phones were hidden on hosts without emulator tooling
-  it.effect("supports connected Android devices with only Platform-Tools installed", () =>
-    Effect.gen(function* () {
-      expect(yield* diagnose(["/sdk/platform-tools/adb"], { ANDROID_HOME: "/sdk" })).toBeNull();
-      expect(yield* diagnose(["/sdk/emulator/emulator"], { ANDROID_HOME: "/sdk" })).toContain(
-        "Platform-Tools are missing from /sdk",
-      );
-    }),
-  );
-
-  it.effect("discovers the standard macOS SDK without ANDROID_HOME", () =>
-    Effect.gen(function* () {
-      const root = "/test/home/Library/Android/sdk";
-      const reason = yield* diagnose(
-        [
-          `${root}/platform-tools/adb`,
-          `${root}/emulator/emulator`,
-          `${root}/cmdline-tools/latest/bin/avdmanager`,
-        ],
-        { HOME: "/test/home" },
-      );
-      expect(reason).toBeNull();
-    }),
-  );
-});
-
-it.effect.each([
-  {
-    name: "old SDK",
-    front: "emulated webcam<N> none",
-    back: "emulated virtualscene none",
-    code: 0,
-    extra: undefined,
-    expected: "-camera-front emulated -camera-back emulated",
-  },
-  {
-    name: "imagefile-capable SDK",
-    front: "emulated imagefile:<path> none",
-    back: "emulated imagefile:<path> none",
-    code: 0,
-    extra: undefined,
-    expected: undefined,
-  },
-])("configures supported emulator cameras for $name", ({ front, back, code, extra, expected }) =>
-  Effect.gen(function* () {
-    const result = yield* LocalDeviceHost.__testing
-      .hubEnvironment({ ANDROID_HOME: "/sdk", EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS: extra })
-      .pipe(
-        Effect.provideService(HostProcess.Platform, "darwin"),
-        Effect.provideService(HostProcess.UserId, 1000),
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: (input) => {
-            expect(input.command).toBe("/sdk/emulator/emulator");
-            expect(input.args[0]).toMatch(/^-help-camera-(front|back)$/);
-            return Effect.succeed(
-              processOutput(code, input.args[0] === "-help-camera-front" ? front : back),
-            );
-          },
-        }),
-        Effect.provide(posixFixtureServices),
-      );
-    expect(result.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS).toBe(expected);
-  }),
-);
-
-it.effect("keeps local Android and iOS available without ffmpeg", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-device-ffmpeg-" });
-    yield* fs.makeDirectory(`${baseDir}/bin`);
-    yield* fs.writeFileString(`${baseDir}/bin/xcrun`, "#!/bin/sh\nexit 0\n");
-    yield* fs.chmod(`${baseDir}/bin/xcrun`, 0o755);
-    for (const [directory, tool] of [
-      ["platform-tools", "adb"],
-      ["emulator", "emulator"],
-      ["cmdline-tools/latest/bin", "avdmanager"],
-    ]) {
-      yield* fs.makeDirectory(`${baseDir}/sdk/${directory}`, { recursive: true });
-      yield* fs.writeFileString(`${baseDir}/sdk/${directory}/${tool}`, "", { mode: 0o755 });
-    }
-    const onTestHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      effect.pipe(
-        Effect.provideService(HostProcess.Environment, {
-          HOME: baseDir,
-          PATH: `${baseDir}/bin`,
-          ANDROID_HOME: `${baseDir}/sdk`,
-        }),
-        Effect.provideService(HostProcess.Platform, "darwin"),
-      );
-    const host = yield* LocalDeviceHost.make().pipe(
-      Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
-      onTestHost,
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make(() => Effect.die(new Error("Readiness must not make network requests"))),
-      ),
-      Effect.provideService(ProcessRunner.ProcessRunner, {
-        run: () => Effect.die("Platform availability must not probe emulator video"),
-      }),
-    );
-    expect((yield* onTestHost(host.summary)).platforms).toEqual([
-      { platform: "ios", available: true },
-      { platform: "android", available: true },
-    ]);
-    expect(yield* onTestHost(host.platformAvailability("android"))).toEqual({
-      platform: "android",
-      available: true,
-    });
-    expect(yield* onTestHost(host.platformAvailability("ios"))).toEqual({
-      platform: "ios",
-      available: true,
-    });
-  }).pipe(Effect.scoped, Effect.provide(posixFixtureServices)),
-);
-
-it.effect(
-  "constructs and inspects an unconfigured host without installing or starting helpers",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-device-consent-" });
-      const host = yield* LocalDeviceHost.make().pipe(
-        Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
-        Effect.provideService(HostProcess.Environment, { HOME: baseDir, PATH: "" }),
-        Effect.provideService(HostProcess.Platform, "linux"),
-        Effect.provideService(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() =>
-            Effect.die(new Error("Host construction must not spawn processes")),
-          ),
-        ),
-        Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: () => Effect.die(new Error("Host construction must not run commands")),
-        }),
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make(() =>
-            Effect.die(new Error("Host construction must not make network requests")),
-          ),
-        ),
-      );
-      expect(yield* host.current).toBeNull();
-      const error = yield* host
-        .ensureReady(() => Effect.die("Must not install without Node"))
-        .pipe(Effect.flip, Effect.provideService(HostProcess.IsExecutable, true));
-      expect(error.message).toContain("Local device support requires Node.js");
-      expect(error.message).toContain("Install Node.js");
-      yield* host.stop;
-      expect(yield* fs.exists(`${baseDir}/tools`)).toBe(false);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);

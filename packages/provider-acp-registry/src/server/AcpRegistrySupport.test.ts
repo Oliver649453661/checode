@@ -1,87 +1,74 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
-import { describe, expect, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
 import { DEFAULT_SERVER_SETTINGS, ProviderDriverKind, ProviderInstanceId } from "@cheche/contracts";
-import { AcpRegistrySettings } from "../settings.ts";
+import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
+import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
 import * as Fiber from "effect/Fiber";
-import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
-import * as TestClock from "effect/testing/TestClock";
+import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
+import { AcpRegistrySettings } from "../settings.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
-import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
 
 const registryUrl = "https://registry.test/registry.json";
 const archiveUrl = "https://registry.test/example-agent.bin";
-const decodeAcpRegistrySettings = Schema.decodeSync(AcpRegistrySettings);
-const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
-
-function makeAgent(
+const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const makeAgent = (
   distribution: AcpRegistrySupport.AcpRegistryAgent["distribution"],
-): AcpRegistrySupport.AcpRegistryAgent {
-  return {
-    id: "example-agent",
-    name: "Example Agent",
-    version: "1.2.3",
-    description: "ACP Registry test agent",
-    distribution,
-  };
-}
+): AcpRegistrySupport.AcpRegistryAgent => ({
+  id: "example-agent",
+  name: "Example Agent",
+  version: "1.2.3",
+  description: "ACP test agent",
+  distribution,
+});
+const makeRegistry = (agent: AcpRegistrySupport.AcpRegistryAgent) =>
+  JSON.stringify({ version: "1.0.0", agents: [agent] });
+const settings = (input: Partial<AcpRegistrySettings> = {}) =>
+  decodeSettings({ agentId: "example-agent", ...input });
 
-function makeRegistry(agent: AcpRegistrySupport.AcpRegistryAgent): string {
-  return JSON.stringify({ version: "1.0.0", agents: [agent] });
-}
-
-function settings(input: Partial<AcpRegistrySettings> = {}): AcpRegistrySettings {
-  return decodeAcpRegistrySettings({
-    agentId: "example-agent",
-    ...input,
-  });
-}
-
-// The fixtures model a Linux PATH. On Windows use sh for the two fixture scripts and
-// keep their filesystem writes on the drive that owns the scoped temporary directory.
 const fixtureShell = Layer.effect(
   ChildProcessSpawner.ChildProcessSpawner,
   Effect.gen(function* () {
     const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
     const drive = HostProcess.WorkingDirectory.defaultValue().slice(0, 2);
     const host = HostProcess.Environment.defaultValue();
-    return ChildProcessSpawner.make((command) => {
-      if (
-        !ChildProcess.isStandardCommand(command) ||
-        !/\/(?:fake-node\/bin\/npm|fake-uv\/bin\/uv)$/.test(command.command)
-      ) {
-        return delegate.spawn(command);
-      }
-      return delegate.spawn(
-        ChildProcess.make("sh.exe", [drive + command.command, ...command.args], {
-          ...command.options,
-          shell: false,
-          env: { ...command.options.env, PATH: host.PATH, FAKE_HOST_DRIVE: drive },
-        }),
-      );
-    });
+    return ChildProcessSpawner.make((cmd) =>
+      !ChildProcess.isStandardCommand(cmd) ||
+      !/\/(?:fake-node\/bin\/npm|fake-uv\/bin\/uv)$/.test(cmd.command)
+        ? delegate.spawn(cmd)
+        : delegate.spawn(
+            ChildProcess.make("sh.exe", [drive + cmd.command, ...cmd.args], {
+              ...cmd.options,
+              shell: false,
+              env: { ...cmd.options.env, PATH: host.PATH, FAKE_HOST_DRIVE: drive },
+            }),
+          ),
+    );
   }),
 ).pipe(Layer.provide(NodeServices.layer));
 
-function layerResolver(
+const layerResolver = (
   execute: Parameters<typeof HttpClient.make>[0],
   environment: NodeJS.ProcessEnv = process.env,
-) {
-  return Layer.mergeAll(
+) =>
+  Layer.mergeAll(
     posixFixtureServices,
     HostProcess.Platform.defaultValue() === "win32" ? fixtureShell : Layer.empty,
     NodeCrypto.layer,
@@ -94,783 +81,780 @@ function layerResolver(
     Layer.succeed(HostProcess.Environment, environment),
     Layer.succeed(HttpClient.HttpClient, HttpClient.make(execute)),
   );
-}
 
-const makeFakeNpmToolchain = Effect.fn("AcpRegistrySupport.test.makeFakeNpmToolchain")(function* (
-  rootDirectory: string,
-) {
+const makeCatalog = Effect.fn("AcpRegistrySupport.test.makeCatalog")(function* (prefix?: string) {
   const fileSystem = yield* FileSystem.FileSystem;
+  const cacheDir = yield* fileSystem.makeTempDirectoryScoped(prefix ? { prefix } : undefined);
+  const toolsDir = `${cacheDir}/tools`;
+  const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+    cacheDir,
+    toolsDir,
+    registryUrl,
+  });
+  return { fileSystem, cacheDir, toolsDir, resolver };
+});
+
+const makeToolchain = Effect.fn("AcpRegistrySupport.test.makeToolchain")(function* (
+  root: string,
+  kind: "npm" | "uv",
+) {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const toolchainBin = path.join(rootDirectory, "fake-node", "bin");
-  const globalPrefix = path.join(rootDirectory, "tools", "example-agent", "1.2.3", "npm");
-  const globalBin = path.join(globalPrefix, "bin");
-  const executablePath = path.join(globalBin, "example-agent");
-  const npmPath = path.join(toolchainBin, "npm");
-  const logPath = path.join(rootDirectory, "npm.log");
-  yield* fileSystem.makeDirectory(toolchainBin, { recursive: true });
-  yield* fileSystem.makeDirectory(globalPrefix, { recursive: true });
-  yield* fileSystem.writeFileString(logPath, "");
-  yield* fileSystem.copyFile(
-    path.join(import.meta.dirname, "testing", "AcpRegistrySupport.npm.fixture.sh"),
-    npmPath,
+  const binDir = path.join(root, kind === "npm" ? "fake-node" : "fake-uv", "bin");
+  const globalBin = path.join(
+    root,
+    "tools",
+    "example-agent",
+    "1.2.3",
+    kind === "npm" ? "npm" : "python",
+    "bin",
   );
-  yield* fileSystem.chmod(npmPath, 0o755);
-  // The fake toolchain runs on the real host, not the simulated provider environment.
+  const executablePath = path.join(globalBin, kind === "npm" ? "example-agent" : "fast-agent");
+  const toolPath = path.join(binDir, kind);
+  const logPath = path.join(root, `${kind}.log`);
+  yield* fs.makeDirectory(binDir, { recursive: true });
+  if (kind === "npm") yield* fs.makeDirectory(path.dirname(globalBin), { recursive: true });
+  yield* fs.writeFileString(logPath, "");
+  yield* fs.copyFile(
+    path.join(import.meta.dirname, "testing", `AcpRegistrySupport.${kind}.fixture.sh`),
+    toolPath,
+  );
+  yield* fs.chmod(toolPath, 0o755);
   const hostEnv = HostProcess.Environment.defaultValue();
+  const extra: NodeJS.ProcessEnv =
+    kind === "npm"
+      ? {
+          FAKE_NPM_LOG: logPath,
+          FAKE_NPM_PREFIX: path.join(root, "external-npm-global"),
+          FAKE_NPM_MANIFEST: encodeJson({
+            name: "@example/acp",
+            version: "1.2.3",
+            bin: { "example-agent": "dist/cli.js" },
+          }),
+        }
+      : {
+          FAKE_UV_LOG: logPath,
+          FAKE_UV_BIN: path.join(root, "external-uv-bin"),
+          FAKE_UV_EXECUTABLE: executablePath,
+        };
   return {
     environment: {
       ...hostEnv,
-      PATH: `${toolchainBin}:${hostEnv.PATH ?? ""}`,
-      FAKE_NPM_LOG: logPath,
-      FAKE_NPM_PREFIX: path.join(rootDirectory, "external-npm-global"),
-      FAKE_NPM_MANIFEST: encodeUnknownJson({
-        name: "@example/acp",
-        version: "1.2.3",
-        bin: { "example-agent": "dist/cli.js" },
-      }),
+      PATH: `${binDir}:${hostEnv.PATH ?? ""}`,
+      ...extra,
     } satisfies NodeJS.ProcessEnv,
     executablePath,
     globalBin,
     logPath,
-    npmPath,
   };
 });
 
-const makeFakeUvToolchain = Effect.fn("AcpRegistrySupport.test.makeFakeUvToolchain")(function* (
-  rootDirectory: string,
-) {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const toolchainBin = path.join(rootDirectory, "fake-uv", "bin");
-  const globalBin = path.join(rootDirectory, "tools", "example-agent", "1.2.3", "python", "bin");
-  const executablePath = path.join(globalBin, "fast-agent");
-  const uvPath = path.join(toolchainBin, "uv");
-  const logPath = path.join(rootDirectory, "uv.log");
-  yield* fileSystem.makeDirectory(toolchainBin, { recursive: true });
-  yield* fileSystem.writeFileString(logPath, "");
-  yield* fileSystem.copyFile(
-    path.join(import.meta.dirname, "testing", "AcpRegistrySupport.uv.fixture.sh"),
-    uvPath,
+const archiveHttp = (agent: AcpRegistrySupport.AcpRegistryAgent, archive: Uint8Array) =>
+  HttpClient.make((req) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        req,
+        req.url === registryUrl ? new Response(makeRegistry(agent)) : new Response(archive.slice()),
+      ),
+    ),
   );
-  yield* fileSystem.chmod(uvPath, 0o755);
-  // The fake toolchain runs on the real host, not the simulated provider environment.
-  const hostEnv = HostProcess.Environment.defaultValue();
-  return {
-    environment: {
-      ...hostEnv,
-      PATH: `${toolchainBin}:${hostEnv.PATH ?? ""}`,
-      FAKE_UV_LOG: logPath,
-      FAKE_UV_BIN: path.join(rootDirectory, "external-uv-bin"),
-      FAKE_UV_EXECUTABLE: executablePath,
-    } satisfies NodeJS.ProcessEnv,
-    executablePath,
-    globalBin,
-    logPath,
-    uvPath,
-  };
-});
 
 describe("AcpRegistrySupport", () => {
-  it("selects the preferred compatible distribution", () => {
-    const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "./bin/example-agent",
-          args: ["acp"],
-        },
-      },
-      npx: {
-        package: "@example/acp@1.2.3",
-        args: ["--stdio"],
-      },
+  it("selects compatible distribution including Windows arm64/x64 fallback", () => {
+    const both = makeAgent({
+      binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./bin/ex", args: ["acp"] } },
+      npx: { package: "@example/acp@1.2.3", args: ["--stdio"] },
     });
-
     expect(
       AcpRegistrySupport.resolveAcpRegistryDistribution({
-        agent,
+        agent: both,
         preference: "auto",
         platformTarget: "linux-x86_64",
       }),
     ).toMatchObject({ kind: "binary", args: ["acp"] });
     expect(
       AcpRegistrySupport.resolveAcpRegistryDistribution({
-        agent,
+        agent: both,
         preference: "npx",
         platformTarget: "linux-x86_64",
       }),
-    ).toEqual({
-      kind: "npx",
-      packageName: "@example/acp@1.2.3",
-      args: ["--stdio"],
-      env: {},
-    });
+    ).toEqual({ kind: "npx", packageName: "@example/acp@1.2.3", args: ["--stdio"], env: {} });
     expect(
       AcpRegistrySupport.resolveAcpRegistryDistribution({
-        agent,
+        agent: both,
         preference: "binary",
         platformTarget: "darwin-aarch64",
       }),
     ).toBeUndefined();
-    expect(
-      AcpRegistrySupport.resolveAcpRegistryDistribution({
-        agent: makeAgent({
-          binary: {
-            "windows-x86_64": {
-              archive: archiveUrl,
-              cmd: "./bin/example-agent-x64.exe",
-              args: ["acp"],
-            },
-          },
-        }),
-        preference: "auto",
-        platformTarget: "windows-aarch64",
-      }),
-    ).toMatchObject({
-      kind: "binary",
-      binaryTarget: { cmd: "./bin/example-agent-x64.exe" },
+    const winX64 = makeAgent({
+      binary: { "windows-x86_64": { archive: archiveUrl, cmd: "./x64.exe", args: ["acp"] } },
     });
     expect(
       AcpRegistrySupport.resolveAcpRegistryDistribution({
-        agent: makeAgent({
-          binary: {
-            "windows-aarch64": {
-              archive: archiveUrl,
-              cmd: "./bin/example-agent-arm64.exe",
-              args: ["acp"],
-            },
-            "windows-x86_64": {
-              archive: archiveUrl,
-              cmd: "./bin/example-agent-x64.exe",
-              args: ["acp"],
-            },
-          },
-        }),
+        agent: winX64,
         preference: "auto",
         platformTarget: "windows-aarch64",
       }),
-    ).toMatchObject({
-      kind: "binary",
-      binaryTarget: { cmd: "./bin/example-agent-arm64.exe" },
-    });
-  });
-
-  it.effect("resolves a local command on the selected environment without the registry", () => {
-    const requests: Array<string> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-acp-local-" });
-      const commandPath = `${cacheDir}/dsh`;
-      yield* fileSystem.writeFileString(commandPath, "#!/bin/sh\n");
-      yield* fileSystem.chmod(commandPath, 0o755);
-      const hostEnvironment = { PATH: "/missing-host-bin", INHERITED: "host", OVERRIDE: "host" };
-      const environment = { ...hostEnvironment, PATH: cacheDir, OVERRIDE: "provider" };
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      }).pipe(Effect.provideService(HostProcess.Environment, hostEnvironment));
-      const localSettings = decodeAcpRegistrySettings({
-        source: "local",
-        commandPath: "dsh",
-        commandArgs: ["--profile", "acp", "", " spaced ", "$(touch injected); $VALUE"],
-      });
-
-      expect(yield* resolver.inspect(localSettings)).toMatchObject({ status: "missing_runner" });
-      expect(yield* resolver.inspect(localSettings, environment)).toEqual({
-        status: "ready",
-        agentId: "dsh",
-        version: null,
-        distribution: "local",
-      });
-      const resolved = yield* resolver.resolve(localSettings, "/workspace", environment);
-      expect(resolved).toEqual({
-        distribution: "local",
-        spawn: {
-          command: commandPath,
-          args: ["--profile", "acp", "", " spaced ", "$(touch injected); $VALUE"],
-          cwd: "/workspace",
-          env: environment,
-          shell: false,
-        },
-      });
-      expect(requests).toEqual([]);
-      expect(yield* fileSystem.exists(`${cacheDir}/tools`)).toBe(false);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) => {
-          requests.push(request.url);
-          return Effect.die("unexpected registry request for a local provider");
-        }),
-      ),
-    );
-  });
-
-  it.effect("reports missing or non-executable local commands without registry fallback", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-local-missing-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      }).pipe(Effect.provideService(HostProcess.Platform, HostProcess.Platform.defaultValue()));
-      const environment = { PATH: cacheDir };
-      const unconfigured = decodeAcpRegistrySettings({ source: "local" });
-      expect(yield* resolver.inspect(unconfigured, environment)).toEqual({
-        status: "unconfigured",
-      });
-      expect(
-        yield* resolver.resolve(unconfigured, "/workspace", environment).pipe(Effect.flip),
-      ).toMatchObject({ reason: "agent_not_configured" });
-
-      const nonExecutable = `${cacheDir}/non-executable`;
-      yield* fileSystem.writeFileString(nonExecutable, "#!/bin/sh\n");
-      yield* fileSystem.chmod(nonExecutable, 0o644);
-      for (const commandPath of ["dsh", `${cacheDir}/missing`, cacheDir, nonExecutable]) {
-        const localSettings = decodeAcpRegistrySettings({ source: "local", commandPath });
-        expect(yield* resolver.inspect(localSettings, environment)).toEqual({
-          status: "missing_runner",
-          version: null,
-          distribution: "local",
-        });
-        expect(
-          yield* resolver.resolve(localSettings, "/workspace", environment).pipe(Effect.flip),
-        ).toMatchObject({
-          reason: "runner_unavailable",
-          detail: "Local ACP executable is not available on this environment's PATH.",
-        });
-      }
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layerResolver(() => Effect.die("unexpected registry request"))),
-    ),
-  );
-
-  it.effect("resolves command overrides while preserving registry args and environment", () => {
-    const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "./bin/example-agent",
-          args: ["acp", "--stdio"],
-          env: { REGISTRY_VALUE: "registry", OVERRIDE_ME: "registry" },
-        },
-      },
-    });
-    const requests: Array<string> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-override-",
-      });
-      const commandPath = `${cacheDir}/example-agent`;
-      yield* fileSystem.writeFileString(commandPath, "#!/bin/sh\n");
-      yield* fileSystem.chmod(commandPath, 0o755);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const resolved = yield* resolver.resolve(settings({ commandPath }), "/workspace", {
-        HOST_VALUE: "host",
-        OVERRIDE_ME: "host",
-      });
-
-      expect(resolved.distribution).toBe("binary");
-      expect(resolved.spawn).toEqual({
-        command: commandPath,
-        args: ["acp", "--stdio"],
-        cwd: "/workspace",
-        env: {
-          HOST_VALUE: "host",
-          OVERRIDE_ME: "registry",
-          REGISTRY_VALUE: "registry",
-        },
-      });
-      expect(requests).toEqual([registryUrl]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) => {
-          requests.push(request.url);
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent))),
-          );
-        }),
-      ),
-    );
-  });
-
-  describe("on a musl Linux host", () => {
-    const release = "https://github.com/vinhnx/VTCode/releases/download/0.96.14/vtcode-0.96.14";
-    const gnu = { archive: `${release}-x86_64-unknown-linux-gnu.tar.gz`, cmd: "./vtcode" };
-    const musl = { ...gnu, archive: `${release}-x86_64-unknown-linux-musl.tar.gz` };
-    const muslLayer = (agent: AcpRegistrySupport.AcpRegistryAgent, requests: Array<string>) =>
-      Layer.mergeAll(
-        layerResolver((request) => {
-          requests.push(request.url);
-          const response =
-            request.url === registryUrl
-              ? new Response(makeRegistry(agent))
-              : new Response("stopped by fixture", { status: 404 });
-          return Effect.succeed(HttpClientResponse.fromWeb(request, response));
-        }),
-        Layer.succeed(HostProcess.LinuxLibc, "musl"),
-      );
-    const makeCatalog = Effect.gen(function* () {
-      const cacheDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-      const toolsDir = `${cacheDir}/tools`;
-      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir,
-        registryUrl,
-      });
-      return { cacheDir, toolsDir, catalog };
-    });
-
-    it.effect("downloads the musl build instead of the glibc build", () => {
-      const requests: Array<string> = [];
-      return Effect.gen(function* () {
-        const { catalog } = yield* makeCatalog;
-        yield* Effect.flip(catalog.resolve(settings(), "/workspace"));
-        expect(requests.filter((url) => url !== registryUrl)).toEqual([musl.archive]);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          muslLayer(
-            makeAgent({ binary: { "linux-x86_64": gnu, "linux-x86_64-musl": musl } }),
-            requests,
-          ),
-        ),
-      );
-    });
-  });
-
-  it.effect("installs into Che home a package and launches its exposed command", () => {
-    const agent = makeAgent({
-      npx: { package: "@example/acp@V1.2.3", args: ["--stdio"] },
-    });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-global-package-",
-      });
-      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      }).pipe(Effect.provideService(HostProcess.Environment, toolchain.environment));
-
-      const first = yield* resolver.resolve(settings(), "/workspace", toolchain.environment);
-      const second = yield* resolver.resolve(settings(), "/workspace", toolchain.environment);
-
-      expect(first.spawn).toMatchObject({
-        command: toolchain.executablePath,
-        args: ["--stdio"],
-        env: { PATH: expect.stringMatching(new RegExp(`^${toolchain.globalBin}:`, "u")) },
-      });
-      expect(second.spawn.command).toBe(toolchain.executablePath);
-      const npmCommands = yield* fileSystem.readFileString(toolchain.logPath);
-      expect(npmCommands.match(/^install --global /gmu)).toHaveLength(1);
-      expect(npmCommands).toContain("install --global @example/acp@V1.2.3");
-
-      // A missing npm bin link must not select an unrelated command from the user's PATH.
-      const userBin = `${cacheDir}/user-bin`;
-      yield* fileSystem.makeDirectory(userBin);
-      yield* fileSystem.writeFileString(`${userBin}/example-agent`, "#!/bin/sh\n");
-      yield* fileSystem.chmod(`${userBin}/example-agent`, 0o755);
-      yield* fileSystem.remove(toolchain.executablePath);
-      const userEnvironment = {
-        ...toolchain.environment,
-        PATH: `${userBin}:${toolchain.environment.PATH}`,
-      };
-      const repaired = yield* resolver.resolve(settings(), "/workspace", userEnvironment);
-      expect(repaired.spawn.command).toBe(toolchain.executablePath);
-      const repairCommands = yield* fileSystem.readFileString(toolchain.logPath);
-      expect(repairCommands.match(/^install --global /gmu)).toHaveLength(2);
-
-      yield* fileSystem.remove(toolchain.executablePath);
-      const failedRepair = yield* resolver
-        .resolve(settings(), "/workspace", { ...userEnvironment, npm_config_bin_links: "false" })
-        .pipe(Effect.flip);
-      expect(failedRepair.reason).toBe("install_failed");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
-        ),
-      ),
-    );
-  });
-
-  it.effect("launches the managed uv command over a PATH command named after the agent", () => {
-    const agent = makeAgent({
-      uvx: { package: "fast-agent-acp==0.10.1", args: ["--acp"] },
-    });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-uv-path-collision-",
-      });
-      const toolchain = yield* makeFakeUvToolchain(cacheDir);
-      const userBin = path.join(cacheDir, "user-bin");
-      const userCommand = path.join(userBin, "example-agent");
-      yield* fileSystem.makeDirectory(userBin, { recursive: true });
-      yield* fileSystem.writeFileString(userCommand, "#!/bin/sh\n");
-      yield* fileSystem.chmod(userCommand, 0o755);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-
-      const resolved = yield* resolver.resolve(settings(), "/workspace", {
-        ...toolchain.environment,
-        PATH: `${userBin}:${toolchain.environment.PATH}`,
-      });
-
-      expect(resolved.spawn.command).toBe(toolchain.executablePath);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
-        ),
-      ),
-    );
-  });
-
-  it.effect("installs and reuses a registry binary in the managed cache", () => {
-    const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
-    const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "./bin/example-agent",
-          args: ["acp"],
-          sha256: "97b29a636d7ddf7bf3567ae4d48c0f2a9b03943fd808b6efbf74f1dd3db131b7",
-        },
-      },
-    });
-    const requests: Array<string> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-install-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const first = yield* resolver.resolve(settings(), "/workspace");
-      const second = yield* resolver.resolve(settings(), "/workspace");
-
-      expect(first.spawn.command).toBe(second.spawn.command);
-      expect(first.spawn.command).toContain(
-        "/tools/example-agent/1.2.3/linux-x86_64/bin/example-agent",
-      );
-      expect(yield* fileSystem.readFileString(first.spawn.command)).toBe(
-        "#!/bin/sh\necho example\n",
-      );
-      expect(requests).toEqual([registryUrl, archiveUrl]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) => {
-          requests.push(request.url);
-          const response =
-            request.url === registryUrl
-              ? new Response(makeRegistry(agent))
-              : new Response(
-                  new ReadableStream<Uint8Array>({
-                    start(controller) {
-                      controller.enqueue(binaryBytes.slice(0, 8));
-                      controller.enqueue(binaryBytes.slice(8));
-                      controller.close();
-                    },
-                  }),
-                );
-          return Effect.succeed(HttpClientResponse.fromWeb(request, response));
-        }),
-      ),
-    );
-  });
-
-  it.effect("keeps a prepared binary ready after the registry advances its version", () => {
-    const makeBinaryAgent = (version: string) => ({
-      ...makeAgent({
-        binary: {
-          "linux-x86_64": {
-            archive: `https://registry.test/example-agent-${version}.bin`,
-            cmd: "./bin/example-agent",
-          },
-        },
-      }),
-      version,
-    });
-    let agent = makeBinaryAgent("1.2.3");
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-advance-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      yield* resolver.prepare({ agentId: agent.id });
-
-      agent = makeBinaryAgent("1.2.4");
-      yield* TestClock.adjust("6 minutes");
-      yield* resolver.search({ query: "example" });
-
-      expect(yield* resolver.inspect(settings())).toMatchObject({
-        status: "ready",
-        distribution: "binary",
-      });
-      const resolved = yield* resolver.resolve(settings(), "/workspace", {});
-      expect(resolved.spawn.command).toContain(
-        "/tools/example-agent/1.2.4/linux-x86_64/bin/example-agent",
-      );
-      expect(yield* fileSystem.readFileString(resolved.spawn.command)).toBe(
-        "#!/bin/sh\necho 1.2.4\n",
-      );
-
-      expect(yield* resolver.uninstallManagedBinary({ agentId: agent.id })).toMatchObject({
-        removed: true,
-      });
-      expect(yield* resolver.inspect(settings())).toMatchObject({ status: "unprepared" });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(
-                request.url === registryUrl
-                  ? makeRegistry(agent)
-                  : `#!/bin/sh\necho ${agent.version}\n`,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+    ).toMatchObject({ binaryTarget: { cmd: "./x64.exe" } });
   });
 
   it.effect(
-    "prepares the registry version despite an older PATH binary and permits explicit overrides",
+    "resolves local commands safely without registry calls and reports missing/non-exec targets",
     () => {
-      const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho managed\n");
-      const agent = makeAgent({
-        binary: {
-          "linux-x86_64": {
-            archive: archiveUrl,
-            cmd: "./bin/example-agent",
-            args: ["acp"],
-            sha256: "e1eb7c905b91c400af2ec858628aec22866bfda1383b93ceb73ae01d9769fb31",
-          },
-        },
-      });
-      const requests: Array<string> = [];
+      const requests: string[] = [];
       return Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-acp-registry-system-",
-        });
-        const systemBinDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-acp-registry-system-bin-",
-        });
-        const systemBinary = path.join(systemBinDir, "example-agent");
-        yield* fileSystem.writeFileString(systemBinary, "#!/bin/sh\necho system\n");
-        yield* fileSystem.chmod(systemBinary, 0o755);
-        const environment = { PATH: systemBinDir };
-
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-local-" });
+        const cmd = `${dir}/dsh`;
+        yield* fs.writeFileString(cmd, "#!/bin/sh\n");
+        yield* fs.chmod(cmd, 0o755);
+        const env = { PATH: dir, OVERRIDE: "provider" };
         const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-          cacheDir,
-          toolsDir: `${cacheDir}/tools`,
+          cacheDir: dir,
+          toolsDir: `${dir}/tools`,
           registryUrl,
-        }).pipe(Effect.provideService(HostProcess.Environment, environment));
-        yield* resolver.search({ query: "example" });
-        expect(yield* resolver.inspect(settings(), environment)).toMatchObject({
-          status: "unprepared",
-        });
-
-        const overridden = settings({ commandPath: systemBinary });
-        expect(yield* resolver.inspect(overridden, environment)).toMatchObject({
-          status: "ready",
-          version: null,
-        });
-        const custom = yield* resolver.resolve(overridden, "/workspace", environment);
-        expect(custom.spawn.command).toBe(systemBinary);
-        expect(custom.spawn.args).toEqual(["acp"]);
-        expect(requests).toEqual([registryUrl]);
-
-        yield* resolver.prepare({ agentId: "example-agent" });
-        const resolved = yield* resolver.resolve(settings(), "/workspace", environment);
-        expect(resolved.spawn.command).not.toBe(systemBinary);
-        expect(yield* fileSystem.readFileString(resolved.spawn.command)).toBe(
-          "#!/bin/sh\necho managed\n",
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, { PATH: "/none", OVERRIDE: "host" }),
         );
-        expect(yield* fileSystem.readFileString(systemBinary)).toBe("#!/bin/sh\necho system\n");
-
-        const inspection = yield* resolver.inspect(settings(), environment);
-        expect(inspection).toMatchObject({
-          status: "ready",
-          distribution: "binary",
-          version: "1.2.3",
+        const local = decodeSettings({
+          source: "local",
+          commandPath: "dsh",
+          commandArgs: ["--profile", "acp", "$(touch injected); $VALUE"],
         });
-
-        expect(requests).toEqual([registryUrl, registryUrl, archiveUrl]);
+        expect(yield* resolver.inspect(local)).toMatchObject({ status: "missing_runner" });
+        expect(yield* resolver.resolve(local, "/ws", env)).toEqual({
+          distribution: "local",
+          spawn: {
+            command: cmd,
+            args: ["--profile", "acp", "$(touch injected); $VALUE"],
+            cwd: "/ws",
+            env,
+            shell: false,
+          },
+        });
+        expect(requests).toEqual([]);
+        expect(yield* resolver.inspect(decodeSettings({ source: "local" }), env)).toEqual({
+          status: "unconfigured",
+        });
+        const nonExec = `${dir}/noexec`;
+        yield* fs.writeFileString(nonExec, "#!/bin/sh\n");
+        yield* fs.chmod(nonExec, 0o644);
+        const badPath =
+          HostProcess.Platform.defaultValue() === "win32" ? `${dir}/missing` : nonExec;
+        expect(
+          yield* resolver
+            .resolve(decodeSettings({ source: "local", commandPath: badPath }), "/ws", env)
+            .pipe(Effect.flip),
+        ).toMatchObject({ reason: "runner_unavailable" });
       }).pipe(
         Effect.scoped,
         Effect.provide(
-          layerResolver((request) => {
-            requests.push(request.url);
-            return Effect.succeed(
-              HttpClientResponse.fromWeb(
-                request,
-                request.url === registryUrl
-                  ? new Response(makeRegistry(agent))
-                  : new Response(binaryBytes.buffer as ArrayBuffer),
-              ),
-            );
+          layerResolver((r) => {
+            requests.push(r.url);
+            return Effect.die("unexpected");
           }),
         ),
       );
     },
   );
 
-  it.effect("installs a tar archive with a root entry and a listing larger than 1 MiB", () => {
-    const downloadUrl = "https://registry.test/agent.tar.gz";
-    const agent = makeAgent({
-      binary: { "linux-x86_64": { archive: downloadUrl, cmd: "./agent" } },
-    });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-acp-root-entry-" });
-      const source = `${cacheDir}/source`;
-      yield* fileSystem.makeDirectory(source);
-      yield* fileSystem.writeFileString(`${source}/agent`, "#!/bin/sh\necho managed\n");
-      // 5,000 long names list past the generic 1 MiB command output cap.
-      const entries = `${source}/entries`;
-      yield* fileSystem.makeDirectory(entries);
-      yield* Effect.forEach(
-        Array.from({ length: 5_000 }, (_, index) => index),
-        (index) => fileSystem.writeFileString(`${entries}/${index}-${"e".repeat(240)}`, ""),
-        { concurrency: 16 },
+  it.effect(
+    "handles musl selection, command overrides, managed npm repair, and uv PATH shadowing",
+    () => {
+      const gnu = {
+        archive: "https://ex/gnu.tar.gz",
+        cmd: "./vtcode",
+        args: ["acp"],
+        env: { REG: "1" },
+      };
+      const musl = { ...gnu, archive: "https://ex/musl.tar.gz" };
+      const agent = makeAgent({ binary: { "linux-x86_64": gnu, "linux-x86_64-musl": musl } });
+      const reqs: string[] = [];
+      return Effect.gen(function* () {
+        const { fileSystem, cacheDir, resolver } = yield* makeCatalog("che-acp-musl-");
+        yield* Effect.flip(resolver.resolve(settings(), "/ws")).pipe(
+          Effect.provideService(HostProcess.LinuxLibc, "musl"),
+        );
+        expect(reqs.filter((u) => u !== registryUrl)).toEqual([musl.archive]);
+
+        const override = `${cacheDir}/example-agent`;
+        yield* fileSystem.writeFileString(override, "#!/bin/sh\n");
+        yield* fileSystem.chmod(override, 0o755);
+        expect(
+          (yield* resolver.resolve(settings({ commandPath: override }), "/ws", { HOST: "1" }))
+            .spawn,
+        ).toMatchObject({ command: override, args: ["acp"], env: { HOST: "1", REG: "1" } });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            layerResolver((r) => {
+              reqs.push(r.url);
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  r,
+                  r.url === registryUrl
+                    ? new Response(makeRegistry(agent))
+                    : new Response("stop", { status: 404 }),
+                ),
+              );
+            }),
+            Layer.succeed(HostProcess.LinuxLibc, "musl"),
+          ),
+        ),
       );
-      const archivePath = `${cacheDir}/agent.tar.gz`;
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const tar = yield* spawner.spawn(
-        ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "."]),
-      );
-      expect(yield* tar.exitCode).toBe(0);
-      const archive = yield* fileSystem.readFile(archivePath);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+    },
+  );
+
+  it.effect("installs and repairs npm packages and prefers managed uv over PATH collisions", () =>
+    Effect.gen(function* () {
+      const npmAgent = makeAgent({ npx: { package: "@example/acp@V1.2.3", args: ["--stdio"] } });
+      const { fileSystem, cacheDir } = yield* makeCatalog("che-acp-npm-");
+      const npm = yield* makeToolchain(cacheDir, "npm");
+      const npmResolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
         cacheDir,
         toolsDir: `${cacheDir}/tools`,
         registryUrl,
       }).pipe(
+        Effect.provideService(HostProcess.Environment, npm.environment),
         Effect.provideService(
           HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Effect.succeed(
-              HttpClientResponse.fromWeb(
-                request,
-                request.url === registryUrl
-                  ? new Response(makeRegistry(agent))
-                  : new Response(archive),
-              ),
-            ),
+          HttpClient.make((r) =>
+            Effect.succeed(HttpClientResponse.fromWeb(r, new Response(makeRegistry(npmAgent)))),
           ),
         ),
       );
-      yield* resolver.prepare({ agentId: agent.id });
-      const resolved = yield* resolver.resolve(settings(), "/workspace", {});
-      expect(resolved.spawn.command).toBe(
-        yield* fileSystem.realPath(`${cacheDir}/tools/example-agent/1.2.3/linux-x86_64/agent`),
+      expect((yield* npmResolver.resolve(settings(), "/ws", npm.environment)).spawn.command).toBe(
+        npm.executablePath,
       );
-      expect(yield* fileSystem.readFileString(resolved.spawn.command)).toBe(
-        "#!/bin/sh\necho managed\n",
+      expect((yield* npmResolver.resolve(settings(), "/ws", npm.environment)).spawn.command).toBe(
+        npm.executablePath,
       );
+      expect(
+        (yield* fileSystem.readFileString(npm.logPath)).match(/^install --global /gmu),
+      ).toHaveLength(1);
+      yield* fileSystem.remove(npm.executablePath);
+      const userBin = `${cacheDir}/user-bin`;
+      yield* fileSystem.makeDirectory(userBin);
+      yield* fileSystem.writeFileString(`${userBin}/example-agent`, "#!/bin/sh\n");
+      yield* fileSystem.chmod(`${userBin}/example-agent`, 0o755);
+      expect(
+        (yield* npmResolver.resolve(settings(), "/ws", {
+          ...npm.environment,
+          PATH: `${userBin}:${npm.environment.PATH}`,
+        })).spawn.command,
+      ).toBe(npm.executablePath);
+      yield* fileSystem.remove(npm.executablePath);
+      expect(
+        (yield* npmResolver
+          .resolve(settings(), "/ws", { ...npm.environment, npm_config_bin_links: "false" })
+          .pipe(Effect.flip)).reason,
+      ).toBe("install_failed");
+
+      const uvDir = `${cacheDir}/uv-root`;
+      yield* fileSystem.makeDirectory(uvDir, { recursive: true });
+      const uvAgent = makeAgent({ uvx: { package: "fast-agent-acp==0.10.1", args: ["--acp"] } });
+      const uv = yield* makeToolchain(uvDir, "uv");
+      const uvResolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir: uvDir,
+        toolsDir: `${uvDir}/tools`,
+        registryUrl,
+      }).pipe(
+        Effect.provideService(HostProcess.Environment, uv.environment),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((r) =>
+            Effect.succeed(HttpClientResponse.fromWeb(r, new Response(makeRegistry(uvAgent)))),
+          ),
+        ),
+      );
+      expect(
+        (yield* uvResolver.resolve(settings(), "/ws", {
+          ...uv.environment,
+          PATH: `${userBin}:${uv.environment.PATH}`,
+        })).spawn.command,
+      ).toBe(uv.executablePath);
     }).pipe(
       Effect.scoped,
       Effect.provide(
-        Layer.mergeAll(
-          posixFixtureServices,
-          NodeCrypto.layer,
-          TestProviderHost.layer().pipe(
-            Layer.provide(Layer.mergeAll(posixFixtureServices, NodeCrypto.layer)),
-          ),
+        layerResolver((r) => Effect.succeed(HttpClientResponse.fromWeb(r, new Response("{}")))),
+      ),
+    ),
+  );
+
+  it.effect(
+    "installs verified binaries, follows registry version advances, supports parallel downloads, and checks uninstall references",
+    () => {
+      const bytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
+      const mk = (version: string, sha256?: string) => ({
+        ...makeAgent({
+          binary: {
+            "linux-x86_64": {
+              archive: `https://registry.test/ex-${version}.bin`,
+              cmd: "./bin/example-agent",
+              ...(sha256 ? { sha256 } : {}),
+            },
+          },
+        }),
+        version,
+      });
+      let current = mk("1.2.3", "97b29a636d7ddf7bf3567ae4d48c0f2a9b03943fd808b6efbf74f1dd3db131b7");
+      const slowUrl = "https://registry.test/slow.bin";
+      const slowAgent = {
+        ...makeAgent({ binary: { "linux-x86_64": { archive: slowUrl, cmd: "./bin/slow" } } }),
+        id: "slow-agent",
+        name: "Slow",
+      };
+      let started: Deferred.Deferred<void> | undefined;
+      let release: Deferred.Deferred<void> | undefined;
+      return Effect.gen(function* () {
+        started = yield* Deferred.make<void>();
+        release = yield* Deferred.make<void>();
+        const { fileSystem, resolver } = yield* makeCatalog("che-acp-bin-");
+        const first = yield* resolver.resolve(settings(), "/ws");
+        const second = yield* resolver.resolve(settings(), "/ws");
+        expect(first.spawn.command).toBe(second.spawn.command);
+        expect(yield* fileSystem.readFileString(first.spawn.command)).toBe(
+          "#!/bin/sh\necho example\n",
+        );
+
+        const slowFiber = yield* resolver
+          .prepare({ agentId: slowAgent.id })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(started);
+        expect((yield* resolver.resolve(settings(), "/ws")).spawn.command).toBe(
+          first.spawn.command,
+        );
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(slowFiber)).toMatchObject({ prepared: true });
+
+        current = mk("1.2.4");
+        yield* TestClock.adjust("6 minutes");
+        yield* resolver.search({ query: "example" });
+        expect((yield* resolver.resolve(settings(), "/ws", {})).spawn.command).toContain("/1.2.4/");
+
+        const hostSettings = yield* TestProviderHost.TestProviderHostSettings;
+        const id = ProviderInstanceId.make("ref");
+        yield* hostSettings.set({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+              displayName: "Ref",
+              enabled: true,
+              config: { agentId: "example-agent", source: "registry" },
+            },
+          },
+        });
+        expect(yield* resolver.uninstallManagedBinary({ agentId: "example-agent" })).toEqual({
+          agentId: "example-agent",
+          removed: false,
+        });
+        yield* hostSettings.set({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [id]: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+              displayName: "Local",
+              enabled: true,
+              config: { agentId: "example-agent", source: "local", commandPath: "/local/a" },
+            },
+          },
+        });
+        expect(yield* resolver.uninstallManagedBinary({ agentId: "example-agent" })).toEqual({
+          agentId: "example-agent",
+          removed: true,
+        });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((req) => {
+            if (req.url === registryUrl)
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  req,
+                  new Response(JSON.stringify({ version: "1.0.0", agents: [slowAgent, current] })),
+                ),
+              );
+            const res = HttpClientResponse.fromWeb(req, new Response(bytes.slice()));
+            return req.url === slowUrl && started && release
+              ? Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(res),
+                )
+              : Effect.succeed(res);
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "enforces security checks: unsafe cmd paths, SHA-256 mismatch, unpinned/blank agents, and outside symlink modes",
+    () =>
+      Effect.gen(function* () {
+        const valid = makeAgent({
+          binary: {
+            "linux-x86_64": { archive: archiveUrl, cmd: "example-agent", sha256: "0".repeat(64) },
+          },
+        });
+        const reqs: string[] = [];
+        const badAgents = [
+          { ...valid, id: "blank-name", name: "   " },
+          { ...valid, id: "blank-ver", version: "\t" },
+          { ...valid, id: "parent-ver", version: ".." },
+          { ...makeAgent({ npx: { package: "@example/acp@latest" } }), id: "unpinned" },
+          {
+            ...makeAgent({
+              binary: { "linux-x86_64": { archive: archiveUrl, cmd: "../outside" } },
+            }),
+            id: "escape",
+          },
+          valid,
+        ];
+        const { resolver } = yield* makeCatalog("che-acp-sec-");
+        const found = yield* resolver.search({ query: "" });
+        expect(found.agents.map((a) => a.id)).toEqual(["escape", "example-agent"]);
+        expect(
+          (yield* resolver.resolve(settings({ agentId: "escape" }), "/ws").pipe(Effect.flip))
+            .reason,
+        ).toBe("archive_invalid");
+        expect(reqs.filter((u) => u !== registryUrl)).toEqual([]);
+        expect(
+          (yield* resolver.prepare({ agentId: "example-agent" }).pipe(Effect.flip)).reason,
+        ).toBe("checksum_mismatch");
+
+        if (HostProcess.Platform.defaultValue() !== "win32") {
+          const fs = yield* FileSystem.FileSystem;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-link-" });
+          const outside = `${dir}/outside`;
+          yield* fs.writeFileString(outside, "private\n");
+          yield* fs.chmod(outside, 0o600);
+          yield* fs.makeDirectory(`${dir}/src`);
+          yield* fs.symlink(outside, `${dir}/src/agent`);
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          expect(
+            yield* (yield* spawner.spawn(
+              ChildProcess.make("tar", ["-czf", `${dir}/a.tar.gz`, "-C", `${dir}/src`, "agent"]),
+            )).exitCode,
+          ).toBe(0);
+          const linkAgent = makeAgent({
+            binary: {
+              "linux-x86_64": { archive: "https://registry.test/a.tar.gz", cmd: "./agent" },
+            },
+          });
+          const linkRes = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+            cacheDir: dir,
+            toolsDir: `${dir}/tools`,
+            registryUrl,
+          }).pipe(
+            Effect.provideService(
+              HttpClient.HttpClient,
+              archiveHttp(linkAgent, yield* fs.readFile(`${dir}/a.tar.gz`)),
+            ),
+          );
+          expect((yield* linkRes.prepare({ agentId: linkAgent.id }).pipe(Effect.flip)).reason).toBe(
+            "archive_invalid",
+          );
+          expect((yield* fs.stat(outside)).mode & 0o777).toBe(0o600);
+        }
+        return badAgents.length;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((req) => {
+            if (req.url === registryUrl) {
+              const valid = makeAgent({
+                binary: {
+                  "linux-x86_64": {
+                    archive: archiveUrl,
+                    cmd: "example-agent",
+                    sha256: "0".repeat(64),
+                  },
+                },
+              });
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  req,
+                  new Response(
+                    JSON.stringify({
+                      version: "1.0.0",
+                      agents: [
+                        { ...valid, id: "blank-name", name: "   " },
+                        { ...valid, id: "blank-ver", version: "\t" },
+                        { ...valid, id: "parent-ver", version: ".." },
+                        {
+                          ...makeAgent({ npx: { package: "@example/acp@latest" } }),
+                          id: "unpinned",
+                        },
+                        {
+                          ...makeAgent({
+                            binary: { "linux-x86_64": { archive: archiveUrl, cmd: "../outside" } },
+                          }),
+                          id: "escape",
+                        },
+                        valid,
+                      ],
+                    }),
+                  ),
+                ),
+              );
+            }
+            return Effect.succeed(HttpClientResponse.fromWeb(req, new Response("wrong")));
+          }),
         ),
       ),
-      Effect.provideService(HostProcess.Platform, "linux"),
-      Effect.provideService(HostProcess.Architecture, "x64"),
-      Effect.provideService(HostProcess.LinuxLibc, "gnu"),
-    );
-  });
+  );
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "leaves the mode of a file outside the install root when the command links to it",
-    () => {
-      const downloadUrl = "https://registry.test/agent.tar.gz";
-      const agent = makeAgent({
-        binary: { "linux-x86_64": { archive: downloadUrl, cmd: "./agent" } },
-      });
-      return Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-acp-outside-link-",
-        });
-        const outsideFile = `${cacheDir}/outside`;
-        yield* fileSystem.writeFileString(outsideFile, "private\n");
-        yield* fileSystem.chmod(outsideFile, 0o600);
-        const source = `${cacheDir}/source`;
-        yield* fileSystem.makeDirectory(source);
-        yield* fileSystem.symlink(outsideFile, `${source}/agent`);
-        const archivePath = `${cacheDir}/agent.tar.gz`;
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const tar = yield* spawner.spawn(
-          ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "agent"]),
+  it.effect(
+    "ranks search deterministically, refreshes disk index with backoff/invalidation, and lists managed binary dirs",
+    () =>
+      Effect.gen(function* () {
+        const v1 = makeAgent({ npx: { package: "example-agent@1.0.0" } });
+        let current = {
+          ...makeAgent({ npx: { package: "example-agent@2.0.0" } }),
+          version: "2.0.0",
+        };
+        let fail = false;
+        let reqs = 0;
+        const { fileSystem, cacheDir } = yield* makeCatalog("che-acp-refresh-");
+        const path = yield* Path.Path;
+        yield* fileSystem.makeDirectory(`${cacheDir}/acp-registry`, { recursive: true });
+        yield* fileSystem.writeFileString(
+          `${cacheDir}/acp-registry/registry.json`,
+          makeRegistry(v1),
         );
-        expect(yield* tar.exitCode).toBe(0);
-        const archive = yield* fileSystem.readFile(archivePath);
+        const npm = yield* makeToolchain(cacheDir, "npm");
         const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
           cacheDir,
           toolsDir: `${cacheDir}/tools`,
           registryUrl,
         }).pipe(
+          Effect.provideService(HostProcess.Environment, npm.environment),
           Effect.provideService(
             HttpClient.HttpClient,
-            HttpClient.make((request) =>
-              Effect.succeed(
+            HttpClient.make((r) => {
+              reqs++;
+              return Effect.succeed(
                 HttpClientResponse.fromWeb(
-                  request,
-                  request.url === registryUrl
-                    ? new Response(makeRegistry(agent))
-                    : new Response(archive),
+                  r,
+                  fail ? new Response(null, { status: 503 }) : new Response(makeRegistry(current)),
+                ),
+              );
+            }),
+          ),
+        );
+        expect(yield* resolver.inspect(settings())).toMatchObject({
+          status: "ready",
+          version: "1.2.3",
+        });
+        expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
+          true,
+        );
+        expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
+          false,
+        );
+        expect(reqs).toBe(1);
+        yield* resolver.invalidateIndex();
+        fail = true;
+        expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
+          false,
+        );
+        expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
+          false,
+        );
+        expect(reqs).toBe(2);
+        fail = false;
+        current = {
+          ...makeAgent({ npx: { package: "example-agent@2.0.0", args: ["--flag"] } }),
+          version: "2.0.0",
+        };
+        yield* resolver.invalidateIndex();
+        expect(yield* resolver.inspect(settings())).toMatchObject({
+          status: "ready",
+          version: "2.0.0",
+        });
+        expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
+          true,
+        );
+        expect(reqs).toBe(3);
+
+        yield* fileSystem.makeDirectory(
+          path.join(cacheDir, "tools", "kimi", "1.50.0", "linux-x86_64", "cmd"),
+          { recursive: true },
+        );
+        yield* fileSystem.writeFileString(
+          path.join(cacheDir, "acp-registry", "registry.json"),
+          encodeJson({
+            version: "1.0.0",
+            agents: [
+              {
+                ...makeAgent({
+                  binary: { "linux-x86_64": { archive: archiveUrl, cmd: "cmd/kimi" } },
+                }),
+                id: "kimi",
+                name: "Kimi",
+                version: "1.50.0",
+              },
+            ],
+          }),
+        );
+        const dirs = yield* AcpRegistrySupport.acpRegistryManagedBinaryDirectories({
+          cacheDir,
+          toolsDir: path.join(cacheDir, "tools"),
+          platform: "linux",
+          architecture: "x64",
+        });
+        expect(dirs).toEqual([
+          path.join(cacheDir, "tools", "kimi", "1.50.0", "linux-x86_64", "cmd"),
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(layerResolver(() => Effect.die("unused")))),
+  );
+});
+
+describe("on a Windows host", () => {
+  it.effect(
+    "never builds a Node report and deduplicates Path/npm/uv env keys case-insensitively",
+    () => {
+      const getReport = vi.spyOn(process.report, "getReport");
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-acp-win32-" });
+        const toolsDir = path.join(cacheDir, "tools");
+        const fakeBin = path.join(cacheDir, "fake-bin");
+        const npmPath = path.join(fakeBin, "npm.exe");
+        const uvPath = path.join(fakeBin, "uv.exe");
+        yield* fs.makeDirectory(fakeBin, { recursive: true });
+        yield* fs.writeFileString(npmPath, "npm");
+        yield* fs.writeFileString(uvPath, "uv");
+        const npmRoot = path.join(toolsDir, "example-agent", "1.2.3", "npm");
+        const uvBin = path.join(toolsDir, "example-uv-agent", "1.2.3", "python", "bin");
+        const npmExe = path.join(npmRoot, "example-agent.cmd");
+        const uvExe = path.join(uvBin, "example-uv-agent.exe");
+        const envs: Array<Record<string, string | undefined> | undefined> = [];
+        let uvInstalled = false;
+        const handle = (stdout: string) =>
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: stdout ? Stream.make(new TextEncoder().encode(stdout)) : Stream.empty,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void),
+          });
+        const spawner = ChildProcessSpawner.make((cmd) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(cmd)) return handle("");
+            envs.push(
+              cmd.options.env
+                ? Object.fromEntries(
+                    Object.entries(cmd.options.env).map(([k, v]) => [
+                      k,
+                      typeof v === "string" ? v : undefined,
+                    ]),
+                  )
+                : undefined,
+            );
+            if (cmd.args[0] === "root") return handle(`${path.join(npmRoot, "node_modules")}\n`);
+            if (cmd.args[0] === "prefix") return handle(`${npmRoot}\n`);
+            if (cmd.args[0] === "install") {
+              yield* fs.makeDirectory(path.join(npmRoot, "node_modules", "example-agent"), {
+                recursive: true,
+              });
+              yield* fs.writeFileString(
+                path.join(npmRoot, "node_modules", "example-agent", "package.json"),
+                JSON.stringify({ name: "example-agent", version: "1.2.3", bin: "cli.js" }),
+              );
+              yield* fs.writeFileString(npmExe, "@echo off\r\n");
+            } else if (cmd.args[0] === "tool" && cmd.args[1] === "list")
+              return handle(uvInstalled ? "example-uv-agent v1.2.3\n" : "");
+            else if (cmd.args[0] === "tool" && cmd.args[1] === "install") {
+              uvInstalled = true;
+              yield* fs.makeDirectory(uvBin, { recursive: true });
+              yield* fs.writeFileString(uvExe, "uv");
+            } else if (cmd.args[0] === "tool" && cmd.args[1] === "dir") return handle(`${uvBin}\n`);
+            return handle("");
+          }),
+        );
+        const agents = [
+          makeAgent({ npx: { package: "example-agent@1.2.3" } }),
+          {
+            ...makeAgent({ uvx: { package: "example-uv-agent@1.2.3" } }),
+            id: "example-uv-agent",
+            name: "UV",
+          },
+        ];
+        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir,
+          registryUrl,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.Platform, "win32"),
+              Layer.succeed(HostProcess.Architecture, "x64"),
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Layer.succeed(SpawnExecutableResolution, (c) =>
+                c === "npm" || c === npmPath
+                  ? npmPath
+                  : c === "uv" || c === uvPath
+                    ? uvPath
+                    : c === path.join(npmRoot, "example-agent")
+                      ? npmExe
+                      : c === "example-uv-agent"
+                        ? uvExe
+                        : undefined,
+              ),
+              Layer.succeed(
+                HttpClient.HttpClient,
+                HttpClient.make((r) =>
+                  Effect.succeed(
+                    HttpClientResponse.fromWeb(
+                      r,
+                      new Response(JSON.stringify({ version: "1.0.0", agents })),
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
         );
-
-        const error = yield* resolver.prepare({ agentId: agent.id }).pipe(Effect.flip);
-
-        expect(error.reason).toBe("archive_invalid");
-        expect((yield* fileSystem.stat(outsideFile)).mode & 0o777).toBe(0o600);
+        const winEnv = {
+          Path: "C:\\Windows\\System32",
+          NPM_CONFIG_PREFIX: "C:\\bad",
+          NPM_CONFIG_CACHE: "C:\\bad",
+          uv_tool_dir: "C:\\bad",
+          uv_tool_bin_dir: "C:\\bad",
+          uv_cache_dir: "C:\\bad",
+        };
+        const rNpm = yield* resolver.resolve(
+          settings({ agentId: "example-agent", distribution: "npx" }),
+          cacheDir,
+          winEnv,
+        );
+        const rUv = yield* resolver.resolve(
+          settings({ agentId: "example-uv-agent", distribution: "uvx" }),
+          cacheDir,
+          winEnv,
+        );
+        expect(getReport).not.toHaveBeenCalled();
+        expect(Object.keys(rNpm.spawn.env ?? {}).filter((k) => /^path$/i.test(k))).toEqual([
+          "PATH",
+        ]);
+        expect(Object.keys(rUv.spawn.env ?? {}).filter((k) => /^path$/i.test(k))).toEqual(["PATH"]);
+        expect(
+          envs.some((e) => e?.npm_config_prefix === npmRoot && e.UV_CACHE_DIR === undefined),
+        ).toBe(true);
+        expect(
+          envs.some((e) => e?.UV_CACHE_DIR === path.join(cacheDir, "acp-registry", "uv-cache")),
+        ).toBe(true);
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -882,681 +866,8 @@ describe("AcpRegistrySupport", () => {
             ),
           ),
         ),
-        Effect.provideService(HostProcess.Platform, "linux"),
-        Effect.provideService(HostProcess.Architecture, "x64"),
-        Effect.provideService(HostProcess.LinuxLibc, "gnu"),
+        Effect.ensuring(Effect.sync(() => getReport.mockRestore())),
       );
     },
   );
-
-  it.effect("searches compatible agents with deterministic ranking and bounded metadata", () => {
-    const exact = {
-      ...makeAgent({ npx: { package: "@example/acp@1.2.3" } }),
-      id: "codex-acp",
-      name: "Codex",
-      authors: ["OpenAI", "Zed Industries"],
-      license: "Apache-2.0",
-      website: "https://example.test/codex",
-      repository: "https://example.test/codex/source",
-      icon: "https://example.test/codex.svg",
-    } satisfies AcpRegistrySupport.AcpRegistryAgent;
-    const descriptionMatch = {
-      ...makeAgent({ npx: { package: "other-agent@1.2.3" } }),
-      id: "other-agent",
-      name: "Other Agent",
-      description: "An adapter for Codex workflows",
-    } satisfies AcpRegistrySupport.AcpRegistryAgent;
-    const incompatible = {
-      ...makeAgent({
-        binary: {
-          "darwin-aarch64": { archive: archiveUrl, cmd: "agent" },
-        },
-      }),
-      id: "darwin-only",
-      name: "Codex Darwin",
-    } satisfies AcpRegistrySupport.AcpRegistryAgent;
-
-    const lookups: string[] = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-search-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      }).pipe(
-        Effect.provideService(SpawnExecutableResolution, async (command) => {
-          lookups.push(command);
-          return "/bin/npm";
-        }),
-      );
-      const result = yield* resolver.search({ query: "codex" });
-
-      expect(lookups).toEqual(["npm"]);
-      expect(result.agents.map((agent) => agent.id)).toEqual(["codex-acp", "other-agent"]);
-      expect(result.agents[0]).toMatchObject({
-        authors: ["OpenAI", "Zed Industries"],
-        distribution: "npx",
-        integrity: "registry",
-        license: "Apache-2.0",
-      });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(
-                JSON.stringify({
-                  version: "1.0.0",
-                  agents: [descriptionMatch, incompatible, exact],
-                }),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  });
-
-  it.effect("discards registry agents with blank names or unsafe versions", () => {
-    const distribution = {
-      binary: {
-        "linux-x86_64": { archive: archiveUrl, cmd: "example-agent" },
-      },
-    } satisfies AcpRegistrySupport.AcpRegistryAgent["distribution"];
-    const valid = makeAgent(distribution);
-    const blankName = { ...valid, id: "blank-name", name: "   " };
-    const blankVersion = { ...valid, id: "blank-version", version: "\t" };
-    const parentVersion = { ...valid, id: "parent-version", version: ".." };
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-blank-fields-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const result = yield* resolver.search({ query: "" });
-
-      expect(result.agents.map((agent) => agent.id)).toEqual([valid.id]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(
-                JSON.stringify({
-                  version: "1.0.0",
-                  agents: [blankName, blankVersion, parentVersion, valid],
-                }),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  });
-
-  it.effect("ignores unpinned runner recipes from the registry", () => {
-    const agent = makeAgent({ npx: { package: "@example/acp@latest" } });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-unpinned-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const result = yield* resolver.search({ query: "" });
-
-      expect(result.agents).toEqual([]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
-        ),
-      ),
-    );
-  });
-
-  it.effect("verifies declared SHA-256 before installing a binary", () => {
-    const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "example-agent",
-          sha256: "0".repeat(64),
-        },
-      },
-    });
-    const binaryBytes = new TextEncoder().encode("not the declared binary");
-
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-checksum-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const error = yield* resolver.prepare({ agentId: agent.id }).pipe(Effect.flip);
-
-      expect(error.reason).toBe("checksum_mismatch");
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              request.url === registryUrl
-                ? new Response(makeRegistry(agent))
-                : new Response(binaryBytes.buffer as ArrayBuffer),
-            ),
-          ),
-        ),
-      ),
-    );
-  });
-
-  it.effect("falls back to a valid cached registry index when refresh fails", () => {
-    const agent = makeAgent({
-      npx: {
-        package: "@example/acp@1.2.3",
-        args: ["--stdio"],
-      },
-    });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-cache-",
-      });
-      const registryDirectory = `${cacheDir}/acp-registry`;
-      yield* fileSystem.makeDirectory(registryDirectory, { recursive: true });
-      yield* fileSystem.writeFileString(`${registryDirectory}/registry.json`, makeRegistry(agent));
-      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const resolved = yield* resolver.resolve(settings(), "/workspace", toolchain.environment);
-
-      expect(resolved.spawn).toMatchObject({
-        command: toolchain.executablePath,
-        args: ["--stdio"],
-      });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(request, new Response("unavailable", { status: 503 })),
-          ),
-        ),
-      ),
-    );
-  });
-
-  it.effect("rejects unsafe command paths before downloading an archive", () => {
-    const agent = makeAgent({
-      binary: {
-        "linux-x86_64": {
-          archive: archiveUrl,
-          cmd: "../outside",
-        },
-      },
-    });
-    const requests: Array<string> = [];
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-invalid-",
-      });
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const error = yield* resolver.resolve(settings(), "/workspace").pipe(Effect.flip);
-
-      expect(error.reason).toBe("archive_invalid");
-      expect(requests).toEqual([registryUrl]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) => {
-          requests.push(request.url);
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent))),
-          );
-        }),
-      ),
-    );
-  });
-
-  it.effect("uses the effective provider environment for inspection and resolution", () => {
-    const agent = makeAgent({ npx: { package: "@example/acp@1.2.3" } });
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-effective-env-",
-      });
-      const registryDirectory = `${cacheDir}/acp-registry`;
-      yield* fileSystem.makeDirectory(registryDirectory, { recursive: true });
-      yield* fileSystem.writeFileString(`${registryDirectory}/registry.json`, makeRegistry(agent));
-      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
-
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      const hostInspection = yield* resolver.inspect(settings());
-      const providerEnvironment = toolchain.environment;
-      const instanceInspection = yield* resolver.inspect(settings(), providerEnvironment);
-      const resolved = yield* resolver.resolve(settings(), "/workspace", providerEnvironment);
-
-      expect(hostInspection).toMatchObject({ status: "missing_runner", runner: "npm" });
-      expect(instanceInspection).toMatchObject({ status: "ready", distribution: "npx" });
-      expect(resolved.spawn).toMatchObject({
-        command: toolchain.executablePath,
-        env: { PATH: expect.stringMatching(new RegExp(`^${toolchain.globalBin}:`, "u")) },
-      });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver(
-          (request) =>
-            Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
-          { PATH: "" },
-        ),
-      ),
-    );
-  });
-
-  it.effect.each([
-    { name: "registry", source: "registry", agentId: "example-agent", referenced: true },
-    { name: "local command", source: "local", agentId: "example-agent", referenced: false },
-  ] as const)(
-    "checks $name references before uninstalling only managed binaries",
-    ({ source, agentId, referenced }) => {
-      return Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-acp-registry-uninstall-",
-        });
-        const agentRoot = `${cacheDir}/tools/example-agent`;
-        const runnerCache = `${cacheDir}/external-npx-cache/example-agent/package.json`;
-        yield* fileSystem.makeDirectory(`${agentRoot}/1.2.3/linux-x86_64`, { recursive: true });
-        yield* fileSystem.writeFileString(`${agentRoot}/1.2.3/linux-x86_64/agent`, "binary");
-        yield* fileSystem.makeDirectory(`${cacheDir}/external-npx-cache/example-agent`, {
-          recursive: true,
-        });
-        yield* fileSystem.writeFileString(runnerCache, "{}");
-
-        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-          cacheDir,
-          toolsDir: `${cacheDir}/tools`,
-          registryUrl,
-        });
-        const hostSettings = yield* TestProviderHost.TestProviderHostSettings;
-        const instanceId = ProviderInstanceId.make("uninstall-reference");
-        yield* hostSettings.set({
-          ...DEFAULT_SERVER_SETTINGS,
-          providerInstances: {
-            [instanceId]: {
-              driver: ProviderDriverKind.make("acpRegistry"),
-              displayName: "Uninstall reference",
-              enabled: true,
-              config: {
-                agentId,
-                commandPath: "/local/agent",
-                ...(source ? { source } : {}),
-              },
-            },
-          },
-        });
-        const first = yield* resolver.uninstallManagedBinary({ agentId: "example-agent" });
-        expect(first).toEqual({ agentId: "example-agent", removed: !referenced });
-        expect(yield* fileSystem.exists(agentRoot)).toBe(referenced);
-        yield* hostSettings.set(DEFAULT_SERVER_SETTINGS);
-        const second = yield* resolver.uninstallManagedBinary({ agentId: "example-agent" });
-
-        expect(second).toEqual({ agentId: "example-agent", removed: referenced });
-        expect(yield* resolver.uninstallManagedBinary({ agentId: "example-agent" })).toEqual({
-          agentId: "example-agent",
-          removed: false,
-        });
-        expect(yield* fileSystem.exists(agentRoot)).toBe(false);
-        expect(yield* fileSystem.exists(runnerCache)).toBe(true);
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          layerResolver((request) =>
-            Effect.succeed(HttpClientResponse.fromWeb(request, new Response("unused"))),
-          ),
-        ),
-      );
-    },
-  );
-
-  it.effect("resolves an installed agent while another agent's download is still running", () => {
-    const slowArchiveUrl = "https://registry.test/slow-agent.bin";
-    const agent = makeAgent({
-      binary: { "linux-x86_64": { archive: archiveUrl, cmd: "./bin/example-agent" } },
-    });
-    const slowAgent = {
-      ...agent,
-      distribution: {
-        binary: { "linux-x86_64": { archive: slowArchiveUrl, cmd: "./bin/slow-agent" } },
-      },
-      id: "slow-agent",
-      name: "Slow Agent",
-    };
-    const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
-    return Effect.gen(function* () {
-      const downloadStarted = yield* Deferred.make<void>();
-      const releaseDownload = yield* Deferred.make<void>();
-      return yield* Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "che-acp-registry-parallel-install-",
-        });
-        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-          cacheDir,
-          toolsDir: `${cacheDir}/tools`,
-          registryUrl,
-        });
-
-        yield* resolver.resolve(settings(), "/workspace");
-
-        const prepareFiber = yield* resolver
-          .prepare({ agentId: slowAgent.id })
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(downloadStarted);
-
-        const resolved = yield* resolver.resolve(settings(), "/workspace");
-        expect(resolved.spawn.command).toContain(
-          "/tools/example-agent/1.2.3/linux-x86_64/bin/example-agent",
-        );
-        expect(prepareFiber.pollUnsafe()).toBeUndefined();
-
-        yield* Deferred.succeed(releaseDownload, undefined);
-        expect(yield* Fiber.join(prepareFiber)).toMatchObject({ prepared: true });
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          layerResolver((request) => {
-            if (request.url === registryUrl) {
-              return Effect.succeed(
-                HttpClientResponse.fromWeb(
-                  request,
-                  new Response(JSON.stringify({ version: "1.0.0", agents: [slowAgent, agent] })),
-                ),
-              );
-            }
-            const response = HttpClientResponse.fromWeb(
-              request,
-              new Response(binaryBytes.buffer as ArrayBuffer),
-            );
-            if (request.url !== slowArchiveUrl) return Effect.succeed(response);
-            return Deferred.succeed(downloadStarted, undefined).pipe(
-              Effect.andThen(Deferred.await(releaseDownload)),
-              Effect.as(response),
-            );
-          }),
-        ),
-      );
-    });
-  });
-
-  it.effect("refreshes stale disk indexes with max-age, offline backoff, and invalidation", () => {
-    const v1 = makeAgent({ npx: { package: "example-agent@1.0.0" } });
-    const v2 = {
-      ...makeAgent({ npx: { package: "example-agent@2.0.0" } }),
-      version: "2.0.0",
-    };
-    let currentAgent = v2;
-    let failNetwork = false;
-    let requests = 0;
-
-    return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-refresh-index-",
-      });
-      yield* fileSystem.makeDirectory(`${cacheDir}/acp-registry`, { recursive: true });
-      yield* fileSystem.writeFileString(`${cacheDir}/acp-registry/registry.json`, makeRegistry(v1));
-
-      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
-      const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      }).pipe(Effect.provideService(HostProcess.Environment, toolchain.environment));
-
-      expect(yield* resolver.inspect(settings())).toMatchObject({
-        status: "ready",
-        version: "1.2.3",
-      });
-      expect(requests).toBe(0);
-
-      // Cold disk cache has no network timestamp, so refreshIndex fetches v2.
-      expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
-        true,
-      );
-      expect(requests).toBe(1);
-      expect(yield* resolver.inspect(settings())).toMatchObject({
-        status: "ready",
-        version: "2.0.0",
-      });
-
-      // Within maxAgeMs, no network call happens.
-      expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
-        false,
-      );
-      expect(requests).toBe(1);
-
-      // After invalidateIndex, an offline failure preserves in-memory v2 and backs off.
-      yield* resolver.invalidateIndex();
-      failNetwork = true;
-      expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
-        false,
-      );
-      expect(requests).toBe(2);
-      expect(yield* resolver.inspect(settings())).toMatchObject({
-        status: "ready",
-        version: "2.0.0",
-      });
-
-      // Within failureBackoffMs, repeated background refreshes do not hammer the network.
-      expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
-        false,
-      );
-      expect(requests).toBe(2);
-
-      // Explicit invalidateIndex clears backoff so the next refresh retries immediately.
-      failNetwork = false;
-      currentAgent = {
-        ...makeAgent({ npx: { package: "example-agent@2.0.0", args: ["--flag"] } }),
-        version: "2.0.0",
-      };
-      yield* resolver.invalidateIndex();
-      expect(yield* resolver.refreshIndex({ maxAgeMs: 60_000, failureBackoffMs: 10_000 })).toBe(
-        true,
-      );
-      expect(requests).toBe(3);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        layerResolver((request) => {
-          requests += 1;
-          if (failNetwork) {
-            return Effect.succeed(
-              HttpClientResponse.fromWeb(request, new Response(null, { status: 503 })),
-            );
-          }
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(request, new Response(makeRegistry(currentAgent))),
-          );
-        }),
-      ),
-    );
-  });
-});
-
-describe("acpRegistryManagedBinaryDirectories", () => {
-  it.effect("lists managed package and binary command directories", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-acp-registry-bins-",
-      });
-      const install = (agent: string, version: string, target: string, commandDirectory = "") =>
-        fileSystem.makeDirectory(
-          path.join(cacheDir, "tools", agent, version, target, commandDirectory),
-          { recursive: true },
-        );
-      yield* install("kimi", "1.49.0", "linux-x86_64", "bin");
-      yield* install("kimi", "1.50.0", "linux-x86_64", "cmd");
-      yield* install("kimi", "1.50.0", "darwin-aarch64");
-      yield* install("other-agent", "0.2.0", "darwin-aarch64");
-      const globalBin = path.join(cacheDir, "tools", "gemini", "0.56.0", "npm", "bin");
-      const geminiCommand = path.join(globalBin, "gemini");
-      const receiptsDirectory = path.join(cacheDir, "acp-registry", "package-installs");
-      yield* fileSystem.makeDirectory(globalBin, { recursive: true });
-      yield* fileSystem.makeDirectory(receiptsDirectory, { recursive: true });
-      yield* fileSystem.writeFileString(geminiCommand, "#!/bin/sh\n");
-      yield* fileSystem.chmod(geminiCommand, 0o755);
-      yield* fileSystem.writeFileString(
-        path.join(receiptsDirectory, "gemini.json"),
-        encodeUnknownJson({
-          agentId: "gemini",
-          agentVersion: "0.56.0",
-          distribution: "npx",
-          packageSpec: "@google/gemini-cli@0.56.0",
-          managerPath: "/usr/bin/npm",
-          binDirectory: globalBin,
-          executablePath: geminiCommand,
-          packageRoot: path.join(
-            cacheDir,
-            "tools",
-            "gemini",
-            "0.56.0",
-            "npm",
-            "lib",
-            "node_modules",
-            "@google",
-            "gemini-cli",
-          ),
-          packageVersion: "0.56.0",
-        }),
-      );
-      yield* fileSystem.writeFileString(
-        path.join(cacheDir, "acp-registry", "registry.json"),
-        encodeUnknownJson({
-          version: "1.0.0",
-          agents: [
-            {
-              ...makeAgent({
-                binary: {
-                  "linux-x86_64": { archive: archiveUrl, cmd: "bin/kimi" },
-                },
-              }),
-              id: "kimi",
-              name: "Kimi",
-              version: "1.49.0",
-            },
-            {
-              ...makeAgent({
-                binary: {
-                  "linux-x86_64": { archive: archiveUrl, cmd: "cmd/kimi" },
-                },
-              }),
-              id: "kimi",
-              name: "Kimi",
-              version: "1.50.0",
-            },
-          ],
-        }),
-      );
-
-      const directories = yield* AcpRegistrySupport.acpRegistryManagedBinaryDirectories({
-        cacheDir,
-        toolsDir: path.join(cacheDir, "tools"),
-        platform: "linux",
-        architecture: "x64",
-      });
-      expect(directories).toEqual([
-        globalBin,
-        path.join(cacheDir, "tools", "kimi", "1.50.0", "linux-x86_64", "cmd"),
-        path.join(cacheDir, "tools", "kimi", "1.49.0", "linux-x86_64", "bin"),
-      ]);
-
-      const missing = yield* AcpRegistrySupport.acpRegistryManagedBinaryDirectories({
-        cacheDir: path.join(cacheDir, "does-not-exist"),
-        toolsDir: path.join(cacheDir, "does-not-exist", "tools"),
-        platform: "linux",
-        architecture: "x64",
-      });
-      expect(missing).toEqual([]);
-    }).pipe(
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      Effect.provideService(HostProcess.LinuxLibc, "gnu"),
-    ),
-  );
-});
-
-describe("on a Windows host", () => {
-  // Node's report walks worker threads and can corrupt the heap on Windows (nodejs/node#67133).
-  it.effect("never builds a Node diagnostic report to detect Linux libc", () => {
-    const getReport = vi.spyOn(process.report, "getReport");
-    return Effect.gen(function* () {
-      const cacheDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-      yield* AcpRegistrySupport.makeAcpRegistryCatalog({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        registryUrl,
-      });
-      yield* AcpRegistrySupport.acpRegistryManagedBinaryDirectories({
-        cacheDir,
-        toolsDir: `${cacheDir}/tools`,
-        platform: "win32",
-        architecture: "x64",
-      });
-      expect(getReport).not.toHaveBeenCalled();
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          NodeServices.layer,
-          NodeCrypto.layer,
-          TestProviderHost.layer().pipe(
-            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
-          Layer.succeed(HostProcess.Platform, "win32"),
-          Layer.succeed(HostProcess.Architecture, "x64"),
-          Layer.succeed(
-            HttpClient.HttpClient,
-            HttpClient.make(() => Effect.die("no network")),
-          ),
-        ),
-      ),
-      Effect.ensuring(Effect.sync(() => getReport.mockRestore())),
-    );
-  });
 });

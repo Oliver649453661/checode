@@ -1,8 +1,11 @@
-import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 
-import { cancelPreparingComposerImages } from "../components/chat/preparingComposerImages";
+import { hasPendingKeys } from "../components/chat/pendingKeys";
+import {
+  cancelRegisteredPreparingComposerImages,
+  releaseRegisteredDraftAttachments,
+} from "./draftAttachmentCleanup";
 import {
   type ComposerThreadTarget,
   composerDraftHasUserContent,
@@ -13,7 +16,6 @@ import {
 import { showThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import { m } from "../i18n/messages";
 import * as ThreadUndo from "@cheche/client-runtime/state/thread-undo";
-import { releaseDraftAttachments } from "./attachmentUploadQueue";
 
 export function discardComposerDraft(target: ComposerThreadTarget): void {
   const store = useComposerDraftStore.getState();
@@ -21,7 +23,11 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
   const draft = key === null ? undefined : store.draftsByThreadKey[key];
   if (key === null) return;
   const session = store.draftThreadsByThreadKey[key];
-  if (!draft && !session) return;
+  if (!draft && !session) {
+    // A pending key can be the only content. Its value never enters the undo history.
+    if (hasPendingKeys(key)) store.clearComposerContent(target);
+    return;
+  }
   const logicalProjectKeys = Object.entries(store.logicalProjectDraftThreadKeyByLogicalProjectKey)
     .filter(([, draftKey]) => draftKey === key)
     .map(([logicalProjectKey]) => logicalProjectKey);
@@ -30,8 +36,8 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
   const claim = ThreadUndo.begin("discard", key);
   // The composer may key attachments by the target or by its resolved draft id; a late
   // compression under either would recreate the draft.
-  cancelPreparingComposerImages(composerTargetKey(target));
-  cancelPreparingComposerImages(key);
+  cancelRegisteredPreparingComposerImages(composerTargetKey(target));
+  cancelRegisteredPreparingComposerImages(key);
   if (discardsSession) {
     store.clearDraftThread(target);
   } else {
@@ -40,7 +46,7 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
 
   const releaseDiscardedDraft = () => {
     if (!draft) return;
-    releaseDraftAttachments([...draft.images, ...draft.files]);
+    releaseRegisteredDraftAttachments([...draft.images, ...draft.files]);
     // Draft-session removal already revoked these previews.
     if (!discardsSession) {
       for (const image of draft.images) {
@@ -55,9 +61,8 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
     failureTitle: m(msg("Failed to restore draft")),
     undo: async () => {
       const current = useComposerDraftStore.getState().draftsByThreadKey[key];
-      if (current && composerDraftHasUserContent(current)) {
-        releaseDiscardedDraft();
-        return AsyncResult.failure(Cause.fail(new Error(m(msg("The draft has new content.")))));
+      if (composerDraftHasUserContent(current) || hasPendingKeys(key)) {
+        return { _tag: "Refused" as const, message: m(msg("The draft has new content.")) };
       }
       useComposerDraftStore.setState((state) => {
         const logicalProjectDraftThreadKeyByLogicalProjectKey = {

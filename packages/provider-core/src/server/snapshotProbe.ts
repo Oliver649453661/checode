@@ -22,6 +22,7 @@ import { readCustomModelEntries } from "@cheche/shared/model";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import { mergeEnvironmentVariables, readEnvironmentValue } from "./instanceEnvironment.ts";
 
 const WINDOWS_COMMAND_NOT_FOUND_PATTERNS = [
   /is not recognized as an internal or external command/i,
@@ -49,8 +50,10 @@ export const resolveProviderProbeTimeoutMs = (
   provider: string,
   defaultTimeoutMs: number,
   environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
 ): number => {
-  const timeoutMs = Number(environment[`CHECODE_${provider.toUpperCase()}_PROBE_TIMEOUT_MS`]);
+  const key = `CHECODE_${provider.toUpperCase()}_PROBE_TIMEOUT_MS`;
+  const timeoutMs = Number(readEnvironmentValue(environment, key, platform));
   // Overrides only extend: callers nest these deadlines and size optional work inside them
   // against the defaults. Node timers overflow above a signed 32-bit delay.
   return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
@@ -133,8 +136,11 @@ export function isCommandMissingCause(error: unknown): boolean {
  * download it on every refresh and leave a partial download behind when the probe times out.
  * Sessions and user-started commands keep the plain environment, so mise still installs there.
  */
-export function providerProbeEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...environment, MISE_OFFLINE: "1" };
+export function providerProbeEnvironment(
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue(),
+): NodeJS.ProcessEnv {
+  return mergeEnvironmentVariables(environment, { MISE_OFFLINE: "1" }, platform);
 }
 
 // A timed-out probe interrupts the child with SIGTERM and then waits for it to exit,

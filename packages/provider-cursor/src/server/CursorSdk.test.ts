@@ -11,22 +11,7 @@ import * as Path from "effect/Path";
 import { vi } from "vite-plus/test";
 
 import * as CursorSdk from "./CursorSdk.ts";
-
-const sdkDefaults = vi.hoisted(() => ({ useHttp1ForAgent: undefined as boolean | undefined }));
-
-// Holds the SDK's process-wide default the way it does: only keys present change, null clears.
-vi.mock("./sdk.ts", () => ({
-  loadCursorSdk: () => ({
-    Cursor: {
-      configure: ({ local }: CursorConfigureOptions) => {
-        if (local !== undefined && "useHttp1ForAgent" in local) {
-          sdkDefaults.useHttp1ForAgent = local.useHttp1ForAgent ?? undefined;
-        }
-      },
-    },
-  }),
-  loadCursorSqlite: () => ({}),
-}));
+import { loadCursorSdk } from "./sdk.ts";
 
 const withHost = (environment: NodeJS.ProcessEnv, home: string) =>
   Effect.provide(
@@ -134,17 +119,26 @@ describe("CursorSdk agent transport", () => {
       const captureWarnings = Logger.make(({ logLevel, message }) => {
         if (logLevel === "Warn") warnings.push(message);
       });
+      // Mirror the SDK's process-wide default: only keys present change, null clears.
+      let useHttp1ForAgent: boolean | undefined;
+      using _configure = vi
+        .spyOn(loadCursorSdk().Cursor, "configure")
+        .mockImplementation(({ local }: CursorConfigureOptions) => {
+          if (local !== undefined && "useHttp1ForAgent" in local) {
+            useHttp1ForAgent = local.useHttp1ForAgent ?? undefined;
+          }
+        });
       yield* Effect.gen(function* () {
         const sdk = Context.get(yield* Layer.build(CursorSdk.layer), CursorSdk.CursorSdk);
-        assert.isUndefined(sdkDefaults.useHttp1ForAgent);
+        assert.isUndefined(useHttp1ForAgent);
         sdk.load();
-        assert.strictEqual(sdkDefaults.useHttp1ForAgent, expected);
+        assert.strictEqual(useHttp1ForAgent, expected);
       }).pipe(
         Effect.scoped,
         withHost(environment, path.join(root, "home")),
         Effect.provide(Logger.layer([captureWarnings], { mergeWithExisting: false })),
       );
-      assert.isUndefined(sdkDefaults.useHttp1ForAgent);
+      assert.isUndefined(useHttp1ForAgent);
       assert.lengthOf(warnings, warns ? 1 : 0);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

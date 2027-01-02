@@ -22,6 +22,7 @@ import { threadSearchPullRequests } from "@cheche/shared/threadPullRequests";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { getThreadSortTimestamp } from "./threadSort.ts";
 
+const MAX_TRACKED_THREAD_OPENS = 512;
 // When this client last sent an open per thread, by its own clock: a server
 // timestamp would be off by any clock skew. Reopening the same active thread
 // within THREAD_OPEN_DEDUPE_MS is deduped, while switching to another thread
@@ -33,6 +34,15 @@ const localThreadOpens = new Map<string, number>();
 let localThreadOpensVersion = 0;
 let lastOpenedThreadKey: string | null = null;
 
+function setBoundedThreadOpen(map: Map<string, number>, key: string, timestamp: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, timestamp);
+  if (map.size > MAX_TRACKED_THREAD_OPENS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
 /**
  * Records that this client opened a thread, and says whether to send the open
  * to the server now.
@@ -40,7 +50,7 @@ let lastOpenedThreadKey: string | null = null;
 export function claimThreadOpen(environmentId: EnvironmentId, threadId: string, now: number) {
   const key = `${environmentId}:${threadId}`;
   if (now > (localThreadOpens.get(key) ?? Number.NEGATIVE_INFINITY)) {
-    localThreadOpens.set(key, now);
+    setBoundedThreadOpen(localThreadOpens, key, now);
     localThreadOpensVersion += 1;
   }
   if (
@@ -50,7 +60,7 @@ export function claimThreadOpen(environmentId: EnvironmentId, threadId: string, 
     return false;
   }
   lastOpenedThreadKey = key;
-  sentThreadOpens.set(key, now);
+  setBoundedThreadOpen(sentThreadOpens, key, now);
   return true;
 }
 

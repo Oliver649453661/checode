@@ -1,19 +1,31 @@
+import * as NodeOS from "node:os";
+
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
 
-import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
+import {
+  BUILD_MIGRATION_HEAD,
+  checkDatabaseFile,
+  checkMigrations,
+  isDatabaseBusy,
+  runMigrations,
+} from "./Migrations.ts";
+import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
+import { resolveOpenPath } from "./resolveOpenPath.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
-const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+export const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+const READER_POOL_SIZE = Math.min(8, Math.max(4, NodeOS.availableParallelism()));
 
 export class ServerOwnsDatabaseError extends Schema.TaggedError<ServerOwnsDatabaseError>()(
   "ServerOwnsDatabaseError",
@@ -52,8 +64,6 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
 
 // CLI commands open the server's database from another process; migrating behind its owner changes the schema it runs on.
 const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")(function* () {
-  // With nothing pending, runMigrations only validates the recorded history and writes nothing.
-  if (!(yield* hasPendingMigrations())) return yield* runMigrations();
   const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
   yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath).pipe(
     Effect.catchTags({
@@ -64,34 +74,45 @@ const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")
   yield* runMigrations();
 }, Effect.scoped);
 
-const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
+const makeLayerSetup = <E, R>(
+  migrate: Effect.Effect<unknown, E, R>,
+  options?: { readonly cli?: boolean },
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
       yield* sql`PRAGMA busy_timeout = 5000;`;
+      const { latest, preview, beta } = yield* checkMigrations();
       yield* sql`PRAGMA foreign_keys = ON;`;
-      // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
-      const tables = yield* sql<{
-        readonly count: number;
-      }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-      if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-      yield* sql`PRAGMA journal_mode = WAL;`;
-      // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
-      // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
-      yield* sql`PRAGMA synchronous = NORMAL;`;
-      // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
-      yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
-      // Keep statement journals and sort spills off the disk.
-      // Large statements and open savepoints can increase peak memory use.
-      yield* sql`PRAGMA temp_store = MEMORY;`;
-      // PASSIVE checkpoints retain peak WAL size until the last connection closes.
-      yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-      yield* migrate;
+      const needsMigration = preview || beta || latest < BUILD_MIGRATION_HEAD;
+      if (options?.cli !== true || needsMigration) {
+        // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
+        if (latest === 0) {
+          const tables = yield* sql<{
+            readonly count: number;
+          }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
+          if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
+        }
+        yield* sql`PRAGMA journal_mode = WAL;`;
+        // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
+        // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
+        yield* sql`PRAGMA synchronous = NORMAL;`;
+        // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
+        yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
+        // PASSIVE checkpoints retain peak WAL size until the last connection closes.
+        yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
+        if (needsMigration) {
+          // Index builds sort the entire history. Let SQLite spill to disk on the writer worker.
+          yield* sql`PRAGMA temp_store = FILE;`;
+          yield* migrate;
+        }
+        yield* sql`PRAGMA temp_store = MEMORY;`;
+      }
       // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
-      // Connections cache stats; reload after deleting them.
+      // sqlite_stat1 remains in sqlite_schema after DELETE, so check for actual rows before taking a write lock.
       const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
-      if (statTables.length > 0) {
+      if (statTables.length > 0 && (yield* sql`SELECT 1 FROM sqlite_stat1 LIMIT 1`).length > 0) {
         yield* sql`DELETE FROM sqlite_stat1;`;
         yield* sql`ANALYZE sqlite_schema;`;
       }
@@ -108,12 +129,45 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
     const path = yield* Path.Path;
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
+    const openError = <A>(error: A) =>
+      SqlError.isSqlError(error) && isDamagedDatabase(error)
+        ? damagedDatabaseError(dbPath, error)
+        : error;
+    const resolved = yield* fs.realPath(dbPath).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    let openPath = dbPath;
+    if (resolved === undefined) {
+      const error = missingDatabaseError(dbPath);
+      if (error) return yield* error;
+    } else {
+      openPath = yield* resolveOpenPath(dbPath, resolved).pipe(
+        Effect.catchTags({
+          DualDatabaseWalError: (error) =>
+            Effect.fail(new Migrator.MigrationError({ kind: "Failed", message: error.message })),
+        }),
+      );
+      if (
+        (yield* fs.exists(`${resolved}-wal`)) ||
+        (resolved !== dbPath && (yield* fs.exists(`${dbPath}-wal`)))
+      ) {
+        yield* checkDatabaseFile(openPath).pipe(
+          // On contention the worker waits up to five seconds without blocking the event loop.
+          Effect.catchIf(isDatabaseBusy, () => checkDatabaseFile(openPath, { writerWorker: true })),
+          Effect.mapError(openError),
+        );
+      }
+    }
+
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      makeSetup(openPath),
       NodeSqliteClient.layer({
-        filename: dbPath,
+        filename: openPath,
         readerWorker: true,
-        readerPoolSize: 2,
+        readerPoolSize: READER_POOL_SIZE,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {
@@ -123,14 +177,7 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       }),
     ).pipe(
       Layer.catchTag("SqlError", (error) =>
-        Layer.effect(
-          SqlClient.SqlClient,
-          Effect.fail(
-            SqlError.isSqlError(error) && isDamagedDatabase(error)
-              ? damagedDatabaseError(dbPath, error)
-              : error,
-          ),
-        ),
+        Layer.effect(SqlClient.SqlClient, Effect.fail(openError(error))),
       ),
     );
   }, Layer.unwrap);
@@ -157,5 +204,5 @@ export const layerConfig = makeLayerConfig(layerFromPath);
 
 /** For CLI commands: pending migrations run only while no server owns the Che home. */
 export const layerCliConfig = makeLayerConfig(
-  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner(), { cli: true })),
 );

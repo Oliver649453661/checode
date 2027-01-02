@@ -74,8 +74,7 @@ function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInpu
     "'self'",
     "'unsafe-inline'",
     "'wasm-unsafe-eval'",
-    ...(clerkOrigin ? [clerkOrigin] : []),
-    "https://challenges.cloudflare.com",
+    ...(clerkOrigin ? [clerkOrigin, "https://challenges.cloudflare.com"] : []),
   ];
 
   // User-configured environment origins are unknown here, so allow supported network schemes.
@@ -242,26 +241,43 @@ const serveDesktopAsset = Effect.fnUntraced(function* (
     }
   } else {
     const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
-    if (stat?.type !== "File") {
+    let fileStat = stat?.type === "File" ? stat : null;
+    if (fileStat === null) {
       const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
       if (hasExtension && !wantsHtml) {
         return new Response(null, { status: 404, headers: cspHeaders });
       }
       filePath = path.join(root, "index.html");
     }
+    if (request.method === "HEAD") {
+      if (fileStat === null && filePath !== assetPath) {
+        const indexStat = yield* fileSystem.stat(filePath).pipe(Effect.orElseSucceed(() => null));
+        fileStat = indexStat?.type === "File" ? indexStat : null;
+      }
+      if (fileStat === null) return new Response(null, { status: 404, headers: cspHeaders });
+      return new Response(null, {
+        headers: {
+          "content-type": Option.getOrElse(
+            Mime.getType(filePath),
+            () => "application/octet-stream",
+          ),
+          "content-length": String(fileStat.size),
+          "Content-Security-Policy": contentSecurityPolicy,
+        },
+      });
+    }
     contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
   }
   if (contents === null) return new Response(null, { status: 404, headers: cspHeaders });
-  const body =
-    request.method === "HEAD"
-      ? null
-      : new Uint8Array(contents.buffer as ArrayBuffer, contents.byteOffset, contents.byteLength);
-  return new Response(body, {
-    headers: {
-      "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
-      "Content-Security-Policy": contentSecurityPolicy,
+  return new Response(
+    new Uint8Array(contents.buffer as ArrayBuffer, contents.byteOffset, contents.byteLength),
+    {
+      headers: {
+        "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
+        "Content-Security-Policy": contentSecurityPolicy,
+      },
     },
-  });
+  );
 });
 
 /** @public */

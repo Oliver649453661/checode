@@ -186,7 +186,7 @@ function SheetSplitNavigator({
   placeholder,
   ...props
 }: NavigatorProps) {
-  const { state, navigation, descriptors, render } = useNavigationBuilder<
+  const { state, navigation, describe, descriptors, render } = useNavigationBuilder<
     StackNavigationState<ParamListBase>,
     StackRouterOptions,
     StackActionHelpers<ParamListBase> & SplitActionHelpers<ParamListBase>,
@@ -369,7 +369,7 @@ function SheetSplitNavigator({
     focusedKey !== undefined &&
     (effectiveVisibility.sheetRouteKey === focusedKey || isRequestShown) &&
     hasInspector;
-  const isInspectorVisible = isInspectorColumnVisible || inspectorSheetOpen;
+  const isInspectorVisible = Boolean(isInspectorColumnVisible || inspectorSheetOpen);
 
   useLayoutEffect(() => {
     if (inspectorRequest === undefined) return;
@@ -510,8 +510,14 @@ function SheetSplitNavigator({
     const current = navigation.getState();
     const index = current.routes.findIndex((route) => route.key === rootKey);
     if (index <= 0) return;
+    // A sheet opened while this one was closing stays.
+    const next = current.routes.findIndex(
+      (route, position) => position > index && isPresentedOptions(describe(route, true).options),
+    );
+    const pages = current.routes.slice(index, next < 0 ? undefined : next);
     navigation.dispatch({
-      ...StackActions.pop(current.routes.length - index),
+      ...StackActions.pop(pages.length),
+      source: pages.at(-1)?.key,
       target: current.key,
     });
   };

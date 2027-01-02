@@ -1,3 +1,4 @@
+import { IssueBlockedBadge } from "./IssueBadges";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { issueEventSentence, issueWriteAccess } from "@cheche/client-runtime/issue-presentation";
 import { createIssueCommentPager } from "@cheche/client-runtime/state/issues";
@@ -799,6 +800,7 @@ export function IssueDetailPanel({
           )}
 
           <PullRequestMetaLine className="mt-2 min-h-5 text-xs text-muted-foreground">
+            <IssueBlockedBadge issue={detail} />
             <PullRequestActorLabel actor={detail.author} />
             <span>
               <T>

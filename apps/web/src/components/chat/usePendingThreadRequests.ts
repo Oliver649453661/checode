@@ -67,6 +67,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
+import { hasPendingKeys } from "./pendingKeys";
 
 import type { ChatComposerHandle } from "./ChatComposer";
 import { returnPreparingComposerImagesFromThread } from "./preparingComposerImages";
@@ -480,6 +481,13 @@ export function usePendingThreadRequests(input: {
           activeThreadId,
           m(msg("Answer changed while preparing attachments. Review it and send again.")),
         );
+        return;
+      }
+      if (questionDrafts.some(({ target }) => hasPendingKeys(target))) {
+        toastManager.add({
+          type: "info",
+          title: m(msg("Secure or remove pending keys before sending.")),
+        });
         return;
       }
       const result = await respondToThreadUserInput({

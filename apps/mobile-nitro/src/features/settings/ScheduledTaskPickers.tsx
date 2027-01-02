@@ -162,7 +162,7 @@ export function ScheduledTaskBranchScreen() {
   const session = useAtomValue(scheduledTaskEditorAtom);
   const projects = useAtomValue(environmentProjects.projectsAtom);
   const [query, setQuery] = useState("");
-  const sanitizedQuery = sanitizeNewRefName(query.trim());
+  const sanitizedQuery = sanitizeNewRefName(query);
 
   const project =
     session === null
@@ -179,7 +179,7 @@ export function ScheduledTaskBranchScreen() {
 
   if (session === null) return <MissingDraft />;
 
-  const needle = foldRefSearchText(query.trim());
+  const needle = foldRefSearchText(sanitizedQuery);
   const visibleBranches = pages.branches.filter(
     (branch) => !branch.isRemote && foldRefSearchText(branch.name).includes(needle),
   );
@@ -220,7 +220,7 @@ export function ScheduledTaskBranchScreen() {
                   ? m(msg("This project is no longer available."))
                   : pages.error !== null
                     ? m(msg("Couldn't load branches"))
-                    : query.trim().length > 0
+                    : sanitizedQuery.length > 0
                       ? m(msg("No matching branches"))
                       : m(msg("No branches found"))
             }

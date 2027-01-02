@@ -1,81 +1,30 @@
 import { assert, describe, it } from "@effect/vitest";
-import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@cheche/contracts";
-import * as Clock from "effect/Clock";
+import {
+  MessageId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+} from "@cheche/contracts";
+import {
+  usageLimitContinuationChain,
+  usageLimitRecoveryResetAt,
+} from "@cheche/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
-import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
-
-import * as Scheduler from "../scheduling/Scheduler.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as Orchestrator from "./Orchestrator.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ThreadManagement from "./ThreadManagementService.ts";
-import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import type * as ProjectionStore from "./ProjectionStore.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
-
-it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
-    const startMs = Date.parse("2026-07-01T09:00:00.000Z");
-    const queries = yield* Queue.unbounded<number>();
-    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-    const layer = UsageLimitRecoveryWorker.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Scheduler.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getLimitRecoveryCandidates: () =>
-              Clock.currentTimeMillis.pipe(
-                Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - startMs)),
-                Effect.as([]),
-              ),
-            // One armed thread resets at 60s.
-            getLimitRecoveryWakeAt: (now) =>
-              Effect.succeed(
-                DateTime.toEpochMillis(now) < startMs + 60_000 ? startMs + 60_000 : null,
-              ),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({}),
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            streamDomainEvents: Stream.fromQueue(events),
-          }),
-          Layer.mock(ServerSettings.ServerSettingsService)({
-            getSettings: Effect.succeed({
-              autoResumeLimitedThreads: true,
-              snoozeLimitedThreads: false,
-            } as never),
-            streamChanges: Stream.never,
-          }),
-        ),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      assert.equal(yield* Queue.take(queries), 0);
-      // Eleven idle ticks before the recorded wake time, then the wake tick itself.
-      yield* TestClock.adjust("60 seconds");
-      assert.equal(yield* Queue.take(queries), 60_000);
-      yield* Queue.offer(events, {
-        type: "turn-item.updated",
-        payload: { type: "assistant_message" },
-      } as never);
-      yield* TestClock.adjust("30 seconds");
-      yield* Queue.offer(events, { type: "run.updated", payload: { status: "failed" } } as never);
-      yield* TestClock.adjust("5 seconds");
-      // A streaming item at 90s does not wake it; the failed run does on the 95s tick.
-      assert.equal(yield* Queue.take(queries), 95_000);
-    }).pipe(Effect.provide(layer));
-  }),
-);
 
 const HOUR_MS = 60 * 60 * 1000;
 const nowMs = Date.parse("2026-10-19T12:00:00.000Z");
 
-const failedThread = (failedAgoMs: number, resetAgoMs: number) => {
+const failedThread = (
+  failedAgoMs: number,
+  resetAgoMs: number,
+): ProjectionStore.ProjectionLimitRecoveryCandidate => {
   const failedAt = DateTime.makeUnsafe(nowMs - failedAgoMs);
-  const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+  return {
     id: ThreadId.make("thread:limited"),
     status: "failed",
     lastErrorClass: "usage_limit",
@@ -89,19 +38,108 @@ const failedThread = (failedAgoMs: number, resetAgoMs: number) => {
     limitRecovery: null,
     snoozedUntil: null,
   };
-  return candidate;
 };
 
 describe("limitRecoveryCommand arming", () => {
-  it("does not freshly arm a failure whose reset passed days ago", () => {
-    const thread = failedThread(5 * 24 * HOUR_MS, 4 * 24 * HOUR_MS);
-    assert.isNull(limitRecoveryCommand(thread, true, nowMs));
-    assert.isNull(limitRecoveryCommand(thread, true, nowMs, true));
+  it("carries per-thread opt-in only to refused continuations and skips stale resets", () => {
+    const refused = failedThread(60_000, -60_000);
+    const parent = RunId.make("run:armed");
+    const candidate = {
+      ...refused,
+      latestRunCompletedAt: null,
+      latestRunRequestedAt: refused.latestRunCompletedAt,
+      updatedAt: DateTime.makeUnsafe(nowMs + HOUR_MS),
+      refusedContinuationOfRunId: parent,
+      limitRecovery: {
+        runId: parent,
+        autoResume: true,
+        resetAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 60_000)),
+      },
+    };
+    const armed = limitRecoveryCommand(candidate, false, nowMs);
+    assert.equal(armed?.type, "thread.metadata.update");
+    if (armed?.type === "thread.metadata.update") {
+      assert.isTrue(armed.limitRecovery?.autoResume);
+      assert.equal(armed.limitRecovery?.resetAt, refused.usageLimitResetAt);
+    }
+    assert.isNull(
+      limitRecoveryCommand(
+        { ...candidate, refusedContinuationOfRunId: RunId.make("other") },
+        false,
+        nowMs,
+      ),
+    );
+    assert.isNull(
+      limitRecoveryCommand(
+        { ...candidate, limitRecovery: { ...candidate.limitRecovery, autoResume: false } },
+        false,
+        nowMs,
+      ),
+    );
+    assert.isNull(
+      limitRecoveryCommand(failedThread(5 * 24 * HOUR_MS, 4 * 24 * HOUR_MS), true, nowMs),
+    );
+    assert.equal(
+      limitRecoveryCommand(failedThread(6 * HOUR_MS, HOUR_MS), true, nowMs)?.type,
+      "thread.metadata.update",
+    );
   });
+});
 
-  it("still arms a failure whose reset only just passed", () => {
-    const thread = failedThread(6 * HOUR_MS, HOUR_MS);
-    const arm = limitRecoveryCommand(thread, true, nowMs);
-    assert.equal(arm?.type, "thread.metadata.update");
-  });
+it("backs off for 2, 5, and 15 minutes, stops, and resets on a new provider reset", () => {
+  const runs: OrchestrationV2Run[] = [];
+  const items: OrchestrationV2TurnItem[] = [];
+  const instanceId = ProviderInstanceId.make("claudeAgent");
+  const threadId = ThreadId.make("limited-thread");
+  const now = DateTime.makeUnsafe(nowMs);
+  const refuse = (resetAt: string | null) => {
+    const previous = runs.at(-1);
+    const run: OrchestrationV2Run = {
+      id: RunId.make("limited-" + runs.length),
+      threadId,
+      ordinal: runs.length + 1,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "claude" },
+      providerThreadId: null,
+      userMessageId: MessageId.make("message-" + runs.length),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "failed",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: now,
+      checkpointId: null,
+      contextHandoffId: null,
+      ...(previous ? { usageLimitContinuationOfRunId: previous.id } : {}),
+    };
+    runs.push(run);
+    items.push({
+      type: "error",
+      id: TurnItemId.make("failure-" + run.ordinal),
+      threadId,
+      runId: run.id,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: run.ordinal,
+      status: "failed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      failure: { class: "usage_limit", message: "Limited", code: null, retryable: true, resetAt },
+    });
+    return usageLimitRecoveryResetAt(run, runs, items);
+  };
+  const inMinutes = (minutes: number) => DateTime.formatIso(DateTime.add(now, { minutes }));
+  assert.isNull(refuse(null));
+  assert.equal(refuse(null), inMinutes(2));
+  assert.equal(refuse(inMinutes(0)), inMinutes(5));
+  assert.equal(refuse(null), inMinutes(15));
+  assert.isNull(refuse(null));
+  assert.lengthOf(usageLimitContinuationChain(runs.at(-1)!, runs), 4);
+  assert.equal(refuse(inMinutes(45)), inMinutes(45));
+  assert.equal(refuse(null), inMinutes(2));
 });

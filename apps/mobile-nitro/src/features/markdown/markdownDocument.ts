@@ -1,3 +1,4 @@
+import { markdownLinkExclusionRanges } from "@cheche/shared/composerContextReferences";
 import { fileLinkLabel } from "@cheche/shared/fileLinks";
 import { resolveMarkdownFileIcon } from "@cheche/shared/markdownFileIcon";
 import {
@@ -45,19 +46,35 @@ export function joinLinksJson(first: string, second: string): string {
   return `${first.slice(0, -1)},${second.slice(1)}`;
 }
 const SCHEME = /^[a-z][a-z\d+.-]*:/i;
-const MAX_CACHED = 256;
-
-/** Memoizes by markdown string: rows rebind the same messages as they scroll. */
-function cached<T>(compute: (markdown: string) => T) {
+// Keep repeated renders hot without retaining every prefix of a growing reply.
+function cached<T>(compute: (markdown: string) => T, budget = 384_000, entries = 128) {
   const cache = new Map<string, T>();
-  return (markdown: string): T => {
-    let value = cache.get(markdown);
-    if (value === undefined) {
-      if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!);
-      value = compute(markdown);
-      cache.set(markdown, value);
+  let chars = 0;
+  let previous = "";
+  return (text: string): T => {
+    const hit = cache.get(text);
+    if (hit !== undefined) {
+      cache.delete(text);
+      cache.set(text, hit);
+      previous = text;
+      return hit;
     }
-    return value;
+    if (previous.length >= 64 && text.startsWith(previous) && cache.delete(previous))
+      chars -= previous.length;
+    const result = compute(text);
+    if (text.length > 64_000) {
+      previous = "";
+      return result;
+    }
+    previous = text;
+    cache.set(text, result);
+    chars += text.length;
+    while (chars > budget || cache.size > entries) {
+      const oldest = cache.keys().next().value!;
+      cache.delete(oldest);
+      chars -= oldest.length;
+    }
+    return result;
   };
 }
 
@@ -204,6 +221,8 @@ export function markdownLinksJson(markdown: string, fileColor: string): string {
       }
       return entries.length === 0 ? "" : JSON.stringify(entries);
     });
+    // Custom themes must not leave an unbounded collection of per-color document caches.
+    if (fileLinksByColor.size >= 3) fileLinksByColor.delete(fileLinksByColor.keys().next().value!);
     fileLinksByColor.set(fileColor, compute);
   }
   return compute(markdown);
@@ -754,3 +773,19 @@ export function rewriteInlineMarkdownImageUrls(
   });
   return changed ? rewritten.join("\n") : markdown;
 }
+
+/** Replace artifact checklist controls with static glyphs, without editing code samples. */
+export const markdownWithReadOnlyTasks = cached((markdown: string): string => {
+  if (!/\[[ xX]\]/.test(markdown)) return markdown;
+  const ranges = markdownLinkExclusionRanges(markdown);
+  let index = 0;
+  return markdown.replace(
+    /^((?:[ \t>]*(?:[-+*]|\d{1,9}[.)])[ \t])+[ \t]*)\[([ xX])\](?=\s|$)/gm,
+    (line: string, bullet: string, checked: string, offset: number) => {
+      const marker = offset + bullet.length;
+      while (ranges[index] && ranges[index]!.end <= marker) index++;
+      if (ranges[index] && ranges[index]!.start <= marker) return line;
+      return bullet + (checked === " " ? "☐" : "☑");
+    },
+  );
+});

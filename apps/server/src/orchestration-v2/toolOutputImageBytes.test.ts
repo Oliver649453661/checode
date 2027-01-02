@@ -8,10 +8,13 @@ import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 const PNG_BYTES = 3_000;
 const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
 const PADDED_BASE64 = Buffer.alloc(PNG_BYTES + 1, 9).toString("base64");
-
 const now = DateTime.makeUnsafe("2026-10-06T00:00:00.000Z");
 
-const itemBase = {
+const toolItem = (
+  output: unknown,
+  toolName = "Read",
+  viewedImagePath?: string,
+): OrchestrationV2TurnItem => ({
   id: TurnItemId.make("turn-item:tool"),
   threadId: ThreadId.make("thread:tool"),
   runId: null,
@@ -26,30 +29,19 @@ const itemBase = {
   startedAt: now,
   completedAt: now,
   updatedAt: now,
-} as const;
+  type: "dynamic_tool",
+  toolName,
+  input: { file_path: "/tmp/shot.png" },
+  output,
+  ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
+});
 
-function toolItem(
-  output: unknown,
-  toolName = "Read",
-  viewedImagePath?: string,
-): OrchestrationV2TurnItem {
-  return {
-    ...itemBase,
-    type: "dynamic_tool",
-    toolName,
-    input: { file_path: "/tmp/shot.png" },
-    output,
-    ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
-  };
-}
-
-function outputOf(item: OrchestrationV2TurnItem): unknown {
-  return item.type === "dynamic_tool" ? item.output : undefined;
-}
+const outputOf = (item: OrchestrationV2TurnItem) =>
+  item.type === "dynamic_tool" ? item.output : undefined;
 
 describe("stripUnservedToolOutputImageBytes", () => {
-  it("replaces the base64 of Claude's structured Read result with its measured size", () => {
-    const item = toolItem({
+  it("strips unserved Read base64 bodies and replaces them with measured sizes", () => {
+    const structured = toolItem({
       type: "image",
       file: {
         base64: PNG_BASE64,
@@ -58,8 +50,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
         dimensions: { originalWidth: 180, originalHeight: 180 },
       },
     });
-
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedToolOutputImageBytes(structured))).toEqual({
       type: "image",
       file: {
         type: "image/png",
@@ -68,30 +59,8 @@ describe("stripUnservedToolOutputImageBytes", () => {
         sizeBytes: PNG_BYTES,
       },
     });
-  });
 
-  it("keeps the screenshots a tool-output-image asset serves", () => {
-    const claudeImage = {
-      type: "image",
-      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
-    };
-    const mcpImage = { type: "image", data: PADDED_BASE64, mimeType: "image/jpeg" };
-    const item = toolItem(
-      { content: [{ type: "text", text: "captured" }, claudeImage, mcpImage] },
-      "mcp__che-code__device_screenshot",
-    );
-
-    const stripped = stripUnservedToolOutputImageBytes(item);
-
-    expect(stripped).toBe(item);
-    expect(toolOutputImages(outputOf(stripped))).toEqual([
-      { mimeType: "image/png", data: PNG_BASE64 },
-      { mimeType: "image/jpeg", data: PADDED_BASE64 },
-    ]);
-  });
-
-  it("strips every image body when viewedImagePath previews Claude's Read result", () => {
-    const item = toolItem(
+    const previewed = toolItem(
       {
         content: [
           { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_BASE64 } },
@@ -104,8 +73,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       "Read",
       "/repo/shot.png",
     );
-
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedToolOutputImageBytes(previewed))).toEqual({
       content: [
         {
           type: "image",
@@ -119,34 +87,41 @@ describe("stripUnservedToolOutputImageBytes", () => {
     });
   });
 
-  it.each([["a non-image path", "/repo/notes.txt"]])(
-    "keeps served images when viewedImagePath is %s",
-    (_, viewedImagePath) => {
-      const item = toolItem(
-        { content: [{ type: "image", data: PNG_BASE64, mimeType: "image/png" }] },
-        "Read",
-        viewedImagePath,
-      );
+  it("keeps served screenshots, non-image viewedImagePath bodies, and non-base64 fields", () => {
+    const claudeImage = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+    };
+    const mcpImage = { type: "image", data: PADDED_BASE64, mimeType: "image/jpeg" };
+    const screenshot = toolItem(
+      { content: [{ type: "text", text: "captured" }, claudeImage, mcpImage] },
+      "mcp__che-code__device_screenshot",
+    );
+    const stripped = stripUnservedToolOutputImageBytes(screenshot);
+    expect(stripped).toBe(screenshot);
+    expect(toolOutputImages(outputOf(stripped))).toEqual([
+      { mimeType: "image/png", data: PNG_BASE64 },
+      { mimeType: "image/jpeg", data: PADDED_BASE64 },
+    ]);
 
-      expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
-    },
-  );
+    const txtViewed = toolItem(
+      { content: [{ type: "image", data: PNG_BASE64, mimeType: "image/png" }] },
+      "Read",
+      "/repo/notes.txt",
+    );
+    expect(stripUnservedToolOutputImageBytes(txtViewed)).toBe(txtViewed);
 
-  it("keeps image fields whose value is not a base64 body", () => {
-    const item = toolItem({
-      nested: {
-        byId: { type: "image", data: "asset-id-42" },
-        svg: {
-          mimeType: "image/svg+xml",
-          data: `<svg xmlns='http://www.w3.org/2000/svg'>${"<circle r='4'/>".repeat(8)}</svg>`,
-        },
-        dataUrl: { type: "image", data: `data:image/png;base64,${PNG_BASE64}` },
-        remote: { type: "image", source: { type: "url", url: "https://example.test/shot.png" } },
-        tiny: { type: "image", data: "AA==", mimeType: "image/png" },
-        notImage: { mimeType: "application/pdf", data: PNG_BASE64 },
+    const nonBase64 = toolItem({
+      byId: { type: "image", data: "asset-id-42" },
+      svg: {
+        mimeType: "image/svg+xml",
+        data: `<svg xmlns='http://www.w3.org/2000/svg'>${"<circle r='4'/>".repeat(8)}</svg>`,
       },
+      dataUrl: { type: "image", data: `data:image/png;base64,${PNG_BASE64}` },
+      remote: { type: "image", source: { type: "url", url: "https://example.test/shot.png" } },
+      tiny: { type: "image", data: "AA==", mimeType: "image/png" },
+      notImage: { mimeType: "application/pdf", data: PNG_BASE64 },
     });
-
-    expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
+    expect(stripUnservedToolOutputImageBytes(nonBase64)).toBe(nonBase64);
   });
 });

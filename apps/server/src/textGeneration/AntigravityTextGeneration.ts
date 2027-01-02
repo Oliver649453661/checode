@@ -39,7 +39,6 @@ type AntigravityTextRuntime = Pick<
   | "setMode"
   | "getConfigOptions"
   | "getEvents"
-  | "setModel"
   | "setConfigOption"
   | "prompt"
   | "cancel"
@@ -260,7 +259,14 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               mapError: (cause) =>
                 new TextGenerationError({
                   operation,
-                  detail: "Could not select the Antigravity model for text generation.",
+                  detail:
+                    cause._tag === "AcpTransportError" && cause.detail
+                      ? cause.detail
+                      : isAntigravitySignInRequiredError(cause)
+                        ? ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE
+                        : cause._tag === "AcpRequestError" && cause.code === -32602
+                          ? `Antigravity did not accept the model "${input.modelSelection.model}" for text generation.`
+                          : "Could not select the Antigravity model for text generation.",
                   cause,
                 }),
             });
@@ -362,9 +368,11 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                 operation: input.operation,
                 detail: isProviderSetupError(cause)
                   ? cause.detail
-                  : isAntigravitySignInRequiredError(cause)
-                    ? ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE
-                    : "Antigravity text generation failed.",
+                  : cause._tag === "AcpTransportError" && isProviderSetupError(cause.cause)
+                    ? cause.cause.detail
+                    : isAntigravitySignInRequiredError(cause)
+                      ? ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE
+                      : "Antigravity text generation failed.",
                 cause,
               }),
         ),

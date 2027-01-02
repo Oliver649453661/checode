@@ -12,9 +12,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { fromYaml } from "@cheche/shared/schemaYaml";
 
 import {
   buildDesktopBundles,
@@ -24,11 +22,15 @@ import {
   createBuildConfig,
   DESKTOP_FILE_EXCLUSIONS,
   packWindowsServerAsar,
+  pruneCursorSdkBuilds,
+  pruneStagedRuntime,
   renderMacPasskeyEntitlements,
+  resolveDesktopRuntimeDependencies,
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  resolveWindowsServerAsarIgnoreGlobs,
   stageWslRuntimeArchive,
   validateLinuxPackagedPayload,
   validateMacPackagedPayload,
@@ -465,9 +467,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           "@opencode-ai/sdk": "^1.3.15",
           "@pierre/diffs": "1.3.0",
           "node-pty": "1.1.0",
+          "playwright-core": "1.60.0",
         },
         desktopDependencies: {
           "@napi-rs/keyring": "1.3.0",
+          "electron-webauthn": "1.3.1",
           "playwright-core": "1.60.0",
         },
         arch: "arm64",
@@ -477,8 +481,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         "@cursor/sdk": "1.0.22",
         "@ff-labs/fff-node": "0.9.4",
         "node-pty": "1.1.0",
-        "@napi-rs/keyring": "1.3.0",
         "playwright-core": "1.60.0",
+        "@napi-rs/keyring": "1.3.0",
+        "electron-webauthn": "1.3.1",
         "@ff-labs/fff-bin-darwin-arm64": "0.9.4",
       },
     );
@@ -487,7 +492,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       resolveMergedStageDependencies({
         platform: "linux",
         serverDependencies: { "@ff-labs/fff-node": "0.9.4", "node-pty": "1.1.0", effect: "4.0.0" },
-        desktopDependencies: { "@crowecawcaw/xa11y": "0.13.0" },
+        desktopDependencies: {
+          "@crowecawcaw/xa11y": "0.13.0",
+          "electron-webauthn": "1.3.1",
+          "playwright-core": "1.60.0",
+        },
         arch: "x64",
         fffNodeVersion: "0.9.4",
       }),
@@ -498,7 +507,103 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         "@ff-labs/fff-bin-linux-x64-gnu": "0.9.4",
       },
     );
+
+    const desktopManifest = {
+      "@napi-rs/keyring": "1.3.0",
+      "electron-webauthn": "catalog:",
+      "playwright-core": "1.64.1",
+      koffi: "3.3.6",
+    };
+    const catalog = { "electron-webauthn": "1.3.1" };
+    assert.deepStrictEqual(resolveDesktopRuntimeDependencies(desktopManifest, catalog, "win"), {
+      "@napi-rs/keyring": "1.3.0",
+      koffi: "3.3.6",
+    });
+    assert.deepStrictEqual(resolveDesktopRuntimeDependencies(desktopManifest, catalog, "linux"), {
+      "@napi-rs/keyring": "1.3.0",
+      koffi: "3.3.6",
+    });
+    assert.deepStrictEqual(resolveDesktopRuntimeDependencies(desktopManifest, catalog, "mac"), {
+      "@napi-rs/keyring": "1.3.0",
+      "electron-webauthn": "1.3.1",
+      koffi: "3.3.6",
+    });
   });
+
+  it.effect("prunes only redundant Cursor builds inside the staging directory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-cursor-sdk-" });
+      const dist = path.join(root, "node_modules/@cursor/sdk/dist");
+      for (const build of ["esm", "bundled"]) {
+        yield* fs.makeDirectory(path.join(dist, build), { recursive: true });
+      }
+      yield* pruneCursorSdkBuilds(root);
+      assert.isTrue(yield* fs.exists(path.join(dist, "esm")));
+      yield* fs.makeDirectory(path.join(dist, "cjs"));
+      yield* fs.writeFileString(path.join(dist, "cjs/index.js"), "fixture");
+      if (symlinksSupported) {
+        const other = path.join(root, "other");
+        yield* fs.makeDirectory(other);
+        yield* fs.symlink(path.join(root, "node_modules"), path.join(other, "node_modules"));
+        yield* pruneCursorSdkBuilds(other);
+        assert.isTrue(yield* fs.exists(path.join(dist, "esm")));
+      }
+      yield* pruneCursorSdkBuilds(root);
+      assert.deepEqual(yield* fs.readDirectory(dist), ["cjs"]);
+      assert.isTrue(yield* fs.exists(path.join(dist, "cjs/index.js")));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("prunes staged tests and benchmarks, keeping loaders and source exports", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-runtime-" });
+      const modules = path.join(root, "node_modules");
+      const extras = [
+        "node-pty/test/pty.js",
+        "node-pty/lib/shared/terminal.test.js",
+        "undici/docs/api/Client.md",
+        "undici/tests/client.js",
+        "zod/src/v3/tests/Mocker.ts",
+        "zod/src/v3/benchmarks/primitives.ts",
+        "zod/src/v4/classic/tests/string.test.ts",
+        "zod/src/v4/core/tests/locales/en.test.ts",
+        "zod/src/v4/mini/tests/index.test.ts",
+      ];
+      const runtime = [
+        "node-pty/lib/terminal.js",
+        "node-pty/lib/worker/conoutSocketWorker.js",
+        "node-pty/prebuilds/win32-x64/pty.node",
+        "undici/index.js",
+        "undici/lib/api/index.js",
+        "zod/LICENSE",
+        "zod/v3/index.cjs",
+        "zod/src/v4/classic/index.ts",
+        "other/src/v4/mini/tests/index.test.ts",
+        "koffi/src/koffi/src/static.cjs",
+        "koffi/src/koffi/src/static.js",
+        "other/docs/index.md",
+      ];
+      for (const file of [...extras, ...runtime]) {
+        const target = path.join(modules, file);
+        yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+        yield* fs.writeFileString(target, "fixture");
+      }
+      if (symlinksSupported) {
+        const other = path.join(root, "other");
+        yield* fs.makeDirectory(other);
+        yield* fs.symlink(modules, path.join(other, "node_modules"));
+        yield* pruneStagedRuntime(other);
+        for (const file of extras) assert.isTrue(yield* fs.exists(path.join(modules, file)), file);
+      }
+      yield* pruneStagedRuntime(root);
+      for (const file of extras) assert.isFalse(yield* fs.exists(path.join(modules, file)), file);
+      for (const file of runtime) assert.isTrue(yield* fs.exists(path.join(modules, file)), file);
+    }).pipe(Effect.scoped),
+  );
 
   it.effect("ships Cursor platform assets outside asar for spawning and native loading", () =>
     Effect.scoped(
@@ -573,6 +678,22 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.isTrue(excludes("x64", file), file);
       assert.isFalse(excludes("arm64", file), file);
       assert.isFalse(excludes("universal", file), file);
+    }
+  });
+
+  it("keeps Koffi runtime loaders alongside the native addon in both archives", () => {
+    for (const globs of [
+      DESKTOP_FILE_EXCLUSIONS.map((glob) => glob.slice(1)),
+      resolveWindowsServerAsarIgnoreGlobs("x64"),
+    ]) {
+      const excluded = (file: string) =>
+        globs.some((glob) =>
+          NodePath.matchesGlob(`node_modules/koffi/src/koffi/src/${file}`, glob),
+        );
+      assert.isFalse(excluded("static.cjs"));
+      assert.isFalse(excluded("static.js"));
+      assert.isTrue(excluded("ffi.cc"));
+      assert.isTrue(excluded("abi/x64win_asm.asm"));
     }
   });
 
@@ -674,53 +795,50 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect.each(["x64"] as const)(
-    "accepts an embedded archive with the Linux %s node-pty prebuild",
-    (targetArch) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const fixture = yield* makeWindowsPayloadFixture({
-            copyUnpackedNatives: true,
-            wslRuntime: "valid",
-            targetArch,
-            ptyPrebuildArch: targetArch,
-          });
-          const result = yield* validateWindowsPackagedPayload({
-            stageDistDir: fixture.stageDistDir,
-            appExecutableName: fixture.appExecutableName,
-            targetArch,
-            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
-            expectWslRuntime: true,
-          });
+  it.effect("accepts an embedded archive with the Linux x64 node-pty prebuild", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const targetArch = "x64";
+        const fixture = yield* makeWindowsPayloadFixture({
+          copyUnpackedNatives: true,
+          wslRuntime: "valid",
+          targetArch,
+          ptyPrebuildArch: targetArch,
+        });
+        const result = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          targetArch,
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          expectWslRuntime: true,
+        });
 
-          assert.equal(result.packagedAppDir, fixture.packagedAppDir);
-        }),
-      ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+        assert.equal(result.packagedAppDir, fixture.packagedAppDir);
+      }),
+    ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect.each(["x64"] as const)(
-    "rejects a node-pty prebuild for the wrong architecture in a Linux %s archive",
-    (targetArch) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const fixture = yield* makeWindowsPayloadFixture({
-            copyUnpackedNatives: true,
-            wslRuntime: "valid",
-            targetArch,
-            ptyPrebuildArch: targetArch === "x64" ? "arm64" : "x64",
-          });
-          const error = yield* validateWindowsPackagedPayload({
-            stageDistDir: fixture.stageDistDir,
-            appExecutableName: fixture.appExecutableName,
-            targetArch,
-            appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
-            expectWslRuntime: true,
-          }).pipe(Effect.flip);
+  it.effect("rejects a node-pty prebuild for the wrong architecture in a Linux x64 archive", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeWindowsPayloadFixture({
+          copyUnpackedNatives: true,
+          wslRuntime: "valid",
+          targetArch: "x64",
+          ptyPrebuildArch: "arm64",
+        });
+        const error = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          targetArch: "x64",
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          expectWslRuntime: true,
+        }).pipe(Effect.flip);
 
-          assert.instanceOf(error, WindowsPackagedPayloadValidationError);
-          assert.equal(error.reason, "wsl-runtime-invalid");
-        }),
-      ),
+        assert.instanceOf(error, WindowsPackagedPayloadValidationError);
+        assert.equal(error.reason, "wsl-runtime-invalid");
+      }),
+    ),
   );
 
   it.effect("rejects a Windows package missing its expected WSL runtime", () =>
@@ -877,40 +995,6 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         ),
       ),
     ),
-  );
-
-  it.effect("checks the untrusted flag on the macOS preview packaging recipe", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      // The upstream release jobs were retired. Check the live recipe if one is reintroduced.
-      const live = yield* path.fromFileUrl(
-        new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
-      );
-      const workflow = yield* fs.readFileString(
-        (yield* fs.exists(live))
-          ? live
-          : path.join(import.meta.dirname, "fixtures/legacy-macos-preview.yml"),
-      );
-      const { jobs } = yield* Schema.decodeEffect(
-        fromYaml(
-          Schema.Struct({
-            jobs: Schema.Record(
-              Schema.String,
-              Schema.Struct({
-                uses: Schema.optional(Schema.String),
-                with: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-              }),
-            ),
-          }),
-        ),
-      )(workflow);
-      const packaging = Object.values(jobs).filter(
-        (job) => job.uses === "./.github/workflows/release-desktop.yml",
-      );
-      assert.isNotEmpty(packaging);
-      for (const job of packaging) assert.strictEqual(job.with?.untrusted_bundle, true);
-    }),
   );
 
   it("derives macOS passkey signing configuration from the Clerk publishable key", () => {

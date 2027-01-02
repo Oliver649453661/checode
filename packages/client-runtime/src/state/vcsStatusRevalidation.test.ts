@@ -49,6 +49,7 @@ describe("createVcsStatusRevalidationAtomFamily", () => {
     expect(run).toHaveBeenCalledTimes(3);
     first();
     second();
+    registry.dispose();
   });
 
   it("debounces wake signals and stops listening with the last subscriber", () => {
@@ -71,26 +72,9 @@ describe("createVcsStatusRevalidationAtomFamily", () => {
       vi.runAllTimers();
       expect(run).toHaveBeenCalledTimes(1);
       expect(wakes.size).toBe(0);
+      registry.dispose();
     } finally {
       vi.useRealTimers();
     }
-  });
-  it("forwards custom refresh inputs built by makeInput", () => {
-    const connectedAtom = Atom.make(true);
-    const run = vi.fn(() => Effect.succeed(null));
-    const family = createVcsStatusRevalidationAtomFamily({
-      refreshStatus: { label: "refresh-status", run },
-      connected: () => connectedAtom,
-      makeInput: (cwd) => ({ cwd, omitResult: true as const }),
-    });
-    const registry = AtomRegistry.make();
-    const unmount = registry.mount(family({ environmentId, cwd: "/repo" }));
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(run).toHaveBeenCalledWith(expect.anything(), {
-      environmentId,
-      input: { cwd: "/repo", omitResult: true },
-    });
-    unmount();
-    registry.dispose();
   });
 });

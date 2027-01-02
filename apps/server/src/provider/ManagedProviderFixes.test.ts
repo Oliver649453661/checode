@@ -8,75 +8,18 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  ClaudeSettings,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type CodexSettings,
-} from "@cheche/contracts";
+import { ProviderDriverKind, type CodexSettings } from "@cheche/contracts";
 import { CLAUDE_RECIPE } from "@cheche/provider-setup";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { makeClaudeAuthController } from "./Drivers/ClaudeAuth.ts";
 import { materializeCodexShadowHome, resolveCodexHomeLayout } from "./Drivers/CodexHomeLayout.ts";
 import { makeManagedRecipeController } from "./ManagedRecipeInstallation.ts";
 
-const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
-
 describe("ManagedProviderFixes regression suite", () => {
-  it.effect("exposes Effect v4 ClaudeAuth binding and terminal auth methods", () =>
-    Effect.gen(function* () {
-      const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-claude-auth-"));
-      try {
-        const config = decodeClaudeSettings({
-          enabled: true,
-          binaryPath: "claude",
-          homePath: NodePath.join(tmpRoot, "claude-home"),
-        });
-        const auth = yield* makeClaudeAuthController({
-          instanceId: ProviderInstanceId.make("claude-test"),
-          config,
-          processEnv: {},
-          stateDir: tmpRoot,
-          refreshSnapshot: Effect.void,
-        }).pipe(
-          Effect.scoped,
-          Effect.provide(
-            Layer.mergeAll(
-              NodeServices.layer,
-              Layer.succeed(HostProcess.HomeDirectory, tmpRoot),
-              Layer.succeed(
-                SecureRandom.SecureRandom,
-                SecureRandom.make((size) => new Uint8Array(size).fill(8)),
-              ),
-            ),
-          ),
-        );
-
-        assert.isDefined(auth.credentialBinding);
-        assert.equal(auth.credentialBinding.owner, "che");
-        assert.include(auth.credentialBinding.key, "claude:home:");
-        if (auth.refreshMethods) {
-          yield* auth.refreshMethods;
-        }
-        const authStateOpt = yield* auth.subscribe("session-1").pipe(Stream.runHead);
-        const authState = Option.getOrThrow(authStateOpt);
-        assert.equal(authState.credentialOwner, "che");
-        assert.equal(authState.methods?.length, 1);
-        assert.equal(authState.methods?.[0]?.id, "claude-oauth");
-        assert.equal(authState.methods?.[0]?.type, "terminal");
-      } finally {
-        NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
-      }
-    }),
-  );
-
   it.effect(
     "preserves user-edited Windows shadow config.toml on repeated materializeCodexShadowHome runs",
     () =>

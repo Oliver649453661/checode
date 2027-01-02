@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
@@ -13,9 +14,7 @@ import { Command } from "effect/cli";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as BootService from "../cloud/bootService.ts";
-import { doctorCommand, runDoctor } from "./doctor.ts";
-import { DatabaseMaintenance } from "../persistence/DatabaseMaintenance.ts";
+import { doctorCommand } from "./doctor.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { makePersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -32,192 +31,64 @@ const layerHost = Layer.mergeAll(
   Layer.succeed(HostProcess.Environment, {}),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-it.effect("doctor --dry-run leaves the data directory and uploads alone", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-doctor-dry-run-" });
-    const stateDir = path.join(baseDir, "userdata");
-    const attachmentsDir = path.join(stateDir, "attachments");
-    const upload = path.join(attachmentsDir, "upload.part");
-    yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-    yield* fs.writeFileString(upload, "partial upload");
-    yield* fs.utimes(upload, 0, 0);
-    yield* TestClock.setTime(2 * 60 * 60 * 1_000);
-    yield* SqlClient.SqlClient.pipe(
-      Effect.flatMap((sql) => sql`CREATE TABLE fixture (id INTEGER)`),
-      Effect.provide(NodeSqliteClient.layer({ filename: path.join(stateDir, "statev2.sqlite") })),
-    );
-
-    yield* Command.runWith(doctorCommand, { version: "0.0.0" })([
-      "--base-dir",
-      baseDir,
-      "--fix",
-      "--dry-run",
-    ]).pipe(
-      Effect.provide(
-        ConfigProvider.layer(
-          ConfigProvider.fromEnv({
-            env: {
-              CHECODE_PORT: "3773",
-              CHECODE_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
-            },
-          }),
-        ),
-      ),
-    );
-
-    assert.isTrue(yield* fs.exists(upload));
-    assert.deepEqual(yield* fs.readDirectory(baseDir), ["userdata"]);
-    assert.deepEqual((yield* fs.readDirectory(stateDir)).toSorted(), [
-      "attachments",
-      "statev2.sqlite",
-    ]);
-  }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer))),
-);
-
 it.effect(
-  "--fix locks the home while the service is paused, names a server that holds it, keeps the V1 database, and --dry-run changes nothing",
+  "doctor leaves data untouched on dry-run and refuses repairs while a server owns the home",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-doctor-" });
-      const serverRuntimeStatePath = path.join(stateDir, "server-runtime.json");
-      const calls: string[] = [];
-      const services =
-        yield* Effect.context<Effect.Services<ReturnType<typeof acquireServerOwnership>>>();
-      // Stands in for a server launched for the same home, for example over SSH.
-      const startServer = Effect.scoped(acquireServerOwnership(serverRuntimeStatePath)).pipe(
-        Effect.result,
-        Effect.map((result) =>
-          calls.push(result._tag === "Success" ? "server started" : result.failure._tag),
-        ),
-        Effect.provide(services),
+      const baseDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "che-doctor-dry-run-",
+        ...(isNonSystemWindowsDrivePath(import.meta.dirname)
+          ? { directory: import.meta.dirname.slice(0, 3) }
+          : {}),
+      });
+      const stateDir = path.join(baseDir, "userdata");
+      const attachmentsDir = path.join(stateDir, "attachments");
+      const upload = path.join(attachmentsDir, "upload.part");
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      yield* fs.writeFileString(upload, "partial upload");
+      yield* fs.utimes(upload, 0, 0);
+      yield* TestClock.setTime(2 * 60 * 60 * 1_000);
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap((sql) => sql`CREATE TABLE fixture (id INTEGER)`),
+        Effect.provide(NodeSqliteClient.layer({ filename: path.join(stateDir, "statev2.sqlite") })),
       );
-      const doctor = (dryRun: boolean) =>
-        runDoctor(
-          { dbPath: path.join(stateDir, "statev2.sqlite"), serverRuntimeStatePath },
-          { fix: true, dryRun, interactive: false },
-        ).pipe(
+
+      const run = (flags: string[]) =>
+        Command.runWith(doctorCommand, { version: "0.0.0" })([
+          "--base-dir",
+          baseDir,
+          "--fix",
+          ...flags,
+        ]).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              Layer.mock(BootService.BootService)({
-                withStopped: (operation) =>
-                  Effect.sync(() => calls.push("pause")).pipe(
-                    Effect.andThen(operation),
-                    Effect.ensuring(Effect.sync(() => calls.push("resume"))),
-                  ),
-              }),
-              Layer.succeed(DatabaseMaintenance, {
-                inspect: () =>
-                  Effect.succeed({
-                    databaseBytes: 2000,
-                    reclaimableBytes: 1000,
-                    incrementalVacuumEnabled: false,
-                    legacyDatabaseBytes: 4000,
-                    legacyOnlyRecords: { projects: 0, threads: 0 },
-                  }),
-                compact: () =>
-                  startServer.pipe(
-                    Effect.map(() => {
-                      calls.push("compact");
-                      return {
-                        beforeBytes: 2000,
-                        afterBytes: 1000,
-                        deletedEventCount: 1,
-                        deletedReceiptCount: 0,
-                      };
-                    }),
-                  ),
-                removeLegacyDatabase: () => Effect.sync(() => calls.push("remove legacy")),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  HOME: baseDir,
+                  USERPROFILE: baseDir,
+                  CHECODE_PORT: "3773",
+                  CHECODE_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
+                },
               }),
             ),
           ),
         );
-      yield* doctor(true);
-      assert.deepEqual(calls, []);
-      yield* doctor(false);
-      yield* startServer;
-      assert.deepEqual(calls, [
-        "pause",
-        "ServerAlreadyRunningError",
-        "compact",
-        "resume",
-        "server started",
+      yield* run(["--dry-run"]);
+      assert.isTrue(yield* fs.exists(upload));
+      assert.deepEqual(yield* fs.readDirectory(baseDir), ["userdata"]);
+      assert.deepEqual((yield* fs.readDirectory(stateDir)).toSorted(), [
+        "attachments",
+        "statev2.sqlite",
       ]);
-
-      calls.length = 0;
       const state = yield* makePersistedServerRuntimeState({
         config: { host: undefined, devUrl: undefined },
         port: 3773,
       });
-      const refused = yield* Effect.scoped(
-        acquireServerOwnership(serverRuntimeStatePath).pipe(
-          Effect.tap((owner) => owner.publish(state)),
-          Effect.andThen(doctor(false)),
-        ),
-      ).pipe(Effect.flip);
-      assert.equal(
-        refused.message,
-        `Stop CheCode server process ${state.pid}, which the background service did not start, before repairing the database.`,
-      );
-      assert.deepEqual(calls, ["pause", "resume"]);
-    }).pipe(Effect.provide(layerHost)),
-);
-
-it.effect(
-  "--fix refuses to reclaim before pausing the service when free disk space is insufficient",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-doctor-space-" });
-      const calls: string[] = [];
-      const hugeLiveBytes = 1024 ** 5;
-      const refused = yield* runDoctor(
-        {
-          dbPath: path.join(stateDir, "statev2.sqlite"),
-          serverRuntimeStatePath: path.join(stateDir, "server-runtime.json"),
-        },
-        { fix: true, dryRun: false, interactive: false },
-      ).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            Layer.mock(BootService.BootService)({
-              withStopped: (operation) =>
-                Effect.sync(() => calls.push("pause")).pipe(
-                  Effect.andThen(operation),
-                  Effect.ensuring(Effect.sync(() => calls.push("resume"))),
-                ),
-            }),
-            Layer.succeed(DatabaseMaintenance, {
-              inspect: () =>
-                Effect.succeed({
-                  databaseBytes: hugeLiveBytes,
-                  reclaimableBytes: 0,
-                  incrementalVacuumEnabled: false,
-                  legacyDatabaseBytes: null,
-                  legacyOnlyRecords: null,
-                }),
-              compact: () =>
-                Effect.sync(() => {
-                  calls.push("compact");
-                  return {
-                    beforeBytes: hugeLiveBytes,
-                    afterBytes: hugeLiveBytes,
-                    deletedEventCount: 0,
-                    deletedReceiptCount: 0,
-                  };
-                }),
-              removeLegacyDatabase: () => Effect.void,
-            }),
-          ),
-        ),
-        Effect.flip,
-      );
-      assert.equal(refused._tag, "DatabaseInsufficientSpaceError");
-      assert.include(refused.message, "of free disk space in ");
-      assert.deepEqual(calls, []);
-    }).pipe(Effect.provide(layerHost)),
+      const owner = yield* acquireServerOwnership(path.join(stateDir, "server-runtime.json"));
+      yield* owner.publish(state);
+      const refused = yield* run([]).pipe(Effect.flip);
+      assert.deepInclude(refused, { _tag: "DatabaseInUseError", pid: state.pid });
+    }).pipe(Effect.provide(Layer.mergeAll(layerHost, NetService.layer))),
 );

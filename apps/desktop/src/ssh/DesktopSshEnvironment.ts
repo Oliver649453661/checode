@@ -105,6 +105,7 @@ export const resolveDesktopSshCliRunner = (
 export const readOrCreateLauncherId = Effect.fn("desktop.ssh.readOrCreateLauncherId")(
   function* (filePath: string) {
     const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const random = yield* SecureRandom.SecureRandom;
     // Any other read failure may hide a stored ID, which a new one would overwrite.
     const stored = yield* fileSystem.readFileString(filePath).pipe(
@@ -115,6 +116,7 @@ export const readOrCreateLauncherId = Effect.fn("desktop.ssh.readOrCreateLaunche
     );
     if (/^[0-9a-f]{32}$/u.test(stored.trim())) return stored.trim();
     const launcherId = (yield* random.uuidV4()).replace(/-/g, "");
+    yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
     yield* fileSystem.writeFileString(filePath, `${launcherId}\n`);
     return launcherId;
   },

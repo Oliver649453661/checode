@@ -879,10 +879,21 @@ function ReviewVerdictEvent({
   );
 }
 
+const MAX_TIMELINE_SCOPES = 200;
 // Session-only: switching threads unmounts the panel, and the Timeline comes back where it was left.
 const timelineScrollTopByScopeKey = new Map<string, number>();
 // Opened and closed conversations, by row key: their height decides where a scroll position lands.
 const timelineDisclosureByScopeKey = new Map<string, Map<string, boolean>>();
+
+function writeBoundedTimelineScope<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_TIMELINE_SCOPES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 export function PullRequestTimelineTab({
   revealUrl,
@@ -1031,7 +1042,11 @@ export function PullRequestTimelineTab({
       saved: timelineDisclosureByScopeKey.get(disclosureKey)?.get(key),
       onChange: (open) => {
         const saved = timelineDisclosureByScopeKey.get(disclosureKey) ?? new Map<string, boolean>();
-        timelineDisclosureByScopeKey.set(disclosureKey, saved.set(key, open));
+        writeBoundedTimelineScope(
+          timelineDisclosureByScopeKey,
+          disclosureKey,
+          saved.set(key, open),
+        );
       },
     };
   };
@@ -1116,7 +1131,11 @@ export function PullRequestTimelineTab({
       estimatedItemSize={140}
       onScroll={(event) => {
         if (!restoringScroll.current) {
-          timelineScrollTopByScopeKey.set(viewKey, event.nativeEvent.contentOffset.y);
+          writeBoundedTimelineScope(
+            timelineScrollTopByScopeKey,
+            viewKey,
+            event.nativeEvent.contentOffset.y,
+          );
         }
       }}
       tabIndex={-1}

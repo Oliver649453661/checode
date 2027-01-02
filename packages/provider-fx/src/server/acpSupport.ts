@@ -7,9 +7,7 @@ import {
 } from "@cheche/contracts";
 import type { FxSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@cheche/shared/model";
-import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -353,20 +351,17 @@ export const makeFxAcpRuntime = Effect.fn("makeFxAcpRuntime")(function* (
 ): Effect.fn.Return<
   AcpSessionRuntime.AcpSessionRuntime["Service"],
   EffectAcpErrors.AcpError,
-  ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+  ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
 > {
   const { fxSettings, environment, ...runtimeOptions } = input;
-  const context = yield* Layer.build(
-    AcpSessionRuntime.layer({
-      ...runtimeOptions,
-      spawn: {
-        command: fxSettings.binaryPath || "fx",
-        args: ["acp"],
-        cwd: input.cwd,
-        env: { ...environment },
-      },
-      cancelBehavior: FX_ACP_CANCEL_BEHAVIOR,
-    }),
-  );
-  return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(Effect.provide(context));
+  return yield* AcpSessionRuntime.make({
+    ...runtimeOptions,
+    spawn: {
+      command: fxSettings.binaryPath || "fx",
+      args: ["acp"],
+      cwd: input.cwd,
+      ...(environment === undefined ? {} : { env: { ...environment } }),
+    },
+    cancelBehavior: FX_ACP_CANCEL_BEHAVIOR,
+  });
 });

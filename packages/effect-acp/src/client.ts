@@ -1097,7 +1097,9 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
 
   return AcpClient.of({
     raw: {
-      notifications: transport.incoming,
+      get notifications() {
+        return transport.incoming;
+      },
       request: transport.request,
       notify: transport.notify,
     },

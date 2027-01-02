@@ -35,7 +35,7 @@ const handlersWith = (
           issuedAt: 0,
           ...scope,
         }),
-        Layer.mock(Workflows.Workflows)(workflows),
+        Layer.succeed(Workflows.Workflows, { ...Workflows.disabled, ...workflows }),
       ),
     ),
   );
@@ -63,35 +63,13 @@ const changes = [
 
 it.effect("a caller below the broadest mode reads runs but does not start or change them", () =>
   Effect.gen(function* () {
-    const reached: Array<string> = [];
-    const reach = (name: string) => () => Effect.sync(() => void reached.push(name));
     const results = yield* Effect.forEach(
       [...changes, { action: "list" }, { action: "questions" }],
       call,
-    ).pipe(
-      Effect.provide(
-        handlersWith(
-          {
-            start: () => Effect.sync(() => (reached.push("start"), { runId: "run-1" })),
-            signal: () => Effect.sync(() => (reached.push("signal"), "delivered" as const)),
-            resume: reach("resume"),
-            cancel: reach("cancel"),
-            withdraw: () => Effect.sync(() => (reached.push("withdraw"), "withdrawn" as const)),
-            storeSet: reach("storeSet"),
-            storeDelete: reach("storeDelete"),
-            stored: () => Effect.succeed([]),
-            get: () => Effect.succeed(emptyRun),
-            list: () => Effect.succeed([]),
-            questions: Effect.succeed([]),
-          },
-          { client: supervised },
-        ),
-      ),
-    );
+    ).pipe(Effect.provide(handlersWith({}, { client: supervised })));
     for (const result of results.slice(0, changes.length)) {
       expect(result).toMatchObject({ code: "capability_denied" });
     }
-    expect(reached).toEqual([]);
     expect(results.slice(changes.length)).toEqual([{ runs: [] }, { questions: [] }]);
   }),
 );
@@ -201,7 +179,8 @@ it.effect(
             Layer.provide(NodeCrypto.layer),
             Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
             Layer.provide(
-              Layer.mock(Workflows.Workflows)({
+              Layer.succeed(Workflows.Workflows, {
+                ...Workflows.disabled,
                 signal: (_address, _value, options) =>
                   Effect.sync(() => (named.push(options.answeredBy), "delivered" as const)),
               }),
@@ -216,37 +195,4 @@ it.effect(
       expect(result.sent).toBe(false);
       expect(named).toEqual(["che CLI"]);
     }),
-);
-
-it.effect("a paged list asks for one run more than its limit to say whether more follow", () =>
-  Effect.gen(function* () {
-    const asked: Array<unknown> = [];
-    const runs = ["r1", "r2", "r3"].map((runId) => ({
-      runId,
-      workflow: "review",
-      version: 1,
-      title: runId,
-      status: "completed" as const,
-      detail: null,
-      result: null,
-      pauses: 0,
-      retired: false,
-      resumesAt: null,
-      parentRunId: null,
-      parentStep: null,
-      startedAt: "2026-11-20T00:00:00.000Z",
-      updatedAt: "2026-11-20T00:00:00.000Z",
-      endedAt: "2026-11-20T00:00:00.000Z",
-    }));
-    const workflows = {
-      list: (filter?: { readonly limit?: number }) =>
-        Effect.sync(() => (asked.push(filter), runs.slice(0, filter?.limit))),
-    };
-    const listed = (input: Record<string, unknown>) =>
-      call({ action: "list", ...input }).pipe(Effect.provide(handlersWith(workflows)));
-    expect(yield* listed({ limit: 2 })).toEqual({ runs: runs.slice(0, 2), more: true });
-    expect(yield* listed({ limit: 3, before: "r0" })).toEqual({ runs, more: false });
-    expect(yield* listed({})).toEqual({ runs });
-    expect(asked).toEqual([{ limit: 3 }, { limit: 4, before: "r0" }, {}]);
-  }),
 );

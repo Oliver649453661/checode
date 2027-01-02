@@ -430,18 +430,25 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
 }) {
   const gt = useGT();
   const resource = props.resource;
-  const threadWorkspaceMutationId = use(WorkspaceMutationIdContext);
-  const workspaceMutationId = props.workspaceMutationId ?? threadWorkspaceMutationId;
+  // External host media outside the workspace does not need automatic re-minting on workspace mutations.
+  const tracksWorkspaceMutation =
+    !props.pending &&
+    props.kind !== "video" &&
+    (resource._tag === "workspace-file" ||
+      resource._tag === "draft-workspace-file" ||
+      (resource._tag === "media-file" &&
+        (props.workspaceMutationId !== undefined ||
+          resource.hostOnly === true ||
+          mediaFileReference(resource.path, props.workspaceRoot).relativePath !== undefined)));
+  const workspaceMutationId = !tracksWorkspaceMutation
+    ? undefined
+    : props.workspaceMutationId !== undefined
+      ? props.workspaceMutationId
+      : use(WorkspaceMutationIdContext);
   const assetUrl = useAssetUrlState(
     props.environmentId,
     props.pending ? null : resource,
-    workspaceMutationId !== undefined &&
-      props.kind !== "video" &&
-      (resource._tag === "media-file" ||
-        resource._tag === "workspace-file" ||
-        resource._tag === "draft-workspace-file")
-      ? workspaceMutationId
-      : undefined,
+    workspaceMutationId,
   );
   const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
   const fallbackSrc = assetUrl._tag === "Failure" ? props.fallbackSrc : undefined;

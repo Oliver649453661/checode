@@ -66,7 +66,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         <ToolActivityIconView
           icon={undefined}
           fallbackName={pushHooks ? "terminal" : presentation.icon}
-          className="block size-4 shrink-0 text-primary"
+          className="block size-4.5 shrink-0 text-primary"
           muted
         />
       }

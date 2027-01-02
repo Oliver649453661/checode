@@ -307,8 +307,8 @@ describe("decodePolicyChecksJson", () => {
   const decodeOne = (value: unknown, isDraft = false) =>
     expectSuccess(decodePolicyChecksJson(asJson([value]), { isDraft })).checks[0];
 
-  it.each([["approved", "success"]])("reads a build evaluation %s as %s", (status, expected) => {
-    expect(decodeOne(evaluation(status, { buildId: 21959 }))?.status).toBe(expected);
+  it("reads a build evaluation approved as success", () => {
+    expect(decodeOne(evaluation("approved", { buildId: 21959 }))?.status).toBe("success");
   });
 
   it("links a build to its results page, in the project the policy belongs to", () => {
@@ -336,25 +336,20 @@ describe("decodePolicyChecksJson", () => {
     ).toMatchObject({ name: "SonarCloud", status: "failure", url: null });
   });
 
-  // Both arrive as `queued`; a spinner would never stop on either.
-  it.each([
-    {
-      name: "an expired build",
-      value: evaluation("queued", { buildId: 21919, isExpired: true }),
-    },
-  ])("asks for action on $name", ({ value }) => {
-    const check = decodeOne(value);
+  // Arrives as `queued`; a spinner would never stop on it.
+  it("asks for action on an expired build", () => {
+    const check = decodeOne(evaluation("queued", { buildId: 21919, isExpired: true }));
     expect(check?.status).toBe("action-required");
     expect(check?.description).not.toBeNull();
   });
 
-  it.each([
-    {
-      name: "a review gate, which waits on people",
-      configuration: { type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" } },
-    },
-  ])("leaves out $name but still counts the row for paging", ({ configuration }) => {
-    const row = evaluation("queued", null, {}, configuration);
+  it("leaves out a review gate, which waits on people, but still counts the row for paging", () => {
+    const row = evaluation(
+      "queued",
+      null,
+      {},
+      { type: { id: "fa4e907d-c16b-4a4c-9dfa-4906e5d171dd" } },
+    );
     expect(expectSuccess(decodePolicyChecksJson(asJson([row]), { isDraft: false }))).toEqual({
       checks: [],
       rawCount: 1,

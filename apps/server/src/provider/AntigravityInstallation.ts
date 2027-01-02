@@ -12,7 +12,8 @@ import {
 } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@cheche/shared/nodeRuntime";
-import { resolveCommandPath, resolveSpawnCommand } from "@cheche/shared/shell";
+import { resolveCommandPath, resolveCommandPaths, resolveSpawnCommand } from "@cheche/shared/shell";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -197,6 +198,15 @@ function parseAntigravityCliVersion(output: string): string | null {
   return match?.[1] ?? null;
 }
 
+// Only background probes should bypass mise and aqua lazy installs.
+export const antigravityProbeEnv = {
+  MISE_OFFLINE: "1",
+  MISE_AUTO_INSTALL: "0",
+  MISE_EXEC_AUTO_INSTALL: "0",
+  MISE_NOT_FOUND_AUTO_INSTALL: "0",
+  AQUA_DISABLE_LAZY_INSTALL: "true",
+} as const;
+
 /** Hashes `env`, or only the keys that differ from `base`; null when nothing differs. */
 function hashProbeEnvironment(env: NodeJS.ProcessEnv, base?: NodeJS.ProcessEnv): string | null {
   const keys = base === undefined ? Object.keys(env) : Object.keys({ ...base, ...env });
@@ -320,10 +330,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     return yield* Schema.decodeEffect(Schema.fromJsonString(schema))(contents);
   });
 
-  const executableFile = Effect.fn("AntigravityInstallation.executableFile")(function* (
-    filePath: string,
-    bytes?: number,
-  ) {
+  const executableFile = Effect.fnUntraced(function* (filePath: string, bytes?: number) {
     const info = yield* fs.stat(filePath).pipe(Effect.option);
     return (
       Option.isSome(info) &&
@@ -333,14 +340,14 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     );
   });
 
-  const isSymlink = Effect.fn("AntigravityInstallation.isSymlink")(function* (filePath: string) {
+  const isSymlink = Effect.fnUntraced(function* (filePath: string) {
     return yield* fs.readLink(filePath).pipe(
       Effect.as(true),
       Effect.orElseSucceed(() => false),
     );
   });
 
-  const isInsideDirectory = Effect.fn("AntigravityInstallation.isInsideDirectory")(function* (
+  const isInsideDirectory = Effect.fnUntraced(function* (
     targetPath: string,
     rootDirectory: string,
   ) {
@@ -623,11 +630,15 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       processEnvironment: NodeJS.ProcessEnv,
       collectStdout: boolean,
     ) {
+      const mergedEnv = mergeEnvironmentVariables(
+        processEnvironment,
+        { ...antigravityProbeEnv, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+        platform,
+      );
       const spawnEnv: Record<string, string> = {};
-      for (const [key, value] of Object.entries(processEnvironment)) {
+      for (const [key, value] of Object.entries(mergedEnv)) {
         if (value !== undefined) spawnEnv[key] = value;
       }
-      spawnEnv.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
       const resolved = yield* resolveSpawnCommand(executablePath, args, { env: spawnEnv }).pipe(
         Effect.provideService(HostProcess.Platform, platform),
       );
@@ -748,7 +759,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       Effect.provideService(Path.Path, path),
     );
 
-  // Resolve per PATH entry so a candidate that is not the CLI falls through to later entries.
+  // Resolve every PATH match in one pass without inserting single-entry keys into CommandResolutionCache.
   const commandCandidates = Effect.fn("AntigravityInstallation.commandCandidates")(function* (
     command: string,
     processEnvironment = environment,
@@ -757,17 +768,15 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       const resolved = yield* commandPath(command, processEnvironment);
       return resolved === null ? [] : [resolved];
     }
-    const pathValue =
-      platform === "win32"
-        ? Object.entries(processEnvironment).findLast(([key]) => key.toUpperCase() === "PATH")?.[1]
-        : processEnvironment.PATH;
-    const candidates: string[] = [];
-    for (const entry of (pathValue ?? "").split(platform === "win32" ? ";" : ":")) {
-      if (entry.length === 0) continue;
-      const resolved = yield* commandPath(command, { ...processEnvironment, PATH: entry });
-      if (resolved !== null) candidates.push(resolved);
-    }
-    return candidates;
+    const resolved = yield* resolveCommandPaths(command, {
+      env: processEnvironment,
+      until: () => false,
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    return resolved.map((candidate) => path.resolve(candidate));
   });
 
   const resolveManagedUnlocked = Effect.fn("AntigravityInstallation.resolveManagedUnlocked")(
@@ -785,10 +794,21 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     },
   );
 
+  const managedLockDirectory = `${managedDirectory}.lock`;
+
   const resolveManaged = Effect.fn("AntigravityInstallation.resolveManaged")(function* () {
     if (!(yield* fs.exists(managedDirectory))) return null;
     if (!(yield* fs.exists(activePath))) return null;
-    return yield* withManagedLock("resolve", resolveManagedUnlocked());
+    return yield* resolveManagedUnlocked().pipe(
+      Effect.catch((cause) =>
+        fs.exists(managedLockDirectory).pipe(
+          Effect.orElseSucceed(() => false),
+          Effect.flatMap((locked) =>
+            locked ? withManagedLock("resolve", resolveManagedUnlocked()) : Effect.fail(cause),
+          ),
+        ),
+      ),
+    );
   });
 
   const resolveOverrideUnlocked = Effect.fn("AntigravityInstallation.resolveOverrideUnlocked")(
@@ -836,15 +856,18 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         managedVersionDirectory: null,
       } satisfies AntigravityExecutable;
     }
-    // Wait on the managed lock before concluding an override into versions/ is missing,
-    // because a concurrent repair temporarily displaces the release directory.
-    if (yield* fs.exists(managedDirectory)) {
-      return yield* withManagedLock(
-        "resolve",
-        resolveOverrideUnlocked(override, processEnvironment),
-      );
-    }
-    return yield* resolveOverrideUnlocked(override, processEnvironment);
+    return yield* resolveOverrideUnlocked(override, processEnvironment).pipe(
+      Effect.catch((cause) =>
+        fs.exists(managedLockDirectory).pipe(
+          Effect.orElseSucceed(() => false),
+          Effect.flatMap((locked) =>
+            locked
+              ? withManagedLock("resolve", resolveOverrideUnlocked(override, processEnvironment))
+              : Effect.fail(cause),
+          ),
+        ),
+      ),
+    );
   });
 
   const resolvePath = Effect.fn("AntigravityInstallation.resolvePath")(function* (
@@ -995,7 +1018,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
                     // Stop PyInstaller's tree before ACP closes pipes; after launcher exit, taskkill cannot reach children holding DLLs open.
                     yield* Scope.addFinalizer(
                       validationScope,
-                      child.kill({ forceKillAfter: "1 second" }).pipe(Effect.orDie),
+                      child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore),
                     );
                     return child;
                   }),
@@ -1049,6 +1072,12 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
 
   const pruneInactiveReleases = Effect.gen(function* () {
     if (!(yield* fs.exists(activePath))) return;
+    if ((yield* isSymlink(managedDirectory)) || (yield* isSymlink(versionsDirectory))) return;
+    const active = yield* readRecord(activePath, ActiveRelease);
+    const hasInactive = (yield* fs.readDirectory(versionsDirectory)).some(
+      (entry) => entry !== active.releaseId && /^[a-f0-9]{64}$/u.test(entry),
+    );
+    if (!hasInactive) return;
     yield* withManagedLock("activate", pruneInactiveReleasesBody);
   }).pipe(
     gate.withPermitsIfAvailable(1),
@@ -1767,49 +1796,57 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     const canRemove = (yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory));
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
     if (!(yield* fs.exists(activePath))) return;
-    yield* gate.withPermit(
-      withManagedLock(
-        "activate",
-        Effect.gen(function* () {
-          if (!(yield* fs.exists(activePath))) {
-            const exists =
-              (yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory));
-            yield* SubscriptionRef.update(state, (current) => ({
-              ...current,
-              canRemove: exists,
-            }));
-            return;
-          }
-          yield* ensureRealManagedRoot("activate");
-          const active = yield* readRecord(activePath, ActiveRelease);
-          const inspected = yield* inspectRelease(active.releaseId);
-          if (inspected._tag === "repairable") {
-            // A pre-CLI runtime cannot start, but its version lets the update flow offer a replacement.
-            if ("legacyVersion" in inspected && inspected.legacyVersion !== undefined) {
-              const installedVersion = inspected.legacyVersion;
-              yield* SubscriptionRef.update(state, (current) => ({ ...current, installedVersion }));
-            }
-            return yield* inspected.error;
-          }
-          const installed = inspected.executable;
-          if (installed.managedVersionDirectory !== null) {
-            yield* lockReleaseDirectory(
+    const inspectActiveStartup = Effect.gen(function* () {
+      if (!(yield* fs.exists(activePath))) {
+        const exists = (yield* fs.exists(managedDirectory)) || (yield* isSymlink(managedDirectory));
+        yield* SubscriptionRef.update(state, (current) => ({
+          ...current,
+          canRemove: exists,
+        }));
+        return;
+      }
+      yield* ensureRealManagedRoot("activate");
+      const active = yield* readRecord(activePath, ActiveRelease);
+      const inspected = yield* inspectRelease(active.releaseId);
+      if (inspected._tag === "repairable") {
+        // A pre-CLI runtime cannot start, but its version lets the update flow offer a replacement.
+        if ("legacyVersion" in inspected && inspected.legacyVersion !== undefined) {
+          const installedVersion = inspected.legacyVersion;
+          yield* SubscriptionRef.update(state, (current) => ({ ...current, installedVersion }));
+        }
+        return yield* inspected.error;
+      }
+      const installed = inspected.executable;
+      if (platform !== "win32" && installed.managedVersionDirectory !== null) {
+        const dirInfo = yield* fs.stat(installed.managedVersionDirectory).pipe(Effect.option);
+        if (Option.isSome(dirInfo) && (dirInfo.value.mode & 0o777) !== 0o500) {
+          yield* withManagedLock(
+            "activate",
+            lockReleaseDirectory(
               installed.managedVersionDirectory,
               installed.executablePath,
               false,
-            );
-          }
-          yield* SubscriptionRef.update(
-            state,
-            (current) =>
-              ({
-                ...current,
-                source: "managed",
-                installedVersion: installed.version,
-                executablePath: installed.executablePath,
-              }) satisfies ProviderInstallState,
+            ),
           );
-        }),
+        }
+      }
+      yield* SubscriptionRef.update(
+        state,
+        (current) =>
+          ({
+            ...current,
+            source: "managed",
+            installedVersion: installed.version,
+            executablePath: installed.executablePath,
+          }) satisfies ProviderInstallState,
+      );
+    });
+    yield* gate.withPermit(
+      fs.exists(managedLockDirectory).pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.flatMap((locked) =>
+          locked ? withManagedLock("activate", inspectActiveStartup) : inspectActiveStartup,
+        ),
       ),
     );
   }).pipe(

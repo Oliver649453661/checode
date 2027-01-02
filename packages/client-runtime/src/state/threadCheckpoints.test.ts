@@ -12,7 +12,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
+import {
+  deriveThreadCheckpointSummaries,
+  findLatestTurnChangingFile,
+} from "./threadCheckpoints.ts";
 
 function checkpoint(
   run: string,
@@ -125,35 +128,62 @@ describe("deriveThreadCheckpointSummaries", () => {
     ]);
   });
 
-  it.each([1_000])(
-    "visits message run metadata at most once for %i eligible checkpoints",
-    (count) => {
-      let metadataVisits = 0;
-      const messages = Array.from({ length: count }, (_, index) => [
-        message(`run-${index}`, `user-${index}`, { role: "user" }),
-        message(`run-${index}`, `assistant-${index}`),
-      ])
-        .flat()
-        .concat(message("active-run", "active-assistant"))
-        .map((entry) => ({
-          ...entry,
-          get runId() {
-            metadataVisits++;
-            return entry.runId;
-          },
-          get text(): string {
-            throw new Error("Checkpoint summaries must not read message bodies");
-          },
-        }));
-      const summaries = deriveThreadCheckpointSummaries({
-        checkpoints: Array.from({ length: count }, (_, index) => checkpoint(`run-${index}`)),
-        messages,
-      });
+  it("visits message run metadata at most once for 1000 eligible checkpoints", () => {
+    const count = 1_000;
+    let metadataVisits = 0;
+    const messages = Array.from({ length: count }, (_, index) => [
+      message(`run-${index}`, `user-${index}`, { role: "user" }),
+      message(`run-${index}`, `assistant-${index}`),
+    ])
+      .flat()
+      .concat(message("active-run", "active-assistant"))
+      .map((entry) => ({
+        ...entry,
+        get runId() {
+          metadataVisits++;
+          return entry.runId;
+        },
+        get text(): string {
+          throw new Error("Checkpoint summaries must not read message bodies");
+        },
+      }));
+    const summaries = deriveThreadCheckpointSummaries({
+      checkpoints: Array.from({ length: count }, (_, index) => checkpoint(`run-${index}`)),
+      messages,
+    });
 
-      expect(summaries.map((summary) => summary.assistantMessageId)).toEqual(
-        Array.from({ length: count }, (_, index) => `assistant-${index}`),
-      );
-      expect(metadataVisits).toBeLessThanOrEqual(messages.length);
-    },
-  );
+    expect(summaries.map((summary) => summary.assistantMessageId)).toEqual(
+      Array.from({ length: count }, (_, index) => `assistant-${index}`),
+    );
+    expect(metadataVisits).toBeLessThanOrEqual(messages.length);
+  });
+});
+
+describe("findLatestTurnChangingFile", () => {
+  const turn = (paths: ReadonlyArray<string>, truncated = false) => ({
+    files: paths.map((path) => ({ path, kind: "modified", additions: 1, deletions: 0 })),
+    ...(truncated ? { filesTotal: { count: paths.length + 1, additions: 0, deletions: 0 } } : {}),
+  });
+
+  it("finds a path or a unique bare name in the latest turn, never past an unclear one", () => {
+    const older = turn(["demo/math.ts", "src/a/user.ts"]);
+    const newer = turn(["lib/repo/parser.ts"]);
+    expect(findLatestTurnChangingFile([older, newer], "demo/math.ts")).toEqual({
+      summary: older,
+      path: "demo/math.ts",
+    });
+    expect(findLatestTurnChangingFile([older, newer], "math.ts")?.path).toBe("demo/math.ts");
+    expect(findLatestTurnChangingFile([older, newer], "./demo/math.ts")?.path).toBe("demo/math.ts");
+    expect(findLatestTurnChangingFile([older, newer], "lib/math.ts")).toBeNull();
+    expect(
+      findLatestTurnChangingFile([older, turn(["a/user.ts", "b/user.ts"])], "user.ts"),
+    ).toBeNull();
+    expect(findLatestTurnChangingFile([older, turn(["x.ts"], true)], "math.ts")).toBeNull();
+    expect(
+      findLatestTurnChangingFile(
+        [{ files: [], repositories: [{ relativePath: "lib", files: turn(["parser.ts"]).files }] }],
+        "parser.ts",
+      ),
+    ).toMatchObject({ path: "lib/parser.ts" });
+  });
 });

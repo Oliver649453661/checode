@@ -26,6 +26,7 @@ import {
 import { filePreviewDelimiter } from "@cheche/shared/delimitedPreview";
 import { AuthFilesystemWriteScope } from "@cheche/contracts";
 import {
+  isKnownBinaryFile,
   isWorkspaceAudioPreviewPath,
   isWorkspaceImagePreviewPath,
   isWorkspaceFontPreviewPath,
@@ -157,6 +158,8 @@ import { projectFileCacheKey } from "./fileContentRevision";
 import {
   filePreviewReadErrorMessage,
   isMarkdownPreviewFile,
+  RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY,
+  RENDER_MARKDOWN_STORAGE_KEY,
   resolveFilePreviewPath,
   shouldShowFileExplorer,
   workspaceAssetResource,
@@ -183,6 +186,8 @@ interface FilePreviewPanelProps {
   attachment?: ChatFileAttachment;
   onAttachFile?: AttachPreviewFile | undefined;
   threadRef: ScopedThreadRef;
+  /** Shown over the chat to read one file: Markdown opens rendered and the explorer closed. */
+  dialog?: boolean;
   composerDraftTarget: ScopedThreadRef | DraftId;
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
@@ -203,7 +208,6 @@ const MermaidFilePreview = lazy(() =>
 );
 
 const FILE_EXPLORER_STORAGE_KEY = "checode.fileExplorerOpen";
-const RENDER_MARKDOWN_STORAGE_KEY = "checode.renderMarkdown";
 const RENDER_BROWSER_FILE_STORAGE_KEY = "checode.renderBrowserFile";
 const RENDER_TABLE_STORAGE_KEY = "checode.renderTable";
 type FilePostRender = <LAnnotation>(
@@ -1476,6 +1480,7 @@ function FilePreviewPanelContent({
   attachment,
   onAttachFile,
   threadRef,
+  dialog = false,
   composerDraftTarget,
   keybindings,
   availableEditors,
@@ -1544,6 +1549,8 @@ function FilePreviewPanelContent({
       binaryPreviewKind({ name: relativePath }) !== null ||
       officePreviewKind({ name: relativePath }) !== null ||
       isWorkspaceFontPreviewPath(relativePath));
+  const isKnownBinary = relativePath !== null && isKnownBinaryFile(relativePath);
+  const isBinaryOrDocument = isDocument || isKnownBinary;
   const isHtml = relativePath !== null && !isPdf && isBrowserPreviewFile(relativePath);
   const isHostFile =
     attachment !== undefined || (relativePath !== null && isHostPath(relativePath));
@@ -1554,13 +1561,12 @@ function FilePreviewPanelContent({
     environmentId,
     cwd,
     relativePath,
-    attachment === undefined && relativePath !== null,
+    attachment === undefined && relativePath !== null && !isKnownBinary,
     m,
   );
   const [fileRefreshRevision, setFileRefreshRevision] = useState(0);
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
-  // Folder links fail file reads; retain mutation refresh to detect conversion to files. Host folders own
-  // roots; folderTrail keeps descendants.
+  // Host folders own roots; folderTrail keeps descendants.
   const breadcrumbPath =
     attachment !== undefined ? null : (relativePath ?? (folderTrail === undefined ? null : ""));
   // Reset crumbs when a host trail reaches the workspace root and no longer passes through the current path.
@@ -1574,12 +1580,12 @@ function FilePreviewPanelContent({
   // A chat-linked folder reads as a file until its read settles, and a trail only implies a folder.
   const fileManagerAction = fileManagerActionForPath({
     isFolder: relativePath === null || file.isNotFile,
-    isSettled: file.data !== null || file.error !== null,
+    isSettled: file.data !== null || file.error !== null || isKnownBinary,
     canReveal: serverConfig?.shellRevealInFileManager === true,
   });
   // Everything preview-related keys off previewPath; a folder has no preview.
   const previewPath = isFolder ? null : relativePath;
-  const [explorerOpen, setExplorerOpen] = useState(initialExplorerOpen);
+  const [explorerOpen, setExplorerOpen] = useState(() => !dialog && initialExplorerOpen());
   const [documentActionsSlot, setDocumentActionsSlot] = useState<HTMLElement | null>(null);
   const showExplorer = shouldShowFileExplorer({
     relativePath: previewPath,
@@ -1587,8 +1593,8 @@ function FilePreviewPanelContent({
     attachmentOpen: attachment !== undefined,
   });
   const [renderMarkdownPreferred, setRenderMarkdownPreferred] = useLocalStorage(
-    RENDER_MARKDOWN_STORAGE_KEY,
-    false,
+    dialog ? RENDER_MARKDOWN_IN_DIALOG_STORAGE_KEY : RENDER_MARKDOWN_STORAGE_KEY,
+    dialog,
     Schema.Boolean,
   );
   const [renderBrowserFilePreferred, setRenderBrowserFilePreferred] = useLocalStorage(
@@ -1634,7 +1640,9 @@ function FilePreviewPanelContent({
           : null;
   // Document and binary file previews render their own actions, including the rendered toggle.
   const rendersDocumentPreview =
-    !isMedia && !renderBrowserFile && (isDocument || file.readError?.failure === "binary_file");
+    !isMedia &&
+    !renderBrowserFile &&
+    (isBinaryOrDocument || file.readError?.failure === "binary_file");
   const canToggleRendered =
     previewPath !== null &&
     attachment === undefined &&
@@ -1650,7 +1658,7 @@ function FilePreviewPanelContent({
     !renderMermaid &&
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
-    !isDocument;
+    !isBinaryOrDocument;
   const mayOpenEditor =
     previewPath !== null &&
     !isHostFile &&
@@ -1659,7 +1667,7 @@ function FilePreviewPanelContent({
     !file.data?.truncated &&
     !file.data?.readOnly &&
     !isMedia &&
-    !isDocument &&
+    !isBinaryOrDocument &&
     !renderBrowserFile &&
     !renderMermaid &&
     !(isMarkdown && renderMarkdown) &&
@@ -1667,7 +1675,7 @@ function FilePreviewPanelContent({
   const copyableContents =
     previewPath !== null &&
     !isMedia &&
-    !isDocument &&
+    !isBinaryOrDocument &&
     !isPdf &&
     file.data &&
     !file.data.truncated &&
@@ -1679,7 +1687,7 @@ function FilePreviewPanelContent({
     attachment === undefined &&
     !isMedia &&
     !renderBrowserFile &&
-    !isDocument &&
+    !isBinaryOrDocument &&
     !renderMermaid &&
     file.data?.truncated === true;
   const copyLargeText = useRef<(() => Promise<string>) | null>(null);
@@ -1780,13 +1788,17 @@ function FilePreviewPanelContent({
       : null;
   const positionKey = useContext(PreviewPositionKey);
   const fileLineReveal = useFileLineReveal(relativePath, positionKey, revealLine, revealRequestId);
-  // Mounting the file read under the workspace mutation id refetches it after each mutation.
+  // Mounting the file read under the workspace mutation id refetches text files after mutations.
   useAtomMount(
     canReadFiles &&
       attachment === undefined &&
       relativePath !== null &&
-      // Skip mutation reads for media and documents; folders still detect conversion to files.
-      (isFolder || (!isMedia && !isPdf && !isDocument)) &&
+      // Folders refresh via useProjectEntriesQuery; skip binary, media, and document files.
+      !isFolder &&
+      !isMedia &&
+      !isPdf &&
+      !isBinaryOrDocument &&
+      file.readError?.failure !== "binary_file" &&
       !selectedFilePending
       ? revisionedQuery(
           getProjectFileQueryAtom(environmentId, cwd, relativePath),
@@ -1829,6 +1841,7 @@ function FilePreviewPanelContent({
   const toggleExplorer = () => {
     setExplorerOpen((current) => {
       const next = !current;
+      if (dialog) return next;
       try {
         setLocalStorageItem(FILE_EXPLORER_STORAGE_KEY, next, Schema.Boolean);
       } catch (error) {
@@ -2112,9 +2125,7 @@ function FilePreviewPanelContent({
               wordWrap={wordWrap}
               onQuoteSelection={(selection) => quoteReadOnlySelection(relativePath, selection)}
             />
-          ) : relativePath &&
-            absolutePath &&
-            (isDocument || file.readError?.failure === "binary_file") ? (
+          ) : relativePath && absolutePath && rendersDocumentPreview ? (
             <WorkspaceDocumentPreview
               key={`${environmentId}:${threadRef.threadId}:${absolutePath}`}
               environmentId={environmentId}
@@ -2259,7 +2270,7 @@ function FilePreviewPanelContent({
                 {...(previewPath
                   ? {
                       onRefreshSelectedFile: () => {
-                        if (!isDocument && !isPdf && !isMedia) file.refresh();
+                        if (!isBinaryOrDocument && !isPdf && !isMedia) file.refresh();
                         setFileRefreshRevision((value) => value + 1);
                       },
                     }
@@ -2370,7 +2381,7 @@ function LargeFileActions(props: {
   );
 }
 
-export function WorkspaceLargeTextPreview(props: {
+function WorkspaceLargeTextPreview(props: {
   environmentId: EnvironmentId;
   threadRef: ScopedThreadRef;
   absolutePath: string;

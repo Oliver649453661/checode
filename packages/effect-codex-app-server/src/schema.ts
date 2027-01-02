@@ -1,4 +1,32 @@
 export * from "./_generated/schema.gen.ts";
 export * from "./_generated/meta.gen.ts";
-export * from "./_generated/namespaces.gen.ts";
-export { MAX_THREAD_GOAL_OBJECTIVE_CHARS } from "./limits.ts";
+export {
+  InitializeParams as V1InitializeParams,
+  ReviewDecision as ExecCommandApprovalResponse__ReviewDecision,
+  ToolRequestUserInputQuestion as ToolRequestUserInputParams__ToolRequestUserInputQuestion,
+  V2AdditionalContextEntry as V2TurnStartParams__AdditionalContextEntry,
+  V2AdditionalFileSystemPermissions as PermissionsRequestApprovalParams__AdditionalFileSystemPermissions,
+  V2ApprovalsReviewer as V2TurnStartParams__ApprovalsReviewer,
+  V2AskForApproval as V2TurnStartParams__AskForApproval,
+  V2CodexErrorInfo as ServerNotification__CodexErrorInfo,
+  V2CollabAgentStatus as ServerNotification__CollabAgentStatus,
+  V2CollaborationMode as V2TurnStartParams__CollaborationMode,
+  V2CyberAccessProgram as V2TurnStartParams__CyberAccessProgram,
+  V2FileSystemPath as PermissionsRequestApprovalParams__FileSystemPath,
+  V2FileUpdateChange as V2ItemCompletedNotification__FileUpdateChange,
+  V2FileUpdateChange as V2ItemStartedNotification__FileUpdateChange,
+  V2Model as V2ModelListResponse__Model,
+  V2PatchChangeKind as V2ItemStartedNotification__PatchChangeKind,
+  V2ReasoningEffort as V2TurnStartParams__ReasoningEffort,
+  V2ReasoningSummary as V2TurnStartParams__ReasoningSummary,
+  V2SandboxPolicy as V2TurnStartParams__SandboxPolicy,
+  V2ThreadItem as V2ItemCompletedNotification__ThreadItem,
+  V2ThreadItem as V2ItemStartedNotification__ThreadItem,
+  V2TokenUsageBreakdown as V2ThreadTokenUsageUpdatedNotification__TokenUsageBreakdown,
+  V2TurnPlanStepStatus as V2TurnPlanUpdatedNotification__TurnPlanStepStatus,
+  V2TurnStatus as V2TurnCompletedNotification__TurnStatus,
+  V2UserInput as V2ItemCompletedNotification__UserInput,
+  V2UserInput as V2TurnStartParams__UserInput,
+  V2WebSearchAction as V2ItemCompletedNotification__WebSearchAction,
+  V2WebSearchAction as V2ItemStartedNotification__WebSearchAction,
+} from "./_generated/schema.gen.ts";

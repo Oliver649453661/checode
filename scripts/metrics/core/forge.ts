@@ -570,6 +570,8 @@ export const serveFakeGitHub = Effect.fn("serverMetrics.serveFakeGitHub")(functi
     yield* run("git", ["--git-dir", bare, "update-server-info"]);
     yield* git(["remote", "add", "origin", `https://${host}/${OWNER}/${REPO}.git`]);
     yield* git(["config", "http.sslCAInfo", certFile]);
+    // Git for Windows otherwise ignores this temporary repository's test CA.
+    yield* git(["config", "http.schannelUseSSLCAInfo", "true"]);
     yield* git(["config", "http.proxy", proxyUrl]);
     // A developer's NO_PROXY could send this past the proxy, which is the only route to the host.
     const hostEnvironment = yield* HostProcess.Environment;

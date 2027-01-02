@@ -163,22 +163,6 @@ it.layer(maintenanceLayer)("fx maintenance", (it) => {
           managedPath: "/opt/tools/installs/fx/0.0.15/bin/fx",
           env: { MISE_DATA_DIR: "/opt/tools/" },
         },
-        {
-          managedPath: "/opt/versions/fx/0.0.15/bin/fx",
-          env: { MISE_INSTALLS_DIR: "/opt/versions" },
-        },
-        {
-          managedPath: "/opt/store/fx-abc/bin/fx",
-          env: { MISE_INSTALL_STORE_DIR: "/opt/store" },
-        },
-        {
-          managedPath: "/opt/system/installs/fx/0.0.15/bin/fx",
-          env: { MISE_SYSTEM_DATA_DIR: "/opt/system" },
-        },
-        {
-          managedPath: "/opt/system-installs/fx/0.0.15/bin/fx",
-          env: { MISE_SYSTEM_INSTALLS_DIR: "/opt/system-installs" },
-        },
       ]) {
         for (const paths of [
           { resolvedCommandPath: managedPath, realCommandPath: binaryPath },

@@ -1,6 +1,7 @@
 import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
+import legacyMockSoupAllowlist from "./packages/oxlint-plugin-checode/legacy-mock-soup-allowlist.json" with { type: "json" };
 import { cachedTestInclude, cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 import { cliTestFiles } from "./scripts/lib/cli-test-files.ts";
 
@@ -326,6 +327,15 @@ export default defineConfig({
           "packages/provider-testing/**",
         ],
         rules: { "checode/prefer-effect-fn": "off" },
+      },
+      {
+        // Ban vi.mock / vi.doMock / Layer.mock / Proxy doubles / hand-rolled stub bags in tests and testkits; ratchet down the legacy allowlist as suites shrink.
+        files: [
+          "**/*.{test,spec,story,testkit}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
+          "**/testkit/**/*.{ts,tsx}",
+        ],
+        excludeFiles: legacyMockSoupAllowlist,
+        rules: { "checode/no-mock-soup-in-tests": "error" },
       },
       {
         files: ["apps/web/src/**", "apps/mobile/src/**", "apps/desktop/src/**"],

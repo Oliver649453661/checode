@@ -7,6 +7,7 @@ import { SavedViewIdentity } from "@cheche/client-runtime/saved-views";
 import { readSearchQueryHistory } from "@cheche/client-runtime/search-query-history";
 import {
   EnvironmentId,
+  ProjectIconOverride,
   IssueInvolvement,
   IssueListSort,
   IssueListState,
@@ -264,6 +265,8 @@ const Preferences = Schema.Struct({
   pullRequestMergeMethod: Schema.NullOr(PullRequestMergeMethod),
   pullRequestSavedViews: Schema.Array(PullRequestSavedView),
   issueSavedViews: Schema.Array(IssueSavedView),
+  threadGroupIcons: Schema.Record(Schema.String, ProjectIconOverride),
+  sidebarThreadGroupTint: Schema.Boolean,
   workingShelfEnabled: Schema.Boolean,
   boringSidebarEnabled: Schema.Boolean,
   useLastProjectForNewThreads: Schema.Boolean,
@@ -288,6 +291,8 @@ const Preferences = Schema.Struct({
   microphones: Schema.Array(MicrophoneEntrySchema),
   /** Whether iOS Live Activities / Android ongoing agent activity updates are enabled. */
   liveActivitiesEnabled: Schema.Boolean,
+  /** Push only approvals, questions and failures; finished turns stay quiet. */
+  notificationsOnlyWhenNeeded: Schema.Boolean,
   /** Whether haptic ticks play while assistant replies stream in. */
   streamingHapticsEnabled: Schema.Boolean,
   /** Scale attached images down to 2000px on the longest edge. */
@@ -318,6 +323,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   pullRequestMergeMethod: null,
   pullRequestSavedViews: [],
   issueSavedViews: [],
+  threadGroupIcons: {},
+  sidebarThreadGroupTint: false,
   workingShelfEnabled: true,
   boringSidebarEnabled: false,
   useLastProjectForNewThreads: true,
@@ -336,6 +343,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   connectDevicesSeenThrough: {},
   microphones: [],
   liveActivitiesEnabled: true,
+  notificationsOnlyWhenNeeded: false,
   streamingHapticsEnabled: false,
   resizeImageAttachments: true,
 };
@@ -438,6 +446,8 @@ export function decodePreferences(raw: string | undefined): Preferences {
     issueSavedViews: Array.isArray(record.issueSavedViews)
       ? record.issueSavedViews.filter(Schema.is(IssueSavedView))
       : DEFAULT_PREFERENCES.issueSavedViews,
+    threadGroupIcons: fieldOr(Preferences.fields.threadGroupIcons, record.threadGroupIcons, {}),
+    sidebarThreadGroupTint: fieldOr(Schema.Boolean, record.sidebarThreadGroupTint, false),
     workingShelfEnabled: fieldOr(
       Schema.Boolean,
       record.workingShelfEnabled,
@@ -515,6 +525,11 @@ export function decodePreferences(raw: string | undefined): Preferences {
       Schema.Boolean,
       record.liveActivitiesEnabled,
       DEFAULT_PREFERENCES.liveActivitiesEnabled,
+    ),
+    notificationsOnlyWhenNeeded: fieldOr(
+      Schema.Boolean,
+      record.notificationsOnlyWhenNeeded,
+      DEFAULT_PREFERENCES.notificationsOnlyWhenNeeded,
     ),
     streamingHapticsEnabled: fieldOr(
       Schema.Boolean,

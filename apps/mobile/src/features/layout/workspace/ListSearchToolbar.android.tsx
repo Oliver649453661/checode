@@ -1,8 +1,8 @@
 import { useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
-import { useEffect } from "react";
-import { BackHandler, Keyboard } from "react-native";
+import { Keyboard } from "react-native";
 import { AppBar } from "../../../components/ui/AppBar";
+import { useHardwareBack } from "../../../lib/backHandler";
 import { appBarMenuItemsFromActions } from "../../../components/ui/menuActionItems";
 import { useHardwareKeyboardCommand } from "../../keyboard/hardwareKeyboardCommands";
 import { WorkspaceConnectionTitle } from "../../home/WorkspaceConnectionTitle";
@@ -42,21 +42,13 @@ export function ListSearchToolbar(props: {
     recordScrollOffset(section, tab.searchEntryOffset);
     dispatch({ type: "cancel", tab: section });
   };
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- subscribes to BackHandler while searching to close the list search on Android back
-  useEffect(() => {
-    if (!searching) return;
-    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-      // Frozen Home screens stay mounted under a detail route or another tab,
-      // so back only applies while this list is in front.
-      const state = navigation.getState();
-      if (!state || state.routes[state.index]?.name !== "Home" || !isTabActive(section))
-        return false;
-      if (Keyboard.isVisible()) Keyboard.dismiss();
-      else closeSearch();
-      return true;
-    });
-    return () => subscription.remove();
-  }, [searching, closeSearch, navigation, isTabActive, section]);
+  useHardwareBack(searching, () => {
+    const state = navigation.getState();
+    if (!state || state.routes[state.index]?.name !== "Home" || !isTabActive(section)) return false;
+    if (Keyboard.isVisible()) Keyboard.dismiss();
+    else closeSearch();
+    return true;
+  });
   return (
     <AppBar
       title="CheCode"

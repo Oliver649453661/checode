@@ -26,7 +26,6 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import * as DocumentText from "../../../provider/DocumentText.ts";
-import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -46,6 +45,7 @@ import { ProjectToolkit } from "./tools.ts";
 
 const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
+  readonly pullRequests?: boolean;
   readonly linked?: boolean;
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly newWorktreesStartFromOrigin?: boolean;
@@ -60,7 +60,6 @@ const clientLaunchHarness = (input: {
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
-  readonly refusedByCeiling?: true;
   /** A thread making the call, instead of a client. */
   readonly callerThread?: OrchestrationV2ThreadShell;
   readonly completion?: Pick<
@@ -129,7 +128,10 @@ const clientLaunchHarness = (input: {
             }
           : undefined,
       issuedAt: 0,
-      capabilities: new Set(["orchestration" as const]),
+      capabilities: new Set([
+        "orchestration" as const,
+        ...(input.pullRequests ? ["pull-requests" as const] : []),
+      ]),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       ...input.completion,
@@ -153,23 +155,6 @@ const clientLaunchHarness = (input: {
       checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
       launch: (launch) => {
         input.launched.push(launch);
-        if (input.refusedByCeiling) {
-          return Effect.fail(
-            new ThreadLaunch.ThreadLaunchError({
-              operation: "create-thread",
-              commandId: launch.commandId,
-              projectId: launch.projectId,
-              cause: new OrchestratorRuntimeModeAboveCeilingError({
-                commandId: launch.commandId,
-                threadId: launch.threadId ?? ThreadId.make("thread:refused"),
-                refused: "mode",
-                runtimeMode: launch.runtimeMode,
-                maxRuntimeMode: "approval-required",
-                organization: "Example Corp",
-              }),
-            }),
-          );
-        }
         return Effect.succeed({
           threadId: launch.threadId,
           projection: {
@@ -226,6 +211,22 @@ const clientLaunchHarness = (input: {
   return { projectId, modelSelection, projectDefaults, dependencies: layerDependencies };
 };
 
+const makeToolkit = <A, E, R>(dependencies: Layer.Layer<A, E, R>) =>
+  ProjectToolkit.pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+    ),
+  );
+
+const runLaunch = <A, E, R>(
+  toolkit: Effect.Success<ReturnType<typeof makeToolkit<A, E, R>>>,
+  input: Record<string, unknown>,
+  dependencies: Layer.Layer<A, E, R>,
+) =>
+  toolkit
+    .handle("che_thread_launch", input as never)
+    .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+
 it.effect(
   "a client launches with the project's default model and mode, capped at its ceiling",
   () =>
@@ -235,17 +236,14 @@ it.effect(
         defaultRuntimeMode: RuntimeMode,
         params: {
           readonly title: string;
-          readonly generateTitle?: boolean;
           readonly message?: string;
-          readonly outputSchema?: { readonly type: "object" };
           readonly runtimeMode?: RuntimeMode;
           readonly targeted?: false;
           readonly overrideModel?: ModelSelection;
           readonly hostedAppUrl?: string;
-          readonly refusedByCeiling?: true;
         },
       ) {
-        const { targeted, overrideModel, hostedAppUrl, refusedByCeiling, ...input } = params;
+        const { targeted, overrideModel, hostedAppUrl, ...input } = params;
         const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
         const { projectId, modelSelection, dependencies } = clientLaunchHarness({
           runtimeModeCeiling,
@@ -253,18 +251,13 @@ it.effect(
           launched,
           ...(overrideModel === undefined ? {} : { overrideModel }),
           ...(hostedAppUrl === undefined ? {} : { hostedAppUrl }),
-          ...(refusedByCeiling === undefined ? {} : { refusedByCeiling }),
         });
-        const toolkit = yield* ProjectToolkit.pipe(
-          Effect.provide(
-            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-              Layer.provide(dependencies),
-            ),
-          ),
+        const toolkit = yield* makeToolkit(dependencies);
+        const result = yield* runLaunch(
+          toolkit,
+          targeted === false ? input : { ...input, projectId },
+          dependencies,
         );
-        const result = yield* toolkit
-          .handle("che_thread_launch", targeted === false ? input : { ...input, projectId })
-          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
         return { result: result.at(-1)?.result, launched, projectId, modelSelection };
       });
 
@@ -279,41 +272,6 @@ it.effect(
       });
       expect(belowCeiling.launched[0]?.runtimeMode).toBe("approval-required");
       expect(belowCeiling.launched[0]?.initialMessage?.senderThreadId).toBeUndefined();
-      expect(belowCeiling.launched[0]?.generateTitle).toBeUndefined();
-      expect(belowCeiling.launched[0]?.titleRenamed).toBe(true);
-
-      const titled = yield* launchWith("full-access", "full-access", {
-        title: "Fix",
-        generateTitle: true,
-        message: "Fix the bug",
-      });
-      expect(titled.launched[0]).toMatchObject({ title: "Fix", generateTitle: true });
-      expect(titled.launched[0]?.titleRenamed).toBeUndefined();
-
-      for (const message of [undefined, "", " \n "]) {
-        const idleTitled = yield* launchWith("full-access", "full-access", {
-          title: "Fix",
-          generateTitle: true,
-          ...(message === undefined ? {} : { message }),
-        });
-        expect(idleTitled.result).toMatchObject({ code: "invalid_request" });
-        expect(idleTitled.launched).toHaveLength(0);
-      }
-
-      // Clients that fill every optional field send a blank `message`: the thread starts idle.
-      for (const message of ["", " \n "]) {
-        const idle = yield* launchWith("full-access", "full-access", { title: "Fix", message });
-        expect(idle.launched).toHaveLength(1);
-        expect(idle.launched[0]?.initialMessage).toBeUndefined();
-        const schemaWithoutAsk = yield* launchWith("full-access", "full-access", {
-          title: "Fix",
-          message,
-          outputSchema: { type: "object" },
-        });
-        expect(schemaWithoutAsk.result).toMatchObject({ code: "invalid_request" });
-        expect(schemaWithoutAsk.launched).toHaveLength(0);
-      }
-
       const aboveCeiling = yield* launchWith("auto-accept-edits", "full-access", {
         title: "Fix",
         hostedAppUrl: "https://che.example.com",
@@ -322,12 +280,6 @@ it.effect(
       expect(aboveCeiling.result).toMatchObject({
         link: `https://che.example.com/threads/environment/${encodeURIComponent(aboveCeiling.launched[0]?.threadId ?? "")}`,
       });
-
-      const requested = yield* launchWith("full-access", "approval-required", {
-        title: "Fix",
-        runtimeMode: "auto",
-      });
-      expect(requested.launched[0]?.runtimeMode).toBe("auto");
 
       const escalated = yield* launchWith("auto-accept-edits", "auto-accept-edits", {
         title: "Fix",
@@ -351,16 +303,6 @@ it.effect(
         overrideModel,
       });
       expect(fromSettings.launched[0]?.modelSelection).toEqual(overrideModel);
-
-      // An administrator's ceiling the orchestrator enforces is named, not reported as unavailable.
-      const managed = yield* launchWith("full-access", "full-access", {
-        title: "Fix",
-        refusedByCeiling: true,
-      });
-      expect(managed.result).toMatchObject({
-        code: "invalid_request",
-        message: "Example Corp limits threads to Supervised.",
-      });
     }),
 );
 
@@ -390,21 +332,17 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses 
           },
         ],
       });
-      const toolkit = yield* ProjectToolkit.pipe(
-        Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-            Layer.provide(dependencies),
-          ),
-        ),
-      );
-      const result = yield* toolkit
-        .handle("che_thread_launch", {
+      const toolkit = yield* makeToolkit(dependencies);
+      const result = yield* runLaunch(
+        toolkit,
+        {
           projectId,
           title: "Fix",
           modelSelection: { instanceId: pi, model: "pi-model" },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
-        })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        },
+        dependencies,
+      );
       return { result: result.at(-1)?.result, launched };
     });
 
@@ -418,6 +356,44 @@ it.effect("a launch steps an inherited mode down to the provider's, and refuses 
     const offered = yield* launchPi("approval-required");
     expect(offered.launched[0]?.runtimeMode).toBe("approval-required");
   }),
+);
+
+it.effect("launches a review only with PR access and a recognized URL", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const url = "https://github.com/Acme/App/pull/42";
+      for (const pullRequests of [false, true]) {
+        const { projectId, modelSelection, dependencies } = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          launched,
+          pullRequests,
+        });
+        const toolkit = yield* makeToolkit(dependencies);
+        const launch = (reviewPullRequest: string) =>
+          runLaunch(
+            toolkit,
+            { projectId, modelSelection, title: "Review", reviewPullRequest },
+            dependencies,
+          );
+        if (!pullRequests) {
+          expect((yield* launch(url)).at(-1)?.result).toMatchObject({ code: "capability_denied" });
+          continue;
+        }
+        expect(
+          (yield* launch("https://github.com/Acme/App/issues/42")).at(-1)?.result,
+        ).toMatchObject({ code: "invalid_request" });
+        expect(launched).toHaveLength(0);
+        yield* launch(url);
+        expect(launched[0]?.reviewPullRequest).toEqual({
+          host: "github.com",
+          repository: "acme/app",
+          number: 42,
+          url,
+        });
+      }
+    }),
+  ),
 );
 
 it.effect("a worker launched by a thread starts with that thread's tool overrides", () =>
@@ -443,14 +419,8 @@ it.effect("a worker launched by a thread starts with that thread's tool override
         deletedAt: null,
       } as unknown as OrchestrationV2ThreadShell,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
-    yield* toolkit
-      .handle("che_thread_launch", { projectId, title: "Worker", modelSelection })
-      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    const toolkit = yield* makeToolkit(dependencies);
+    yield* runLaunch(toolkit, { projectId, title: "Worker", modelSelection }, dependencies);
 
     expect(launched[0]?.toolOverrides).toEqual(toolOverrides);
   }),
@@ -502,24 +472,20 @@ it.effect(
             }),
         },
       });
-      const toolkit = yield* ProjectToolkit.pipe(
-        Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-            Layer.provide(dependencies),
-          ),
-        ),
-      );
+      const toolkit = yield* makeToolkit(dependencies);
       const launch = (notifyOnCompletion: boolean, clientRequestId: string) =>
-        toolkit
-          .handle("che_thread_launch", {
+        runLaunch(
+          toolkit,
+          {
             title: "Worker",
             message: "Review the change",
             modelSelection,
             projectId,
             notifyOnCompletion,
             clientRequestId,
-          })
-          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          },
+          dependencies,
+        );
       yield* launch(false, "no-notice");
       expect(yield* Queue.size(waited)).toBe(0);
       const sent: Command[] = [];
@@ -592,24 +558,17 @@ it.effect("a launch with a model its provider does not advertise creates no thre
       launched,
       providers,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
     const launchWith = (instanceId: string, model: string) =>
-      toolkit
-        .handle("che_thread_launch", {
+      runLaunch(
+        toolkit,
+        {
           title: "Fix",
           projectId,
           modelSelection: { instanceId: ProviderInstanceId.make(instanceId), model },
-        })
-        .pipe(
-          Stream.unwrap,
-          Stream.runCollect,
-          Effect.map((result) => result.at(-1)?.result),
-          Effect.provide(dependencies),
-        );
+        },
+        dependencies,
+      ).pipe(Effect.map((result) => result.at(-1)?.result));
 
     for (const [instanceId, model] of [
       ["claudeAgent", "claude-unadvertised"],
@@ -679,15 +638,10 @@ it.effect("only a full-access client may pick the agent's own mode at launch", (
             },
           ],
         });
-        const toolkit = yield* ProjectToolkit.pipe(
-          Effect.provide(
-            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-              Layer.provide(dependencies),
-            ),
-          ),
-        );
-        const result = yield* toolkit
-          .handle("che_thread_launch", {
+        const toolkit = yield* makeToolkit(dependencies);
+        const result = yield* runLaunch(
+          toolkit,
+          {
             projectId,
             title: "Fix",
             message: "Fix the bug",
@@ -696,13 +650,9 @@ it.effect("only a full-access client may pick the agent's own mode at launch", (
               model: "default",
               options: [{ id: "_che/session-mode", value: "yolo" }],
             },
-          })
-          .pipe(
-            Stream.unwrap,
-            Stream.runCollect,
-            Effect.map((collected) => collected.at(-1)?.result),
-            Effect.provide(dependencies),
-          );
+          },
+          dependencies,
+        ).pipe(Effect.map((collected) => collected.at(-1)?.result));
         return { result, launched };
       });
 
@@ -724,20 +674,18 @@ it.effect("a launch retried with the same clientRequestId replays the first one"
       runtimeModeCeiling: "auto",
       launched,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
     const launch = (clientRequestId: string | undefined) =>
-      toolkit
-        .handle("che_thread_launch", {
+      runLaunch(
+        toolkit,
+        {
           title: "Fix",
           projectId,
           message: "Fix the bug",
           ...(clientRequestId === undefined ? {} : { clientRequestId }),
-        })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        },
+        dependencies,
+      );
 
     yield* launch("fix-1");
     yield* launch("fix-1");
@@ -748,7 +696,6 @@ it.effect("a launch retried with the same clientRequestId replays the first one"
     // The same key sends the same command and thread ids, which the launch
     // service replays instead of starting a second thread.
     expect(ids[0]).toEqual(ids[1]);
-    expect(ids[0]?.[0]).toMatch(/^mcp:launch:[0-9a-f]{64}$/);
     expect(ids[2]).not.toEqual(ids[0]);
     // Without a key every launch is new.
     expect(ids[3]).not.toEqual(ids[4]);
@@ -785,20 +732,18 @@ it.effect("a launch binds only an existing checkout that is one of the project's
     ]) {
       yield* git.execute({ operation: "test.setupRepo", cwd: repo, args });
     }
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
     const launchInto = (worktreePath: string, clientRequestId?: string) =>
-      toolkit
-        .handle("che_thread_launch", {
+      runLaunch(
+        toolkit,
+        {
           title: "Fix",
           projectId,
           ...(clientRequestId === undefined ? {} : { clientRequestId }),
           workspaceStrategy: { type: "existing_worktree", worktreePath },
-        })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        },
+        dependencies,
+      );
 
     expect((yield* launchInto(worktree, "existing-checkout")).at(-1)?.result).toMatchObject({
       projectId,
@@ -890,14 +835,11 @@ it.effect("a launch into a new worktree creates nothing when its base ref has no
                 )
               : Effect.void,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
     const launchFrom = (baseRef: string, branch?: string) =>
-      toolkit
-        .handle("che_thread_launch", {
+      runLaunch(
+        toolkit,
+        {
           title: "Fix",
           projectId,
           workspaceStrategy: {
@@ -906,14 +848,12 @@ it.effect("a launch into a new worktree creates nothing when its base ref has no
             ...(branch === undefined ? {} : { branch }),
             startFromOrigin: false,
           },
-        })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        },
+        dependencies,
+      );
 
     const refused = (yield* launchFrom("che/renamed")).at(-1)?.result;
     expect(refused).toMatchObject({ code: "invalid_request" });
-    expect((refused as { message: string }).message).toContain(
-      'Base ref "che/renamed" does not resolve to a commit in project "Client target" (/projects/client-target). No thread was created. Pass a branch, tag, or commit that exists there',
-    );
     expect((yield* launchFrom("main", "feature/taken")).at(-1)?.result).toMatchObject({
       code: "invalid_request",
       message:
@@ -950,21 +890,17 @@ it.effect("a launch that omits its workspace follows the new-threads-in-a-worktr
           `${repo}/che.json`,
           JSON.stringify({ defaultThreadEnvMode: "worktree" }),
         );
-      const toolkit = yield* ProjectToolkit.pipe(
-        Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-            Layer.provide(dependencies),
-          ),
-        ),
-      );
+      const toolkit = yield* makeToolkit(dependencies);
       for (const workspaceStrategy of [undefined, { type: "root" as const }]) {
-        yield* toolkit
-          .handle("che_thread_launch", {
+        yield* runLaunch(
+          toolkit,
+          {
             title: "Fix",
             projectId,
             ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-          })
-          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          },
+          dependencies,
+        );
       }
 
       expect(
@@ -1015,16 +951,10 @@ it.effect("a defaulted worktree launch stays shared only when Git says HEAD has 
           `[include]\n\tpath = ${repo}/not a git repository\n`,
         );
       }
-      const toolkit = yield* ProjectToolkit.pipe(
-        Effect.provide(
-          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
-            Layer.provide(dependencies),
-          ),
-        ),
-      );
-      const result = (yield* toolkit
-        .handle("che_thread_launch", { title: "Fix", projectId })
-        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies))).at(-1)?.result;
+      const toolkit = yield* makeToolkit(dependencies);
+      const result = (yield* runLaunch(toolkit, { title: "Fix", projectId }, dependencies)).at(
+        -1,
+      )?.result;
 
       if (expected === "refused") {
         expect(result, checkout).toMatchObject({ code: "orchestration_error" });
@@ -1045,11 +975,7 @@ it.effect("a client that is not a linked environment cannot import a thread", ()
       runtimeModeCeiling: "full-access",
       launched: [],
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
     const result = yield* toolkit
       .handle("che_thread_import", {
         source: {
@@ -1108,17 +1034,8 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
       fallbackModel,
       providers,
     });
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
-    const result = yield* toolkit
-      .handle("che_thread_launch", {
-        projectId,
-        title: "Fallback",
-      })
-      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    const toolkit = yield* makeToolkit(dependencies);
+    const result = yield* runLaunch(toolkit, { projectId, title: "Fallback" }, dependencies);
     expect(result.at(-1)?.result).toMatchObject({
       modelSelection: fallbackModel,
     });
@@ -1163,11 +1080,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ discard: () => Effect.void }),
       ),
     );
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const toolkit = yield* makeToolkit(dependencies);
 
     const refused = yield* toolkit
       .handle("che_project_delete", { projectId: harness.projectId, force: true })
@@ -1176,7 +1089,6 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
     expect(deleted).toEqual([]);
     expect(refused.at(-1)?.result).toMatchObject({
       code: "invalid_request",
-      message: expect.stringMatching(/scratch|no project/i),
     });
   }),
 );

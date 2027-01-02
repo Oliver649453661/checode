@@ -1,11 +1,12 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Mock native realpath to exercise macOS case correction on every platform.
-import * as NodeFSP from "node:fs/promises";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { spawnMspConnection, type MspHandshake, type SpawnedMspConnection } from "@muse-code/sdk";
 import { it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
 import * as Effect from "effect/Effect";
-import { afterEach, describe, expect, onTestFinished, vi } from "vite-plus/test";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { describe, expect, onTestFinished } from "vite-plus/test";
 import {
   createMuseSdkHost,
   createMuseSdkHostEffect,
@@ -14,11 +15,8 @@ import {
   museLaunch,
   museWorkspaceRoot,
   type MuseSdkHost,
+  type MuseSdkHostOptions,
 } from "./sdk.ts";
-
-vi.mock("node:fs/promises", { spy: true });
-
-vi.mock("@muse-code/sdk", () => ({ spawnMspConnection: vi.fn() }));
 
 function pending<A>() {
   let resolve = (_value: A) => {};
@@ -30,64 +28,64 @@ function pending<A>() {
   return { promise, resolve, reject };
 }
 
-function mockSpawn() {
+function makeFakeSpawn() {
   const startup = pending<SpawnedMspConnection>();
   const shutdown = pending<{ code: number; signal: null }>();
-  const closing = pending<void>();
-  const initializing = pending<void>();
-  const initialize = vi.fn(() => {
-    initializing.resolve();
-    return startup.promise;
-  });
-  const close = vi.fn(() => {
-    closing.resolve();
-    return shutdown.promise;
-  });
-  const handshake = { initialize, close } as unknown as MspHandshake;
-  vi.mocked(spawnMspConnection).mockReturnValue(handshake);
+  const calls: Array<Parameters<typeof spawnMspConnection>[0]> = [];
+  let closeCalls = 0;
+  const handshake = {
+    initialize: () => startup.promise,
+    close: () => {
+      closeCalls += 1;
+      return shutdown.promise;
+    },
+  } as unknown as MspHandshake;
+  const spawn: typeof spawnMspConnection = (options) => {
+    calls.push(options);
+    return handshake;
+  };
   const ready = {
     connection: {},
     initializeResult: { grantedCapabilities: [], schema: { version: 1 } },
     exited: shutdown.promise,
     fingerprintWarning: { warning: "additive optional" },
   } as unknown as SpawnedMspConnection;
-  return { startup, shutdown, closing, initializing, initialize, close, ready };
+  return { spawn, calls, startup, shutdown, closeCalls: () => closeCalls, ready };
 }
 
-afterEach(() => {
-  vi.useRealTimers();
-  vi.clearAllMocks();
-});
-
 describe("Muse SDK host", () => {
-  it.each(["META_API_KEY"])(
-    "excludes %s without reading its value or mutating the supplied environment",
-    (key) => {
-      const source: NodeJS.ProcessEnv = { PATH: "/bin", MUSE_TEST: "yes" };
-      const read = vi.fn(() => {
+  it("excludes META_API_KEY without reading its value or mutating the supplied environment", () => {
+    const source: NodeJS.ProcessEnv = { PATH: "/bin", MUSE_TEST: "yes" };
+    let reads = 0;
+    Object.defineProperty(source, "META_API_KEY", {
+      enumerable: true,
+      get: () => {
+        reads += 1;
         throw new Error("The API override must not be read.");
-      });
-      Object.defineProperty(source, key, { enumerable: true, get: read });
-      expect(makeMuseEnvironment(source)).toEqual({
-        PATH: "/bin",
-        MUSE_TEST: "yes",
-        MUSE_NO_AUTO_UPDATE: "1",
-      });
-      expect(read).not.toHaveBeenCalled();
-      expect(Object.keys(source)).toContain(key);
-    },
-  );
+      },
+    });
+    expect(makeMuseEnvironment(source)).toEqual({
+      PATH: "/bin",
+      MUSE_TEST: "yes",
+      MUSE_NO_AUTO_UPDATE: "1",
+    });
+    expect(reads).toBe(0);
+    expect(Object.keys(source)).toContain("META_API_KEY");
+  });
 
   it("selects full access explicitly and keeps other runtime modes sandboxed", async () => {
-    for (const mode of ["approval-required", "auto-accept-edits", "auto", "full-access"] as const) {
-      const fake = mockSpawn();
-      const running = createMuseSdkHost({
-        binaryPath: "/custom/muse",
-        cwd: "/workspace",
-        runtimeMode: mode,
-        environment: { PATH: "/bin" },
-      });
-      expect(vi.mocked(spawnMspConnection).mock.lastCall?.[0]).toMatchObject({
+    for (const mode of ["approval-required", "auto", "full-access"] as const) {
+      const fake = makeFakeSpawn();
+      const running = createMuseSdkHost(
+        {
+          binaryPath: "/custom/muse",
+          cwd: "/workspace",
+          runtimeMode: mode,
+          environment: { PATH: "/bin" },
+        },
+        fake.spawn,
+      );
+      expect(fake.calls.at(-1)).toMatchObject({
         command: "/custom/muse",
         cwd: "/workspace",
         args:
@@ -101,7 +99,7 @@ describe("Muse SDK host", () => {
       fake.shutdown.resolve({ code: 0, signal: null });
       await host.close();
       await host.close();
-      expect(fake.close).toHaveBeenCalledOnce();
+      expect(fake.closeCalls()).toBe(1);
     }
   });
 
@@ -111,7 +109,6 @@ describe("Muse SDK host", () => {
       Effect.gen(function* () {
         if ((yield* HostProcess.Platform) === "win32") return;
         yield* Effect.promise(async () => {
-          const sdk = await vi.importActual<typeof import("@muse-code/sdk")>("@muse-code/sdk");
           const processExited = pending<{ code: number | null; signal: NodeJS.Signals | null }>();
           const holderSource = `process.send("ready", () => {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
@@ -156,7 +153,7 @@ describe("Muse SDK host", () => {
                 launch: { command: process.execPath, args: ["-e", fixture] },
                 onProcessExit: processExited.resolve,
               },
-              sdk.spawnMspConnection,
+              spawnMspConnection,
             );
             let sdkExited = false;
             let connectionClosed = false;
@@ -223,9 +220,12 @@ describe("Muse launch", () => {
       if ((yield* HostProcess.Platform) !== "linux") return;
       const launched = (options: Parameters<typeof createMuseSdkHostEffect>[0]) =>
         Effect.gen(function* () {
-          const createHost = vi.fn(async (_options: unknown) => ({}) as MuseSdkHost);
-          yield* createMuseSdkHostEffect(options, createHost);
-          return createHost.mock.calls[0]?.[0];
+          let captured: MuseSdkHostOptions | undefined;
+          yield* createMuseSdkHostEffect(options, async (received) => {
+            captured = received;
+            return {} as MuseSdkHost;
+          });
+          return captured;
         });
       const throughEnv = yield* launched({ binaryPath: "muse", cwd: "/work space" });
       expect(throughEnv).toMatchObject({
@@ -242,11 +242,21 @@ describe("Muse launch", () => {
 });
 
 describe("Muse workspace root", () => {
-  it.effect("uses native canonical case off Windows", () =>
+  it.effect("resolves the native real path off Windows", () =>
     Effect.gen(function* () {
-      using _realpath = vi.spyOn(NodeFSP, "realpath").mockResolvedValue("/workspace/eevee");
-      expect(yield* museWorkspaceRoot("/workspace/EEVEE")).toBe("/workspace/eevee");
-    }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "muse-root-" });
+      const target = path.join(dir, "eevee");
+      const alias = path.join(dir, "EEVEE-link");
+      yield* fs.makeDirectory(target);
+      yield* fs.symlink(target, alias);
+      const expected = yield* fs.realPath(target);
+      expect(yield* museWorkspaceRoot(alias)).toBe(expected);
+    }).pipe(
+      Effect.provide(NodeServices.layer),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+    ),
   );
 
   it.effect("keeps a Windows root it cannot resolve, in verbatim form", () =>

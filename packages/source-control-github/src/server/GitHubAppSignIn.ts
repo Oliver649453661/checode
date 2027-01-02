@@ -1,4 +1,5 @@
 import {
+  type ServerSettings,
   SourceControlProviderKind,
   SourceControlSignInError,
   type SourceControlSignInFailure,
@@ -112,19 +113,41 @@ export const make = Effect.gen(function* () {
   const isAppHost = (host: string) =>
     enabled && GitHubClient.APP_SIGN_IN.hosts.includes(host.trim().toLowerCase());
 
+  // Memoize decoded sign-in sessions against the current immutable settings snapshot.
+  let cachedSettingsRef: ServerSettings | undefined;
+  let cachedSignIns: Readonly<Record<string, string>> = {};
+  const cachedSessions = new Map<string, Option.Option<GitHubAppSession>>();
+
   const readSignIns = sourceControlHost.settings.get.pipe(
-    Effect.map(
-      (settings) =>
-        readSourceControlHostSettings(
+    Effect.map((settings) => {
+      if (settings !== cachedSettingsRef) {
+        cachedSettingsRef = settings;
+        cachedSignIns = readSourceControlHostSettings(
           GitHubClient.settings,
           settings.sourceControlHosts[GitHubClient.definition.kind],
-        ).signIns,
-    ),
-    Effect.orElseSucceed((): Readonly<Record<string, string>> => ({})),
+        ).signIns;
+        cachedSessions.clear();
+      }
+      return cachedSignIns;
+    }),
+    Effect.orElseSucceed((): Readonly<Record<string, string>> => {
+      cachedSettingsRef = undefined;
+      cachedSignIns = {};
+      cachedSessions.clear();
+      return {};
+    }),
   );
 
   const readSession = (host: string) =>
-    readSignIns.pipe(Effect.map((signIns) => decodeSession(signIns[host] ?? "")));
+    readSignIns.pipe(
+      Effect.map((signIns) => {
+        const cached = cachedSessions.get(host);
+        if (cached !== undefined) return cached;
+        const decoded = decodeSession(signIns[host] ?? "");
+        if (cachedSettingsRef !== undefined) cachedSessions.set(host, decoded);
+        return decoded;
+      }),
+    );
 
   const writeSession = Effect.fn("GitHubAppSignIn.writeSession")(function* (
     host: string,

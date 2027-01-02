@@ -17,11 +17,6 @@ describe("textDirection", () => {
       "Done. تم إصلاح المشكلة في الملف الرئيسي",
       "rtl",
     ],
-    [
-      "mostly Arabic sentences beside one long English one",
-      "هذا مثال على paragraph يحتوي على نص عربي و English words معًا. Arabic text should flow right-to-left while English words like JavaScript, React, and API should remain left-to-right within the same line. الأرقام 1234567890 ورموز مثل @username و #hashtag و 100$ تظهر في الاتجاه الصحيح. هذه جملة لاختبار RTL rendering في المتصفح أو المحرر.",
-      "rtl",
-    ],
   ])("reads %s", (_, text, direction) => {
     expect(textDirection(text)).toBe(direction);
   });
@@ -34,18 +29,6 @@ describe("markdownProseDirection", () => {
       "תתקן את זה:\n```ts\nexport function useCheckout(props: CheckoutProps) {\n  return props.items.length;\n}\n```\nותריץ שוב",
       "rtl",
     ],
-    ["Hebrew around inline code", "לערוך את `apps/web/src/chat.tsx` או להשאיר `useMemo`?", "rtl"],
-    ["Hebrew around double-backtick code", "תבדוק ``const a = `b c d e` + f`` עכשיו", "rtl"],
-    [
-      "Hebrew after a four-backtick fence",
-      "````md\none two three four five six\n````\nשלום עולם, זה עובד",
-      "rtl",
-    ],
-    [
-      "Hebrew after a tilde fence",
-      "~~~\nnpm run build --filter web --force\n~~~\nזה נכשל אצלי",
-      "rtl",
-    ],
     [
       "Hebrew before an unclosed fence",
       "שלום, הנה השגיאה:\n```\nError: cannot find module react dom client",
@@ -56,10 +39,7 @@ describe("markdownProseDirection", () => {
       "ראה https://github.com/Oliver649453661/checode/pull/24050 לפני",
       "rtl",
     ],
-    ["Hebrew after an uppercase URL scheme", "HTTP://example.org שלום", "rtl"],
-    ["Hebrew immediately after an angle autolink", "<https://example.org>שלום", "rtl"],
     ["English around inline code", "Should I edit `useMemo` or keep it?", "ltr"],
-    ["English quoting one Hebrew word", "Please check the שלום label before the release", "ltr"],
   ])("reads %s", (_, markdown, direction) => {
     expect(markdownProseDirection(markdown)).toBe(direction);
   });

@@ -1,95 +1,280 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { SourceControlProviderKind, type PullRequestReaction } from "@cheche/contracts";
+import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse, type HttpClientRequest } from "effect/http";
 
-import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
-import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
+import * as GitHubAppAccess from "./GitHubAppAccess.ts";
+import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
-import type {
-  GitHubPullRequestCore,
-  GitHubPullRequestSearchItem,
-} from "./gitHubPullRequestJson.ts";
 import { gitHubViewerPermissions, make } from "./GitHubPullRequestProvider.ts";
-import type { GitHubReviewThreadComments } from "./gitHubPullRequestJson.ts";
+import * as GitHubQuota from "./GitHubQuota.ts";
+import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
+import * as GitHubRest from "./GitHubRest.ts";
 
-const coreFields = {
-  maintainerCanModify: true,
-  canEditMaintainerEdits: false,
-  reviewRequestTeams: [],
-  checksTruncated: false,
-  comparison: { behindBy: 0, viewerCanUpdate: true },
-  viewerAccess: {
-    canWrite: true,
-    canTriage: true,
-    canUpdate: true,
-    didAuthor: false,
-    mergeCapabilities: { merge: true, squash: true, rebase: true },
-    autoMergeAllowed: true,
-  },
+interface RecordedRequest {
+  readonly url: string;
+  readonly path: string;
+  readonly query: string;
+  readonly operation: string;
+  readonly variables: Readonly<Record<string, unknown>>;
+  readonly authorization: string | undefined;
+}
+
+const json = (body: unknown, init?: ResponseInit) =>
+  new Response(JSON.stringify(body), {
+    ...init,
+    headers: { "content-type": "application/json", ...init?.headers },
+  });
+
+const lastPage = { hasNextPage: false, endCursor: null };
+
+const decodeRequest = (request: HttpClientRequest.HttpClientRequest): RecordedRequest => {
+  const url = new URL(request.url);
+  const raw = request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+  const parsed =
+    url.pathname.endsWith("/graphql") && raw !== ""
+      ? (JSON.parse(raw) as {
+          readonly query?: string;
+          readonly variables?: Readonly<Record<string, unknown>>;
+        })
+      : {};
+  const query = parsed.query ?? "";
+  const operation = query.match(/(?:query|mutation)\s+(\w+)/)?.[1] ?? "";
+  return {
+    url: request.url,
+    path: `${url.pathname}${url.search}`,
+    query,
+    operation,
+    variables: parsed.variables ?? {},
+    authorization: request.headers["authorization"],
+  };
 };
 
-it.effect("maps credential verification failures without relabeling operation failures", () =>
-  Effect.gen(function* () {
-    let verificationFails = true;
-    let operations = 0;
-    const provider = yield* make.pipe(
-      Effect.provide(
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-          revalidateChecks: (_input, read) => read,
-          withVerifiedCredential: (_input, use) =>
-            verificationFails
-              ? Effect.fail(
-                  new GitHubPullRequestApi.GitHubViewerLoginUnavailableError({
-                    cwd: "/w",
-                  }),
-                )
-              : use({ accountId: "123", viewer: "viewer", credentialFingerprint: "fingerprint" }),
+const makeProviderLayer = (respond: (request: RecordedRequest) => Response) => {
+  const requests: Array<RecordedRequest> = [];
+  const http = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.sync(() => {
+        const recorded = decodeRequest(request);
+        requests.push(recorded);
+        return HttpClientResponse.fromWeb(request, respond(recorded));
+      }),
+    ),
+  );
+  const credentials = Layer.succeed(
+    GitHubCredentials.GitHubCredentials,
+    GitHubCredentials.GitHubCredentials.of({
+      get: (host) =>
+        Effect.succeed({
+          host,
+          token: Redacted.make("test"),
+          source: "gh" as const,
+          fingerprint: `${host}:test`,
         }),
+      saved: () => Effect.succeedNone,
+      fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+      invalidate: () => Effect.void,
+    }),
+  );
+  const host = TestSourceControlHost.layer();
+  const layer = GitHubPullRequestApi.layer.pipe(
+    Layer.provideMerge(GitHubAppAccess.layer),
+    Layer.provideMerge(
+      GitHubRest.layer.pipe(
+        Layer.provideMerge(
+          GitHubAppSignIn.layer.pipe(
+            Layer.provide(Layer.mergeAll(host, FeatureFlags.layerTest(), http)),
+          ),
+        ),
+        Layer.provideMerge(
+          Layer.mergeAll(credentials, http, GitHubQuota.layer, SourceControlRateLimit.layer),
+        ),
       ),
-    );
+    ),
+    Layer.provide(host),
+    Layer.provide(NodeServices.layer),
+  );
+  return { layer, requests };
+};
+
+const checkRun = (fields: Readonly<Record<string, unknown>>) => ({
+  __typename: "CheckRun",
+  name: "",
+  status: "COMPLETED",
+  conclusion: null,
+  startedAt: null,
+  completedAt: null,
+  detailsUrl: null,
+  checkSuite: { workflowRun: null },
+  ...fields,
+});
+
+const coreResponse = (
+  pullRequest: Readonly<Record<string, unknown>> = {},
+  repository: Readonly<Record<string, unknown>> = {},
+  errors?: ReadonlyArray<Readonly<Record<string, unknown>>>,
+) => ({
+  data: {
+    repository: {
+      mergeCommitAllowed: true,
+      squashMergeAllowed: true,
+      rebaseMergeAllowed: true,
+      autoMergeAllowed: true,
+      viewerPermission: "WRITE",
+      ...repository,
+      pullRequest: {
+        number: 7,
+        title: "Pull request 7",
+        url: "https://github.com/acme/web/pull/7",
+        body: "",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: null,
+        additions: 1,
+        deletions: 1,
+        changedFiles: 1,
+        mergedAt: null,
+        mergeCommit: null,
+        mergedBy: null,
+        closedAt: null,
+        isCrossRepository: true,
+        maintainerCanModify: true,
+        headRepositoryOwner: { __typename: "User", login: "octocat" },
+        headRepository: null,
+        headRef: null,
+        author: null,
+        autoMergeRequest: null,
+        headRefName: "feat/page",
+        baseRefName: "main",
+        headRefOid: "abc123",
+        state: "OPEN",
+        createdAt: "2026-07-01T00:00:00Z",
+        updatedAt: "2026-07-02T00:00:00Z",
+        viewerCanUpdate: true,
+        viewerDidAuthor: false,
+        viewerCanUpdateBranch: true,
+        baseRef: { compare: { behindBy: 0 } },
+        reviewRequests: { nodes: [] },
+        labels: { nodes: [] },
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  contexts: { nodes: [], pageInfo: lastPage },
+                },
+              },
+            },
+          ],
+        },
+        ...pullRequest,
+      },
+    },
+  },
+  ...(errors === undefined ? {} : { errors }),
+});
+
+const headsResponse = (isCrossRepository: boolean, owner: string) => ({
+  data: {
+    repository: {
+      pullRequests: {
+        pageInfo: lastPage,
+        nodes: [
+          {
+            number: 7,
+            headRefOid: "abc123",
+            isCrossRepository,
+            headRepositoryOwner: { __typename: "User", login: owner },
+          },
+        ],
+      },
+    },
+  },
+});
+
+const row = (
+  repository: string,
+  overrides: Readonly<Record<string, unknown>> = {},
+): Readonly<Record<string, unknown>> => ({
+  id: `pr-${repository}-1`,
+  number: 1,
+  title: "Change",
+  url: `https://github.com/${repository}/pull/1`,
+  author: null,
+  headRefName: "feature",
+  baseRefName: "main",
+  state: "OPEN",
+  isDraft: false,
+  mergeable: "MERGEABLE",
+  reviewDecision: null,
+  latestReviews: { nodes: [] },
+  latestOpinionatedReviews: { nodes: [] },
+  mergedAt: null,
+  createdAt: "2026-07-01T00:00:00Z",
+  updatedAt: "2026-07-02T00:00:00Z",
+  reviewRequests: { nodes: [] },
+  labels: { nodes: [] },
+  commits: { nodes: [] },
+  statusCheckRollup: null,
+  repository: { nameWithOwner: repository },
+  ...overrides,
+});
+
+const unresolvedPullRef = {
+  type: "NOT_FOUND",
+  message: "Could not resolve head ref 'refs/pull/7/head'.",
+  path: ["repository", "pullRequest", "baseRef", "compare"],
+};
+
+it.effect("maps credential verification failures without relabeling operation failures", () => {
+  let verificationFails = true;
+  let operations = 0;
+  const { layer } = makeProviderLayer(() =>
+    verificationFails
+      ? json({ message: "Unavailable" }, { status: 500 })
+      : json({ id: 123, login: "viewer" }),
+  );
+  return Effect.gen(function* () {
+    const provider = yield* make;
     const verify = provider.withVerifiedCredential;
-    if (verify === undefined)
-      return yield* Effect.die("credential verification was not implemented");
+    expect(verify).toBeDefined();
     const input = { cwd: "/w", host: "github.com" };
     const operation = () =>
       Effect.sync(() => {
         operations++;
       }).pipe(Effect.andThen(Effect.fail("operation-failed")));
-    expect(yield* verify(input, operation).pipe(Effect.flip)).toMatchObject({
+    expect(yield* verify!(input, operation).pipe(Effect.flip)).toMatchObject({
       _tag: "PullRequestProviderError",
       operation: "routeIdentity",
     });
     expect(operations).toBe(0);
     verificationFails = false;
-    expect(yield* verify(input, operation).pipe(Effect.flip)).toBe("operation-failed");
+    expect(yield* verify!(input, operation).pipe(Effect.flip)).toBe("operation-failed");
     expect(operations).toBe(1);
-  }),
-);
+  }).pipe(Effect.provide(layer));
+});
 
 it.effect.each([
-  { status: 403, githubErrorTypes: [], reason: "forbidden" },
-  { status: 503, githubErrorTypes: [], reason: "failed" },
-  { status: 200, githubErrorTypes: ["FORBIDDEN"], reason: "forbidden" },
-])("classifies GitHub response $status as $reason", ({ status, githubErrorTypes, reason }) =>
-  Effect.gen(function* () {
-    const provider = yield* make.pipe(
-      Effect.provide(
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-          revalidateChecks: (_input, read) => read,
-          getPullRequestDetail: () =>
-            Effect.fail(
-              new GitHubRequestPolicy.GitHubApiResponseError({
-                host: "github.com",
-                operation: "detail",
-                status,
-                githubErrorTypes,
-              }),
-            ),
-        }),
-      ),
-    );
+  { status: 403, errors: undefined, reason: "forbidden" },
+  { status: 503, errors: undefined, reason: "failed" },
+  { status: 200, errors: [{ type: "FORBIDDEN", message: "Forbidden" }], reason: "forbidden" },
+])("classifies GitHub response $status as $reason", ({ status, errors, reason }) => {
+  const { layer } = makeProviderLayer(() =>
+    errors === undefined
+      ? json({ message: "Error" }, { status })
+      : json({ data: null, errors }, { status }),
+  );
+  return Effect.gen(function* () {
+    const provider = yield* make;
     const error = yield* provider
       .getChangeRequest({
         cwd: "/w",
@@ -99,8 +284,8 @@ it.effect.each([
       })
       .pipe(Effect.flip);
     expect(error.reason).toBe(reason);
-  }),
-);
+  }).pipe(Effect.provide(layer));
+});
 
 describe("gitHubViewerPermissions", () => {
   it("offers everything to a viewer who can write to the repository", () => {
@@ -173,8 +358,24 @@ describe("gitHubViewerPermissions", () => {
     });
   });
 
-  it.effect("uses the permissions carried by the core read without a second request", () =>
-    Effect.gen(function* () {
+  it.effect("uses the permissions carried by the core read without a second request", () => {
+    const { layer } = makeProviderLayer((request) =>
+      json(
+        coreResponse(
+          {
+            isCrossRepository: true,
+            headRepositoryOwner: null,
+            baseRef: { compare: null },
+          },
+          {
+            viewerPermission: "READ",
+            squashMergeAllowed: request.authorization !== "Bearer restricted",
+          },
+          [unresolvedPullRef],
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
       const provider = yield* make;
       const detail = yield* provider.getChangeRequest({
         cwd: "/w",
@@ -211,71 +412,64 @@ describe("gitHubViewerPermissions", () => {
           .pipe(
             Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
               host: "github.com",
-              token: Redacted.make("credential"),
+              token: Redacted.make(fingerprint),
               credentialFingerprint: fingerprint,
             }),
           );
         expect(scoped.mergeCapabilities.squash).toBe(fingerprint !== "restricted");
       }
-    }).pipe(
-      Effect.provide(
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-          revalidateChecks: (_input, read) => read,
-          getPullRequestDetail: () =>
-            Effect.succeed({
-              ...coreFields,
-              comparison: null,
-              viewerAccess: { ...coreFields.viewerAccess, canWrite: false, canTriage: false },
-              number: 7,
-              title: "Pull request 7",
-              url: "https://github.com/acme/web/pull/7",
-              author: null,
-              isCrossRepository: true,
-              headRepositoryOwner: null,
-              headBranch: "feat/page",
-              baseBranch: "main",
-              state: "open" as const,
-              isDraft: false,
-              mergeability: "mergeable" as const,
-              reviewDecision: null,
-              additions: 1,
-              deletions: 1,
-              createdAt: "2026-07-01T00:00:00Z",
-              updatedAt: "2026-07-02T00:00:00Z",
-              reviewRequestLogins: [],
-              hasTeamReviewRequest: false,
-              checksState: null,
-              labels: [],
-              body: "",
-              changedFiles: 1,
-              mergedAt: null,
-              closedAt: null,
-              checks: [],
-              comments: [],
-              commits: [],
-            }).pipe(
-              Effect.flatMap((detail) =>
-                GitHubRequestPolicy.PinnedGitHubCredential.pipe(
-                  Effect.map((credential) => ({
-                    ...detail,
-                    viewerAccess: {
-                      ...detail.viewerAccess,
-                      mergeCapabilities: {
-                        ...detail.viewerAccess.mergeCapabilities,
-                        squash: credential?.credentialFingerprint !== "restricted",
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("keeps fork workflows awaiting approval out of the passing state", () => {
+    const { layer } = makeProviderLayer((request) => {
+      if (request.operation === "PullRequestCore") {
+        return json(
+          coreResponse({
+            isCrossRepository: true,
+            headRepositoryOwner: { __typename: "User", login: "octocat" },
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      contexts: {
+                        nodes: [
+                          checkRun({
+                            name: "manual gate",
+                            conclusion: "ACTION_REQUIRED",
+                            detailsUrl: "https://example.com/manual-gate",
+                          }),
+                          checkRun({ name: "build", conclusion: "SUCCESS" }),
+                        ],
+                        pageInfo: lastPage,
                       },
                     },
-                  })),
-                ),
-              ),
-            ),
-        }),
-      ),
-    ),
-  );
-
-  it.effect("keeps fork workflows awaiting approval out of the passing state", () =>
-    Effect.gen(function* () {
+                  },
+                },
+              ],
+            },
+          }),
+        );
+      }
+      if (request.operation === "PullRequestHeads") {
+        return json(headsResponse(true, "octocat"));
+      }
+      if (request.path.includes("status=action_required")) {
+        return json({
+          workflow_runs: [
+            {
+              id: 123,
+              name: "contributor tests",
+              html_url: "https://github.com/acme/web/actions/runs/123",
+              pull_requests: [{ number: 7 }],
+            },
+          ],
+        });
+      }
+      return json({ workflow_runs: [] });
+    });
+    return Effect.gen(function* () {
       const provider = yield* make;
       const detail = yield* provider.getChangeRequest({
         cwd: "/w",
@@ -285,9 +479,9 @@ describe("gitHubViewerPermissions", () => {
       });
 
       const readChecks = provider.getChangeRequestChecks;
-      if (readChecks === undefined) return yield* Effect.die("checks read missing");
+      expect(readChecks).toBeDefined();
       expect(
-        yield* readChecks({ cwd: "/w", repository: "acme/web", host: "github.com", number: 7 }),
+        yield* readChecks!({ cwd: "/w", repository: "acme/web", host: "github.com", number: 7 }),
       ).toEqual({ state: detail.state, checks: detail.checks, workflowApprovalsRequired: 1 });
       expect(detail.workflowApprovalsRequired).toBe(1);
       expect(detail.checks).toEqual([
@@ -310,119 +504,67 @@ describe("gitHubViewerPermissions", () => {
           url: "https://github.com/acme/web/actions/runs/123",
         },
       ]);
-    }).pipe(
-      Effect.provide(
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-          revalidateChecks: (_input, read) => read,
-          getPullRequestDetail: () =>
-            Effect.succeed({
-              ...coreFields,
-              number: 7,
-              title: "Pull request 7",
-              url: "https://github.com/acme/web/pull/7",
-              author: null,
-              isCrossRepository: true,
-              headRepositoryOwner: "octocat",
-              headSha: "abc123",
-              headBranch: "feat/page",
-              baseBranch: "main",
-              state: "open",
-              isDraft: false,
-              mergeability: "mergeable",
-              reviewDecision: null,
-              additions: 1,
-              deletions: 1,
-              createdAt: "2026-07-01T00:00:00Z",
-              updatedAt: "2026-07-02T00:00:00Z",
-              reviewRequestLogins: [],
-              hasTeamReviewRequest: false,
-              checksState: "passing",
-              labels: [],
-              body: "",
-              changedFiles: 1,
-              mergedAt: null,
-              closedAt: null,
-              checks: [
-                {
-                  name: "manual gate",
-                  status: "action-required",
-                  description: null,
-                  url: "https://example.com/manual-gate",
-                },
-                { name: "build", status: "success", description: null, url: null },
-              ],
-              comments: [],
-              commits: [],
-            }),
-          listUnfinishedWorkflowRuns: () => Effect.succeed([]),
-          listWorkflowRunsRequiringApproval: () =>
-            Effect.succeed([
-              {
-                pullRequestNumbers: [7],
-                id: 123,
-                name: "contributor tests",
-                url: "https://github.com/acme/web/actions/runs/123",
-              },
-            ]),
-          getViewerAccess: () =>
-            Effect.succeed({
-              canWrite: true,
-              canTriage: true,
-              canUpdate: true,
-              didAuthor: false,
-              mergeCapabilities: { merge: true, squash: true, rebase: true },
-              autoMergeAllowed: true,
-            }),
-        }),
-      ),
-    ),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 });
 
-const openDetail = {
-  ...coreFields,
-  number: 7,
-  title: "Pull request 7",
-  url: "https://github.com/acme/web/pull/7",
-  author: null,
-  isCrossRepository: true,
-  headRepositoryOwner: "acme",
-  headSha: "abc123",
-  headBranch: "feat/page",
-  baseBranch: "main",
-  state: "open" as const,
-  isDraft: false,
-  mergeability: "mergeable" as const,
-  reviewDecision: null,
-  additions: 1,
-  deletions: 1,
-  createdAt: "2026-07-01T00:00:00Z",
-  updatedAt: "2026-07-02T00:00:00Z",
-  reviewRequestLogins: [],
-  hasTeamReviewRequest: false,
-  checksState: null,
-  labels: [],
-  body: "",
-  changedFiles: 1,
-  mergedAt: null,
-  closedAt: null,
-  checks: [],
-  comments: [],
-  commits: [],
-};
-
-const sameRepositoryChecks = [
-  { name: "CodeRabbit", status: "skipped" as const, description: null, url: null },
-  {
-    name: "lint",
-    status: "pending" as const,
-    description: null,
-    url: "https://github.com/acme/web/actions/runs/201/job/1",
-  },
-];
-
-it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () =>
-  Effect.gen(function* () {
+it.effect("adds unstarted same-repository workflow runs as pending, not as approvals", () => {
+  const { layer } = makeProviderLayer((request) => {
+    if (request.operation === "PullRequestCore") {
+      return json(
+        coreResponse({
+          isCrossRepository: false,
+          headRepositoryOwner: { __typename: "User", login: "acme" },
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  statusCheckRollup: {
+                    contexts: {
+                      nodes: [
+                        checkRun({ name: "CodeRabbit", conclusion: "SKIPPED" }),
+                        checkRun({
+                          name: "lint",
+                          status: "IN_PROGRESS",
+                          detailsUrl: "https://github.com/acme/web/actions/runs/201/job/1",
+                        }),
+                      ],
+                      pageInfo: lastPage,
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        }),
+      );
+    }
+    if (request.operation === "PullRequestHeads") {
+      return json(headsResponse(false, "acme"));
+    }
+    if (request.path.includes("status=action_required")) {
+      return json({ workflow_runs: [] });
+    }
+    return json({
+      workflow_runs: [
+        {
+          id: 201,
+          name: "Lint",
+          html_url: "https://github.com/acme/web/actions/runs/201",
+          status: "in_progress",
+          pull_requests: [],
+        },
+        {
+          id: 202,
+          name: "CI",
+          html_url: "https://github.com/acme/web/actions/runs/202",
+          status: "queued",
+          pull_requests: [],
+        },
+      ],
+    });
+  });
+  return Effect.gen(function* () {
     const provider = yield* make;
     const detail = yield* provider.getChangeRequest({
       cwd: "/w",
@@ -433,7 +575,13 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
 
     expect(detail.workflowApprovalsRequired).toBe(0);
     expect(detail.checks).toEqual([
-      ...sameRepositoryChecks,
+      { name: "CodeRabbit", status: "skipped", description: null, url: null },
+      {
+        name: "lint",
+        status: "pending",
+        description: null,
+        url: "https://github.com/acme/web/actions/runs/201/job/1",
+      },
       {
         name: "CI",
         status: "pending",
@@ -441,60 +589,20 @@ it.effect("adds unstarted same-repository workflow runs as pending, not as appro
         url: "https://github.com/acme/web/actions/runs/202",
       },
     ]);
-  }).pipe(
-    Effect.provide(
-      Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-        revalidateChecks: (_input, read) => read,
-        getPullRequestDetail: () =>
-          Effect.succeed({ ...openDetail, isCrossRepository: false, checks: sameRepositoryChecks }),
-        // Run 201 is represented by its running job; run 202 is queued before any job exists.
-        listUnfinishedWorkflowRuns: () =>
-          Effect.succeed([
-            {
-              pullRequestNumbers: [],
-              id: 201,
-              name: "Lint",
-              url: "https://github.com/acme/web/actions/runs/201",
-            },
-            {
-              pullRequestNumbers: [],
-              id: 202,
-              name: "CI",
-              url: "https://github.com/acme/web/actions/runs/202",
-            },
-          ]),
-        listWorkflowRunsRequiringApproval: () => Effect.succeed([]),
-        getViewerAccess: () =>
-          Effect.succeed({
-            canWrite: true,
-            canTriage: true,
-            canUpdate: true,
-            didAuthor: false,
-            mergeCapabilities: { merge: true, squash: true, rebase: true },
-            autoMergeAllowed: true,
-          }),
-      }),
-    ),
-  ),
-);
+  }).pipe(Effect.provide(layer));
+});
 
 describe("getViewerPermissions", () => {
-  const layerWithDetail = (
-    detail: Effect.Effect<GitHubPullRequestCore, GitHubPullRequestApi.GitHubPullRequestApiError>,
-    onDetail: (allowReserve: boolean) => void = () => {},
-  ) =>
-    Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-      revalidateChecks: (_input, read) => read,
-      getPullRequestDetail: () =>
-        SourceControlRateLimit.Interactive.pipe(
-          Effect.tap((allowReserve) => Effect.sync(() => onDetail(allowReserve))),
-          Effect.flatMap(() => detail),
-        ),
-      getViewerAccess: () => Effect.die("Unexpected access read"),
-    });
-
-  it.effect("answers access and update-branch from the one detail read", () =>
-    Effect.gen(function* () {
+  it.effect("answers access and update-branch from the one detail read", () => {
+    const { layer, requests } = makeProviderLayer(() =>
+      json(
+        coreResponse({
+          baseRef: { compare: { behindBy: 3 } },
+          viewerCanUpdateBranch: true,
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
       const provider = yield* make;
       const permissions = yield* provider.getViewerPermissions({
         cwd: "/w",
@@ -506,121 +614,25 @@ describe("getViewerPermissions", () => {
       expect(permissions.actions).toContain("merge");
       expect(permissions.actions).toContain("update-branch");
       expect(permissions.updateMethods).toEqual(["merge", "rebase"]);
-    }).pipe(
-      Effect.provide(
-        layerWithDetail(
-          Effect.succeed({ ...openDetail, comparison: { behindBy: 3, viewerCanUpdate: true } }),
-        ),
-      ),
-    ),
-  );
-});
-
-describe("getChangeRequest commits", () => {
-  const baseDetail = {
-    number: 7,
-    title: "Pull request 7",
-    url: "https://github.com/acme/web/pull/7",
-    author: null,
-    headBranch: "feat/page",
-    baseBranch: "main",
-    state: "open" as const,
-    isDraft: false,
-    mergeability: "mergeable" as const,
-    additions: 1,
-    deletions: 1,
-    createdAt: "2026-07-01T00:00:00Z",
-    updatedAt: "2026-07-02T00:00:00Z",
-    reviewRequestLogins: [],
-    hasTeamReviewRequest: false,
-    checksState: null,
-    labels: [],
-    body: "",
-    changedFiles: 1,
-    mergedAt: null,
-    closedAt: null,
-    checks: [],
-    comments: [],
-  };
-
-  const baseThreadComments = {
-    comments: [],
-    dismissalsByReviewId: new Map<string, string>(),
-    reviewThreads: [],
-    commentCount: 0,
-    truncated: false,
-    reviewThreadsTruncated: false,
-    reactions: [],
-    reactionsById: new Map<string, ReadonlyArray<PullRequestReaction>>(),
-    editedAtById: new Map<string, string>(),
-    reviewers: [],
-    avatarsByLogin: new Map<string, string>(),
-    botLogins: new Set<string>(),
-    viewer: { canUpdate: true, didAuthor: false },
-  };
-
-  const layerWith = (commits: GitHubReviewThreadComments["commits"]) =>
-    Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-      revalidateChecks: (_input, read) => read,
-      getPullRequestActivity: () =>
-        Effect.succeed({
-          author: baseDetail.author,
-          comments: baseDetail.comments,
-          commits: [
-            {
-              oid: "graphql-newest",
-              messageHeadline: "Activity metadata",
-              committedDate: "2026-07-06T00:00:00Z",
-              additions: 18,
-              deletions: 7,
-              changedFiles: 12,
-              authors: [],
-            },
-            {
-              oid: "view-oldest",
-              messageHeadline: "gh pr view's oldest commit",
-              committedDate: "2026-01-01T00:00:00Z",
-              authors: [],
-            },
-          ],
-          truncated: false,
-        }),
-      listReviewThreadComments: () => Effect.succeed({ ...baseThreadComments, commits }),
-    });
-
-  it.effect("prefers the GraphQL commits, which are the newest, over the gh view list", () =>
-    Effect.gen(function* () {
-      const provider = yield* make;
-      const detail = yield* provider.getChangeRequestActivity({
-        cwd: "/w",
-        repository: "acme/web",
-        host: "github.com",
-        number: 7,
-      });
-
-      expect(detail.commits.map((commit) => commit.oid)).toEqual(["graphql-newest"]);
-      expect(detail.commits[0]).toMatchObject({
-        messageHeadline: "the newest commit gh pr view drops",
-        additions: 18,
-        deletions: 7,
-        changedFiles: 12,
-      });
-    }).pipe(
-      Effect.provide(
-        layerWith([
-          {
-            oid: "graphql-newest",
-            messageHeadline: "the newest commit gh pr view drops",
-            committedDate: "2026-07-06T00:00:00Z",
-            authors: [],
-          },
-        ]),
-      ),
-    ),
-  );
+      expect(requests.map((request) => request.operation)).toEqual(["PullRequestCore"]);
+    }).pipe(Effect.provide(layer));
+  });
 });
 
 describe("getChangeRequestActivity", () => {
+  const retryAt = 1_900_000_000_000;
+  const emptyActivity = {
+    data: {
+      repository: {
+        pullRequest: {
+          author: null,
+          comments: { nodes: [], pageInfo: lastPage },
+          reviews: { nodes: [], pageInfo: lastPage },
+          commits: { nodes: [] },
+        },
+      },
+    },
+  };
   const readActivity = Effect.gen(function* () {
     const provider = yield* make;
     return yield* provider.getChangeRequestActivity({
@@ -631,103 +643,99 @@ describe("getChangeRequestActivity", () => {
     });
   });
 
-  const failingThreadRead = (error: GitHubPullRequestApi.GitHubPullRequestApiError) =>
-    Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-      getPullRequestActivity: () =>
-        Effect.succeed({ author: null, comments: [], commits: [], truncated: false }),
-      listReviewThreadComments: () => Effect.fail(error),
-    });
-  const retryAt = 1_900_000_000_000;
-
-  it.effect.each([
-    {
-      name: "rate limit",
-      error: new GitHubRequestPolicy.GitHubApiRateLimitError({
-        host: "github.com",
-        operation: "listReviewThreadComments",
-        retryAt,
-      }),
+  it.effect.each(["rate limit", "rate-limit pause"] as const)(
+    "fails rate-limited when the review-thread read hits a %s",
+    (mode) => {
+      const { layer } = makeProviderLayer((request) => {
+        if (request.operation === "PullRequestActivity") return json(emptyActivity);
+        return json(
+          { data: null, errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] },
+          {
+            headers: {
+              "x-ratelimit-resource": "graphql",
+              "x-ratelimit-limit": "5000",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(retryAt / 1000),
+            },
+          },
+        );
+      });
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(retryAt - 60_000);
+        if (mode === "rate-limit pause") {
+          // First request records the pause under this credential's graphql quota.
+          yield* Effect.flip(readActivity);
+        }
+        const failure = yield* Effect.flip(readActivity);
+        expect(failure).toMatchObject({
+          reason: "rate-limited",
+          retryAt,
+          rateLimitResource: "graphql",
+        });
+      }).pipe(Effect.provide(layer));
     },
-    {
-      name: "rate-limit pause",
-      error: new SourceControlRateLimit.SourceControlRateLimitPausedError({
-        provider: SourceControlProviderKind.make("github"),
-        host: "github.com",
-        retryAt,
-      }),
-    },
-  ])("fails rate-limited when the review-thread read hits a $name", ({ error }) =>
-    readActivity.pipe(
-      Effect.flip,
-      Effect.map((failure) => expect(failure).toMatchObject({ reason: "rate-limited", retryAt })),
-      Effect.provide(failingThreadRead(error)),
-    ),
   );
 
   it.effect(
     "keeps activity with truncated threads when the review-thread read fails otherwise",
-    () =>
-      readActivity.pipe(
+    () => {
+      const { layer } = makeProviderLayer((request) =>
+        request.operation === "PullRequestActivity"
+          ? json(emptyActivity)
+          : json({ message: "Server Error" }, { status: 500 }),
+      );
+      return readActivity.pipe(
         Effect.map((activity) => {
           expect(activity.reviewThreads).toEqual([]);
           expect(activity.reviewThreadsTruncated).toBe(true);
         }),
-        Effect.provide(
-          failingThreadRead(
-            new GitHubRequestPolicy.GitHubApiResponseError({
-              host: "github.com",
-              operation: "listReviewThreadComments",
-              status: 500,
-            }),
-          ),
-        ),
-      ),
+        Effect.provide(layer),
+      );
+    },
   );
 });
 
 describe("listChangeRequests", () => {
-  it.effect("counts a team review request as the viewer's only on search rows", () =>
-    Effect.gen(function* () {
-      const teamOnly = {
-        number: 1,
-        title: "Change",
-        url: "https://github.com/acme/web/pull/1",
-        author: null,
-        headBranch: "feature",
-        baseBranch: "main",
-        state: "open" as const,
-        isDraft: false,
-        mergeability: "mergeable" as const,
-        additions: 0,
-        deletions: 0,
-        createdAt: "2026-07-01T00:00:00Z",
-        updatedAt: "2026-07-02T00:00:00Z",
-        reviewRequestLogins: ["someone-else"],
-        hasTeamReviewRequest: true,
-        labels: [],
-        reviewDecision: null,
-        checksState: null,
-      };
-      const list = (continues: boolean, involvement: "all" | "reviewing") =>
-        make.pipe(
-          Effect.provide(
-            Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-              listPullRequests: () =>
-                Effect.succeed({ items: [teamOnly], truncated: false, continues }),
-            }),
-          ),
-          Effect.flatMap((provider) =>
-            provider.listChangeRequests({
-              cwd: "/w",
-              host: "github.com",
-              repository: "acme/web",
-              state: "open",
-              involvement,
-              viewer: "Viewer",
-              limit: 50,
-            }),
-          ),
-        );
+  it.effect("counts a team review request as the viewer's only on search rows", () => {
+    const teamOnly = row("acme/web", {
+      reviewRequests: {
+        nodes: [
+          { requestedReviewer: { __typename: "User", login: "someone-else" } },
+          { requestedReviewer: { __typename: "Team", slug: "platform", name: "Platform" } },
+        ],
+      },
+    });
+    const list = (continues: boolean, involvement: "all" | "reviewing") => {
+      const { layer } = makeProviderLayer((request) => {
+        if (request.operation === "PullRequestSearch") {
+          return continues
+            ? json({ data: { search: { pageInfo: lastPage, nodes: [teamOnly] } } })
+            : json({ message: "Bad gateway" }, { status: 502 });
+        }
+        return json({
+          data: {
+            repository: {
+              pullRequests: { pageInfo: lastPage, nodes: [teamOnly] },
+            },
+          },
+        });
+      });
+      return make.pipe(
+        Effect.flatMap((provider) =>
+          provider.listChangeRequests({
+            cwd: "/w",
+            host: "github.com",
+            repository: "acme/web",
+            state: "open",
+            involvement,
+            viewer: "Viewer",
+            limit: 50,
+          }),
+        ),
+        Effect.provide(layer),
+      );
+    };
+    return Effect.gen(function* () {
       const searched = yield* list(true, "reviewing");
       expect(searched.items[0]!.reviewRequestLogins).toEqual(["someone-else", "Viewer"]);
       const all = yield* list(true, "all");
@@ -735,32 +743,11 @@ describe("listChangeRequests", () => {
       // The listing fallback keeps any team's request; it cannot say the team is the viewer's.
       const listed = yield* list(false, "reviewing");
       expect(listed.items[0]!.reviewRequestLogins).toEqual(["someone-else"]);
-    }),
-  );
+    });
+  });
 });
 
 describe("listChangeRequestsAcross", () => {
-  const searched = (repository: string): GitHubPullRequestSearchItem => ({
-    repository,
-    number: 1,
-    title: "Change",
-    url: `https://github.com/${repository}/pull/1`,
-    author: null,
-    headBranch: "feature",
-    baseBranch: "main",
-    state: "open" as const,
-    isDraft: false,
-    mergeability: "mergeable" as const,
-    additions: 0,
-    deletions: 0,
-    createdAt: "2026-07-01T00:00:00Z",
-    updatedAt: "2026-07-02T00:00:00Z",
-    reviewRequestLogins: [],
-    hasTeamReviewRequest: false,
-    labels: [],
-    reviewDecision: null,
-    checksState: null,
-  });
   const across = {
     cwd: "/w",
     host: "github.com",
@@ -770,70 +757,105 @@ describe("listChangeRequestsAcross", () => {
     viewer: "viewer",
     limit: 50,
   };
-  type Search = Parameters<
-    GitHubPullRequestApi.GitHubPullRequestApi["Service"]["searchPullRequests"]
-  >[0];
-  // Pages answer in turn; a one-repository check for any pull request answers from `covered`.
   const providerAnswering = (input: {
-    readonly pages: Array<GitHubPullRequestApi.GitHubPullRequestSearchBatch>;
-    readonly covered?: (repository: string) => boolean;
+    readonly pages: Array<{
+      readonly repositories: ReadonlyArray<string>;
+      readonly truncated: boolean;
+    }>;
+    readonly covered: (repository: string, authorization: string | undefined) => boolean;
     readonly checks?: Array<string>;
-  }) =>
-    make.pipe(
-      Effect.provide(
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
-          searchPullRequests: (search: Search) => {
-            if (search.state !== "all") return Effect.succeed(input.pages.shift()!);
-            const repository = search.repositories[0]!;
-            input.checks?.push(repository);
-            return input.covered === undefined
-              ? Effect.fail(
-                  new GitHubPullRequestApi.GitHubViewerLoginUnavailableError({ cwd: search.cwd }),
-                )
-              : Effect.succeed({
-                  items: input.covered(repository) ? [searched(repository)] : [],
-                  truncated: false,
-                });
+  }) => {
+    const { layer } = makeProviderLayer((request) => {
+      const search = String(request.variables["q"] ?? "");
+      if (search.includes("is:open")) {
+        const page = input.pages.shift()!;
+        return json({
+          data: {
+            search: {
+              pageInfo: { hasNextPage: page.truncated, endCursor: page.truncated ? "next" : null },
+              nodes: page.repositories.map((repository) => row(repository)),
+            },
           },
-        }),
-      ),
-      Effect.map((provider) => provider.listChangeRequestsAcross!),
-    );
-
-  it.effect("believes silence about a repository search covers, and checks it once", () =>
-    Effect.gen(function* () {
-      const checks: Array<string> = [];
-      const read = yield* providerAnswering({
-        pages: [
-          { items: [searched("acme/web")], truncated: false },
-          { items: [searched("acme/web")], truncated: false },
-        ],
-        covered: () => true,
-        checks,
+        });
+      }
+      const repository = /repo:(\S+)/.exec(search)![1]!;
+      input.checks?.push(repository);
+      return json({
+        data: {
+          search: {
+            pageInfo: lastPage,
+            nodes: input.covered(repository, request.authorization) ? [row(repository)] : [],
+          },
+        },
       });
+    });
+    return { layer };
+  };
+
+  it.effect("believes silence about a repository search covers, and checks it once", () => {
+    const checks: Array<string> = [];
+    const { layer } = providerAnswering({
+      pages: [
+        { repositories: ["acme/web"], truncated: false },
+        { repositories: ["acme/web"], truncated: false },
+      ],
+      covered: () => true,
+      checks,
+    });
+    return Effect.gen(function* () {
+      const read = (yield* make).listChangeRequestsAcross!;
       expect((yield* read(across)).unresolved).toEqual([]);
       expect((yield* read(across)).unresolved).toEqual([]);
       expect(checks).toEqual(["acme/docs"]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("leaves a repository search does not cover to be read on its own", () =>
-    Effect.gen(function* () {
-      const read = yield* providerAnswering({
-        pages: [{ items: [searched("acme/web")], truncated: false }],
-        covered: (repository) => repository !== "acme/docs",
-      });
+  it.effect("leaves a repository search does not cover to be read on its own", () => {
+    const { layer } = providerAnswering({
+      pages: [{ repositories: ["acme/web"], truncated: false }],
+      covered: (repository) => repository !== "acme/docs",
+    });
+    return Effect.gen(function* () {
+      const read = (yield* make).listChangeRequestsAcross!;
       expect((yield* read(across)).unresolved).toEqual(["acme/docs"]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
 
-  it.effect("vouches for no silent repository in a truncated first slice", () =>
-    Effect.gen(function* () {
-      const read = yield* providerAnswering({
-        pages: [{ items: [searched("acme/web")], truncated: true }],
-        covered: () => true,
-      });
+  it.effect("vouches for no silent repository in a truncated first slice", () => {
+    const { layer } = providerAnswering({
+      pages: [{ repositories: ["acme/web"], truncated: true }],
+      covered: () => true,
+    });
+    return Effect.gen(function* () {
+      const read = (yield* make).listChangeRequestsAcross!;
       expect((yield* read(across)).unresolved).toEqual(["acme/docs"]);
-    }),
-  );
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("isolates negative search coverage by credential fingerprint", () => {
+    const checks: Array<string> = [];
+    const { layer } = providerAnswering({
+      pages: [
+        { repositories: ["acme/web"], truncated: false },
+        { repositories: ["acme/web"], truncated: false },
+      ],
+      covered: (_repository, authorization) => authorization === "Bearer full-access-token",
+      checks,
+    });
+    return Effect.gen(function* () {
+      const read = (yield* make).listChangeRequestsAcross!;
+      const readWith = (fingerprint: string) =>
+        read(across).pipe(
+          Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
+            host: "github.com",
+            token: Redacted.make(fingerprint),
+            credentialFingerprint: fingerprint,
+          }),
+        );
+
+      expect((yield* readWith("restricted-token")).unresolved).toEqual(["acme/docs"]);
+      expect((yield* readWith("full-access-token")).unresolved).toEqual([]);
+      expect(checks).toEqual(["acme/docs", "acme/docs"]);
+    }).pipe(Effect.provide(layer));
+  });
 });

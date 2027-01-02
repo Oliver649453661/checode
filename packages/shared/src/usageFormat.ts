@@ -8,14 +8,21 @@ import {
 
 import { sourceIdentity } from "./usageMerge.ts";
 
-const CURRENCY = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-});
+let currencyFormat: Intl.NumberFormat | undefined;
+let integerFormat: Intl.NumberFormat | undefined;
 
-const INTEGER = new Intl.NumberFormat("en-US");
+function defaultCurrencyFormat(): Intl.NumberFormat {
+  return (currencyFormat ??= new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }));
+}
+
+function defaultIntegerFormat(): Intl.NumberFormat {
+  return (integerFormat ??= new Intl.NumberFormat("en-US"));
+}
 
 // Clients pass their UI locale; English (and the server, which passes none) keeps en-US.
 function formatLocale(locale: string | undefined): string {
@@ -25,7 +32,7 @@ function formatLocale(locale: string | undefined): string {
 const numberFormatters = new Map<string, Intl.NumberFormat>();
 
 function numberFormatter(locale: string, currency: boolean): Intl.NumberFormat {
-  if (locale === "en-US") return currency ? CURRENCY : INTEGER;
+  if (locale === "en-US") return currency ? defaultCurrencyFormat() : defaultIntegerFormat();
   const key = `${locale}:${currency}`;
   let formatter = numberFormatters.get(key);
   if (formatter === undefined) {
@@ -94,7 +101,7 @@ export function formatCount(value: number, locale?: string): string {
 const TOKEN_SUFFIXES = ["K", "M", "B", "T"] as const;
 
 export function formatTokens(value: number, locale?: string): string {
-  if (Math.abs(Math.round(value)) < 1e3) return INTEGER.format(Math.round(value));
+  if (Math.abs(Math.round(value)) < 1e3) return defaultIntegerFormat().format(Math.round(value));
   let scaled = value / 1e3;
   let unit = 0;
   // Choose the unit after rounding, so 999,999 reads 1M rather than 1000K.
@@ -201,17 +208,40 @@ export function enumerateDays(sinceDay: string, untilDay: string): readonly stri
 const HOUR_MS = 60 * 60 * 1000;
 
 const dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const ZONE_RECHECK_MS = 1_000;
+let localTimeZone: string | undefined;
+let localTimeZoneCheckedAt = 0;
+
+// Reading the zone builds a formatter, so calls share one read per second.
+function currentLocalTimeZone(): string | undefined {
+  const now = Date.now();
+  if (localTimeZone !== undefined && Math.abs(now - localTimeZoneCheckedAt) < ZONE_RECHECK_MS) {
+    return localTimeZone;
+  }
+  localTimeZoneCheckedAt = now;
+  localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  return localTimeZone;
+}
 
 function dateTimeFormatter(
   locale: string,
   options: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
-  if (options.timeZone === undefined) return new Intl.DateTimeFormat(locale, options);
-  const key = JSON.stringify([locale, options]);
+  const timeZone = options.timeZone ?? currentLocalTimeZone();
+  if (timeZone === undefined) return new Intl.DateTimeFormat(locale, options);
+  const key = `${locale}|${timeZone}|${options.year ?? ""}|${options.month ?? ""}|${options.day ?? ""}|${options.hour ?? ""}|${options.hour12 ?? ""}|${options.hourCycle ?? ""}|${options.timeZoneName ?? ""}`;
   let formatter = dateTimeFormatters.get(key);
   if (formatter === undefined) {
-    formatter = new Intl.DateTimeFormat(locale, options);
-    if (dateTimeFormatters.size >= 16) dateTimeFormatters.clear();
+    try {
+      formatter = new Intl.DateTimeFormat(
+        locale,
+        options.timeZone === undefined ? { ...options, timeZone } : options,
+      );
+    } catch (error) {
+      if (options.timeZone !== undefined) throw error;
+      return new Intl.DateTimeFormat(locale, options);
+    }
+    if (dateTimeFormatters.size >= 32) dateTimeFormatters.clear();
     dateTimeFormatters.set(key, formatter);
   }
   return formatter;
@@ -268,10 +298,11 @@ export function formatHourShort(
     hour: "2-digit",
     hourCycle: "h23",
   });
-  const wallHour = wallHourFormat.format(instant);
-  const isRepeatedHour = [-HOUR_MS, HOUR_MS].some(
-    (offset) => wallHourFormat.format(new Date(instant.getTime() + offset)) === wallHour,
-  );
+  const instantMs = instant.getTime();
+  const wallHour = wallHourFormat.format(instantMs);
+  const isRepeatedHour =
+    wallHourFormat.format(instantMs - HOUR_MS) === wallHour ||
+    wallHourFormat.format(instantMs + HOUR_MS) === wallHour;
 
   if (!isRepeatedHour) return formatHour(hourFormat, instant, hour12);
   const zonedHourFormat = dateTimeFormatter(intlLocale, {

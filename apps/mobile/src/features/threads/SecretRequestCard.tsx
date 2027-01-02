@@ -22,6 +22,12 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type SecretProviderId,
 } from "@cheche/contracts";
+import { textDirection } from "@cheche/shared/textDirection";
+import {
+  POP_DIRECTIONAL_ISOLATE,
+  textDirectionIsolate,
+  withTextDirectionMark,
+} from "../../lib/textDirection";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
@@ -70,7 +76,7 @@ export function SecretRequestCard(props: {
     <View className="mb-3 min-h-9 flex-row items-center gap-2 px-1">
       <SymbolView name={icon} size={13} tintColor={props.iconColor} type="monochrome" />
       <Text className="flex-1 font-sans text-sm text-foreground-muted" numberOfLines={2}>
-        {item.label} · {display.label}
+        {`${textDirectionIsolate(item.label)}${item.label}${POP_DIRECTIONAL_ISOLATE} · ${display.label}`}
       </Text>
     </View>
   );
@@ -151,10 +157,19 @@ function PendingSecretRequestForm(props: {
   return (
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
       <View className="gap-1">
-        <Text className="font-che-bold text-base text-foreground">{item.label}</Text>
+        <Text
+          className="font-che-bold text-base text-foreground"
+          style={{ writingDirection: textDirection(item.label) }}
+        >
+          {withTextDirectionMark(item.label)}
+        </Text>
         {item.reason.trim() ? (
-          <Text className="font-sans text-sm leading-5 text-foreground-muted" selectable>
-            {item.reason}
+          <Text
+            className="font-sans text-sm leading-5 text-foreground-muted"
+            selectable
+            style={{ writingDirection: textDirection(item.reason) }}
+          >
+            {withTextDirectionMark(item.reason)}
           </Text>
         ) : null}
       </View>
@@ -227,7 +242,12 @@ function PendingSecretRequestForm(props: {
           );
           return multiple ? (
             <View key={input.key} className="gap-1.5">
-              <Text className="font-che-medium text-sm text-foreground-muted">{input.label}</Text>
+              <Text
+                className="font-che-medium text-sm text-foreground-muted"
+                style={{ writingDirection: textDirection(input.label) }}
+              >
+                {withTextDirectionMark(input.label)}
+              </Text>
               {field}
             </View>
           ) : (

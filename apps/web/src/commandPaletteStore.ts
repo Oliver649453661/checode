@@ -5,7 +5,7 @@ import {
   type CommandPaletteUiAction,
   type CommandPaletteUiState,
   reduceCommandPaletteUiState,
-} from "./components/CommandPalette.logic";
+} from "./commandPaletteState.logic";
 import { getWorkspaceFocusRequestVersion } from "./lib/workspaceFocus";
 
 const INITIAL_STATE: CommandPaletteUiState = {

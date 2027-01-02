@@ -1,6 +1,7 @@
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -164,7 +165,40 @@ const ensureSshAskpassHelpers = Effect.fn("ssh/auth.ensureSshAskpassHelpers")(fu
 
 // Keep setup serialized through cancellation so writes finish before another command uses the helper.
 let defaultSshAskpassRuntimeDirectory: string | undefined;
+const defaultSshAskpassRuntimeDirectories = new Set<string>();
+let defaultSshAskpassExitHookRegistered = false;
 const defaultSshAskpassLock = Semaphore.makeUnsafe(1);
+
+export const cleanupDefaultSshAskpassRuntimeDirectories = (): void => {
+  const nodeFs = (
+    process as NodeJS.Process & {
+      readonly getBuiltinModule?: (id: "node:fs") => {
+        readonly rmSync: (
+          path: string,
+          options?: { readonly recursive?: boolean; readonly force?: boolean },
+        ) => void;
+      };
+    }
+  ).getBuiltinModule?.("node:fs");
+  defaultSshAskpassRuntimeDirectory = undefined;
+  if (nodeFs === undefined) {
+    defaultSshAskpassRuntimeDirectories.clear();
+    return;
+  }
+  for (const directory of defaultSshAskpassRuntimeDirectories) {
+    try {
+      nodeFs.rmSync(directory, { recursive: true, force: true });
+    } catch {}
+  }
+  defaultSshAskpassRuntimeDirectories.clear();
+};
+
+const trackDefaultSshAskpassRuntimeDirectory = (directory: string): void => {
+  defaultSshAskpassRuntimeDirectories.add(directory);
+  if (defaultSshAskpassExitHookRegistered) return;
+  defaultSshAskpassExitHookRegistered = true;
+  process.once("exit", cleanupDefaultSshAskpassRuntimeDirectories);
+};
 
 const ensureDefaultSshAskpassHelpers = Effect.fn("ssh/auth.ensureDefaultSshAskpassHelpers")(
   function* () {
@@ -187,9 +221,12 @@ const ensureDefaultSshAskpassHelpers = Effect.fn("ssh/auth.ensureDefaultSshAskpa
         runtimeDirectory = undefined;
       }
     }
-    runtimeDirectory ??= yield* fs.realPath(
-      yield* fs.makeTempDirectory({ prefix: "checode-ssh-runtime-" }),
-    );
+    if (runtimeDirectory === undefined) {
+      runtimeDirectory = yield* fs.realPath(
+        yield* fs.makeTempDirectory({ prefix: "checode-ssh-runtime-" }),
+      );
+      trackDefaultSshAskpassRuntimeDirectory(runtimeDirectory);
+    }
     const helperPath = yield* ensureSshAskpassHelpers({
       directory: path.join(runtimeDirectory, SSH_ASKPASS_DIR_NAME),
     });
@@ -199,16 +236,39 @@ const ensureDefaultSshAskpassHelpers = Effect.fn("ssh/auth.ensureDefaultSshAskpa
   (effect) => defaultSshAskpassLock.withPermit(Effect.uninterruptible(effect)),
 );
 
+const WIN32_OPENSSH_PROBE_TIMEOUT = Duration.seconds(5);
+// Scoped to the spawner instance so production caches once while test spawners stay isolated.
+const win32OpenSshCache = new WeakMap<
+  ChildProcessSpawner.ChildProcessSpawner["Service"],
+  Map<string, boolean>
+>();
+
 // Anything that does not identify as Win32-OpenSSH gets the shell helper. A client that cannot
 // start it fails to authenticate.
 const isWin32OpenSsh = Effect.fn("ssh/auth.isWin32OpenSsh")(
-  function* () {
+  function* (executable = "ssh.exe") {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const handle = yield* spawner.spawn(ChildProcess.make("ssh.exe", ["-V"]));
+    const env = yield* HostProcess.Environment;
+    const cacheKey = `${executable}\0${env.PATH ?? env.Path ?? ""}`;
+    let byExecutable = win32OpenSshCache.get(spawner);
+    const cached = byExecutable?.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const handle = yield* spawner.spawn(ChildProcess.make(executable, ["-V"]));
     const banner = yield* handle.stderr.pipe(Stream.decodeText(), Stream.mkString);
-    return banner.includes("OpenSSH_for_Windows");
+    const detected = banner.includes("OpenSSH_for_Windows");
+    if (byExecutable === undefined) {
+      byExecutable = new Map();
+      win32OpenSshCache.set(spawner, byExecutable);
+    }
+    if (byExecutable.size >= 16) {
+      const oldest = byExecutable.keys().next().value;
+      if (oldest !== undefined) byExecutable.delete(oldest);
+    }
+    byExecutable.set(cacheKey, detected);
+    return detected;
   },
   Effect.scoped,
+  Effect.timeout(WIN32_OPENSSH_PROBE_TIMEOUT),
   Effect.orElseSucceed(() => false),
 );
 

@@ -23,7 +23,8 @@ import {
   createPendingAttachmentId,
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
-  resolveAttachmentPathById,
+  removeAttachmentFiles,
+  resolveAttachmentPathByIdAsync,
   sweepStalePendingAttachments,
 } from "../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
@@ -36,7 +37,18 @@ import * as DocumentText from "../provider/DocumentText.ts";
 export const ATTACHMENT_UPLOAD_ROUTE_PREFIX = "/api/attachments/upload";
 
 const PENDING_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60_000;
+const MAX_PENDING_SWEEP_DIRECTORIES = 128;
 const lastPendingSweepByDirectory = new Map<string, number>();
+const inFlightPendingSweeps = new Set<string>();
+
+function recordPendingSweepDirectory(directory: string, nowMs: number): void {
+  lastPendingSweepByDirectory.delete(directory);
+  lastPendingSweepByDirectory.set(directory, nowMs);
+  if (lastPendingSweepByDirectory.size > MAX_PENDING_SWEEP_DIRECTORIES) {
+    const oldest = lastPendingSweepByDirectory.keys().next().value;
+    if (oldest !== undefined) lastPendingSweepByDirectory.delete(oldest);
+  }
+}
 
 const AttachmentUploadClaims = Schema.Struct({
   version: Schema.Literal(1),
@@ -71,17 +83,31 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
   const nowMs = yield* Clock.currentTimeMillis;
   const previousSweep = lastPendingSweepByDirectory.get(config.attachmentsDir);
   if (
-    previousSweep === undefined ||
-    nowMs - previousSweep >= PENDING_ATTACHMENT_SWEEP_INTERVAL_MS
+    !inFlightPendingSweeps.has(config.attachmentsDir) &&
+    (previousSweep === undefined || nowMs - previousSweep >= PENDING_ATTACHMENT_SWEEP_INTERVAL_MS)
   ) {
-    lastPendingSweepByDirectory.set(config.attachmentsDir, nowMs);
-    const swept = sweepStalePendingAttachments({
-      attachmentsDir: config.attachmentsDir,
-      nowMs,
-    });
-    if (swept.deleted > 0) {
-      yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
-    }
+    const attachmentsDir = config.attachmentsDir;
+    recordPendingSweepDirectory(attachmentsDir, nowMs);
+    inFlightPendingSweeps.add(attachmentsDir);
+    yield* Effect.promise(() =>
+      sweepStalePendingAttachments({
+        attachmentsDir,
+        nowMs,
+      }),
+    ).pipe(
+      Effect.flatMap((swept) =>
+        swept.deleted > 0
+          ? Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted })
+          : Effect.void,
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          inFlightPendingSweeps.delete(attachmentsDir);
+        }),
+      ),
+      Effect.ignoreCause,
+      Effect.forkDetach,
+    );
   }
 
   const attachmentType = input.type ?? "image";
@@ -275,15 +301,15 @@ export const deletePendingAttachment = Effect.fn("AttachmentUpload.deletePending
   }
 
   const config = yield* ServerConfig.ServerConfig;
-  const attachmentPath = resolveAttachmentPathById({
-    attachmentsDir: config.attachmentsDir,
-    attachmentId,
-  });
+  const attachmentPath = yield* Effect.promise(() =>
+    resolveAttachmentPathByIdAsync({
+      attachmentsDir: config.attachmentsDir,
+      attachmentId,
+    }),
+  );
   if (!attachmentPath) {
     return;
   }
 
-  const fileSystem = yield* FileSystem.FileSystem;
-  yield* fileSystem.remove(attachmentPath, { force: true }).pipe(Effect.orElseSucceed(() => {}));
-  yield* fileSystem.remove(`${attachmentPath}.txt`, { force: true }).pipe(Effect.ignore);
+  yield* removeAttachmentFiles(yield* FileSystem.FileSystem, attachmentPath).pipe(Effect.ignore);
 });

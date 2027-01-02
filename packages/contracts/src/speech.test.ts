@@ -5,9 +5,9 @@ import { EnvironmentSpeechModel } from "./speech.ts";
 const decodeModel = Schema.decodeUnknownSync(EnvironmentSpeechModel);
 const encodeModel = Schema.encodeSync(EnvironmentSpeechModel);
 
-it.each([
-  { wire: { secondsPer30s: 2.1, cpuSecondsPer30s: 5 }, expected: { cpu: 5, accelerated: 2.1 } },
-])("keeps speech benchmark $wire compatible with old and new clients", ({ wire, expected }) => {
+it("keeps speech benchmark compatible with old and new clients", () => {
+  const wire = { secondsPer30s: 2.1, cpuSecondsPer30s: 5 };
+  const expected = { cpu: 5, accelerated: 2.1 };
   const model = {
     id: "test",
     name: "Test",

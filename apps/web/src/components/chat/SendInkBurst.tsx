@@ -60,7 +60,8 @@ function startCanvasInkBurst(
   canvas: HTMLCanvasElement | null,
   animIdRef: { current: number | null },
 ): void {
-  if (typeof window === "undefined" || prefersReducedMotion()) {
+  const view = canvas?.ownerDocument.defaultView;
+  if (!view || view.document.hidden || prefersReducedMotion()) {
     return;
   }
   const ctx = getSafe2dContext(canvas);
@@ -73,11 +74,11 @@ function startCanvasInkBurst(
   }
 
   if (animIdRef.current !== null) {
-    window.cancelAnimationFrame(animIdRef.current);
+    view.cancelAnimationFrame(animIdRef.current);
     animIdRef.current = null;
   }
 
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const dpr = Math.min(view.devicePixelRatio || 1, 3);
   const targetPx = Math.round(LOGICAL_SIZE * dpr);
   if (canvas.width !== targetPx || canvas.height !== targetPx) {
     canvas.width = targetPx;
@@ -98,12 +99,12 @@ function startCanvasInkBurst(
     };
   });
 
-  const start = performance.now();
+  const start = view.performance.now();
   const tick = (now: number) => {
     const t = Math.max(0, (now - start) / BURST_DURATION_MS);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, LOGICAL_SIZE, LOGICAL_SIZE);
-    if (t >= 1) {
+    if (t >= 1 || view.document.hidden) {
       ctx.globalAlpha = 1;
       animIdRef.current = null;
       return;
@@ -123,10 +124,10 @@ function startCanvasInkBurst(
       ctx.arc(x, y, Math.max(0.35, particle.r * (1 - p * 0.42)), 0, Math.PI * 2);
       ctx.fill();
     }
-    animIdRef.current = window.requestAnimationFrame(tick);
+    animIdRef.current = view.requestAnimationFrame(tick);
   };
 
-  animIdRef.current = window.requestAnimationFrame(tick);
+  animIdRef.current = view.requestAnimationFrame(tick);
 }
 
 /**
@@ -140,13 +141,24 @@ export const SendInkBurst = memo(function SendInkBurst({ ref }: { ref?: Ref<Send
     burst: () => startCanvasInkBurst(canvasRef.current, animIdRef),
   }));
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- cancels active rAF if unmounted mid-burst
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- cancel animation frames when the canvas leaves the visible document
   useEffect(() => {
+    const canvas = canvasRef.current;
+    const view = canvas?.ownerDocument.defaultView;
+    if (!canvas || !view) return;
+    const cancel = () => {
+      if (animIdRef.current === null) return;
+      view.cancelAnimationFrame(animIdRef.current);
+      animIdRef.current = null;
+      getSafe2dContext(canvas)?.clearRect(0, 0, LOGICAL_SIZE, LOGICAL_SIZE);
+    };
+    const onVisibilityChange = () => {
+      if (view.document.hidden) cancel();
+    };
+    view.document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      if (animIdRef.current !== null && typeof window !== "undefined") {
-        window.cancelAnimationFrame(animIdRef.current);
-        animIdRef.current = null;
-      }
+      view.document.removeEventListener("visibilitychange", onVisibilityChange);
+      cancel();
     };
   }, []);
 

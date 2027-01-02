@@ -1,3 +1,4 @@
+import { pullRequestArtifactDocument } from "@cheche/shared/pullRequestArtifact";
 import { describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { AtomRegistry } from "effect/reactivity";
@@ -14,9 +15,22 @@ import {
 import {
   changeRequestReferenceAutolinker,
   resolveChangeRequestMediaUrl,
+  resolveRelativeArtifactLink,
 } from "./pullRequestReferences.ts";
 
 const definitionParser = unified().use(remarkParse).use(remarkGfm);
+
+type ProseSegment = Extract<PullRequestBodySegment, { kind: "markdown" }>;
+
+function extractProse(segments: ReadonlyArray<PullRequestBodySegment>): ProseSegment[] {
+  return segments.flatMap((segment) =>
+    segment.kind === "markdown"
+      ? [segment]
+      : segment.kind === "table"
+        ? segment.rows.flat().flatMap((cell) => extractProse(cell.segments))
+        : [],
+  );
+}
 
 // The finder a client passes: each first definition, joined onto one line out of its quote.
 const split = (body: string) =>
@@ -58,16 +72,7 @@ describe("pull request body segmentation", () => {
   it("places each prose run at its offset in the body, including inside a media table", () => {
     const body =
       '\n\n- [ ] Before\r\n\nhttps://example.com/shot.png\n\n\n<video controls>\n  <source src="https://example.com/a.mp4">\n</video>\n    - [ ] code\n- [x] After\n\r\n<table>\r\n<tr><td>\r\n\r\n- [ ] In a cell\r\n\r\n</td><td>\r\n\r\nhttps://example.com/b.mp4\r\n\r\n</td></tr>\r\n</table>\r\n- [ ] Last\n';
-    type Prose = Extract<PullRequestBodySegment, { kind: "markdown" }>;
-    const prose = (segments: ReadonlyArray<PullRequestBodySegment>): Prose[] =>
-      segments.flatMap((segment) =>
-        segment.kind === "markdown"
-          ? [segment]
-          : segment.kind === "table"
-            ? segment.rows.flat().flatMap((cell) => prose(cell.segments))
-            : [],
-      );
-    const runs = prose(split(body));
+    const runs = extractProse(split(body));
     expect(runs.map((segment) => segment.text)).toEqual([
       "- [ ] Before",
       "    - [ ] code\n- [x] After",
@@ -220,14 +225,12 @@ describe("pull request body segmentation", () => {
     }
   });
 
-  it.each([["a whitespace run inside a line", `a${" ".repeat(1_000_000)}b`]])(
-    "splits %s in one pass",
-    (_case, body) => {
-      expect(split(body)).toEqual([
-        { id: "markdown:0", kind: "markdown", text: body, sourceOffset: 0 },
-      ]);
-    },
-  );
+  it("splits a long whitespace run inside a line in one pass", () => {
+    const body = `a${" ".repeat(1_000_000)}b`;
+    expect(split(body)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: body, sourceOffset: 0 },
+    ]);
+  });
 
   it("refuses a non-http source rather than making a link out of it", () => {
     const body = '<video src="javascript:alert(1)"></video>';
@@ -271,18 +274,9 @@ describe("extensionless pull request media", () => {
 describe("reference links around lifted media", () => {
   const recording =
     "https://github.com/user-attachments/assets/2f8c1a90-1b2c-4d5e-8f90-abcdef123456";
-  const parser = unified().use(remarkParse).use(remarkGfm);
-  const prose = (segments: ReadonlyArray<PullRequestBodySegment>): string[] =>
-    segments.flatMap((segment) =>
-      segment.kind === "markdown"
-        ? [segment.text]
-        : segment.kind === "table"
-          ? segment.rows.flat().flatMap((cell) => prose(cell.segments))
-          : [],
-    );
   // Each segment renders as its own document; the first definition of a label wins, as in mdast-util-to-hast.
   const referenceLinks = (body: string) =>
-    prose(split(body)).flatMap((text) => {
+    extractProse(split(body)).flatMap(({ text }) => {
       const definitions = new Map<string, string>();
       const references: Array<{ identifier: string; text: string }> = [];
       const visit = (node: Root | RootContent) => {
@@ -297,16 +291,12 @@ describe("reference links around lifted media", () => {
         }
         if ("children" in node) node.children.forEach(visit);
       };
-      visit(parser.parse(text));
+      visit(definitionParser.parse(text));
       return references.map((reference) => [reference.text, definitions.get(reference.identifier)]);
     });
 
-  it.each([
-    [
-      "use, then media, then definition",
-      `See [the docs][guide].\n\n${recording}\n\n[guide]: https://example.com/docs`,
-    ],
-  ])("resolves a reference defined across a video: %s", (_case, body) => {
+  it("resolves a reference defined across a video", () => {
+    const body = `See [the docs][guide].\n\n${recording}\n\n[guide]: https://example.com/docs`;
     expect(referenceLinks(body)).toEqual([["the docs", "https://example.com/docs"]]);
   });
 });
@@ -332,14 +322,12 @@ describe("media on custom hosts", () => {
     expect(segment?.kind === "attachment" ? segment.label : null).toBe(label);
   });
 
-  it.each(["[Open report](https://example.com/report?file=demo.mp4)"])(
-    "keeps %s a link when not a standalone media link",
-    (body) => {
-      expect(split(body)).toEqual([
-        { id: "markdown:0", kind: "markdown", text: body, sourceOffset: 0 },
-      ]);
-    },
-  );
+  it("keeps a query-string media link as a link when not a standalone media link", () => {
+    const body = "[Open report](https://example.com/report?file=demo.mp4)";
+    expect(split(body)).toEqual([
+      { id: "markdown:0", kind: "markdown", text: body, sourceOffset: 0 },
+    ]);
+  });
 
   it("keeps inline links and media examples in code as prose", () => {
     const body =
@@ -392,6 +380,15 @@ describe("change request reference autolinks", () => {
   });
 });
 
+it("resolves relative links against the open report and leaves absolute links to the app", () => {
+  const url = "https://github.com/acme/web/pull/7/artifacts/3";
+  expect(resolveRelativeArtifactLink("#results", url)).toBe(`${url}#results`);
+  expect(resolveRelativeArtifactLink("./4", url)).toBe(
+    "https://github.com/acme/web/pull/7/artifacts/4",
+  );
+  expect(resolveRelativeArtifactLink("https://github.com/acme/web/pull/8", url)).toBeNull();
+});
+
 describe("change request media urls", () => {
   // regression: GitCafe's `/api/attachments/<id>` uploads rendered as missing local files
   it.each([
@@ -402,4 +399,24 @@ describe("change request media urls", () => {
       resolveChangeRequestMediaUrl(url, "https://git.cafe/Oliver649453661/checode/pulls/31251"),
     ).toBe(expected);
   });
+
+  // regression: images written relative to a GitHub pull request page rendered as missing local files
+  it("resolves GitHub's page-relative links against the pull request", () => {
+    expect(
+      resolveChangeRequestMediaUrl(
+        "../blob/abc123/shot.png?raw=true",
+        "https://github.com/acme/web/pull/7",
+      ),
+    ).toBe("https://github.com/acme/web/blob/abc123/shot.png?raw=true");
+  });
+});
+
+it("contains untrusted artifact HTML in a network-isolated frame or an escaped source view", () => {
+  const payload = '"></iframe><script>fetch("https://example.test")</script>';
+  const preview = pullRequestArtifactDocument(payload, true);
+  expect(preview).toContain('sandbox="allow-scripts"');
+  expect(preview).not.toContain("allow-same-origin");
+  expect(preview).toContain("default-src 'none'");
+  expect(preview).not.toContain("<script>");
+  expect(pullRequestArtifactDocument(payload, false)).not.toContain("<iframe");
 });

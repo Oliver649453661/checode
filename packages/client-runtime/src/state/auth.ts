@@ -12,7 +12,7 @@ import { WS_METHODS } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { subscribe } from "../rpc/client.ts";
@@ -83,6 +83,21 @@ function projectAuthAccessSnapshot(
     payload: snapshot,
   };
   return [snapshot, [projected]];
+}
+
+/**
+ * Asks for the access snapshot again and returns the one held until the answer arrives. Every
+ * other snapshot from then on was read after this call.
+ */
+export function rereadAuthAccess<E>(
+  registry: AtomRegistry.AtomRegistry,
+  atom: Atom.Atom<AsyncResult.AsyncResult<AuthAccessStreamEvent, E>>,
+): AuthAccessSnapshot | null {
+  const held = registry.get(atom);
+  const stale =
+    AsyncResult.isSuccess(held) && held.value.type === "snapshot" ? held.value.payload : null;
+  registry.refresh(atom);
+  return stale;
 }
 
 /** Access management runs on the chosen environment with this client's own session there. */

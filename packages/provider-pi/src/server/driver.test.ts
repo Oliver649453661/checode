@@ -1,15 +1,22 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@cheche/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@cheche/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -50,6 +57,7 @@ const personalSkill = {
 
 const makePiSpawner = Effect.fnUntraced(function* (
   discovery: { readonly state?: unknown; readonly models?: ReadonlyArray<unknown> } = {},
+  missing?: () => boolean,
 ) {
   const pendingCommand = yield* Deferred.make<void>();
   const launches: Array<ChildProcess.StandardCommand> = [];
@@ -59,6 +67,14 @@ const makePiSpawner = Effect.fnUntraced(function* (
       if (!ChildProcess.isStandardCommand(command)) return yield* Effect.die("Unexpected pipeline");
       launches.push(command);
       const version = command.args.includes("--version");
+      if (version && missing?.())
+        return yield* PlatformError.systemError({
+          _tag: "NotFound",
+          module: "ChildProcess",
+          method: "spawn",
+          pathOrDescriptor: command.command,
+          cause: { code: "ENOENT" },
+        });
       const stdout = yield* Queue.unbounded<Uint8Array>();
       const cwd = command.options.cwd;
       return ChildProcessSpawner.makeHandle({
@@ -233,42 +249,72 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
     }),
   );
 
-  it.effect.each([true])(
-    "limits discovered thinking defaults to the known active model, known=%s",
-    (known) =>
-      Effect.gen(function* () {
-        const { spawner } = yield* makePiSpawner({
-          state: {
-            thinkingLevel: "high",
-            ...(known ? { model: { provider: "test", id: "model" } } : {}),
-          },
-          models: [
-            { provider: "test", id: "model", reasoning: true },
-            { provider: "other", id: "model", reasoning: true },
-            { provider: "test", id: "other", reasoning: true },
-          ],
+  it.effect("limits discovered thinking defaults to the known active model", () =>
+    Effect.gen(function* () {
+      const { spawner } = yield* makePiSpawner({
+        state: {
+          thinkingLevel: "high",
+          model: { provider: "test", id: "model" },
+        },
+        models: [
+          { provider: "test", id: "model", reasoning: true },
+          { provider: "other", id: "model", reasoning: true },
+          { provider: "test", id: "other", reasoning: true },
+        ],
+      });
+      const instance = yield* create().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      yield* instance.snapshot.refresh;
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      assert.deepEqual(
+        snapshot.models.map((model) => [
+          model.slug,
+          (model.capabilities?.optionDescriptors ?? []).flatMap((descriptor) =>
+            descriptor.type === "select"
+              ? descriptor.options.filter((option) => option.isDefault).map((option) => option.id)
+              : [],
+          ),
+        ]),
+        [
+          ["default", ["high"]],
+          ["test/model", ["high"]],
+          ["other/model", []],
+          ["test/other", []],
+        ],
+      );
+    }),
+  );
+
+  it.effect("recovers uninstalled Pi on interval and skips probes while ready or signed out", () =>
+    Effect.gen(function* () {
+      let missing = true;
+      const a = yield* makePiSpawner({}, () => missing);
+      const b = yield* makePiSpawner({ models: [] });
+      const [S, H] = [ChildProcessSpawner.ChildProcessSpawner, ProviderHost.ProviderHost];
+      const bg = { ...(yield* H), shouldRunBackgroundWork: () => Effect.succeed(true) };
+      const [inst, unauth] = yield* Effect.all([
+        create().pipe(Effect.provideService(S, a.spawner)),
+        create().pipe(Effect.provideService(S, b.spawner)),
+      ]).pipe(Effect.provideService(H, bg));
+      const wait = (s: typeof inst.snapshot, ok: (v: ServerProvider) => boolean, adj = false) =>
+        Effect.gen(function* () {
+          const f = yield* s.streamChanges.pipe(
+            Stream.filter(ok),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          if (adj) yield* TestClock.adjust("5 minutes");
+          yield* ok(yield* s.getSnapshot) ? Fiber.interrupt(f) : Fiber.join(f);
         });
-        const instance = yield* create().pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        );
-        yield* instance.snapshot.refresh;
-        const snapshot = yield* instance.snapshot.getSnapshot;
-        assert.deepEqual(
-          snapshot.models.map((model) => [
-            model.slug,
-            (model.capabilities?.optionDescriptors ?? []).flatMap((descriptor) =>
-              descriptor.type === "select"
-                ? descriptor.options.filter((option) => option.isDefault).map((option) => option.id)
-                : [],
-            ),
-          ]),
-          [
-            ["default", []],
-            ["test/model", known ? ["high"] : []],
-            ["other/model", []],
-            ["test/other", []],
-          ],
-        );
-      }),
+      yield* wait(inst.snapshot, (s) => !s.installed);
+      yield* wait(unauth.snapshot, (s) => s.auth.status === "unauthenticated");
+      missing = false;
+      yield* wait(inst.snapshot, (s) => s.status === "ready", true);
+      const counts = [a.launches.length, b.launches.length];
+      yield* TestClock.adjust("15 minutes");
+      yield* Effect.yieldNow;
+      assert.deepEqual([a.launches.length, b.launches.length], counts);
+    }).pipe(Effect.scoped),
   );
 });

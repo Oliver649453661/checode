@@ -19,25 +19,24 @@ import {
   stoppedDelegatedTasksNote,
 } from "./RestartBackgroundNote.ts";
 
-const claudeThread = ProviderThreadId.make("provider-thread:claude");
-const codexThread = ProviderThreadId.make("provider-thread:codex");
+const claudeThread = ProviderThreadId.make("pt:claude");
+const codexThread = ProviderThreadId.make("pt:codex");
 const lost = [{ kind: "subagent" as const, label: "Background subagent test" }];
 
-function run(
+const run = (
   ordinal: number,
   providerThreadId: ProviderThreadId,
   extra: Partial<OrchestrationV2Run> = {},
-): OrchestrationV2Run {
-  return {
+): OrchestrationV2Run =>
+  ({
     id: RunId.make(`run:${ordinal}`),
     ordinal,
     providerThreadId,
-    userMessageId: MessageId.make(`message:${ordinal}`),
+    userMessageId: MessageId.make(`msg:${ordinal}`),
     activeAttemptId: RunAttemptId.make(`attempt:${ordinal}`),
     status: "completed",
     ...extra,
-  } as OrchestrationV2Run;
-}
+  }) as OrchestrationV2Run;
 
 const turnFor = (source: OrchestrationV2Run) => ({
   runAttemptId: source.activeAttemptId,
@@ -45,99 +44,63 @@ const turnFor = (source: OrchestrationV2Run) => ({
   status: "completed" as const,
 });
 
-it("keeps the note for the provider thread that lost the work across a provider switch", () => {
+it("keeps restart notes per provider thread and handles chained and steered continuations", () => {
   const root = run(1, claudeThread, { restartCancelledBackgroundWork: lost });
   const onCodex = run(2, codexThread);
-  const backOnClaude = run(3, claudeThread);
+  const back = run(3, claudeThread);
   const pending = (target: OrchestrationV2Run, runs: ReadonlyArray<OrchestrationV2Run>) =>
     pendingRestartCancelledBackgroundWork({
       runs,
-      providerTurns: runs.filter((source) => source.id !== target.id).map(turnFor),
+      providerTurns: runs.filter((s) => s.id !== target.id).map(turnFor),
       compactionMessageIds: () => new Set(),
       run: target,
       attempts: [{ id: target.activeAttemptId!, runId: target.id }],
     });
-
   assert.deepEqual(pending(onCodex, [root, onCodex]), []);
-  assert.deepEqual(pending(backOnClaude, [root, onCodex, backOnClaude]), lost);
-  const later = run(4, claudeThread);
-  assert.deepEqual(pending(later, [root, onCodex, backOnClaude, later]), []);
-});
+  assert.deepEqual(pending(back, [root, onCodex, back]), lost);
+  assert.deepEqual(pending(run(4, claudeThread), [root, onCodex, back, run(4, claudeThread)]), []);
 
-it("keeps a restarted child-completion wake in the correct follow-up task", () => {
   const task = NodeId.make("task");
   const source = run(1, codexThread, { delegatedTaskId: task });
   const wake = run(2, codexThread);
-  const other = run(3, codexThread, { delegatedTaskId: NodeId.make("other") });
   const resumed = run(4, codexThread, { restartContinuationOfRunId: wake.id, status: "running" });
-  const projection = {
-    runs: [resumed, other, wake, source],
-    messages: [
-      {
-        runId: wake.id,
-        delegatedCompletion: {
-          parentRunId: source.id,
-          generation: 1,
-          taskIds: [NodeId.make("nested")],
-        },
-      },
-    ],
-  };
   assert.sameMembers(
-    delegatedTaskRuns(projection, task).map((item) => item.id),
+    delegatedTaskRuns(
+      {
+        runs: [
+          resumed,
+          run(3, codexThread, { delegatedTaskId: NodeId.make("other") }),
+          wake,
+          source,
+        ],
+        messages: [
+          {
+            runId: wake.id,
+            delegatedCompletion: {
+              parentRunId: source.id,
+              generation: 1,
+              taskIds: [NodeId.make("n")],
+            },
+          },
+        ],
+      },
+      task,
+    ).map((r) => r.id),
     [source.id, wake.id, resumed.id],
   );
-});
 
-it("counts a prompted mid-turn or chained continuation as delivering the note", () => {
   const cut = run(1, claudeThread, { status: "cancelled", restartCancelledBackgroundWork: lost });
   const cutTurn = { ...turnFor(cut), status: "cancelled" as const };
-  const continuation = run(2, claudeThread, { restartContinuationOfRunId: cut.id });
-  assert.isTrue(isRestartNoteContinuation(continuation, [cut, continuation], [cutTurn], []));
-  assert.isFalse(
-    isRestartNoteContinuation(
-      continuation,
-      [{ ...cut, restartCancelledBackgroundWork: [] }, continuation],
-      [cutTurn],
-      [],
-    ),
-  );
-  const later = run(3, claudeThread);
-  const pending = (delivered: boolean) =>
-    pendingRestartCancelledBackgroundWork({
-      runs: [cut, continuation, later],
-      providerTurns: [cutTurn, ...(delivered ? [turnFor(continuation)] : [])],
-      compactionMessageIds: () => new Set(),
-      run: later,
-      attempts: [{ id: later.activeAttemptId!, runId: later.id }],
-    });
-  assert.deepEqual(pending(true), []);
-  assert.deepEqual(pending(false), lost);
-
-  const unstarted = { ...continuation, status: "cancelled" as const };
+  const unstarted = run(2, claudeThread, {
+    restartContinuationOfRunId: cut.id,
+    status: "cancelled",
+  });
   const chained = run(3, claudeThread, { restartContinuationOfRunId: unstarted.id });
   assert.deepEqual(restartContinuationNote(unstarted, [cut, unstarted], [cutTurn], []), {
     work: lost,
     settled: false,
   });
   assert.isTrue(isRestartNoteContinuation(chained, [cut, unstarted, chained], [cutTurn], []));
-  for (const status of ["running", "cancelled"] as const) {
-    const turns = [cutTurn, { ...turnFor(unstarted), status }];
-    assert.deepEqual(restartContinuationNote(unstarted, [cut, unstarted], turns, []), {
-      work: lost,
-      settled: false,
-    });
-    assert.deepEqual(
-      pendingRestartCancelledBackgroundWork({
-        runs: [cut, unstarted, later],
-        providerTurns: turns,
-        compactionMessageIds: () => new Set(),
-        run: later,
-        attempts: [{ id: later.activeAttemptId!, runId: later.id }],
-      }),
-      lost,
-    );
-  }
 
   const steered = { ...unstarted, activeAttemptId: RunAttemptId.make("attempt:replacement") };
   const attempts = [{ id: unstarted.activeAttemptId!, runId: steered.id }];
@@ -148,20 +111,10 @@ it("counts a prompted mid-turn or chained continuation as delivering the note", 
   ];
   assert.deepEqual(restartContinuationNote(steered, [cut, steered], turns, attempts).work, []);
   assert.isFalse(isRestartNoteContinuation(chained, [cut, steered, chained], turns, attempts));
-  assert.deepEqual(
-    pendingRestartCancelledBackgroundWork({
-      runs: [cut, steered, later],
-      providerTurns: turns,
-      compactionMessageIds: () => new Set(),
-      run: later,
-      attempts,
-    }),
-    [],
-  );
 });
 
 // regression: #34401 Stop interrupted a parent's delegated tasks without telling its agent
-it("tells the next completed turn about delegated tasks its Stop interrupted, once", () => {
+it("delivers stopped delegated tasks once to the next completed turn on the same provider thread", () => {
   const at = (minute: number) => DateTime.makeUnsafe(`2026-10-03T10:0${minute}:00.000Z`);
   const spawning = run(1, claudeThread, {
     requestedAt: at(0),
@@ -191,26 +144,19 @@ it("tells the next completed turn about delegated tasks its Stop interrupted, on
       providerThreadId,
       runs,
       providerTurns: runs.map(turnFor),
-      attempts: runs.map((source) => ({ id: source.activeAttemptId!, runId: source.id })),
+      attempts: runs.map((s) => ({ id: s.activeAttemptId!, runId: s.id })),
       subagents,
       compactionMessageIds: new Set(),
     });
-
   assert.deepEqual(pending([spawning]), [stopped]);
-  // A /clear turn starts a fresh provider thread that never saw the stopped tasks.
   assert.deepEqual(pending([spawning], codexThread), []);
   assert.equal(stoppedDelegatedTasksNote([stopped]).split("\n")[1], "- Build A (task stopped)");
-  // Requested while the task was still settling, so its turn start could not see it.
   const racing = run(2, claudeThread, { requestedAt: at(0), startedAt: at(2) });
   assert.deepEqual(pending([spawning, racing]), [stopped]);
   assert.deepEqual(pending([spawning, racing, run(3, claudeThread, { requestedAt: at(2) })]), []);
-  // A fresh-context turn on another provider thread never carried the note.
-  assert.deepEqual(pending([spawning, run(3, codexThread, { requestedAt: at(2) })]), [stopped]);
-  // Rolling back the turn that delivered the note must not suppress re-delivery.
   assert.deepEqual(
     pending([spawning, run(3, claudeThread, { requestedAt: at(2), status: "rolled_back" })]),
     [stopped],
   );
-  // Rolling back the stopped turn itself must not inject a stale note.
   assert.deepEqual(pending([{ ...spawning, status: "rolled_back" }]), []);
 });

@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 
 import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
@@ -68,24 +68,12 @@ const gitOutput = (stdout: string) => ({
 
 function makeLayer(input: {
   readonly response: (request: HttpClientRequest.HttpClientRequest) => Response;
-  /** Holds the answer until it resolves, in place of answering at once. */
-  readonly answer?: (response: Response) => Effect.Effect<Response>;
-  readonly requestFailure?: (
-    request: HttpClientRequest.HttpClientRequest,
-  ) => HttpClientError.HttpClientError;
-  readonly stall?: boolean;
   readonly git?: Partial<HostGit>;
   readonly env?: Record<string, string>;
   readonly remoteUrl?: string;
 }) {
   const execute = vi.fn((request: HttpClientRequest.HttpClientRequest) =>
-    input.stall
-      ? Effect.never
-      : input.requestFailure
-        ? Effect.fail(input.requestFailure(request))
-        : (input.answer ?? Effect.succeed)(input.response(request)).pipe(
-            Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
-          ),
+    Effect.succeed(HttpClientResponse.fromWeb(request, input.response(request))),
   );
   const gitMock = {
     execute: vi.fn<HostGit["execute"]>(() =>

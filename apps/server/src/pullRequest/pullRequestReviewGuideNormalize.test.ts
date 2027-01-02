@@ -70,7 +70,7 @@ describe("parseReviewGuideChange", () => {
 });
 
 describe("normalizeReviewGuide", () => {
-  it("clamps excerpts to changed lines, merges touching ones, and caps their length", () => {
+  it("clamps excerpts to changed lines and merges touching ones", () => {
     const result = normalizeReviewGuide(
       guide({
         stops: [

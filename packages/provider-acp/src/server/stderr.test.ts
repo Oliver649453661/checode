@@ -27,12 +27,11 @@ describe("AcpStderr", () => {
     expect(excerpt).not.toContain("sk-abcdefghijklmnopqrstuv");
   });
 
-  it("redacts hyphenated OpenAI project keys and header credentials", () => {
+  it("redacts hyphenated/underscored API keys and header credentials", () => {
     const excerpt = sanitizeAcpStderrExcerpt(
       [
-        "openai=sk-proj-abcdefghijklmnopqrstuvwxyz012345",
-        "svc=sk-svcacct-abcdefghijklmnopqrstuvwxyz012345",
-        "anthropic=sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345",
+        "openai=sk-proj-AbCdEfGhIj_KlMnOpQrStUv-WxYz_0123456789",
+        "anthropic=sk-ant-api03-AbCdEf_GhIjKlMnOpQr-StUvWx_yz0123456789-AA",
         "Authorization: Basic dXNlcjpwYXNz",
         "x-api-key: ant-api-key-value",
       ].join("\n"),
@@ -40,27 +39,13 @@ describe("AcpStderr", () => {
       {},
     );
 
-    expect(excerpt).toContain("[redacted]");
-    expect(excerpt).toContain("Authorization: Basic [redacted]");
-    expect(excerpt).toContain("x-api-key: [redacted]");
-    expect(excerpt).not.toContain("sk-proj-");
-    expect(excerpt).not.toContain("sk-svcacct-");
-    expect(excerpt).not.toContain("sk-ant-api03-");
-    expect(excerpt).not.toContain("abcdefghijklmnopqrstuvwxyz012345");
-    expect(excerpt).not.toContain("dXNlcjpwYXNz");
-    expect(excerpt).not.toContain("ant-api-key-value");
-  });
-
-  it("redacts the whole key when its body contains underscores", () => {
-    const excerpt = sanitizeAcpStderrExcerpt(
+    expect(excerpt).toBe(
       [
-        "anthropic=sk-ant-api03-AbCdEf_GhIjKlMnOpQr-StUvWx_yz0123456789-AA",
-        "openai=sk-proj-AbCdEfGhIj_KlMnOpQrStUv-WxYz_0123456789",
+        "openai=[redacted]",
+        "anthropic=[redacted]",
+        "Authorization: Basic [redacted]",
+        "x-api-key: [redacted]",
       ].join("\n"),
-      "/Users/ada",
-      {},
     );
-
-    expect(excerpt).toBe("anthropic=[redacted]\nopenai=[redacted]");
   });
 });

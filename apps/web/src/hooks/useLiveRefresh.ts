@@ -40,8 +40,19 @@ function shouldRefreshOnInterval(input: {
   );
 }
 
+const MAX_TRACKED_REFRESH_VIEWS = 500;
 // Survive remounts so returning to a view does not make fresh reads look overdue.
 const lastRefreshedAtByView = new Map<string, number>();
+
+function recordViewRefreshedAt(viewId: string, timestamp: number): void {
+  if (lastRefreshedAtByView.has(viewId)) lastRefreshedAtByView.delete(viewId);
+  lastRefreshedAtByView.set(viewId, timestamp);
+  while (lastRefreshedAtByView.size > MAX_TRACKED_REFRESH_VIEWS) {
+    const oldest = lastRefreshedAtByView.keys().next().value;
+    if (oldest === undefined) break;
+    lastRefreshedAtByView.delete(oldest);
+  }
+}
 
 let lastInteractedAt = 0;
 const interactionWatchers = new Set<() => void>();
@@ -93,7 +104,7 @@ export function useLiveRefresh(
     refreshOnShow = false,
   } = options;
   const runRefresh = useEffectEvent((viewId: string, now: number) => {
-    if (refresh !== null && refresh() !== false) lastRefreshedAtByView.set(viewId, now);
+    if (refresh !== null && refresh() !== false) recordViewRefreshedAt(viewId, now);
   });
   const fallbackViewId = useId();
   const viewId = key ?? fallbackViewId;
@@ -111,7 +122,7 @@ export function useLiveRefresh(
         // A refreshOnShow view's first read may have been skipped; seeding here would fake one.
         if (refreshOnShow) {
           if (visible()) read(now);
-        } else lastRefreshedAtByView.set(viewId, now);
+        } else recordViewRefreshedAt(viewId, now);
         return;
       }
       if (shouldRefreshOnArrival({ visible: visible(), now, lastRefreshedAt })) read(now);

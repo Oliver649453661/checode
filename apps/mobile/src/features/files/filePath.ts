@@ -2,8 +2,8 @@ import type { FilesystemEntryMetadata } from "@cheche/contracts";
 import { filePreviewDelimiter } from "@cheche/shared/delimitedPreview";
 import { joinPath, resolveMarkdownLinkPath, resolvePathLinkTarget } from "@cheche/shared/fileLinks";
 import {
-  isWorkspaceAudioPreviewPath,
-  isWorkspaceVideoPreviewPath,
+  isWorkspaceAudioPreviewPath as isAudioPreviewFile,
+  isWorkspaceVideoPreviewPath as isVideoPreviewFile,
 } from "@cheche/shared/filePreview";
 
 function isWindowsAbsolutePath(value: string): boolean {
@@ -106,13 +106,7 @@ export function resolveWorkspaceRelativeFilePath(
   return normalizeRelativePath(relativePath);
 }
 
-export function isVideoPreviewFile(path: string): boolean {
-  return isWorkspaceVideoPreviewPath(path);
-}
-
-export function isAudioPreviewFile(path: string): boolean {
-  return isWorkspaceAudioPreviewPath(path);
-}
+export { isAudioPreviewFile, isVideoPreviewFile };
 
 export function isSvgImagePreviewFile(path: string): boolean {
   return /\.svg$/i.test(path);

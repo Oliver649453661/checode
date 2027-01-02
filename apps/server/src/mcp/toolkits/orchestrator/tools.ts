@@ -152,7 +152,7 @@ const BackgroundWaitTool = Tool.make("che_background_wait", {
   parameters: Schema.Struct({
     taskIds: Schema.Array(TrimmedNonEmptyString).check(
       Schema.isMinLength(1),
-      Schema.isMaxLength(20),
+      Schema.isMaxLength(100),
     ),
     waiting: Schema.optional(Schema.Boolean),
   }),
@@ -242,7 +242,7 @@ const CreateThreadsTool = Tool.make("create_threads", {
 
 const ThreadListTool = Tool.make("che_thread_list", {
   description:
-    "List threads newest first, in one project or with `allProjects`. Page with `cursor`.",
+    "Project or `allProjects`, newest first. Page via `cursor`. `clientRequestId` finds your launch only. It may be pending.",
   parameters: OrchestratorMcpThreadListInput,
   success: OrchestratorMcpThreadListResult,
   failure: OrchestratorMcpFailure,

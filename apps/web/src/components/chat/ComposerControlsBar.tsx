@@ -3,6 +3,8 @@ import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
+import { useLayoutEffect } from "react";
+import { type StoreApi, useStore } from "zustand";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
@@ -85,8 +87,7 @@ export function ComposerControlsBar(props: {
   keybindings: ChatComposerProps["keybindings"];
   modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   terminalOpen: boolean;
-  modelPickerOpen: boolean;
-  onModelPickerOpenChange: (open: boolean) => void;
+  modelPickerOpen: StoreApi<boolean>;
   modelPickerIconClassName: string | undefined;
   getModelDisabledReason: ChatComposerProps["getModelDisabledReason"];
 }) {
@@ -131,10 +132,14 @@ export function ComposerControlsBar(props: {
     modelOptionsByInstance,
     terminalOpen,
     modelPickerOpen,
-    onModelPickerOpenChange,
     modelPickerIconClassName,
     getModelDisabledReason,
   } = props;
+  const pickerOpen = useStore(modelPickerOpen);
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- close the portaled picker before a hidden composer can leave it over another thread
+  useLayoutEffect(() => {
+    if (composerControlsHidden && pickerOpen) modelPickerOpen.setState(false);
+  }, [composerControlsHidden, pickerOpen, modelPickerOpen]);
   const accessMatchesDefault = compatibleRuntimeMode === defaultRuntimeMode;
   const {
     accessDisplay,
@@ -249,7 +254,7 @@ export function ComposerControlsBar(props: {
         />
       }
       terminalOpen={terminalOpen}
-      open={modelPickerOpen}
+      open={pickerOpen && !composerControlsHidden}
       instanceIndicatorBackground={
         composerControlsCollapsed
           ? "color-mix(in srgb, var(--chat-composer-glass-surface) var(--glass-opacity), transparent)"
@@ -258,7 +263,7 @@ export function ComposerControlsBar(props: {
       {...(modelPickerIconClassName
         ? { activeProviderIconClassName: modelPickerIconClassName }
         : {})}
-      onOpenChange={onModelPickerOpenChange}
+      onOpenChange={modelPickerOpen.setState}
       getModelDisabledReason={getModelDisabledReason}
       onOpenProviderSetup={onOpenProviderSetup}
       {...(onAddProvider ? { onAddProvider } : {})}

@@ -1,22 +1,58 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 import { assert, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
+import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+import * as GitHubCredentials from "./GitHubCredentials.ts";
+import * as GitHubQuota from "./GitHubQuota.ts";
+import * as GitHubRest from "./GitHubRest.ts";
 import { cascadeRebaseStack } from "./githubStackRebase.ts";
 
-const layer = Layer.mergeAll(
-  Layer.mock(GitHubAppAccess.GitHubAppAccess)({
-    credentialFor: () => Effect.succeed({ token: Redacted.make("token"), fingerprint: "fp" }),
+const hostLayer = TestSourceControlHost.layerWithRealGit();
+const unusedHttp = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }))),
+  ),
+);
+const credentials = Layer.succeed(
+  GitHubCredentials.GitHubCredentials,
+  GitHubCredentials.GitHubCredentials.of({
+    get: (host) =>
+      Effect.succeed({
+        host,
+        token: Redacted.make("token"),
+        source: "gh" as const,
+        fingerprint: "fp",
+      }),
+    saved: () => Effect.succeedNone,
+    fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+    invalidate: () => Effect.void,
   }),
-  TestSourceControlHost.layerWithRealGit(),
-).pipe(Layer.provideMerge(NodeServices.layer));
+);
+const layer = GitHubAppAccess.layer.pipe(
+  Layer.provideMerge(GitHubRest.layer),
+  Layer.provideMerge(
+    GitHubAppSignIn.layer.pipe(
+      Layer.provide(Layer.mergeAll(hostLayer, FeatureFlags.layerTest(), unusedHttp)),
+    ),
+  ),
+  Layer.provideMerge(
+    Layer.mergeAll(credentials, unusedHttp, GitHubQuota.layer, SourceControlRateLimit.layer),
+  ),
+  Layer.provideMerge(hostLayer),
+  Layer.provideMerge(NodeServices.layer),
+);
 
 const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;

@@ -1,6 +1,10 @@
 import { msg, T, useGT, useLocale, useMessages, Var } from "gt-react-native";
 import { managedCapabilityDenial } from "@cheche/client-runtime/contract-labels";
 import * as Dialog from "../../components/ui/Dialog";
+import {
+  SCHEDULED_TASK_TEMPLATES,
+  type ScheduledTaskTemplate,
+} from "@cheche/client-runtime/scheduled-task-templates";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
@@ -23,7 +27,6 @@ import {
   trimAsciiWhitespace,
 } from "@cheche/contracts";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
-import type { MenuAction } from "@react-native-menu/menu";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import {
   isAtomCommandInterrupted,
@@ -46,7 +49,7 @@ import {
 } from "@cheche/client-runtime/scheduled-task-worktree";
 import { scheduleTimeZoneLabel } from "@cheche/client-runtime/scheduled-task-time-zone";
 import type { MessageResolver } from "../../i18n/messages";
-import { useRef, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { useFocusEffect, useNavigation, usePreventRemove } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { AppState, Platform, Pressable, TextInput as RNTextInput, View } from "react-native";
@@ -80,11 +83,13 @@ import { ScheduledTaskPromptField } from "./components/ScheduledTaskPromptField"
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsSelectRow as SelectRow } from "./components/SettingsSelectRow";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 import {
   changeDraftProject,
   editDraft,
   parseIntervalMinutes,
+  scheduleDraftForTask,
   scheduledTaskDefaultModel,
   scheduleFromDraft,
   unbindDraftFromThread,
@@ -236,72 +241,6 @@ function FormField(props: {
   );
 }
 
-function SelectRow(props: {
-  readonly label: string;
-  readonly value: string;
-  readonly valueIcon?: ReactNode;
-  readonly actions: MenuAction[];
-  readonly onSelect: (id: string) => void;
-  readonly borderTop?: boolean;
-}) {
-  const gt = useGT();
-  const value = (
-    <View className="min-w-0 flex-1 flex-row items-center justify-end gap-2">
-      {props.valueIcon}
-      <Text
-        textRole="footnote"
-        className="shrink text-right text-foreground-muted"
-        numberOfLines={1}
-      >
-        {props.value}
-      </Text>
-    </View>
-  );
-  if (props.actions.length === 0) {
-    return (
-      <View
-        className={
-          props.borderTop
-            ? "min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3"
-            : "min-h-14 flex-row items-center gap-3 px-4 py-3"
-        }
-      >
-        <Text textRole="body" className="text-foreground">
-          {props.label}
-        </Text>
-        {value}
-      </View>
-    );
-  }
-  return (
-    <Menu
-      actions={props.actions}
-      onPressAction={({ nativeEvent }) => props.onSelect(nativeEvent.event)}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={gt`${{ label: props.label }}, ${{ value: props.value }}`}
-        className={
-          props.borderTop
-            ? "min-h-14 flex-row items-center gap-3 border-t border-border-subtle px-4 py-3 active:opacity-70"
-            : "min-h-14 flex-row items-center gap-3 px-4 py-3 active:opacity-70"
-        }
-      >
-        <Text textRole="body" className="text-foreground">
-          {props.label}
-        </Text>
-        {value}
-        <SymbolView
-          name="chevron.down"
-          size={14}
-          tintColorClassName="accent-chevron"
-          type="monochrome"
-        />
-      </Pressable>
-    </Menu>
-  );
-}
-
 function WebhookFilterRows(props: {
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   readonly disabled: boolean;
@@ -444,19 +383,33 @@ function PickerRow(props: {
 
 export function SettingsScheduledTasksRouteScreen() {
   const gt = useGT();
+  const m = useMessages();
   const [now, setNow] = useState(Date.now);
-  useFocusEffect(() => {
-    const updateNow = () => setNow(Date.now());
-    updateNow();
-    const timer = setInterval(updateNow, 60_000);
-    const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") updateNow();
-    });
-    return () => {
-      clearInterval(timer);
-      subscription.remove();
-    };
-  });
+  useFocusEffect(
+    useCallback(() => {
+      const updateNow = () => setNow(Date.now());
+      let timer: ReturnType<typeof setInterval> | null = null;
+      const start = () => {
+        updateNow();
+        if (timer === null) timer = setInterval(updateNow, 60_000);
+      };
+      const stop = () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+      };
+      if (AppState.currentState === "active") start();
+      const subscription = AppState.addEventListener("change", (state) => {
+        if (state === "active") start();
+        else stop();
+      });
+      return () => {
+        stop();
+        subscription.remove();
+      };
+    }, []),
+  );
   const { availableTargets, selectedTargets, selectedProjectKey, projectGroups } =
     useSettingsEnvironmentFilter();
   const selectedGroup = projectGroups.find((group) => group.key === selectedProjectKey);
@@ -464,7 +417,7 @@ export function SettingsScheduledTasksRouteScreen() {
     selectedTargets,
     selectedProjectKey === null ? null : selectedGroup,
   );
-  const { startEditor, resetEditor } = useScheduledTaskEditor();
+  const { startEditor, resetEditor, draftForEnvironment } = useScheduledTaskEditor();
   const navigation = useNavigation<NativeStackNavigationProp<ScheduledTaskRoutes>>();
   const insets = useSafeAreaInsets();
   const environmentMenu = useSettingsEnvironmentMenu();
@@ -518,6 +471,20 @@ export function SettingsScheduledTasksRouteScreen() {
                   draft: editDraft(task),
                 });
                 navigation.navigate("SettingsScheduledTaskEdit");
+              }}
+              onUseTemplate={(template) => {
+                startEditor({
+                  environmentId: environment.environmentId,
+                  environmentLabel: environment.label,
+                  draft: {
+                    ...draftForEnvironment(environment.environmentId),
+                    title: m(template.title),
+                    // English on purpose: the prompt is sent to the agent.
+                    prompt: template.description,
+                    schedule: scheduleDraftForTask(template),
+                  },
+                });
+                navigation.navigate("SettingsScheduledTaskNew");
               }}
             />
           ))
@@ -608,18 +575,23 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
       Dialog.alert(gt`Saving task`, gt`Wait for the task to finish saving before leaving.`);
       return;
     }
-    Dialog.alert(gt`Discard changes?`, gt`Your unsaved changes will be lost.`, [
-      { text: gt`Keep editing`, style: "cancel" },
-      {
-        text: gt`Discard changes`,
-        style: "destructive",
-        onPress: () => {
-          if (voiceInput.isBusy) voiceInput.cancel();
-          discardScheduledTaskEditor();
-          navigation.dispatch(data.action);
+    Dialog.alert(
+      gt`Discard changes?`,
+      gt`Your unsaved changes will be lost.`,
+      [
+        { text: gt`Keep editing`, style: "cancel" },
+        {
+          text: gt`Discard changes`,
+          style: "destructive",
+          onPress: () => {
+            if (voiceInput.isBusy) voiceInput.cancel();
+            discardScheduledTaskEditor();
+            navigation.dispatch(data.action);
+          },
         },
-      },
-    ]);
+      ],
+      { cancelable: true },
+    );
   });
   return (
     <SettingsScreen
@@ -774,7 +746,14 @@ function TaskForm({
   // Bound runs use the thread's current model, so the locked row shows that one.
   const shownSelection =
     draft.threadId === null ? draft.modelSelection : (boundThread?.modelSelection ?? null);
-  const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
+  // Includes hidden models so the row can name a task's model that was hidden later.
+  const modelOptions = buildModelOptions(
+    config,
+    null,
+    undefined,
+    draft.projectId,
+    shownSelection !== null,
+  );
   // Existing webhook tasks keep the option so they can still switch to a timer.
   const webhookDenial = managedCapabilityDenial(config?.managedPolicy, "webhookTasks", m);
   const canOperate = useAtomValue(
@@ -1589,11 +1568,13 @@ function EnvironmentTasks({
   now,
   projectIds,
   onEdit,
+  onUseTemplate,
 }: {
   readonly environment: SettingsTarget;
   readonly now: number;
   readonly projectIds: readonly ProjectId[] | null;
   readonly onEdit: (task: ScheduledTask) => void;
+  readonly onUseTemplate: (template: ScheduledTaskTemplate) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1670,9 +1651,14 @@ function EnvironmentTasks({
           <T>Loading tasks…</T>
         </Text>
       ) : visibleTasks?.length === 0 && !tasks.data.hasUnreadableTasks ? (
-        <Text className="p-4 text-base text-foreground-muted">
-          {projectIds === null ? gt`No scheduled tasks yet.` : gt`No tasks in this project.`}
-        </Text>
+        <>
+          <Text className="p-4 text-base text-foreground-muted">
+            {projectIds === null ? gt`No scheduled tasks yet.` : gt`No tasks in this project.`}
+          </Text>
+          {tasks.data.tasks.length === 0 && canOperate ? (
+            <ScheduledTaskTemplates onUseTemplate={onUseTemplate} />
+          ) : null}
+        </>
       ) : (
         visibleTasks?.map((task, index) => (
           <View
@@ -1782,5 +1768,49 @@ function EnvironmentTasks({
         ))
       )}
     </SettingsSection>
+  );
+}
+
+function ScheduledTaskTemplates({
+  onUseTemplate,
+}: {
+  readonly onUseTemplate: (template: ScheduledTaskTemplate) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <View className="border-t border-border-subtle">
+      <Text className="px-4 pt-3 text-sm font-che-medium text-foreground-muted">
+        <T>Start from an example</T>
+      </Text>
+      {SCHEDULED_TASK_TEMPLATES.map((template, index) => (
+        <View
+          key={template.id}
+          className={
+            index === 0
+              ? "flex-row items-center gap-2 px-4 py-3"
+              : "flex-row items-center gap-2 border-t border-border-subtle px-4 py-3"
+          }
+        >
+          <View className="min-w-0 flex-1 gap-1">
+            <Text textRole="body" className="text-foreground" numberOfLines={1}>
+              {m(template.title)}
+            </Text>
+            <Text className="text-sm text-foreground-muted" numberOfLines={2}>
+              {m(template.description)}
+            </Text>
+            <Text className="text-sm text-foreground-muted" numberOfLines={1}>
+              {m(template.badge)}
+            </Text>
+          </View>
+          <Button
+            label={gt`Use template`}
+            tone="text"
+            size="compact"
+            onPress={() => onUseTemplate(template)}
+          />
+        </View>
+      ))}
+    </View>
   );
 }

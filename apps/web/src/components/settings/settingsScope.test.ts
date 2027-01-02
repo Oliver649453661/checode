@@ -6,6 +6,7 @@ import type {
   SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
 import { resolveSettingsScope } from "./settingsScope";
+import { selectEnvironmentAxis, selectProjectAxis } from "./settingsScopeAxis";
 
 const laptopId = EnvironmentId.make("laptop");
 const serverId = EnvironmentId.make("server");
@@ -99,5 +100,14 @@ describe("settings scope resolution", () => {
       members: [],
       environmentIds: [],
     });
+  });
+
+  it("drops a checkout narrowing from older links when either axis changes", () => {
+    const checkout = { project: "app", checkout: "app@first", machine: "first" };
+    expect(selectEnvironmentAxis(checkout, "second")).toEqual({
+      project: "app",
+      machine: "second",
+    });
+    expect(selectProjectAxis(checkout, "app")).toEqual({ project: "app", machine: "first" });
   });
 });

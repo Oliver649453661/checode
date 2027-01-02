@@ -117,6 +117,18 @@ async function installAuthApi(input: {
   return testApi;
 }
 
+const DESKTOP_BOOTSTRAP_BRIDGE = {
+  getLocalEnvironmentBootstraps: () => [
+    {
+      id: "primary",
+      label: "Local",
+      httpBaseUrl: "http://localhost:3773",
+      wsBaseUrl: "ws://localhost:3773",
+      bootstrapToken: "desktop-bootstrap-token",
+    },
+  ],
+} as unknown as DesktopBridge;
+
 describe("resolveInitialServerAuthGateState", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -146,17 +158,7 @@ describe("resolveInitialServerAuthGateState", () => {
     });
 
     const testWindow = installTestBrowser("http://localhost/");
-    testWindow.desktopBridge = {
-      getLocalEnvironmentBootstraps: () => [
-        {
-          id: "primary",
-          label: "Windows",
-          httpBaseUrl: "http://localhost:3773",
-          wsBaseUrl: "ws://localhost:3773",
-          bootstrapToken: "desktop-bootstrap-token",
-        },
-      ],
-    } as unknown as DesktopBridge;
+    testWindow.desktopBridge = DESKTOP_BOOTSTRAP_BRIDGE;
 
     const { resolveInitialServerAuthGateState } = await import("./environments/primary");
 
@@ -192,17 +194,7 @@ describe("resolveInitialServerAuthGateState", () => {
     });
 
     const testWindow = installTestBrowser("http://localhost/");
-    testWindow.desktopBridge = {
-      getLocalEnvironmentBootstraps: () => [
-        {
-          id: "primary",
-          label: "Local",
-          httpBaseUrl: "http://localhost:3773",
-          wsBaseUrl: "ws://localhost:3773",
-          bootstrapToken: "desktop-bootstrap-token",
-        },
-      ],
-    } as unknown as DesktopBridge;
+    testWindow.desktopBridge = DESKTOP_BOOTSTRAP_BRIDGE;
 
     const { resolveInitialServerAuthGateState } = await import("./environments/primary");
 
@@ -214,21 +206,9 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
   });
 
-  it("takes a pairing token from the location hash and strips it immediately", async () => {
-    const testWindow = installTestBrowser("http://localhost/#token=pairing-token");
-    const { takePairingTokenFromUrl } = await import("./environments/primary");
-
-    expect(takePairingTokenFromUrl()).toBe("pairing-token");
-    expect(testWindow.location.hash).toBe("");
-    expect(testWindow.location.searchParams.get("token")).toBeNull();
-  });
-
-  it.each([
-    { suffix: "#token=replacement-token", cached: false },
-    { suffix: "#token=replacement-token", cached: true },
-  ])(
-    "re-pairs an authenticated browser with $suffix when cached=$cached",
-    async ({ suffix, cached }) => {
+  it.each([false, true])(
+    "re-pairs an authenticated browser via hash token when cached=%s",
+    async (cached) => {
       let scopes: AuthBrowserSessionResult["scopes"] = ["orchestration:read"];
       const testApi = await installAuthApi({
         session: () => ({ ...authenticatedSession(LOOPBACK_AUTH), scopes }),
@@ -252,7 +232,7 @@ describe("resolveInitialServerAuthGateState", () => {
         });
       }
 
-      testWindow.location = new URL(`http://localhost/pair${suffix}`);
+      testWindow.location = new URL("http://localhost/pair#token=replacement-token");
       await expect(resolveInitialServerAuthGateState()).resolves.toEqual({
         status: "requires-auth",
         auth: LOOPBACK_AUTH,
@@ -261,6 +241,8 @@ describe("resolveInitialServerAuthGateState", () => {
 
       const token = takePairingTokenFromUrl();
       expect(token).toBe("replacement-token");
+      expect(testWindow.location.hash).toBe("");
+      expect(testWindow.location.searchParams.get("token")).toBeNull();
       await submitServerAuthCredential(token!);
 
       expect(testApi.calls.browserSession).toEqual([{ credential: "replacement-token" }]);
@@ -274,7 +256,7 @@ describe("resolveInitialServerAuthGateState", () => {
     },
   );
 
-  it.each([false])("keeps rejected replacement pairing open when cached=%s", async (cached) => {
+  it("keeps rejected replacement pairing open without losing the existing session", async () => {
     const existingSession = {
       ...authenticatedSession(LOOPBACK_AUTH),
       scopes: ["orchestration:read"] as const,
@@ -301,9 +283,6 @@ describe("resolveInitialServerAuthGateState", () => {
       takePairingTokenFromUrl,
     } = await import("./environments/primary");
     const { fetchSessionState } = await import("./environments/primary/auth");
-    if (cached) {
-      await resolveInitialServerAuthGateState();
-    }
     testWindow.location = new URL("http://localhost/pair#token=invalid-replacement");
     const history = createBrowserHistory({
       window: {

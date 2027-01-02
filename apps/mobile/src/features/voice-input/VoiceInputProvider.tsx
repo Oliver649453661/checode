@@ -27,7 +27,13 @@ import { createLazyVoiceRecorder } from "./lazyVoiceRecorder";
 import { VOICE_WAVEFORM_SAMPLE_COUNT } from "./voiceInputMetering";
 import { VoiceInputSession } from "./voiceInputSession";
 import { createVoiceRecordingPermission } from "./voiceRecordingPermission";
-import { voiceRouteAtom } from "./voiceDestination";
+import { environmentCatalog } from "../../connection/catalog";
+import {
+  cloudVoiceConnectionAtom,
+  voiceConnectionAtom,
+  voiceGrantAtom,
+  voiceRouteAtom,
+} from "./voiceDestination";
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import {
   acquireAudioSession,
@@ -71,6 +77,24 @@ const voiceInputAvailableAtom = Atom.make((get) => {
   if (route) return route.transcriber !== null;
   const transcriber = get(localVoiceTranscriberAtom);
   return transcriber !== null && transcriber !== "checking";
+});
+
+/** True when on-device speech recognition is unavailable (e.g. China-ROM Android without GMS) but a connected server supports transcription. */
+const serverVoiceSetupAvailableAtom = Atom.make((get) => {
+  if (get(voiceGrantAtom) !== null) return false;
+  if (get(localVoiceTranscriberAtom) !== null) return false;
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  for (const [environmentId, entry] of catalog.entries) {
+    if (
+      entry.enabled &&
+      entry.unsupportedReason === undefined &&
+      (get(voiceConnectionAtom(environmentId)) !== null ||
+        get(cloudVoiceConnectionAtom(environmentId)) !== null)
+    ) {
+      return true;
+    }
+  }
+  return false;
 });
 
 /**
@@ -176,10 +200,13 @@ export const voiceInputAtom = Atom.make((get) => {
 export function useGlobalVoiceInput() {
   const { session, audioLevels } = useAtomValue(voiceInputAtom);
   const isTranscriberAvailable = useAtomValue(voiceInputAvailableAtom);
+  const needsServerVoiceSetup = useAtomValue(serverVoiceSetupAvailableAtom);
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   return {
     ...snapshot,
-    isAvailable: isTranscriberAvailable || getNativeShowcaseScene() !== null,
+    isAvailable:
+      isTranscriberAvailable || needsServerVoiceSetup || getNativeShowcaseScene() !== null,
+    needsServerVoiceSetup,
     audioLevels,
     isBusy: voiceInputBlocksSubmission(snapshot.state),
     session,

@@ -17,9 +17,9 @@ const MAX_BYTES = 1024 * 1024;
 // While another write waits, a shared transaction stops taking jobs after this long.
 const MAX_HOLD_NANOS = 100_000_000n;
 // A stream waiting this long ranks like a main thread, so subagents cannot starve.
-const STARVATION_MILLIS = 30_000;
+const STARVATION_MILLIS = 2_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
-const MAX_QUEUED = 4 * MAX_EVENTS;
+const MAX_QUEUED = 16 * MAX_EVENTS;
 // Zero-allocation conservative UTF-8 JSON byte estimator for the 1 MiB batch budget.
 // Strings use `Buffer.byteLength` for large payloads (>1 KiB) and exact/upper-bound length
 // for small strings, avoiding O(K * M) full JSON.stringify allocations on every streaming delta.
@@ -80,13 +80,26 @@ type Snapshot =
   | {
       readonly type: "plan.updated";
       readonly plan: { readonly id: string; readonly threadId: string };
+    }
+  | {
+      readonly type: "idle_flush";
+      readonly threadId: string;
+      readonly at: number;
     };
 const isSnapshot = (event: { readonly type: string }): event is Snapshot =>
   event.type === "node.updated" ||
   event.type === "message.updated" ||
   event.type === "turn_item.updated" ||
-  event.type === "plan.updated";
+  event.type === "plan.updated" ||
+  (event.type === "idle_flush" &&
+    "threadId" in event &&
+    typeof event.threadId === "string" &&
+    "at" in event &&
+    typeof event.at === "number");
 const snapshotEntity = (event: Snapshot) => {
+  if (event.type === "idle_flush") {
+    return { key: `idle_flush:${event.threadId}:${event.at}`, threadId: event.threadId };
+  }
   const entity =
     event.type === "node.updated"
       ? event.node

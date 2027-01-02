@@ -5,14 +5,29 @@ import { View } from "react-native";
 import { WebView } from "react-native-webview";
 import { useContentBottomInset, useContentTopInset } from "../../components/ui/useBarInset";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { useCutWebViewLoad } from "../../lib/useCutWebViewLoad";
 import { FilePreviewLoading, FilePreviewNotice } from "./FilePreviewFeedback";
 
-export function EpubFilePreview(props: { readonly uri: string | null; readonly name: string }) {
+export function EpubFilePreview(props: {
+  readonly uri: string | null;
+  readonly name: string;
+  readonly onLoad?: () => void;
+  readonly onLoadError?: () => void;
+}) {
   const gt = useGT();
   const header = useContentTopInset();
   const bottom = useContentBottomInset();
   const url = props.uri ? epubPreviewUrl(props.uri, props.name) : null;
   const [failed, setFailed] = useState(false);
+  const handleLoadError = () => {
+    setFailed(true);
+    props.onLoadError?.();
+  };
+  const cutLoad = useCutWebViewLoad(handleLoadError);
+  const handleWebViewError = () => {
+    cutLoad.handleLoadError();
+    handleLoadError();
+  };
   if (!props.uri) return <FilePreviewLoading message={gt`Loading file...`} />;
   if (!url || failed) {
     return (
@@ -52,9 +67,13 @@ export function EpubFilePreview(props: { readonly uri: string | null; readonly n
         onOpenWindow={(event) => {
           void tryOpenWebLink(event.nativeEvent.targetUrl, "file-preview");
         }}
-        onError={() => setFailed(true)}
+        onLoadStart={cutLoad.handleLoadStart}
+        onLoadProgress={cutLoad.handleLoadProgress}
+        onLoad={(event) => void (event.nativeEvent.loading || props.onLoad?.())}
+        onLoadEnd={cutLoad.handleLoadEnd}
+        onError={handleWebViewError}
         onHttpError={(event) => {
-          if (event.nativeEvent.url.split("#", 1)[0] === page) setFailed(true);
+          if (event.nativeEvent.url.split("#", 1)[0] === page) handleWebViewError();
         }}
         startInLoadingState
         renderLoading={() => <FilePreviewLoading message={gt`Loading file...`} />}

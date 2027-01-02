@@ -6,6 +6,7 @@ import {
 import { CursorSettings } from "../settings.ts";
 import type { SDKModel } from "@cursor/sdk";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -20,20 +21,30 @@ import { makeCursorAdapterV2, type CursorAdapterV2DriverEnv } from "./adapter.ts
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { buildInitialCursorProviderSnapshot, checkCursorProviderStatus } from "./status.ts";
 import * as CursorSdkCatalog from "./CursorSdkCatalog.ts";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  mergeEnvironmentVariables,
+  readEnvironmentValue,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-core/server/maintenanceResolver";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@cheche/provider-core/server/snapshotSettings";
+import { DEFAULT_CURSOR_API_ENDPOINT } from "./apiKey.ts";
+import { readCursorEnabledPlugins } from "./enabledPlugins.ts";
 import { probeCursorSkills } from "./skills.ts";
 import { makeCursorAuth } from "./auth.ts";
 import * as CursorCredentialStore from "./credentialStore.ts";
@@ -100,7 +111,15 @@ export const CursorDriver: ProviderDriver<
     const path = yield* Path.Path;
     const httpClient = yield* HttpClient.HttpClient;
     const sdkRunner = yield* CursorAgentSdk.CursorAgentSdkRunner;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const platform = yield* HostProcess.Platform;
+    const processEnv = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
+      environment,
+      hostEnvironment,
+    );
+    const apiKeyFromEnv = readEnvironmentValue(processEnv, "CURSOR_API_KEY", platform);
+    const apiEndpointFromEnv = readEnvironmentValue(processEnv, "CURSOR_API_ENDPOINT", platform);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -136,11 +155,12 @@ export const CursorDriver: ProviderDriver<
       instanceId,
       displayName: displayName ?? "Grok Build",
       enabled,
-      ...(processEnv.CURSOR_API_KEY ? { apiKey: processEnv.CURSOR_API_KEY } : {}),
+      ...(apiKeyFromEnv ? { apiKey: apiKeyFromEnv } : {}),
       store: credentials.store,
       credentialBinding: credentials.binding,
       onChanged: (signedIn): Effect.Effect<void, ProviderSetupError> =>
-        snapshot.refresh.pipe(
+        invalidatePlugins.pipe(
+          Effect.andThen(snapshot.refresh),
           Effect.flatMap((provider) =>
             !signedIn || provider.auth.status === "authenticated"
               ? Effect.void
@@ -155,6 +175,24 @@ export const CursorDriver: ProviderDriver<
           ),
         ),
     });
+    const endpoint = config.apiEndpoint?.trim() || apiEndpointFromEnv?.trim();
+    const [enabledPlugins, invalidatePlugins] = yield* Effect.cachedInvalidateWithTTL(
+      endpoint && endpoint.replace(/\/$/, "") !== DEFAULT_CURSOR_API_ENDPOINT
+        ? Effect.succeed([])
+        : auth.requireApiKey.pipe(
+            Effect.flatMap(readCursorEnabledPlugins),
+            Effect.tapError((error) =>
+              Effect.logDebug("Cursor plugin lookup unavailable", {
+                instanceId,
+                reason: error._tag,
+              }),
+            ),
+            Effect.provideService(HttpClient.HttpClient, httpClient),
+          ),
+      (exit) => (Exit.isSuccess(exit) ? "30 seconds" : "3 seconds"),
+    );
+    const readEnabledPlugins = enabledPlugins.pipe(Effect.orElseSucceed(() => []));
+
     const stampSnapshot: typeof stampIdentity = (draft) =>
       stampIdentity({
         ...draft,
@@ -173,6 +211,7 @@ export const CursorDriver: ProviderDriver<
     const orchestrationAdapter = yield* makeCursorAdapterV2({
       instanceId,
       environment: processEnv,
+      readEnabledPlugins,
       getModels: () => catalogModels,
       getSdkModels: () => catalogSdkModels,
     }).pipe(
@@ -222,15 +261,39 @@ export const CursorDriver: ProviderDriver<
       sdkRunner,
     );
 
+    // Build one CursorSdkCatalog per driver so its 30-minute model cache persists across checks.
+    const sdkCatalog = yield* CursorSdkCatalog.CursorSdkCatalog.pipe(
+      Effect.provide(CursorSdkCatalog.layer),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    const observedSdkCatalog = CursorSdkCatalog.CursorSdkCatalog.of({
+      // Untraced: CursorSdkCatalog.read already spans this call.
+      read: Effect.fnUntraced(function* (apiKey) {
+        catalogRejected = false;
+        const snapshot = yield* sdkCatalog.read(apiKey).pipe(
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              catalogRejected = error.status !== undefined && error.status < 500;
+            }),
+          ),
+        );
+        if (snapshot.models.length > 0) catalogSdkModels = snapshot.models;
+        return snapshot;
+      }),
+      ...(sdkCatalog.invalidate ? { invalidate: sdkCatalog.invalidate } : {}),
+    });
+
     const checkProvider = auth.readApiKey.pipe(
       Effect.orElseSucceed(() => undefined),
-      Effect.flatMap((apiKey) =>
-        checkCursorProviderStatus(
+      Effect.flatMap((apiKey) => {
+        const probeEnv = mergeEnvironmentVariables(
+          processEnv,
+          { CURSOR_API_KEY: apiKey },
+          platform,
+        );
+        return checkCursorProviderStatus(
           effectiveConfig,
-          {
-            ...processEnv,
-            CURSOR_API_KEY: apiKey,
-          },
+          probeEnv,
           auth.usesApiKey ? "api-key" : "browser",
         ).pipe(
           Effect.filterOrElse(
@@ -241,13 +304,12 @@ export const CursorDriver: ProviderDriver<
                 snapshot.auth.status === "authenticated"
               ),
             (snapshot) =>
-              readCursorUsageLimits(effectiveConfig, {
-                ...processEnv,
-                CURSOR_API_KEY: apiKey,
-              }).pipe(Effect.map((usageLimits) => ({ ...snapshot, usageLimits }))),
+              readCursorUsageLimits(effectiveConfig, probeEnv).pipe(
+                Effect.map((usageLimits) => ({ ...snapshot, usageLimits })),
+              ),
           ),
-        ),
-      ),
+        );
+      }),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
       Effect.map(stampSnapshot),
@@ -259,37 +321,17 @@ export const CursorDriver: ProviderDriver<
           }
         }),
       ),
-      Effect.provideServiceEffect(
-        CursorSdkCatalog.CursorSdkCatalog,
-        Effect.map(CursorSdkCatalog.CursorSdkCatalog, (catalog) =>
-          CursorSdkCatalog.CursorSdkCatalog.of({
-            // Untraced: CursorSdkCatalog.read already spans this call.
-            read: Effect.fnUntraced(function* (apiKey) {
-              catalogRejected = false;
-              const snapshot = yield* catalog.read(apiKey).pipe(
-                Effect.tapError((error) =>
-                  Effect.sync(() => {
-                    catalogRejected = error.status !== undefined && error.status < 500;
-                  }),
-                ),
-              );
-              if (snapshot.models.length > 0) catalogSdkModels = snapshot.models;
-              return snapshot;
-            }),
-          }),
-        ),
-      ),
-      Effect.provide(CursorSdkCatalog.layer),
+      Effect.provideService(CursorSdkCatalog.CursorSdkCatalog, observedSdkCatalog),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
     const checkUsageLimits = auth.readApiKey.pipe(
       Effect.orElseSucceed(() => undefined),
       Effect.flatMap((apiKey) =>
-        readCursorUsageLimits(effectiveConfig, {
-          ...processEnv,
-          CURSOR_API_KEY: apiKey,
-        }),
+        readCursorUsageLimits(
+          effectiveConfig,
+          mergeEnvironmentVariables(processEnv, { CURSOR_API_KEY: apiKey }, platform),
+        ),
       ),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
@@ -304,6 +346,9 @@ export const CursorDriver: ProviderDriver<
         buildInitialCursorProviderSnapshot(settings.provider).pipe(Effect.map(stampSnapshot)),
       checkProvider,
       checkUsageLimits,
+      refreshOnInterval: shouldRefreshProviderOnInterval,
+      recoverUsageOnInterval: true,
+      refreshUsageOnInterval: checkUsageLimits,
       retryCheckSoon: (provider) =>
         provider.enabled &&
         provider.status === "error" &&
@@ -329,13 +374,16 @@ export const CursorDriver: ProviderDriver<
       accentColor,
       enabled,
       auth: auth.controller,
+      invalidateCaches: invalidatePlugins.pipe(
+        Effect.andThen(sdkCatalog.invalidate ?? Effect.void),
+      ),
       snapshot,
       snapshotForCwd: (cwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot
           : Effect.all([
               snapshot.getSnapshot,
-              probeCursorSkills(cwd, processEnv).pipe(
+              probeCursorSkills(cwd, processEnv, readEnabledPlugins).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),
                 Effect.mapError(

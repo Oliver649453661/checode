@@ -2,21 +2,29 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { assert, describe, it } from "@effect/vitest";
-import * as Deferred from "effect/Deferred";
-import * as Queue from "effect/Queue";
+import { ProviderInstanceId } from "@cheche/contracts";
+import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CursorAccountReader from "./CursorAccountReader.ts";
+import * as CursorUsageAccounts from "./CursorUsageAccounts.ts";
 
 import { makeCursorAccountUsageReader } from "./accountUsage.ts";
-import type { CursorCredentialSource } from "./accountCache.ts";
+import {
+  CURSOR_ACCOUNT_CACHE_FILE_NAME,
+  decodeCursorAccountCaches,
+  type CursorCredentialSource,
+} from "./accountCache.ts";
 
 interface DashboardRequest {
   readonly url: string;
@@ -182,11 +190,11 @@ describe("Cursor account history", () => {
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect.each([{ exp: undefined, lifetime: "5 minutes" }] as const)(
-    "reuses discovery for $lifetime, invalidates rejected auth, and isolates API keys",
-    ({ exp, lifetime }) =>
+  it.effect(
+    "reuses discovery for 5 minutes, invalidates rejected auth, and isolates API keys",
+    () =>
       Effect.gen(function* () {
-        const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo", exp })).toString("base64url")}.signature`;
+        const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo" })).toString("base64url")}.signature`;
         const requests: string[] = [];
         let rejected = false;
         const client = dashboard(
@@ -212,7 +220,7 @@ describe("Cursor account history", () => {
           assert.isNull((yield* reader.read(credential, 0, 1781000000000)).error);
           assert.include(requests, "GetTeams");
           requests.length = 0;
-          yield* TestClock.adjust(lifetime);
+          yield* TestClock.adjust("5 minutes");
           yield* reader.read(credential, 0, 1781000000000);
           assert.include(requests, "GetTeams");
           requests.length = 0;
@@ -268,11 +276,27 @@ describe("Cursor account history", () => {
       Effect.gen(function* () {
         const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo", exp: 4102444800 })).toString("base64url")}.signature`;
         const credential = { kind: "apiKey", apiKey: accessToken } as const;
-        const truncated = yield* readAccountUsage(credential, 0, 1781000000000, async () =>
-          Response.json({ totalUsageEventsCount: 101, usageEventsDisplay: [] }),
-        );
-        assert.isNotNull(truncated.error);
-        assert.deepStrictEqual(truncated.records, []);
+        const event = {
+          timestamp: "1780000000000",
+          model: "gpt-5",
+          tokenUsage: { inputTokens: 1 },
+        };
+        for (const listedOnReread of [false, true]) {
+          let requests = 0;
+          const read = yield* Effect.forkChild(
+            readAccountUsage(credential, 0, 1781000000000, () =>
+              Response.json({
+                totalUsageEventsCount: 2,
+                usageEventsDisplay: ++requests > 1 && listedOnReread ? [event, event] : [event],
+              }),
+            ),
+          );
+          yield* TestClock.adjust("2 seconds");
+          const result = yield* Fiber.join(read);
+          assert.strictEqual(requests, 2);
+          assert.strictEqual(result.error === null, listedOnReread);
+          assert.lengthOf(result.records, listedOnReread ? 2 : 0);
+        }
         const denied = yield* readAccountUsage(
           credential,
           0,
@@ -335,75 +359,101 @@ describe("readCursorAccountUsage", () => {
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect.each([{ queued: false }])(
-    "reads concurrent pages in order with a full request deadline after queuing: $queued",
-    ({ queued }) =>
-      Effect.gen(function* () {
-        const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo" })).toString("base64url")}.signature`;
-        const started = yield* Queue.unbounded<void>();
-        const firstBatch = yield* Deferred.make<void>();
-        const secondBatch = yield* Deferred.make<void>();
-        let delayedRequests = 0;
-        let inFlight = 0;
-        let mostInFlight = 0;
-        const client = dashboard(
-          async ({ page }) => {
-            inFlight++;
-            mostInFlight = Math.max(mostInFlight, inFlight);
-            for (let turn = page; turn < 9; turn++) await Promise.resolve();
-            inFlight--;
-            return Response.json({
-              totalUsageEventsCount: 8001,
-              usageEventsDisplay: Array.from({ length: page === 9 ? 1 : 1000 }, (_, index) => ({
-                timestamp: String(1780000000000 + (page - 1) * 1000 + index),
-                model: "gpt-5",
-                tokenUsage: { inputTokens: 1 },
-              })),
-            });
-          },
-          { userId: 42, teamIds: queued ? [7] : [] },
-        ).pipe(
-          HttpClient.transform((response, request) => {
-            if (!queued || !request.url.endsWith("/GetFilteredUsageEvents")) return response;
-            const body =
-              request.body._tag === "Uint8Array"
-                ? JSON.parse(new TextDecoder().decode(request.body.body))
-                : {};
-            if (body.page === 1) return response;
-            return Effect.gen(function* () {
-              const batch = delayedRequests++ < 6 ? firstBatch : secondBatch;
-              yield* Queue.offer(started, undefined);
-              yield* Deferred.await(batch);
-              return yield* response;
-            });
-          }),
+  it.effect("reads concurrent pages in order with bounded concurrency", () =>
+    Effect.gen(function* () {
+      const accessToken = `header.${Buffer.from(JSON.stringify({ sub: "auth|demo" })).toString("base64url")}.signature`;
+      let inFlight = 0;
+      let mostInFlight = 0;
+      const client = dashboard(
+        async ({ page }) => {
+          inFlight++;
+          mostInFlight = Math.max(mostInFlight, inFlight);
+          for (let turn = page; turn < 9; turn++) await Promise.resolve();
+          inFlight--;
+          return Response.json({
+            totalUsageEventsCount: 8001,
+            usageEventsDisplay: Array.from({ length: page === 9 ? 1 : 1000 }, (_, index) => ({
+              timestamp: String(1780000000000 + (page - 1) * 1000 + index),
+              model: "gpt-5",
+              tokenUsage: { inputTokens: 1 },
+            })),
+          });
+        },
+        { userId: 42, teamIds: [] },
+      );
+      const result = yield* makeCursorAccountUsageReader.pipe(
+        Effect.flatMap((reader) =>
+          reader({ kind: "apiKey", apiKey: accessToken }, 0, 1781000000000),
+        ),
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      assert.isNull(result.error);
+      assert.strictEqual(mostInFlight, 6);
+      assert.deepStrictEqual(
+        result.records.map((record) => record.timestampMs),
+        Array.from({ length: 8001 }, (_, index) => 1780000000000 + index),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("debounces catch-up cache persistence and prunes removed credential keys", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(4 * 86_400_000);
+      let [reads, writes] = [0, 0];
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const read: CursorAccountReader.CursorAccountReader["Service"]["read"] = ({ apiKey }) =>
+        Effect.sync(() =>
+          ++reads === 1
+            ? { accountKey: null, missing: false, error: "timeout", records: [] }
+            : { accountKey: `acct:${apiKey}`, missing: false, error: null, records: [] },
         );
-        const read = yield* Effect.forkChild(
-          makeCursorAccountUsageReader.pipe(
-            Effect.flatMap((reader) =>
-              reader({ kind: "apiKey", apiKey: accessToken }, 0, 1781000000000),
-            ),
-            Effect.provideService(HttpClient.HttpClient, client),
+      const countingFs = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        rename: (from, to) => {
+          if (to.endsWith(CURSOR_ACCOUNT_CACHE_FILE_NAME)) writes += 1;
+          return fs.rename(from, to);
+        },
+      });
+      const layer = CursorUsageAccounts.layer.pipe(
+        Layer.provideMerge(TestProviderHost.layer()),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(CursorAccountReader.CursorAccountReader, { read }),
+            countingFs,
           ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const accounts = yield* CursorUsageAccounts.CursorUsageAccounts;
+        const { stateDir } = (yield* ProviderHost.ProviderHost).paths;
+        const scan = (CURSOR_API_KEY: string) =>
+          accounts.scan({
+            instances: [
+              { instanceId: ProviderInstanceId.make("c"), environment: { CURSOR_API_KEY } },
+            ],
+            windowStartMs: 0,
+            retentionCutoffMs: 0,
+            awaitRefresh: true,
+          });
+        yield* scan("key-a");
+        yield* TestClock.adjust("61 seconds");
+        yield* scan("key-a");
+        yield* TestClock.adjust("1999 millis");
+        assert.deepStrictEqual([reads, writes], [3, 0]);
+        yield* TestClock.adjust("1 millis");
+        yield* accounts.awaitPersisted;
+        assert.strictEqual(writes, 1);
+        yield* scan("key-b");
+        yield* accounts.awaitPersisted;
+        const cache = JSON.parse(
+          yield* fs.readFileString(path.join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME)),
         );
-        if (queued) {
-          yield* Effect.all(Array.from({ length: 6 }, () => Queue.take(started)));
-          yield* TestClock.adjust("6 seconds");
-          yield* Deferred.succeed(firstBatch, undefined);
-          yield* Effect.all(Array.from({ length: 6 }, () => Queue.take(started)));
-          yield* TestClock.adjust("6 seconds");
-          yield* Deferred.succeed(secondBatch, undefined);
-        }
-        const result = yield* Fiber.join(read);
-        assert.isNull(result.error);
-        assert.strictEqual(mostInFlight, 6);
         assert.deepStrictEqual(
-          result.records.map((record) => record.timestampMs),
-          Array.from(
-            { length: queued ? 16002 : 8001 },
-            (_, index) => 1780000000000 + (index % 8001),
-          ),
+          [...decodeCursorAccountCaches(cache).values()].map((c) => c.accountKey),
+          ["acct:key-b"],
         );
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

@@ -21,7 +21,7 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { PreviewBrowserRootError } from "../preview/PreviewBrowserHost.ts";
+import { ServerBrowserPolicy } from "../preview/ServerBrowserPage.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 
 const makeBroker = PreviewAutomationBroker.make.pipe(
@@ -64,6 +64,22 @@ const requestsFrom = (
       return Result.succeed({ ...event.request, connectionId: event.connectionId });
     }),
   );
+
+it.effect("refuses a disallowed script before selecting a browser host", () =>
+  Effect.gen(function* () {
+    const broker = yield* makeBroker.pipe(
+      Effect.provideService(ServerBrowserPolicy, () => ({ agentCookieAccess: false })),
+    );
+    const denied = yield* broker
+      .invoke<void>({ scope, operation: "evaluate", input: {} })
+      .pipe(Effect.flip);
+    expect(denied._tag).toBe("PreviewAutomationPolicyError");
+    const allowed = yield* broker
+      .invoke<void>({ scope, operation: "status", input: {} })
+      .pipe(Effect.flip);
+    expect(allowed._tag).toBe("PreviewAutomationNoAvailableHostError");
+  }),
+);
 
 it.effect("atomically registers a connected host and correlates its response", () =>
   Effect.gen(function* () {
@@ -144,11 +160,6 @@ it.effect.each([
     clientId: "client-1",
     shown: false,
     message: "page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:4719/",
-  },
-  {
-    clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
-    shown: true,
-    message: new PreviewBrowserRootError().message,
   },
   {
     clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,

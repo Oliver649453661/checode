@@ -142,11 +142,22 @@ function textWidth(text: string): number {
   return width;
 }
 
+const runWidths = new WeakMap<Run, number>();
+
+function runWidth(run: Run): number {
+  let width = runWidths.get(run);
+  if (width === undefined) {
+    width = textWidth(run.text);
+    runWidths.set(run, width);
+  }
+  return width;
+}
+
 function lineWidth(line: Line): number {
   const cached = lineWidths.get(line);
   if (cached !== undefined) return cached;
   let width = 0;
-  for (const run of line) width += textWidth(run.text);
+  for (const run of line) width += runWidth(run);
   lineWidths.set(line, width);
   return width;
 }
@@ -523,6 +534,8 @@ class Terminal {
   readonly maxChars: number;
   /** Lines created during this feed, which it may extend in place. */
   private readonly owned = new WeakSet<Line>();
+  /** A run of an owned line and its starting column, where the last overwrite began. */
+  private runHint: { line: Line; index: number; col: number } | null = null;
 
   constructor(screen: TerminalScreen, maxChars: number) {
     this.maxChars = maxChars;
@@ -543,7 +556,11 @@ class Terminal {
       pushRun(line as Array<Run>, { pen: this.pen, text });
       lineWidths.set(line, length + width);
       lineLengths.set(line, units + text.length);
-    } else {
+    } else if (
+      this.col > length ||
+      !this.owned.has(line) ||
+      !this.overwrite(line as Array<Run>, text, width)
+    ) {
       line = writeLine(line, this.col, text, this.pen);
       this.owned.add(line);
     }
@@ -566,6 +583,7 @@ class Terminal {
     const current = lineLength(line);
     if (current > this.maxChars) {
       const removed = trimLineStart(line as Array<Run>, current - this.maxChars);
+      this.runHint = null;
       this.dropped = true;
       this.col = Math.max(0, this.col - removed);
       if (this.saved !== null && this.saved.row === this.row) {
@@ -573,6 +591,74 @@ class Terminal {
       }
     }
     this.lines[this.row] = line;
+  }
+
+  /**
+   * Overwrites an owned line in place, replacing only the runs the text covers, so a redraw that
+   * changes colour every cell stays linear. Matches `writeLine` run for run on merged lines.
+   */
+  private overwrite(runs: Array<Run>, text: string, width: number): boolean {
+    // A flatten can leave its plain run unmerged with the next; only `writeLine` re-merges that.
+    if (runs.length > 1 && runs[0]!.pen === runs[1]!.pen) return false;
+    const col = this.col;
+    let index = 0;
+    let start = 0;
+    if (this.runHint?.line === runs && this.runHint.col <= col) {
+      ({ index, col: start } = this.runHint);
+    }
+    let end = start + runWidth(runs[index]!);
+    while (end <= col) {
+      index += 1;
+      start = end;
+      end += runWidth(runs[index]!);
+    }
+    // Later runs starting with a zero-width character carry marks for a base this write may replace.
+    let last = index + 1;
+    while (last < runs.length) {
+      const next = runs[last]!.text;
+      if (
+        end >= col + width &&
+        next !== "" &&
+        characterWidth(String.fromCodePoint(next.codePointAt(0)!)) > 0
+      )
+        break;
+      end += runWidth(runs[last]!);
+      last += 1;
+    }
+    const covered = runs.slice(index, last);
+    const from = Math.max(0, index - 1);
+    const to = Math.min(runs.length, last + 1);
+    const replacement: Array<Run> = index > 0 ? [runs[index - 1]!] : [];
+    for (const run of sliceLine(covered, 0, col - start, true)) pushRun(replacement, run);
+    pushRun(replacement, { pen: this.pen, text });
+    for (const run of sliceLine(covered, col + width - start, end - start, false)) {
+      pushRun(replacement, run);
+    }
+    if (last < runs.length) pushRun(replacement, runs[last]!);
+    // Widths are known in total; measure all but the longest run so a big merged run is not rescanned.
+    let longest = 0;
+    for (let i = 1; i < replacement.length; i += 1) {
+      if (replacement[i]!.text.length > replacement[longest]!.text.length) longest = i;
+    }
+    let rest =
+      (index > 0 ? runWidth(runs[index - 1]!) : 0) +
+      (col - start) +
+      width +
+      Math.max(0, end - col - width) +
+      (last < runs.length ? runWidth(runs[last]!) : 0);
+    for (let i = 0; i < replacement.length; i += 1) {
+      if (i !== longest) rest -= runWidth(replacement[i]!);
+    }
+    runWidths.set(replacement[longest]!, rest);
+    let units = lineLength(runs);
+    for (let i = from; i < to; i += 1) units -= runs[i]!.text.length;
+    for (const run of replacement) units += run.text.length;
+    const length = lineWidth(runs);
+    this.runHint = { line: runs, index: from, col: index > 0 ? start - runWidth(runs[from]!) : 0 };
+    runs.splice(from, to - from, ...replacement);
+    lineWidths.set(runs, Math.max(length, col + width));
+    lineLengths.set(runs, units);
+    return true;
   }
 
   newline(): void {
@@ -715,7 +801,9 @@ class Terminal {
       if (code === 0x1b || c1 !== undefined) {
         // A C1 introducer stands in for ESC plus its 7-bit introducer, so parse it as that pair.
         let start = c1 === undefined ? index + 1 : index;
-        while (c1 === undefined && this.control(input.charCodeAt(start))) start += 1;
+        if (c1 === undefined) {
+          while (this.control(input.charCodeAt(start))) start += 1;
+        }
         const length = escapeLength(input, start - 1, c1);
         const end = length === -1 ? -1 : start - 1 + length;
         const rest = input.slice(
@@ -1178,6 +1266,7 @@ export function terminalOutputSpans(
 const CSI_PATTERN = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "gu");
 
 export function terminalOutputPlainText(text: string): string {
+  if (!text.includes(ESC)) return text;
   return text.replace(CSI_PATTERN, "");
 }
 
@@ -1203,6 +1292,7 @@ function lastFrame(line: string): string {
 }
 
 export function terminalOutputCollapseRedraws(text: string): string {
+  if (!text.includes("\r")) return text;
   return /\r(?!\n)/.test(text)
     ? text.replaceAll("\r\n", "\n").split("\n").map(lastFrame).join("\n")
     : text;
@@ -1219,8 +1309,70 @@ export function terminalOutputReplayLineEdits(line: string): string | undefined 
   return replaySavedLine(line, "edits");
 }
 
+function stripControlsUnlessErased(line: string): string | null {
+  const plainParts: string[] = [];
+  let plainStart = 0;
+  for (let index = 0; index < line.length;) {
+    const code = line.charCodeAt(index);
+    if (code !== 0x1b && (code < 0x80 || code > 0x9f)) {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    SAVED_CSI.lastIndex = index;
+    const csi = SAVED_CSI.exec(line);
+    if (csi) {
+      index = SAVED_CSI.lastIndex;
+      if (start > plainStart) plainParts.push(line.slice(plainStart, start));
+      plainStart = index;
+      const [, rawParams, intermediates, command] = csi;
+      if (command === "K" && !intermediates) {
+        const params = rawParams!.replaceAll("\0", "");
+        if (/^[\d;]*$/u.test(params)) {
+          const [first] = params.split(";", 2).map(Number);
+          if (first === 0 || first === 1 || first === 2) return null;
+        }
+      }
+      continue;
+    }
+    const esc = code === 0x1b;
+    let introducerIndex = index + 1;
+    if (esc) {
+      while (line[introducerIndex] === "\0") introducerIndex += 1;
+    }
+    const introducer = line[introducerIndex] ?? "";
+    const osc = code === 0x9d || (esc && introducer === "]");
+    if (
+      osc ||
+      code === 0x90 ||
+      code === 0x98 ||
+      code === 0x9e ||
+      code === 0x9f ||
+      (esc && STRING_SEQUENCE_INTRODUCERS.has(introducer))
+    ) {
+      const end = osc ? SAVED_OSC_END : SAVED_STRING_END;
+      end.lastIndex = esc ? introducerIndex + 1 : index + 1;
+      const terminator = end.exec(line);
+      index = terminator?.[0] === ESC ? terminator.index : terminator ? end.lastIndex : line.length;
+    } else if (esc) {
+      const escapeStart = introducerIndex - 1;
+      const size = escapeLength(line, escapeStart);
+      index = size === -1 ? line.length : escapeStart + size;
+    } else index += 1;
+    if (start > plainStart) plainParts.push(line.slice(plainStart, start));
+    plainStart = index;
+  }
+  plainParts.push(line.slice(plainStart));
+  return plainParts.join("");
+}
+
 function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undefined {
   const replayEdits = mode === "edits";
+  // An apparent erase inside a control string does not activate horizontal replay or allocate columns.
+  if (replayEdits) {
+    const plain = stripControlsUnlessErased(line);
+    if (plain !== null) return plain;
+  }
   const columnLimit = line.length + (line.split("\t").length - 1) * (SAVED_TAB_WIDTH - 1);
   // Zero is blank, one continues a wide glyph, and other values encode code points.
   let columns = new Uint32Array(0);
@@ -1235,14 +1387,7 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
   let clearedPrefix = 0;
   let dirtyStart = Infinity;
   let dirtyEnd = 0;
-  let plainParts: string[] | undefined = replayEdits ? [] : undefined;
-  let plainStart = 0;
   let eraseBudget = 4 * columnLimit;
-
-  const skipControl = (start: number, end: number) => {
-    if (start > plainStart) plainParts?.push(line.slice(plainStart, start));
-    plainStart = end;
-  };
 
   const moveTo = (next: number) => {
     base = undefined;
@@ -1272,7 +1417,6 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
   };
 
   const erase = (mode: number): boolean => {
-    plainParts = undefined;
     base = undefined;
     wrotePrefix = false;
     if (mode === 2) {
@@ -1312,12 +1456,10 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
   for (let index = 0; index < line.length;) {
     const point = line.codePointAt(index)!;
     if (point === 0x1b || (point >= 0x80 && point <= 0x9f)) {
-      const start = index;
       SAVED_CSI.lastIndex = index;
       const csi = SAVED_CSI.exec(line);
       if (csi) {
         index = SAVED_CSI.lastIndex;
-        skipControl(start, index);
         if (!replayEdits) continue;
         const [, rawParams, intermediates, command] = csi;
         const params = rawParams!.replaceAll("\0", "");
@@ -1345,7 +1487,9 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
       }
       const esc = point === 0x1b;
       let introducerIndex = index + 1;
-      while (esc && line[introducerIndex] === "\0") introducerIndex += 1;
+      if (esc) {
+        while (line[introducerIndex] === "\0") introducerIndex += 1;
+      }
       const introducer = line[introducerIndex] ?? "";
       const osc = point === 0x9d || (esc && introducer === "]");
       if (
@@ -1369,7 +1513,6 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
         const size = escapeLength(line, escapeStart);
         index = size === -1 ? line.length : escapeStart + size;
       } else index += 1;
-      skipControl(start, index);
       continue;
     }
     index += point > 0xffff ? 2 : 1;
@@ -1385,21 +1528,30 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
       continue;
     }
     if (point === 0x7f) continue;
-    const character = String.fromCodePoint(point);
-    const width = characterWidth(character);
-    if (col < clearedPrefix) {
-      dirtyStart = Math.min(dirtyStart, col);
-      dirtyEnd = Math.max(dirtyEnd, Math.min(clearedPrefix, col + Math.max(1, width)));
-    }
-    if (width === 0) {
-      if (base === undefined) {
-        prefixes.set(col, (prefixes.get(col) ?? "") + character);
-        wrotePrefix = true;
-        length = Math.max(length, col);
-      } else suffixes.set(base, (suffixes.get(base) ?? "") + character);
-      continue;
+    let width: number;
+    if (point < 0x7f) {
+      width = 1;
+    } else {
+      const character = String.fromCodePoint(point);
+      width = characterWidth(character);
+      if (width === 0) {
+        if (col < clearedPrefix) {
+          dirtyStart = Math.min(dirtyStart, col);
+          dirtyEnd = Math.max(dirtyEnd, Math.min(clearedPrefix, col + 1));
+        }
+        if (base === undefined) {
+          prefixes.set(col, (prefixes.get(col) ?? "") + character);
+          wrotePrefix = true;
+          length = Math.max(length, col);
+        } else suffixes.set(base, (suffixes.get(base) ?? "") + character);
+        continue;
+      }
     }
     const end = col + width;
+    if (col < clearedPrefix) {
+      dirtyStart = Math.min(dirtyStart, col);
+      dirtyEnd = Math.max(dirtyEnd, Math.min(clearedPrefix, end));
+    }
     if (end > columns.length) {
       const grown = new Uint32Array(Math.max(end, columns.length * 2, 32));
       grown.set(columns);
@@ -1419,12 +1571,6 @@ function replaySavedLine(line: string, mode: "edits" | "redraw"): string | undef
     wrotePrefix = false;
     col = end;
     length = Math.max(length, end);
-  }
-
-  // An apparent erase inside a control string does not activate horizontal replay.
-  if (plainParts) {
-    plainParts.push(line.slice(plainStart));
-    return plainParts.join("");
   }
 
   const parts: string[] = [];

@@ -1,3 +1,4 @@
+import { graphemePrefix } from "@cheche/shared/graphemes";
 import type {
   EventId,
   MessageId,
@@ -25,8 +26,6 @@ import * as Effect from "effect/Effect";
 import { derive } from "./IdAllocator.ts";
 import { isOrchestrationV2WorkActive, latestProviderTurnForAttempt } from "@cheche/contracts";
 
-const titleGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
 function trimmed(value: string | null | undefined): string | undefined {
   const result = value?.trim();
   return result && result.length > 0 ? result : undefined;
@@ -42,13 +41,7 @@ export function subagentThreadTitle(input: {
   if (detail === undefined) {
     return `${input.parentTitle} subagent ${input.ordinal}`;
   }
-  if (detail.length <= 72) return detail;
-  let prefix = "";
-  for (const { segment } of titleGraphemes.segment(detail)) {
-    if (prefix.length + segment.length > 69) break;
-    prefix += segment;
-  }
-  return `${prefix}...`;
+  return detail.length <= 72 ? detail : `${graphemePrefix(detail, 69)}...`;
 }
 
 export function makeSubagentChildThread(input: {

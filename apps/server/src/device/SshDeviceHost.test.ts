@@ -19,6 +19,54 @@ import * as SshDeviceHost from "./SshDeviceHost.ts";
 // What the tunnel's remote command prints once ssh holds every forwarded port.
 const FORWARDS_HELD = "che-device-forwards-held\n";
 
+const makeMockHandle = (
+  output: string,
+  options: { readonly stderr?: string; readonly exitCode?: number; readonly alive?: boolean } = {},
+) => {
+  const code = ChildProcessSpawner.ExitCode(options.exitCode ?? 0);
+  return ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(123),
+    stdout: Stream.make(new TextEncoder().encode(output)),
+    stderr: options.stderr ? Stream.make(new TextEncoder().encode(options.stderr)) : Stream.empty,
+    all: Stream.empty,
+    exitCode: options.alive ? Effect.never : Effect.succeed(code),
+    exitStatus: options.alive ? Effect.never : Effect.succeed({ _tag: "Exited", code }),
+    isRunning: Effect.succeed(options.alive ?? false),
+    kill: () => Effect.void,
+    stdin: Sink.drain,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    unref: Effect.succeed(Effect.void),
+  });
+};
+
+const sshBasePayload = (extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    nodePath: "/node",
+    platforms: [{ platform: "ios", available: true }],
+    hubPort: 1234,
+    hubToken: "hub-token",
+    helpers: { serveSimAxSettings: null, serveSimCli: null },
+    ...extra,
+  });
+
+const makeTestSshHost = (
+  home: string,
+  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+  httpClient: HttpClient.HttpClient,
+  authorize?: () => Effect.Effect<void, DeviceHost.DeviceHostError>,
+  onStatus?: (status: string) => Effect.Effect<void>,
+) =>
+  SshDeviceHost.make(
+    { kind: "ssh", id: "test", label: "Test", target: "test.example" },
+    authorize,
+    onStatus,
+  ).pipe(
+    Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(HttpClient.HttpClient, httpClient),
+  );
+
 it.effect("preserves installed status after probes and cleans failed agent activation", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -76,43 +124,30 @@ it.effect("preserves installed status after probes and cleans failed agent activ
           const mode = /const mode = "([^"]+)"/.exec(script)?.[1] ?? "";
           modes.push(mode);
           owners.push(/const owner = "([^"]+)"/.exec(script)?.[1] ?? "");
-          output = JSON.stringify({
-            nodePath: "/node",
-            platforms: [{ platform: "ios", available: true }],
-            hubPort: 1234,
-            hubToken: "hub-token",
-            helpers: { serveSimAxSettings: null, serveSimCli: null },
-            ...(mode === "agent-start"
+          output = sshBasePayload(
+            mode === "agent-start"
               ? { daemonPort: 1235, token: "fixture", entryPath: "/agent.mjs" }
-              : {}),
-          });
+              : {},
+          );
           if (mode === "") {
             output = `${"verbose-prefix ".repeat(400)}PANIC: emulator SDK is broken\n`;
             exitCode = 1;
           }
         }
-        return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(123),
-          stdout: Stream.make(new TextEncoder().encode(output)),
-          stderr: Stream.empty,
-          all: Stream.empty,
-          exitCode: forwarding
-            ? Effect.never
-            : Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
-          exitStatus: forwarding
-            ? Effect.never
-            : Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(exitCode) }),
-          isRunning: Effect.succeed(forwarding),
-          kill: () => Effect.void,
-          stdin: Sink.drain,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          unref: Effect.succeed(Effect.void),
-        });
+        return makeMockHandle(output, { exitCode, alive: forwarding });
       }),
     );
-    const host = yield* SshDeviceHost.make(
-      { kind: "ssh", id: "test", label: "Test", target: "test.example" },
+    const host = yield* makeTestSshHost(
+      home,
+      spawner,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          if (!request.url.endsWith("/rpc"))
+            return HttpClientResponse.fromWeb(request, new Response("ok"));
+          releases.push(request.headers.authorization);
+          return HttpClientResponse.fromWeb(request, Response.json({ result: { ok: true } }));
+        }),
+      ),
       () =>
         rejectConfig
           ? Effect.fail(
@@ -123,20 +158,6 @@ it.effect("preserves installed status after probes and cleans failed agent activ
               }),
             )
           : Effect.void,
-    ).pipe(
-      Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make((request) =>
-          Effect.sync(() => {
-            if (!request.url.endsWith("/rpc"))
-              return HttpClientResponse.fromWeb(request, new Response("ok"));
-            releases.push(request.headers.authorization);
-            return HttpClientResponse.fromWeb(request, Response.json({ result: { ok: true } }));
-          }),
-        ),
-      ),
     );
     yield* host.ensureReady(() => Effect.void);
     yield* SshDeviceHost.probe({
@@ -214,52 +235,22 @@ it.effect("sends nothing to a forwarded port until ssh reports it holds the port
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.sync(() => {
         const forwarding = command._tag === "StandardCommand" && command.args.includes("-L");
-        const output = forwarding
-          ? ""
-          : JSON.stringify({
-              nodePath: "/node",
-              platforms: [{ platform: "ios", available: true }],
-              hubPort: 1234,
-              hubToken: "hub-token",
-              helpers: { serveSimAxSettings: null, serveSimCli: null },
-            });
-        return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(123),
-          stdout: Stream.make(new TextEncoder().encode(output)),
-          stderr: Stream.make(new TextEncoder().encode("Could not request local forwarding.\n")),
-          all: Stream.empty,
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(forwarding ? 255 : 0)),
-          exitStatus: Effect.succeed({
-            _tag: "Exited",
-            code: ChildProcessSpawner.ExitCode(forwarding ? 255 : 0),
-          }),
-          isRunning: Effect.succeed(false),
-          kill: () => Effect.void,
-          stdin: Sink.drain,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          unref: Effect.succeed(Effect.void),
+        return makeMockHandle(forwarding ? "" : sshBasePayload(), {
+          stderr: "Could not request local forwarding.\n",
+          exitCode: forwarding ? 255 : 0,
         });
       }),
     );
     const requests: string[] = [];
-    const host = yield* SshDeviceHost.make({
-      kind: "ssh",
-      id: "test",
-      label: "Test",
-      target: "test.example",
-    }).pipe(
-      Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        // The other account's listener answers every request.
-        HttpClient.make((request) =>
-          Effect.sync(() => {
-            requests.push(request.url);
-            return HttpClientResponse.fromWeb(request, new Response("ok"));
-          }),
-        ),
+    const host = yield* makeTestSshHost(
+      home,
+      spawner,
+      // The other account's listener answers every request.
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push(request.url);
+          return HttpClientResponse.fromWeb(request, new Response("ok"));
+        }),
       ),
     );
     const result = yield* host.ensureReady(() => Effect.void).pipe(Effect.result);
@@ -277,176 +268,29 @@ it.effect("does not go ready on a forward whose ssh exited after confirming it",
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.sync(() => {
         const forwarding = command._tag === "StandardCommand" && command.args.includes("-L");
-        const output = forwarding
-          ? FORWARDS_HELD
-          : JSON.stringify({
-              nodePath: "/node",
-              platforms: [{ platform: "ios", available: true }],
-              hubPort: 1234,
-              hubToken: "hub-token",
-              helpers: { serveSimAxSettings: null, serveSimCli: null },
-            });
-        return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(123),
-          stdout: Stream.make(new TextEncoder().encode(output)),
-          stderr: Stream.empty,
-          all: Stream.empty,
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(forwarding ? 255 : 0)),
-          exitStatus: Effect.succeed({
-            _tag: "Exited",
-            code: ChildProcessSpawner.ExitCode(forwarding ? 255 : 0),
-          }),
-          isRunning: Effect.succeed(false),
-          kill: () => Effect.void,
-          stdin: Sink.drain,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          unref: Effect.succeed(Effect.void),
+        return makeMockHandle(forwarding ? FORWARDS_HELD : sshBasePayload(), {
+          exitCode: forwarding ? 255 : 0,
         });
       }),
     );
     const statuses: string[] = [];
-    const host = yield* SshDeviceHost.make(
-      { kind: "ssh", id: "test", label: "Test", target: "test.example" },
+    const host = yield* makeTestSshHost(
+      home,
+      spawner,
+      // Whoever took the freed port answers the readiness probe.
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok"))),
+      ),
       undefined,
       (status) =>
         Effect.sync(() => {
           statuses.push(status);
         }),
-    ).pipe(
-      Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        // Whoever took the freed port answers the readiness probe.
-        HttpClient.make((request) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok"))),
-        ),
-      ),
     );
     const result = yield* host.ensureReady(() => Effect.void).pipe(Effect.result);
     expect(result._tag).toBe("Failure");
     expect(statuses).not.toContain("ready");
     expect(yield* host.current).toBeNull();
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("lists Android devices without probing the host again once it reports Android", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const home = yield* fs.makeTempDirectoryScoped();
-    const modes: string[] = [];
-    let androidInstalled = false;
-    const spawner = ChildProcessSpawner.make((command) =>
-      Effect.gen(function* () {
-        if (command._tag !== "StandardCommand") return yield* Effect.die("Unexpected command");
-        const forwarding = command.args.includes("-L");
-        let output = FORWARDS_HELD;
-        if (!forwarding) {
-          const stdin = command.options.stdin;
-          const script =
-            stdin && typeof stdin === "object" && "stream" in stdin && Stream.isStream(stdin.stream)
-              ? yield* stdin.stream.pipe(
-                  Stream.decodeText(),
-                  Stream.runFold(
-                    () => "",
-                    (a, b) => a + b,
-                  ),
-                )
-              : "";
-          const mode = /const mode = "([^"]+)"/.exec(script)?.[1] ?? "";
-          modes.push(mode);
-          output =
-            mode === ""
-              ? "Pixel_8\n"
-              : JSON.stringify({
-                  nodePath: "/node",
-                  platforms: [
-                    { platform: "ios", available: true },
-                    { platform: "android", available: androidInstalled },
-                  ],
-                  hubPort: 1234,
-                  hubToken: "hub-token",
-                  helpers: { serveSimAxSettings: null, serveSimCli: null },
-                });
-        }
-        return ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(123),
-          stdout: Stream.make(new TextEncoder().encode(output)),
-          stderr: Stream.empty,
-          all: Stream.empty,
-          exitCode: forwarding ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-          exitStatus: forwarding
-            ? Effect.never
-            : Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
-          isRunning: Effect.succeed(forwarding),
-          kill: () => Effect.void,
-          stdin: Sink.drain,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.empty,
-          unref: Effect.succeed(Effect.void),
-        });
-      }),
-    );
-    const host = yield* SshDeviceHost.make({
-      kind: "ssh",
-      id: "test",
-      label: "Test",
-      target: "test.example",
-    }).pipe(
-      Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(
-        HttpClient.HttpClient,
-        HttpClient.make((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(
-                request.url.endsWith("/api/devices")
-                  ? JSON.stringify({ simulators: [], emulators: [] })
-                  : "ok",
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-    const ready = yield* host.ensureReady(() => Effect.void);
-    const androidNames = ready.devices.list.pipe(
-      Effect.map((list) =>
-        list.devices.filter((device) => device.platform === "android").map((device) => device.name),
-      ),
-    );
-
-    modes.splice(0);
-
-    expect(yield* androidNames).toEqual([]);
-    expect(modes.splice(0)).toEqual(["probe"]);
-    expect(yield* androidNames).toEqual([]);
-    expect(modes.splice(0)).toEqual(["probe"]);
-
-    // The SDK appears after connecting, so the next listing still probes the host.
-    androidInstalled = true;
-    expect(yield* androidNames).toEqual(["Pixel_8"]);
-    expect(modes.splice(0)).toEqual(["probe", ""]);
-
-    // Android is now known to be available, so listing only runs `emulator -list-avds`.
-    expect(yield* androidNames).toEqual(["Pixel_8"]);
-    expect(modes.splice(0)).toEqual([""]);
-
-    androidInstalled = false;
-    expect((yield* host.platformAvailability("android")).available).toBe(false);
-    expect(modes.splice(0)).toEqual(["probe"]);
-    expect(yield* androidNames).toEqual([]);
-    expect(modes.splice(0)).toEqual(["probe"]);
-
-    androidInstalled = true;
-    yield* host.inspect;
-    expect(modes.splice(0)).toEqual(["probe"]);
-    expect(yield* androidNames).toEqual(["Pixel_8"]);
-    expect(modes.splice(0)).toEqual([""]);
-    yield* host.stop;
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -464,48 +308,18 @@ it.effect(
           const forwarding = command.args.includes("-L");
           // A fresh forward reaches a working hub again.
           if (forwarding && ++forwardSpawns > 1) hubAnswers = true;
-          const output = forwarding
-            ? FORWARDS_HELD
-            : JSON.stringify({
-                nodePath: "/node",
-                platforms: [{ platform: "ios", available: true }],
-                hubPort: 1234,
-                hubToken: "hub-token",
-                helpers: { serveSimAxSettings: null, serveSimCli: null },
-              });
-          return ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(123),
-            stdout: Stream.make(new TextEncoder().encode(output)),
-            stderr: Stream.empty,
-            all: Stream.empty,
-            exitCode: forwarding ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-            exitStatus: forwarding
-              ? Effect.never
-              : Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
-            isRunning: Effect.succeed(forwarding),
-            kill: () => Effect.void,
-            stdin: Sink.drain,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-            unref: Effect.succeed(Effect.void),
+          return makeMockHandle(forwarding ? FORWARDS_HELD : sshBasePayload(), {
+            alive: forwarding,
           });
         }),
       );
-      const host = yield* SshDeviceHost.make({
-        kind: "ssh",
-        id: "test",
-        label: "Test",
-        target: "test.example",
-      }).pipe(
-        Effect.provide(Layer.mergeAll(ServerConfig.layerTest(home, home), Net.layer)),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            hubAnswers
-              ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok")))
-              : Effect.never,
-          ),
+      const host = yield* makeTestSshHost(
+        home,
+        spawner,
+        HttpClient.make((request) =>
+          hubAnswers
+            ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok")))
+            : Effect.never,
         ),
       );
       yield* host.ensureReady(() => Effect.void);
@@ -534,104 +348,43 @@ it.effect(
 
 it.effect.each([
   {
-    name: "a Windows PowerShell login shell",
-    exitCode: 1,
-    stderr: "sh : The term 'sh' is not recognized as the name of a cmdlet\r\n",
-    shellEcho: "%OS%\r\nWindows_NT\r\n",
-    nodePlatform: null,
-    windows: true,
-  },
-  {
-    name: "a Linux host without npm",
-    exitCode: 1,
-    stderr: "npm is missing from the non-interactive SSH PATH\n",
-    shellEcho: "%OS% :OS\n",
-    nodePlatform: "linux",
-    windows: false,
-  },
-  {
     name: "an untrusted host key",
-    exitCode: 255,
     stderr: "Host key verification failed.\r\n",
-    shellEcho: "Windows_NT\n",
-    nodePlatform: "win32",
-    windows: false,
     connect: { reason: "host_key_unknown", detail: "Host key verification failed." },
   },
   {
     name: "a rejected login",
-    exitCode: 255,
     stderr: "me@test.example: Permission denied (publickey).\n",
-    shellEcho: "",
-    nodePlatform: null,
-    windows: false,
     connect: { reason: "auth", detail: "me@test.example: Permission denied (publickey)." },
   },
-])(
-  "probe failure on $name keeps the SSH cause",
-  ({ exitCode, stderr, shellEcho, nodePlatform, windows, connect }) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const shellChecks: string[] = [];
-      const spawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          if (command._tag !== "StandardCommand") return yield* Effect.die("Unexpected command");
-          const remote = command.args.slice(command.args.indexOf("test.example") + 1).join(" ");
-          const shellCheck = remote === "echo %OS% $env:OS";
-          const platformCheck = remote === "node -p process.platform";
-          if (shellCheck || platformCheck) shellChecks.push(remote);
-          return ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(123),
-            stdout: Stream.make(
-              new TextEncoder().encode(
-                shellCheck ? shellEcho : platformCheck ? `${nodePlatform ?? ""}\n` : "",
-              ),
-            ),
-            stderr: Stream.make(
-              new TextEncoder().encode(shellCheck || platformCheck ? "" : stderr),
-            ),
-            all: Stream.empty,
-            exitCode: Effect.succeed(
-              ChildProcessSpawner.ExitCode(
-                shellCheck ? 0 : platformCheck ? (nodePlatform === null ? 1 : 0) : exitCode,
-              ),
-            ),
-            exitStatus: Effect.succeed({
-              _tag: "Exited",
-              code: ChildProcessSpawner.ExitCode(
-                shellCheck ? 0 : platformCheck ? (nodePlatform === null ? 1 : 0) : exitCode,
-              ),
-            }),
-            isRunning: Effect.succeed(false),
-            kill: () => Effect.void,
-            stdin: Sink.drain,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-            unref: Effect.succeed(Effect.void),
-          });
-        }),
-      );
-      const failure = yield* SshDeviceHost.probe({
-        kind: "ssh",
-        id: "test",
-        label: "Test",
-        target: "test.example",
-      }).pipe(
-        Effect.provide(ServerConfig.layerTest(home, home)),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.flip,
-      );
-      expect(failure).toMatchObject({ _tag: "DeviceHostError", step: "probe" });
-      const sshFailure = { _tag: "SshCommandError", exitCode, stderr };
-      expect(failure.cause).toMatchObject(
-        windows
-          ? { _tag: "SshWindowsHostError", cause: sshFailure }
-          : connect
-            ? { _tag: "SshConnectError", ...connect, target: "test.example", cause: sshFailure }
-            : sshFailure,
-      );
-      // A transport failure has no remote shell to ask.
-      if (exitCode === 255) expect(shellChecks).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+])("probe failure on $name keeps the SSH cause", ({ stderr, connect }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped();
+    let attempts = 0;
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.sync(() => {
+        attempts++;
+        return makeMockHandle("", { stderr, exitCode: 255 });
+      }),
+    );
+    const failure = yield* SshDeviceHost.probe({
+      kind: "ssh",
+      id: "test",
+      label: "Test",
+      target: "test.example",
+    }).pipe(
+      Effect.provide(ServerConfig.layerTest(home, home)),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.flip,
+    );
+    expect(failure).toMatchObject({ _tag: "DeviceHostError", step: "probe" });
+    expect(failure.cause).toMatchObject({
+      _tag: "SshConnectError",
+      ...connect,
+      target: "test.example",
+      cause: { _tag: "SshCommandError", exitCode: 255, stderr },
+    });
+    expect(attempts).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

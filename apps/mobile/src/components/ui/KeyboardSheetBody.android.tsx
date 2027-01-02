@@ -26,7 +26,7 @@ export function KeyboardSheetBody(props: KeyboardSheetBodyProps) {
       {props.toolbar ? (
         <KeyboardStickyView
           className="absolute inset-x-0 bottom-0"
-          offset={{ closed: 0, opened: 0 }}
+          offset={{ closed: 0, opened: Math.max(insets.bottom - 10, 0) }}
         >
           <View
             className="flex-row items-center gap-3 border-t border-border bg-sheet px-5 pt-2"

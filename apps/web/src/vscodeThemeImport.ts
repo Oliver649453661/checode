@@ -18,6 +18,7 @@ import {
   type ThemeColorRole,
   type ThemeDefinition,
 } from "./themePalette";
+import { graphemeSegmenter } from "@cheche/shared/graphemes";
 import type { ThemeSyntax } from "@cheche/shared/themePalettes";
 
 type VsCodeRgba = { r: number; g: number; b: number; a: number };
@@ -252,14 +253,14 @@ export function humanizeThemeName(raw: string): string {
     .join(" ");
 }
 
-const themeNameGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 export function truncateThemeName(value: string): string {
+  if (value.length <= 48) return value;
   let end = 0;
-  for (const { index, segment } of themeNameGraphemes.segment(value)) {
-    if (index + segment.length > 48) return value.slice(0, end);
-    end = index + segment.length;
+  for (const { segment } of graphemeSegmenter().segment(value)) {
+    if (end + segment.length > 48) break;
+    end += segment.length;
   }
-  return value;
+  return value.slice(0, end);
 }
 
 function resolveName(value: Record<string, unknown>): string {
@@ -560,7 +561,7 @@ export function pairVsCodeThemes(
 
 export function numberedThemeName(label: string, suffix: string): string {
   const suffixId = themeIdFromName(suffix);
-  const base = Array.from(themeNameGraphemes.segment(label), ({ segment }) => segment);
+  const base = Array.from(graphemeSegmenter().segment(label), ({ segment }) => segment);
   while (base.length > 0) {
     const stem = base.join("").trimEnd();
     const name = `${stem}${suffix}`;

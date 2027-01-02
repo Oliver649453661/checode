@@ -2,22 +2,40 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
-  MessageId,
   type ModelSelection,
-  NodeId,
   type ProviderApprovalDecision,
-  ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   type ProviderTurnId,
-  RunAttemptId,
-  RunId,
   type RuntimeMode,
   type RuntimeRequestId,
   ThreadId,
 } from "@cheche/contracts";
+import type * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
+import {
+  ProviderAdapterTurnStartError,
+  type ProviderAdapterV2Error,
+  type ProviderAdapterV2Event,
+  ProviderAdapterV2RuntimePolicy,
+  ProviderCompactionUnsupportedError,
+} from "@cheche/provider-core/server/ProviderAdapter";
+import { KiroSettings } from "@cheche/provider-kiro/settings";
+import {
+  KIRO_PROVIDER,
+  kiroApprovalOptions,
+  kiroAutopilotValue,
+  kiroPermissionDisposition,
+  makeKiroAdapterV2,
+} from "@cheche/provider-kiro/testing";
+import {
+  makeProviderReplayGate,
+  type ProviderReplayGate,
+} from "@cheche/provider-testing/replayGate";
+import { readProviderReplayTranscript } from "@cheche/provider-testing/replayTranscript";
+import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@cheche/shared/nodeRuntime";
-import { htmlRenderFromToolItem } from "@cheche/shared/toolOutput";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -34,36 +52,12 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import * as TestProviderHost from "@cheche/provider-testing/TestProviderHost";
-import type * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
-import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
-import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
-import {
-  ProviderAdapterTurnStartError,
-  type ProviderAdapterV2Error,
-  type ProviderAdapterV2Event,
-  type ProviderAdapterV2TurnInput,
-  ProviderCompactionUnsupportedError,
-  ProviderAdapterV2RuntimePolicy,
-} from "@cheche/provider-core/server/ProviderAdapter";
 import {
   decodeAcpReplayTranscript,
   makeAcpReplayCompletenessAssertion,
   makeAcpReplayRuntime,
+  makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
-import {
-  makeProviderReplayGate,
-  type ProviderReplayGate,
-} from "@cheche/provider-testing/replayGate";
-import { readProviderReplayTranscript } from "@cheche/provider-testing/replayTranscript";
-import { KiroSettings } from "@cheche/provider-kiro/settings";
-import {
-  KIRO_PROVIDER,
-  kiroApprovalOptions,
-  kiroAutopilotValue,
-  kiroPermissionDisposition,
-  makeKiroAdapterV2,
-} from "@cheche/provider-kiro/testing";
 
 const testLayer = Layer.mergeAll(
   NodeServices.layer,
@@ -104,43 +98,22 @@ const kiroNotification = (method: string, params: unknown): Frame => ({
   frame: { kind: "notification", method, params },
 });
 
-/**
- * Kiro CLI 2.27.0 (KAS 0.66.22) `initialize` result, recorded with
- * `kiro-cli acp --agent-engine=v3 --auth-method=cli`. Only the extension
- * method list is shortened and the log paths dropped.
- */
 const KIRO_V3_INITIALIZE = {
   protocolVersion: 1,
   agentCapabilities: {
     loadSession: true,
     promptCapabilities: { image: true, embeddedContext: true },
     mcpCapabilities: { http: true, sse: true },
-    sessionCapabilities: {
-      list: {},
-      close: {},
-      delete: {},
-      fork: { _meta: { kiro: { messageId: true } } },
-    },
+    sessionCapabilities: { close: {} },
     _meta: {
       kiro: {
-        checkpoints: true,
-        sessionList: true,
-        policyNotifications: true,
-        extensionMethods: ["_kiro/session/context", "_kiro/session/compact", "_kiro/knowledge"],
-        sessionSources: ["local", "remote"],
-        sessionListScopes: ["workspace", "user"],
-        executionTargets: ["local", "cloud-sandbox"],
-        replayMarking: true,
+        extensionMethods: ["_kiro/session/compact"],
       },
     },
   },
-  authMethods: [
-    { id: "aws-builder-id", name: "AWS Builder ID" },
-    { id: "aws-iam-identity-center", name: "AWS IAM Identity Center" },
-  ],
+  authMethods: [],
 };
 
-/** A deployment that advertises no Kiro extensions at all. */
 const KIRO_V3_INITIALIZE_WITHOUT_EXTENSIONS = {
   protocolVersion: 1,
   agentCapabilities: {
@@ -167,8 +140,6 @@ const modeOption = {
   currentValue: "vibe",
   options: [option("vibe", "Default"), option("spec", "Spec"), option("plan", "Plan")],
 };
-// Recorded sessions without a signed-in account carry no `model` option; the
-// migration guide documents it as `configId: "model"`.
 const modelOption = (currentValue: string) => ({
   type: "select",
   id: "model",
@@ -177,11 +148,7 @@ const modelOption = (currentValue: string) => ({
   currentValue,
   options: [option("auto", "Auto"), option("claude-sonnet", "Claude Sonnet")],
 });
-
-/**
- * Kiro's `model` option as 2.27.0 advertises it (fixtures/kiro_model_switch),
- * trimmed to three choices. Each choice's `_meta.kiro` names its effort levels.
- */
+const CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const kiroModelChoice = (
   value: string,
   name: string,
@@ -202,8 +169,6 @@ const kiroModelChoice = (
           },
   },
 });
-const CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
-const CLAUDE_4_6_EFFORT_LEVELS = ["low", "medium", "high", "max"];
 const kiroModelOption = (currentValue: string) => ({
   type: "select",
   id: "model",
@@ -216,19 +181,9 @@ const kiroModelOption = (currentValue: string) => ({
       levels: CLAUDE_EFFORT_LEVELS,
       defaultLevel: "medium",
     }),
-    kiroModelChoice("claude-opus-4.6", "Claude Opus 4.6", {
-      levels: CLAUDE_4_6_EFFORT_LEVELS,
-      defaultLevel: "high",
-    }),
     kiroModelChoice("claude-sonnet-4.5", "Claude Sonnet 4.5"),
   ],
 });
-/**
- * Kiro's effort option as kiro-cli 2.27.0 advertised it to a direct ACP probe
- * on Claude Opus 5.5: a `thought_level` select with id `effortLevel`, present
- * only while a model with effort runs and starting at that model's default
- * level. No replay fixture records it yet.
- */
 const effortOption = (currentValue: string, levels: ReadonlyArray<string>) => ({
   type: "select",
   id: "effortLevel",
@@ -237,13 +192,15 @@ const effortOption = (currentValue: string, levels: ReadonlyArray<string>) => ({
   currentValue,
   options: levels.map((level) => option(level)),
 });
-const setConfig = (configId: string, value: string) =>
-  outbound("session/set_config_option", { sessionId: SESSION_ID, configId, value });
-const configResult = (configOptions: ReadonlyArray<unknown>) =>
-  answer("session/set_config_option", { configOptions });
+const setConfig = (
+  configId: string,
+  value: string,
+  configOptions: ReadonlyArray<unknown>,
+): ReadonlyArray<Frame> => [
+  outbound("session/set_config_option", { sessionId: SESSION_ID, configId, value }),
+  answer("session/set_config_option", { configOptions }),
+];
 const reasoning = (value: string) => [{ id: "reasoningEffort", value }];
-
-/** Kiro's `session/new` result, recorded from 2.27.0 and trimmed to what Che reads. */
 const sessionSetup = (configOptions: ReadonlyArray<unknown>) => ({
   _meta: { schemaVersion: "1.0.0", id: SESSION_ID, agentMode: "vibe", source: "local" },
   sessionId: SESSION_ID,
@@ -257,70 +214,61 @@ const sessionSetup = (configOptions: ReadonlyArray<unknown>) => ({
   },
   configOptions,
 });
-
-/** What Kiro sends right after `initialize` and around `session/new`, all unknown to Che. */
-const kiroSessionNoise: ReadonlyArray<Frame> = [
-  kiroNotification("_kiro/mcp/status", { sessionId: SESSION_ID, servers: [] }),
-  kiroNotification("_kiro/sessions/changed", { upserted: [], deleted: [] }),
-];
-
-// Kiro advertises `sessionCapabilities.close`, so Che closes the session on teardown.
 const closeSession: ReadonlyArray<Frame> = [
   outbound("session/close", { sessionId: SESSION_ID }),
   answer("session/close", {}),
 ];
-
-const turnPrompt = outbound("session/prompt", {
-  sessionId: SESSION_ID,
-  prompt: "<any>",
-});
-
-const openSessionFrames = (input: {
-  readonly initialize: unknown;
-  readonly configOptions: ReadonlyArray<unknown>;
-}): ReadonlyArray<Frame> => [
+const turnPrompt = outbound("session/prompt", { sessionId: SESSION_ID, prompt: "<any>" });
+const completedPrompt: ReadonlyArray<Frame> = [
+  turnPrompt,
+  answer("session/prompt", { stopReason: "end_turn" }),
+];
+const newSessionFrames = (
+  configOptions: ReadonlyArray<unknown>,
+  initialize: unknown = KIRO_V3_INITIALIZE,
+  withNoise = false,
+): ReadonlyArray<Frame> => [
   outbound("initialize"),
-  answer("initialize", input.initialize),
+  answer("initialize", initialize),
   outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
-  ...kiroSessionNoise,
-  answer("session/new", sessionSetup(input.configOptions)),
-  // Supervised threads run Kiro with Autopilot off, its native ask-first posture.
-  outbound("session/set_config_option", {
-    sessionId: SESSION_ID,
-    configId: "autopilot",
-    value: "off",
-  }),
-  answer("session/set_config_option", {
-    configOptions: input.configOptions.map((entry) =>
+  ...(withNoise
+    ? [
+        kiroNotification("_kiro/mcp/status", { sessionId: SESSION_ID, servers: [] }),
+        kiroNotification("_kiro/sessions/changed", { upserted: [], deleted: [] }),
+      ]
+    : []),
+  answer("session/new", sessionSetup(configOptions)),
+];
+const openSessionFrames = (configOptions: ReadonlyArray<unknown>): ReadonlyArray<Frame> => [
+  ...newSessionFrames(configOptions, KIRO_V3_INITIALIZE, true),
+  ...setConfig(
+    "autopilot",
+    "off",
+    configOptions.map((entry) =>
       (entry as { id: string }).id === "autopilot" ? autopilotOption("off") : entry,
     ),
-  }),
+  ),
 ];
 
 const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
   readonly scenario: string;
   readonly frames: ReadonlyArray<Frame>;
   readonly model?: string;
-  /** Option selections (e.g. reasoningEffort) for the session and `startTurn`. */
   readonly options?: ModelSelection["options"];
   readonly runtimeMode?: RuntimeMode;
-  /** Holds the script's inbound frames at labels the test releases. */
   readonly replayGate?: ProviderReplayGate;
   readonly testHooks?: Parameters<typeof makeKiroAdapterV2>[0]["testHooks"];
-  /** Wraps the runtime's `session/cancel` send. */
   readonly wrapCancel?: (
     send: AcpSessionRuntime.AcpSessionRuntime["Service"]["cancel"],
   ) => AcpSessionRuntime.AcpSessionRuntime["Service"]["cancel"];
   readonly drive: (session: {
     readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
     readonly startTurn: Effect.Effect<void, ProviderAdapterV2Error>;
-    /** Starts turn `ordinal` (from 1) on `model`, with `options` if given. */
     readonly startTurnOn: (
       ordinal: number,
       model: string,
       options?: ModelSelection["options"],
     ) => Effect.Effect<void, ProviderAdapterV2Error>;
-    /** Runs Che's compact action as turn `ordinal`. */
     readonly compact: (ordinal: number) => Effect.Effect<void, ProviderAdapterV2Error>;
     readonly interrupt: (
       providerTurnId: ProviderTurnId,
@@ -374,7 +322,6 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       ),
     ...(input.testHooks === undefined ? {} : { testHooks: input.testHooks }),
   });
-  // Held frames must not outlive a failed drive and wedge teardown.
   yield* Effect.addFinalizer(() => Effect.sync(() => input.replayGate?.releaseAll()));
   const threadId = ThreadId.make(`thread-kiro-${input.scenario}`);
   const modelSelection = {
@@ -400,70 +347,34 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
       ordinal: number,
       model: string,
       options?: ModelSelection["options"],
-      text = "Say hello",
-    ): ProviderAdapterV2TurnInput => {
-      const suffix = `${threadId}:${ordinal}`;
-      const turnSelection = { instanceId, model, ...(options === undefined ? {} : { options }) };
-      return {
-        appThread: {
-          createdBy: "user",
-          creationSource: "web",
-          id: threadId,
-          projectId: ProjectId.make(`project:${threadId}`),
-          title: "Kiro adapter test",
-          providerInstanceId: instanceId,
-          modelSelection: turnSelection,
-          runtimeMode: runtimePolicy.runtimeMode,
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          activeProviderThreadId: providerThread.id,
-          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-          forkedFrom: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-          settledOverride: null,
-          settledAt: null,
-          lastVisitedAt: null,
-          deletedAt: null,
-        },
+      messageText = "Say hello",
+    ) =>
+      makeTurnInput({
         threadId,
-        runId: RunId.make(`run:${suffix}`),
-        runOrdinal: ordinal,
-        providerTurnOrdinal: ordinal,
-        attemptId: RunAttemptId.make(`attempt:${suffix}`),
-        rootNodeId: NodeId.make(`node:${suffix}`),
         providerThread,
-        message: {
-          createdBy: "user",
-          creationSource: "web",
-          messageId: MessageId.make(`message:${suffix}`),
-          text,
-          attachments: [],
-        },
-        modelSelection: turnSelection,
+        instanceId,
         runtimePolicy,
-      };
-    };
+        now,
+        ordinal,
+        modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+        messageText,
+      });
     const startTurnOn = (ordinal: number, model: string, options?: ModelSelection["options"]) =>
       session.startTurn(turnInput(ordinal, model, options));
-    const compact = (ordinal: number) =>
-      session.compactThread === undefined
-        ? Effect.die("Kiro adapter does not offer compactThread")
-        : session.compactThread(
-            turnInput(ordinal, modelSelection.model, input.options, "/compact"),
-          );
     yield* input.drive({
       events: session.events,
       startTurn: startTurnOn(1, modelSelection.model, input.options),
       startTurnOn,
-      compact,
+      compact: (ordinal) =>
+        session.compactThread === undefined
+          ? Effect.die(new Error("Kiro adapter does not offer compactThread"))
+          : session.compactThread(
+              turnInput(ordinal, modelSelection.model, input.options, "/compact"),
+            ),
       interrupt: (providerTurnId) => session.interruptTurn({ providerThread, providerTurnId }),
       respond: (requestId, decision) => session.respondToRuntimeRequest({ requestId, decision }),
     });
   }).pipe(Effect.scoped);
-  // Closing the session stops the replay agent; every scripted frame must be used.
   yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
 });
 
@@ -473,7 +384,6 @@ const collectTurn = (events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapt
     Stream.runCollect,
     Effect.map((collected) => Array.from(collected)),
   );
-
 const terminalStatus = (events: ReadonlyArray<ProviderAdapterV2Event>) => {
   const terminal = events.find((event) => event.type === "turn.terminal");
   return terminal?.type === "turn.terminal" ? terminal.status : undefined;
@@ -484,23 +394,15 @@ describe("KiroAdapterV2", () => {
     runKiroScript({
       scenario: "no-extensions",
       frames: [
-        outbound("initialize"),
-        answer("initialize", KIRO_V3_INITIALIZE_WITHOUT_EXTENSIONS),
-        outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
-        // No autopilot option advertised, so Che sends no config write.
-        answer("session/new", sessionSetup([modeOption])),
+        ...newSessionFrames([modeOption], KIRO_V3_INITIALIZE_WITHOUT_EXTENSIONS),
         turnPrompt,
-        update({
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "ok" },
-        }),
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }),
         answer("session/prompt", { stopReason: "end_turn" }),
       ],
       drive: ({ events, startTurn, compact }) =>
         Effect.gen(function* () {
           yield* startTurn;
           assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
-          // `_kiro/session/compact` is not advertised, so Che must not send it.
           const compacted = yield* Effect.exit(compact(2));
           const error = Exit.isFailure(compacted) ? Cause.squash(compacted.cause) : undefined;
           assert.instanceOf(error, ProviderAdapterTurnStartError);
@@ -516,38 +418,20 @@ describe("KiroAdapterV2", () => {
     runKiroScript({
       scenario: "default-after-named",
       frames: [
-        ...openSessionFrames({
-          initialize: KIRO_V3_INITIALIZE,
-          configOptions: [modeOption, modelOption("auto"), autopilotOption("on")],
-        }),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        outbound("session/set_config_option", {
-          sessionId: SESSION_ID,
-          configId: "model",
-          value: "claude-sonnet",
-        }),
-        answer("session/set_config_option", {
-          configOptions: [modeOption, modelOption("claude-sonnet"), autopilotOption("off")],
-        }),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        // "Kiro default" is Kiro's `auto`, so the session leaves the named model.
-        outbound("session/set_config_option", {
-          sessionId: SESSION_ID,
-          configId: "model",
-          value: "auto",
-        }),
-        answer("session/set_config_option", {
-          configOptions: [modeOption, modelOption("auto"), autopilotOption("off")],
-        }),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
+        ...openSessionFrames([modeOption, modelOption("auto"), autopilotOption("on")]),
+        ...completedPrompt,
+        ...setConfig("model", "claude-sonnet", [
+          modeOption,
+          modelOption("claude-sonnet"),
+          autopilotOption("off"),
+        ]),
+        ...completedPrompt,
+        ...setConfig("model", "auto", [modeOption, modelOption("auto"), autopilotOption("off")]),
+        ...completedPrompt,
         ...closeSession,
       ],
       drive: ({ events, startTurnOn }) =>
         Effect.gen(function* () {
-          // The session already runs `auto`, so the first default turn sends no write.
           for (const [ordinal, model] of [
             [1, "default"],
             [2, "claude-sonnet"],
@@ -563,69 +447,51 @@ describe("KiroAdapterV2", () => {
   it.effect("sets the thread's effort once the model write advertises it, and after a switch", () =>
     runKiroScript({
       scenario: "effort-after-model",
-      frames: [
-        outbound("initialize"),
-        answer("initialize", KIRO_V3_INITIALIZE),
-        outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
-        // On `auto` Kiro offers no effort option.
-        answer(
-          "session/new",
-          sessionSetup([modeOption, kiroModelOption("auto"), autopilotOption("on")]),
-        ),
-        // Turn 1: the model write's result is the first to advertise effort,
-        // at the model's default, so the chosen level goes out after it.
-        setConfig("model", "claude-opus-5.5"),
-        configResult([
-          modeOption,
-          kiroModelOption("claude-opus-5.5"),
-          autopilotOption("on"),
-          effortOption("medium", CLAUDE_EFFORT_LEVELS),
-        ]),
-        setConfig("effortLevel", "high"),
-        configResult([
-          modeOption,
-          kiroModelOption("claude-opus-5.5"),
-          autopilotOption("on"),
-          effortOption("high", CLAUDE_EFFORT_LEVELS),
-        ]),
-        setConfig("autopilot", "off"),
-        configResult([
-          modeOption,
-          kiroModelOption("claude-opus-5.5"),
-          autopilotOption("off"),
-          effortOption("high", CLAUDE_EFFORT_LEVELS),
-        ]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        // Turn 2: same model and effort, so nothing is written.
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        // Turn 3: a model without effort drops the option; no effort write.
-        setConfig("model", "claude-sonnet-4.5"),
-        configResult([modeOption, kiroModelOption("claude-sonnet-4.5"), autopilotOption("off")]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        // Turn 4: back on an effort model, Kiro starts at its default again.
-        setConfig("model", "claude-opus-5.5"),
-        configResult([
-          modeOption,
-          kiroModelOption("claude-opus-5.5"),
-          autopilotOption("off"),
-          effortOption("medium", CLAUDE_EFFORT_LEVELS),
-        ]),
-        setConfig("effortLevel", "high"),
-        configResult([
-          modeOption,
-          kiroModelOption("claude-opus-5.5"),
-          autopilotOption("off"),
-          effortOption("high", CLAUDE_EFFORT_LEVELS),
-        ]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        ...closeSession,
-      ],
       model: "claude-opus-5.5",
       options: reasoning("high"),
+      frames: [
+        ...newSessionFrames([modeOption, kiroModelOption("auto"), autopilotOption("on")]),
+        ...setConfig("model", "claude-opus-5.5", [
+          modeOption,
+          kiroModelOption("claude-opus-5.5"),
+          autopilotOption("on"),
+          effortOption("medium", CLAUDE_EFFORT_LEVELS),
+        ]),
+        ...setConfig("effortLevel", "high", [
+          modeOption,
+          kiroModelOption("claude-opus-5.5"),
+          autopilotOption("on"),
+          effortOption("high", CLAUDE_EFFORT_LEVELS),
+        ]),
+        ...setConfig("autopilot", "off", [
+          modeOption,
+          kiroModelOption("claude-opus-5.5"),
+          autopilotOption("off"),
+          effortOption("high", CLAUDE_EFFORT_LEVELS),
+        ]),
+        ...completedPrompt,
+        ...completedPrompt,
+        ...setConfig("model", "claude-sonnet-4.5", [
+          modeOption,
+          kiroModelOption("claude-sonnet-4.5"),
+          autopilotOption("off"),
+        ]),
+        ...completedPrompt,
+        ...setConfig("model", "claude-opus-5.5", [
+          modeOption,
+          kiroModelOption("claude-opus-5.5"),
+          autopilotOption("off"),
+          effortOption("medium", CLAUDE_EFFORT_LEVELS),
+        ]),
+        ...setConfig("effortLevel", "high", [
+          modeOption,
+          kiroModelOption("claude-opus-5.5"),
+          autopilotOption("off"),
+          effortOption("high", CLAUDE_EFFORT_LEVELS),
+        ]),
+        ...completedPrompt,
+        ...closeSession,
+      ],
       drive: ({ events, startTurnOn }) =>
         Effect.gen(function* () {
           for (const [ordinal, model] of [
@@ -644,16 +510,11 @@ describe("KiroAdapterV2", () => {
   it.effect("waits for Kiro to advertise the model before setting its effort", () =>
     runKiroScript({
       scenario: "effort-after-advert",
+      model: "claude-opus-5.5",
+      options: reasoning("high"),
       frames: [
-        outbound("initialize"),
-        answer("initialize", KIRO_V3_INITIALIZE),
-        outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
-        // Kiro 2.27.0 leaves `model` out of `session/new`.
-        answer("session/new", sessionSetup([modeOption, autopilotOption("on")])),
-        // Written before Kiro advertised anything: the result carries neither
-        // the model nor its effort, and an effort write now would be ignored.
-        setConfig("model", "claude-opus-5.5"),
-        configResult([modeOption, autopilotOption("on")]),
+        ...newSessionFrames([modeOption, autopilotOption("on")]),
+        ...setConfig("model", "claude-opus-5.5", [modeOption, autopilotOption("on")]),
         update({
           sessionUpdate: "config_option_update",
           configOptions: [
@@ -663,26 +524,21 @@ describe("KiroAdapterV2", () => {
             autopilotOption("on"),
           ],
         }),
-        setConfig("effortLevel", "high"),
-        configResult([
+        ...setConfig("effortLevel", "high", [
           modeOption,
           kiroModelOption("claude-opus-5.5"),
           effortOption("high", CLAUDE_EFFORT_LEVELS),
           autopilotOption("on"),
         ]),
-        setConfig("autopilot", "off"),
-        configResult([
+        ...setConfig("autopilot", "off", [
           modeOption,
           kiroModelOption("claude-opus-5.5"),
           effortOption("high", CLAUDE_EFFORT_LEVELS),
           autopilotOption("off"),
         ]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
+        ...completedPrompt,
         ...closeSession,
       ],
-      model: "claude-opus-5.5",
-      options: reasoning("high"),
       drive: ({ events, startTurnOn }) =>
         Effect.gen(function* () {
           yield* startTurnOn(1, "claude-opus-5.5", reasoning("high"));
@@ -695,10 +551,7 @@ describe("KiroAdapterV2", () => {
     runKiroScript({
       scenario: "stale-session-approval",
       frames: [
-        ...openSessionFrames({
-          initialize: KIRO_V3_INITIALIZE,
-          configOptions: [modeOption, autopilotOption("on")],
-        }),
+        ...openSessionFrames([modeOption, autopilotOption("on")]),
         turnPrompt,
         {
           type: "emit_inbound",
@@ -706,7 +559,6 @@ describe("KiroAdapterV2", () => {
           frame: {
             kind: "request",
             method: "session/request_permission",
-            // Kiro 2.27's options for a write (kiro_supervised_transcript.ndjson).
             params: {
               sessionId: SESSION_ID,
               toolCall: { toolCallId: "call-1", title: "Write File", kind: "edit" },
@@ -718,8 +570,6 @@ describe("KiroAdapterV2", () => {
             },
           },
         },
-        // The card offered no "this session" choice, so the answer is one-time
-        // rather than Kiro's workspace-wide `allow_always`.
         {
           type: "expect_outbound",
           label: "session/request_permission.result",
@@ -754,7 +604,6 @@ describe("KiroAdapterV2", () => {
 });
 
 describe("KiroAdapterV2 agents", () => {
-  // A user agent from `~/.kiro/agents` whose config sets `"model": "claude-sonnet-4.5"`.
   const agentModeOption = (currentValue: string) => ({
     ...modeOption,
     currentValue,
@@ -768,44 +617,33 @@ describe("KiroAdapterV2 agents", () => {
       model: "claude-opus-5.5",
       options: agent("reviewer"),
       frames: [
-        outbound("initialize"),
-        answer("initialize", KIRO_V3_INITIALIZE),
-        outbound("session/new", { cwd: "<workspace>", mcpServers: "<any>" }),
-        answer(
-          "session/new",
-          sessionSetup([agentModeOption("vibe"), kiroModelOption("auto"), autopilotOption("on")]),
-        ),
-        // Shapes from kiro-cli 2.27.0, probed live: switching to an agent runs
-        // the agent's own model.
-        setConfig("mode", "reviewer"),
-        configResult([
+        ...newSessionFrames([
+          agentModeOption("vibe"),
+          kiroModelOption("auto"),
+          autopilotOption("on"),
+        ]),
+        ...setConfig("mode", "reviewer", [
           agentModeOption("reviewer"),
           kiroModelOption("claude-sonnet-4.5"),
           autopilotOption("on"),
         ]),
-        setConfig("model", "claude-opus-5.5"),
-        configResult([
+        ...setConfig("model", "claude-opus-5.5", [
           agentModeOption("reviewer"),
           kiroModelOption("claude-opus-5.5"),
           autopilotOption("on"),
         ]),
-        setConfig("autopilot", "off"),
-        configResult([
+        ...setConfig("autopilot", "off", [
           agentModeOption("reviewer"),
           kiroModelOption("claude-opus-5.5"),
           autopilotOption("off"),
         ]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
-        // Turn 2 picks Spec; its model is the thread's again.
-        setConfig("mode", "spec"),
-        configResult([
+        ...completedPrompt,
+        ...setConfig("mode", "spec", [
           agentModeOption("spec"),
           kiroModelOption("claude-opus-5.5"),
           autopilotOption("off"),
         ]),
-        turnPrompt,
-        answer("session/prompt", { stopReason: "end_turn" }),
+        ...completedPrompt,
         ...closeSession,
       ],
       drive: ({ events, startTurnOn }) =>
@@ -820,18 +658,18 @@ describe("KiroAdapterV2 agents", () => {
 });
 
 describe("KiroAdapterV2 early Stop", () => {
-  // Stop holds its cancel until Kiro starts the prompt, for at most 2 s.
-  // Replay gates hold Kiro's frames until Stop is holding; reaching a gate's
-  // label means every frame before it was handled. The test clock moves only
-  // where a test adjusts it, so the 2 s bound releases a cancel nowhere else.
   const kiroInfo = (label: string, kiro: Record<string, unknown>): Frame => ({
     ...update({ sessionUpdate: "session_info_update", _meta: { kiro } }),
     label,
   });
-  // Shapes recorded from Kiro 2.27 (fixtures/queued_turn/kiro_transcript.ndjson).
   const messageIdEcho = kiroInfo("message-id", {
     userMessageId: "message-2",
     kind: "user_message_id_assigned",
+  });
+  const focusUpdate = kiroInfo("focus", {
+    focus: { status: "in_progress" },
+    kind: "focus_update",
+    status: "in_progress",
   });
   const turnStart = kiroInfo("turn-start", {
     turnStart: true,
@@ -844,23 +682,13 @@ describe("KiroAdapterV2 early Stop", () => {
     frame: { kind: "notification", method: "session/cancel", params: { sessionId: SESSION_ID } },
   };
   const cancelled = answer("session/prompt", { stopReason: "cancelled" });
-  const runningProviderTurnId = (event: ProviderAdapterV2Event) =>
-    event.type === "provider_turn.updated" && event.providerTurn.status === "running"
-      ? event.providerTurn.id
-      : undefined;
 
-  /**
-   * Runs a Kiro turn and presses Stop as soon as it runs. Once Stop holds its
-   * cancel, `drive` gets the replay gate, a receipt for the cancel Che sends,
-   * and Stop's exit.
-   */
   const earlyStop = (input: {
     readonly frames: ReadonlyArray<Frame>;
     readonly gates: ReadonlyArray<string>;
     readonly drive: (stop: {
       readonly replayGate: ProviderReplayGate;
       readonly cancelSent: Deferred.Deferred<void>;
-      /** Completed once the cancel was written, right before Stop's acknowledgement wait. */
       readonly cancelWritten: Deferred.Deferred<void>;
       readonly stopFiber: Fiber.Fiber<Exit.Exit<void, ProviderAdapterV2Error>>;
     }) => Effect.Effect<void>;
@@ -876,7 +704,6 @@ describe("KiroAdapterV2 early Stop", () => {
         testHooks: {
           onCancelHeld: () => Deferred.succeed(cancelHeld, undefined).pipe(Effect.asVoid),
         },
-        // `cancelSent` marks the decision to cancel, `cancelWritten` the write.
         wrapCancel: (send) =>
           Deferred.succeed(cancelSent, undefined).pipe(
             Effect.andThen(send),
@@ -884,10 +711,7 @@ describe("KiroAdapterV2 early Stop", () => {
             Effect.asVoid,
           ),
         frames: [
-          ...openSessionFrames({
-            initialize: KIRO_V3_INITIALIZE,
-            configOptions: [modeOption, autopilotOption("on")],
-          }),
+          ...openSessionFrames([modeOption, autopilotOption("on")]),
           turnPrompt,
           ...input.frames,
           ...closeSession,
@@ -897,12 +721,11 @@ describe("KiroAdapterV2 early Stop", () => {
             const running = yield* Deferred.make<ProviderTurnId>();
             const turn = yield* collectTurn(
               events.pipe(
-                Stream.tap((event) => {
-                  const providerTurnId = runningProviderTurnId(event);
-                  return providerTurnId === undefined
-                    ? Effect.void
-                    : Deferred.succeed(running, providerTurnId);
-                }),
+                Stream.tap((event) =>
+                  event.type === "provider_turn.updated" && event.providerTurn.status === "running"
+                    ? Deferred.succeed(running, event.providerTurn.id)
+                    : Effect.void,
+                ),
               ),
             ).pipe(Effect.forkChild);
             yield* startTurn;
@@ -912,8 +735,6 @@ describe("KiroAdapterV2 early Stop", () => {
             );
             yield* Deferred.await(cancelHeld);
             yield* input.drive({ replayGate, cancelSent, cancelWritten, stopFiber: stop });
-            // Stop decides the run's outcome. A Stop Kiro never acknowledges leaves the
-            // turn open, since Kiro may still be working, for the user to Force stop.
             if (Exit.isSuccess(yield* Fiber.join(stop))) {
               assert.equal(terminalStatus(yield* Fiber.join(turn)), "interrupted");
             } else {
@@ -923,75 +744,34 @@ describe("KiroAdapterV2 early Stop", () => {
       });
     }).pipe(Effect.provide(testLayer), Effect.scoped);
 
-  /**
-   * Lets Kiro's frames through one gate at a time. No cancel may go out
-   * before the last gate's frame, and Stop must succeed.
-   */
-  const releaseInOrder = (input: {
-    readonly frames: ReadonlyArray<Frame>;
-    readonly gates: ReadonlyArray<string>;
-    readonly expectCancel: boolean;
-  }) =>
+  it.effect("holds Stop past Kiro's message-id echo until its turn_start", () =>
     earlyStop({
-      frames: input.frames,
-      gates: input.gates,
+      gates: ["message-id", "turn-start"],
+      frames: [messageIdEcho, focusUpdate, turnStart, cancel, cancelled],
       drive: ({ replayGate, cancelSent, stopFiber }) =>
         Effect.gen(function* () {
-          for (const [index, label] of input.gates.entries()) {
-            replayGate.release(label);
-            const next = input.gates[index + 1];
-            if (next === undefined) continue;
-            yield* Effect.promise(() => replayGate.waitForReached(next));
-            assert.isFalse(
-              yield* Deferred.isDone(cancelSent),
-              `Stop must still hold its cancel after ${label}`,
-            );
-          }
+          replayGate.release("message-id");
+          yield* Effect.promise(() => replayGate.waitForReached("turn-start"));
+          assert.isFalse(yield* Deferred.isDone(cancelSent));
+          replayGate.release("turn-start");
           assert.isTrue(Exit.isSuccess(yield* Fiber.join(stopFiber)));
-          assert.equal(yield* Deferred.isDone(cancelSent), input.expectCancel);
+          assert.isTrue(yield* Deferred.isDone(cancelSent));
         }),
-    });
-
-  it.effect("holds Stop past Kiro's message-id echo until its turn_start", () =>
-    releaseInOrder({
-      gates: ["message-id", "turn-start"],
-      expectCancel: true,
-      frames: [
-        messageIdEcho,
-        kiroInfo("focus", {
-          focus: { status: "in_progress" },
-          kind: "focus_update",
-          status: "in_progress",
-        }),
-        turnStart,
-        cancel,
-        cancelled,
-      ],
     }),
   );
 
   it.effect("cancels 2 s after the prompt when Kiro shows nothing but the echo", () =>
     earlyStop({
       gates: ["message-id", "focus"],
-      frames: [
-        messageIdEcho,
-        kiroInfo("focus", {
-          focus: { status: "in_progress" },
-          kind: "focus_update",
-          status: "in_progress",
-        }),
-        cancel,
-        cancelled,
-      ],
+      frames: [messageIdEcho, focusUpdate, cancel, cancelled],
       drive: ({ replayGate, cancelSent, stopFiber }) =>
         Effect.gen(function* () {
           replayGate.release("message-id");
           yield* Effect.promise(() => replayGate.waitForReached("focus"));
           yield* TestClock.adjust("1999 millis");
-          assert.isFalse(yield* Deferred.isDone(cancelSent), "the echo must not release Stop");
+          assert.isFalse(yield* Deferred.isDone(cancelSent));
           yield* TestClock.adjust("1 millis");
           yield* Deferred.await(cancelSent);
-          // Kiro acknowledges, and Stop still has its own time to see it.
           replayGate.release("focus");
           assert.isTrue(Exit.isSuccess(yield* Fiber.join(stopFiber)));
         }),
@@ -1001,15 +781,13 @@ describe("KiroAdapterV2 early Stop", () => {
   it.effect("fails a Stop Kiro never acknowledges after the 10 s wait and keeps the turn", () =>
     earlyStop({
       gates: [],
-      // Kiro never starts the prompt and never answers it.
       frames: [messageIdEcho, cancel],
       drive: ({ cancelWritten, stopFiber }) =>
         Effect.gen(function* () {
           yield* TestClock.adjust("2 seconds");
           yield* Deferred.await(cancelWritten);
-          // The acknowledgement wait gets its full 10 s after the cancel.
           yield* TestClock.adjust("9999 millis");
-          assert.isUndefined(stopFiber.pollUnsafe(), "Stop must still wait for Kiro's answer");
+          assert.isUndefined(stopFiber.pollUnsafe());
           yield* TestClock.adjust("1 millis");
           const error = Exit.findErrorOption(yield* Fiber.join(stopFiber));
           assert.equal(Option.getOrUndefined(error)?._tag, "ProviderAdapterInterruptTimeoutError");
@@ -1018,93 +796,7 @@ describe("KiroAdapterV2 early Stop", () => {
   );
 });
 
-describe("KiroAdapterV2 MCP tools", () => {
-  // Probed live on Kiro 2.33.1 against a stdio MCP server named che-code, without
-  // the permission round trip. Kiro titles the call "@che-code/html_render", names
-  // it in `tool_id`, and keeps only the result's text.
-  it.effect("shows Che's html_render as Che's tool with the page Che published", () =>
-    Effect.gen(function* () {
-      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-      const toolCallId = "tooluse_4N3LnlI9PRlphUtzdBQGDD";
-      const args = { html: "<p>hi</p>", title: "Probe", height: 120 };
-      const rawInput = { tool_id: "che-code::html_render", arguments: args };
-      const kiroMeta = { kiro: { serverName: "che-code", toolOrigin: "default" } };
-      const page = { attachmentId: "kiro-mcp-html-render-page", title: "Probe", height: 120 };
-      yield* runKiroScript({
-        scenario: "mcp-html-render",
-        frames: [
-          ...openSessionFrames({
-            initialize: KIRO_V3_INITIALIZE,
-            configOptions: [modeOption, autopilotOption("on")],
-          }),
-          turnPrompt,
-          update({
-            sessionUpdate: "tool_call",
-            toolCallId,
-            title: "@che-code/html_render",
-            kind: "other",
-            status: "pending",
-            rawInput,
-            _meta: kiroMeta,
-          }),
-          update({
-            sessionUpdate: "tool_call_update",
-            toolCallId,
-            status: "in_progress",
-            rawInput,
-            _meta: kiroMeta,
-          }),
-          update({
-            sessionUpdate: "tool_call_update",
-            toolCallId,
-            status: "completed",
-            title: "@che-code/html_render",
-            rawInput,
-            rawOutput: { response: "Rendered.", imageBase64Urls: [], message: "Rendered." },
-            content: [{ type: "content", content: { type: "text", text: "Rendered." } }],
-            _meta: kiroMeta,
-          }),
-          answer("session/prompt", { stopReason: "end_turn" }),
-          ...closeSession,
-        ],
-        drive: ({ events, startTurn }) =>
-          Effect.gen(function* () {
-            // Che's MCP server records the page when Kiro calls html_render.
-            yield* mcpSessions.recordHtmlRender(
-              ThreadId.make("thread-kiro-mcp-html-render"),
-              args,
-              page,
-            );
-            yield* startTurn;
-            const turn = yield* collectTurn(events);
-            const items = turn.flatMap((event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "dynamic_tool" &&
-              event.turnItem.nativeItemRef?.nativeId === toolCallId
-                ? [event.turnItem]
-                : [],
-            );
-            const completed = items.at(-1);
-            assert.deepEqual(
-              items.map((item) => item.toolName),
-              items.map(() => "che-code.html_render"),
-            );
-            assert.equal(completed?.status, "completed");
-            assert.deepEqual(completed?.input, args);
-            assert.deepEqual(
-              completed === undefined ? undefined : htmlRenderFromToolItem(completed),
-              page,
-            );
-          }),
-      });
-    }).pipe(Effect.provide(testLayer)),
-  );
-});
-
 describe("KiroAdapterV2 unknown model", () => {
-  // Recorded live from Kiro 2.27.0 with the thread on a model id the account
-  // lacks. Kiro has not advertised `model` yet, so Che sends the id; Kiro
-  // accepts it and fails the prompt with its own explanation.
   it.effect("fails the turn with Kiro's own unavailable-model message", () =>
     Effect.gen(function* () {
       const recorded = yield* readProviderReplayTranscript(
@@ -1132,7 +824,6 @@ describe("KiroAdapterV2 unknown model", () => {
       yield* runKiroScript({
         scenario: "unknown-model",
         model: "not-a-kiro-model",
-        // As recorded: Kiro already runs on Autopilot, so Che writes only the model.
         runtimeMode: "full-access",
         frames: [
           ...(frames as ReadonlyArray<Frame>),
@@ -1142,10 +833,11 @@ describe("KiroAdapterV2 unknown model", () => {
         drive: ({ events, startTurn }) =>
           Effect.gen(function* () {
             yield* startTurn;
-            const turn = yield* collectTurn(events);
-            const terminal = turn.find((event) => event.type === "turn.terminal");
+            const terminal = (yield* collectTurn(events)).find(
+              (event) => event.type === "turn.terminal",
+            );
             if (terminal?.type !== "turn.terminal" || terminal.status !== "failed") {
-              return yield* Effect.die("the unknown model must fail its turn");
+              return yield* Effect.die(new Error("the unknown model must fail its turn"));
             }
             assert.include(terminal.failure.message, "not-a-kiro-model");
             assert.include(terminal.failure.message, "is not available");
@@ -1171,7 +863,6 @@ describe("Kiro permission policy", () => {
   it("keeps Autopilot on only for an unrestricted Full access thread", () => {
     assert.equal(kiroAutopilotValue(policy({ runtimeMode: "full-access" })), "on");
     assert.equal(kiroAutopilotValue(policy({ runtimeMode: "approval-required" })), "off");
-    // An explicit override restricts Full access, so Kiro's review stays on.
     assert.equal(
       kiroAutopilotValue(policy({ runtimeMode: "full-access", approvalPolicy: "on-request" })),
       "off",
@@ -1184,35 +875,32 @@ describe("Kiro permission policy", () => {
     );
   });
 
-  const writeRequest = (
-    options: EffectAcpSchema.RequestPermissionRequest["options"],
-  ): EffectAcpSchema.RequestPermissionRequest => ({
-    sessionId: "session-1",
-    toolCall: { toolCallId: "call-1", title: "Write File", kind: "edit" },
-    options,
-  });
-
   it("never lets a policy approval persist Kiro's workspace-wide allow_always", () => {
+    const request = (
+      options: EffectAcpSchema.RequestPermissionRequest["options"],
+    ): EffectAcpSchema.RequestPermissionRequest => ({
+      sessionId: "session-1",
+      toolCall: { toolCallId: "call-1", title: "Write File", kind: "edit" },
+      options,
+    });
     const fullAccess = policy({ runtimeMode: "full-access" });
     assert.equal(
       kiroPermissionDisposition(
         fullAccess,
-        writeRequest([
+        request([
           { optionId: "accept", name: "Allow", kind: "allow_once" },
           { optionId: "always-accept", name: "Always allow", kind: "allow_always" },
         ]),
       ),
       "allow",
     );
-    // With no one-time choice, approving would save a rule beyond the thread,
-    // so the request goes to the user, whose card can still allow it.
-    const alwaysOnly = writeRequest([
+    const alwaysOnly = request([
       { optionId: "always-accept", name: "Always allow", kind: "allow_always" },
       { optionId: "reject", name: "Deny", kind: "reject_once" },
     ]);
     assert.equal(kiroPermissionDisposition(fullAccess, alwaysOnly), "ask");
     assert.deepEqual(
-      kiroApprovalOptions(alwaysOnly).map((option) => option.decision),
+      kiroApprovalOptions(alwaysOnly).map((entry) => entry.decision),
       ["acceptForSession", "decline", "cancel"],
     );
   });

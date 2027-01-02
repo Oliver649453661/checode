@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - undici fetch forbids the Upgrade header.
+import * as NodeHttp from "node:http";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -6,60 +9,115 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
-  AuthSessionId,
   PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE,
   PreviewStreamHostSetup,
   type AuthEnvironmentScope,
 } from "@cheche/contracts";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServer } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { routeLayer } from "./ServerBrowserStream.ts";
 
 const platformLayer = NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer));
 
-const makeAuth = (
-  scopes: ReadonlyArray<AuthEnvironmentScope>,
-  error?: EnvironmentAuth.ServerAuthCredentialError,
-  awaitInvalidation: SessionStore.SessionStore["Service"]["awaitInvalidation"] = () => Effect.never,
-) => {
+const makeAuth = Effect.gen(function* () {
   const requests: string[] = [];
-  const layer = Layer.mock(EnvironmentAuth.EnvironmentAuth, {
-    authenticateWebSocketUpgrade: (request) => {
-      requests.push(request.url);
-      return error
-        ? Effect.fail(error)
-        : Effect.succeed({
-            sessionId: AuthSessionId.make("stream-test"),
-            subject: "stream-test",
-            method: "bearer-access-token",
-            scopes,
-          });
-    },
-  });
-  return {
-    layer: Layer.merge(
-      layer,
-      Layer.mock(SessionStore.SessionStore, {
-        cookieName: "test",
-        legacyCookieName: undefined,
-        awaitInvalidation,
-      }),
+  const context = yield* Layer.build(
+    EnvironmentAuth.layer.pipe(
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(ServerSettings.layerTest()),
+      Layer.provide(Sqlite.layerMemory),
+      Layer.provideMerge(ServerSecretStore.layer),
+      Layer.provideMerge(ServerEnvironment.layerIdentity),
+      Layer.provideMerge(
+        ServerConfig.layerTest(process.cwd(), { prefix: "che-server-browser-stream-" }),
+      ),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.fresh,
     ),
+  );
+  const auth = Context.get(context, EnvironmentAuth.EnvironmentAuth);
+  const sessions = Context.get(context, SessionStore.SessionStore);
+  const recordRequests = HttpRouter.middleware(
+    (httpEffect) =>
+      Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+        requests.push(request.url);
+        return httpEffect;
+      }),
+    { global: true },
+  );
+  const issueSession = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+    sessions.issue({ scopes, subject: "stream-test", method: "bearer-access-token" });
+  const issueTicket = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+    issueSession(scopes).pipe(
+      Effect.flatMap((session) =>
+        sessions
+          .issueWebSocketToken(session.sessionId, { audience: "media" })
+          .pipe(Effect.map((ticket) => ({ session, ticket: ticket.token }))),
+      ),
+    );
+  return {
+    layer: Layer.succeedContext(context),
+    recordRequests,
+    auth,
+    issueSession,
+    issueTicket,
     requests,
   };
-};
+});
+
+const makeTestBrowser = (
+  overrides: Partial<ServerBrowser.ServerBrowser["Service"]> = {},
+): ServerBrowser.ServerBrowser["Service"] =>
+  ServerBrowser.ServerBrowser.of({
+    clearProfile: () => Effect.void,
+    setDefaultProfile: () => Effect.void,
+    profileReporter: Effect.succeed(() => Effect.void),
+    openDownload: () => Effect.succeedNone,
+    answerFileChooser: () => Effect.succeed(false),
+    attachViewer: () => Effect.die("unused"),
+    ...overrides,
+  });
+
+const startRouteServer = (
+  auth: Effect.Success<typeof makeAuth>,
+  browser: ServerBrowser.ServerBrowser["Service"],
+  extraMiddleware?: Layer.Layer<never>,
+) =>
+  Layer.build(
+    HttpRouter.serve(
+      routeLayer.pipe(
+        Layer.provide(extraMiddleware ?? Layer.empty),
+        Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
+        Layer.provide(platformLayer),
+      ),
+      { disableListenLog: true },
+    ).pipe(Layer.provideMerge(NodeHttpServer.layerTest), Layer.provide(auth.layer)),
+  ).pipe(
+    Effect.map((services) =>
+      HttpServer.formatAddress(Context.get(services, HttpServer.HttpServer).address),
+    ),
+  );
 
 const mutations = [
   { type: "resize", width: 390, height: 844 },
@@ -88,7 +146,8 @@ it.effect.each([
     const scopes = hasOperateScope
       ? [AuthOrchestrationReadScope, AuthPreviewOperateScope]
       : [AuthOrchestrationReadScope];
-    const auth = makeAuth(scopes);
+    const auth = yield* makeAuth;
+    const { ticket } = yield* auth.issueTicket(scopes);
     const inputs: unknown[] = [];
     const attachments: Parameters<ServerBrowser.ServerBrowser["Service"]["attachViewer"]>[0][] = [];
     const delivered = Promise.withResolvers<void>();
@@ -99,11 +158,7 @@ it.effect.each([
       { _tag: "frame", data: frame, ack: Effect.void },
       { _tag: "frame", data: frame, ack: Effect.void },
     ]);
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
-      answerFileChooser: () => Effect.succeed(false),
+    const browser = makeTestBrowser({
       attachViewer: (input) =>
         Effect.sync(() => {
           attachments.push(input);
@@ -120,6 +175,7 @@ it.effect.each([
     const services = yield* Layer.build(
       HttpRouter.serve(
         routeLayer.pipe(
+          Layer.provide(auth.recordRequests),
           Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
           Layer.provide(platformLayer),
         ),
@@ -128,7 +184,7 @@ it.effect.each([
     );
     const server = Context.get(services, HttpServer.HttpServer);
     const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
-    const resource = `/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=one-use-ticket${interactive ? "" : "&interactive=false"}`;
+    const resource = `/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=${encodeURIComponent(ticket)}${interactive ? "" : "&interactive=false"}`;
     const received = Promise.withResolvers<void>();
     const socket = yield* Effect.acquireRelease(
       Effect.sync(() => new WebSocket(`${origin}${resource}`)),
@@ -175,9 +231,10 @@ it.effect.each([
 
 it.effect("sends replies ahead of stale frames and only the newest frame after an ack", () =>
   Effect.gen(function* () {
+    const auth = yield* makeAuth;
+    const { session, ticket } = yield* auth.issueTicket([AuthOrchestrationReadScope]);
     const output = yield* Queue.make<ServerBrowser.ServerBrowserViewerOutput>();
     const released: number[] = [];
-    const invalidated = yield* Deferred.make<void>();
     const frame = (id: number): ServerBrowser.ServerBrowserViewerOutput => ({
       _tag: "frame",
       data: new Uint8Array([id]),
@@ -198,38 +255,18 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
             onRelease();
           }),
       );
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
-      answerFileChooser: () => Effect.succeed(false),
+    const browser = makeTestBrowser({
       attachViewer: () =>
         Effect.succeed({ output, setPaused: () => Effect.void, input: () => Effect.void }),
     });
-    const services = yield* Layer.build(
-      HttpRouter.serve(
-        routeLayer.pipe(
-          Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-          Layer.provide(platformLayer),
-        ),
-        { disableListenLog: true },
-      ).pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
-        Layer.provide(
-          makeAuth([AuthOrchestrationReadScope], undefined, () => Deferred.await(invalidated))
-            .layer,
-        ),
-      ),
-    );
-    const server = Context.get(services, HttpServer.HttpServer);
-    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const origin = (yield* startRouteServer(auth, browser)).replace(/^http/, "ws");
     const received: Array<number | string> = [];
     let next = Promise.withResolvers<void>();
     const socket = yield* Effect.acquireRelease(
       Effect.sync(
         () =>
           new WebSocket(
-            `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=one-use-ticket`,
+            `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=${encodeURIComponent(ticket)}`,
           ),
       ),
       (socket) => Effect.sync(() => socket.close()),
@@ -299,49 +336,55 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
     const closed = new Promise<void>((resolve) =>
       socket.addEventListener("close", () => resolve(), { once: true }),
     );
-    yield* Deferred.succeed(invalidated, undefined);
+    yield* auth.auth.revokeSession(session.sessionId);
     yield* Effect.promise(() => closed);
   }),
 );
 
 it.effect.each([
-  { scopes: [], error: undefined, status: 403 },
-  { scopes: [], error: new EnvironmentAuth.ServerAuthMissingCredentialError({}), status: 401 },
+  { scopes: [] as ReadonlyArray<AuthEnvironmentScope>, authenticated: true, status: 403 },
+  { scopes: [] as ReadonlyArray<AuthEnvironmentScope>, authenticated: false, status: 401 },
 ])("rejects unauthorized stream connections before attaching a viewer (%s)", (testCase) =>
   Effect.gen(function* () {
-    const auth = makeAuth(testCase.scopes, testCase.error);
+    const auth = yield* makeAuth;
+    const ticket = testCase.authenticated
+      ? (yield* auth.issueTicket(testCase.scopes)).ticket
+      : null;
     let attachments = 0;
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
-      answerFileChooser: () => Effect.succeed(false),
+    const browser = makeTestBrowser({
       attachViewer: () => {
         attachments++;
         return Effect.die("unauthorized viewer must not attach");
       },
     });
-    const handler = yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        HttpRouter.toWebHandler(
-          routeLayer.pipe(
-            Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-            Layer.provide(platformLayer),
-            Layer.provideMerge(auth.layer),
-          ),
-          { disableLogger: true },
-        ),
-      ),
-      ({ dispose }) => Effect.promise(dispose),
-    );
-    const response = yield* Effect.promise(() =>
-      handler.handler(
-        new Request("http://che.test/api/preview-stream/ws?threadId=thread&tabId=tab", {
-          headers: { upgrade: "websocket" },
+    const origin = yield* startRouteServer(auth, browser);
+    const status = yield* Effect.promise(
+      () =>
+        new Promise<number>((resolve, reject) => {
+          const url = new URL(
+            `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab${ticket === null ? "" : `&wsTicket=${encodeURIComponent(ticket)}`}`,
+          );
+          const req = NodeHttp.request(url, {
+            headers: {
+              connection: "Upgrade",
+              upgrade: "websocket",
+              "sec-websocket-version": "13",
+              "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+          });
+          req.on("response", (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          });
+          req.on("upgrade", (_res, socket) => {
+            socket.destroy();
+            resolve(101);
+          });
+          req.on("error", reject);
+          req.end();
         }),
-      ),
     );
-    expect(response.status).toBe(testCase.status);
+    expect(status).toBe(testCase.status);
     expect(attachments).toBe(0);
   }),
 );
@@ -352,9 +395,7 @@ it.effect("serves a tab's download only to an authorized session", () =>
     const path = `${yield* fs.makeTempDirectoryScoped({ prefix: "che-download-" })}/file`;
     yield* fs.writeFileString(path, "report contents");
     const requests: Array<unknown> = [];
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
+    const browser = makeTestBrowser({
       openDownload: (input) =>
         Effect.sync(() => {
           requests.push(input);
@@ -362,39 +403,28 @@ it.effect("serves a tab's download only to an authorized session", () =>
             ? Option.some({ path, fileName: "Q3 report.csv" })
             : Option.none();
         }),
-      answerFileChooser: () => Effect.succeed(false),
-      attachViewer: () => Effect.die("unused"),
     });
-    const serve = (scopes: ReadonlyArray<AuthEnvironmentScope>, url: string) =>
+    const serve = (scopes: ReadonlyArray<AuthEnvironmentScope>, query: string) =>
       Effect.gen(function* () {
-        const handler = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            HttpRouter.toWebHandler(
-              routeLayer.pipe(
-                Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-                Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
-              ),
-              { disableLogger: true },
-            ),
-          ),
-          ({ dispose }) => Effect.promise(dispose),
+        const auth = yield* makeAuth;
+        const { ticket } = yield* auth.issueTicket(scopes);
+        const origin = yield* startRouteServer(auth, browser);
+        const client = yield* HttpClient.HttpClient;
+        return yield* client.get(
+          `${origin}/api/preview-stream/download?${query}&wsTicket=${encodeURIComponent(ticket)}`,
         );
-        return yield* Effect.promise(() => handler.handler(new Request(url)));
       });
-    const base = "http://che.test/api/preview-stream/download?threadId=thread&tabId=tab";
+    const base = "threadId=thread&tabId=tab";
     const denied = yield* serve([], `${base}&id=download-1`);
     expect(denied.status).toBe(403);
     expect(requests).toEqual([]);
     const response = yield* serve([AuthOrchestrationReadScope], `${base}&id=download-1`);
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-disposition")).toBe(
-      'attachment; filename="Q3 report.csv"',
-    );
-    expect(yield* Effect.promise(() => response.text())).toBe("report contents");
+    expect(response.headers["content-disposition"]).toBe('attachment; filename="Q3 report.csv"');
+    expect(yield* response.text).toBe("report contents");
     const missing = yield* serve([AuthOrchestrationReadScope], `${base}&id=other`);
     expect(missing.status).toBe(404);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer))),
 );
 
 it.effect("passes uploaded files to the page's open picker and needs operate scope", () =>
@@ -403,10 +433,7 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       chooserId: string;
       files: Array<{ name: string; mimeType: string; text: string }>;
     }> = [];
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
+    const browser = makeTestBrowser({
       answerFileChooser: (input) =>
         Effect.sync(() => {
           answers.push({
@@ -419,7 +446,6 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
           });
           return input.chooserId === "chooser-1";
         }),
-      attachViewer: () => Effect.die("unused"),
     });
     const upload = (
       scopes: ReadonlyArray<AuthEnvironmentScope>,
@@ -427,27 +453,16 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       files: ReadonlyArray<File> = [new File(["hello"], "notes.txt", { type: "text/plain" })],
     ) =>
       Effect.gen(function* () {
-        const handler = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            HttpRouter.toWebHandler(
-              routeLayer.pipe(
-                Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-                Layer.provide(platformLayer),
-                Layer.provideMerge(makeAuth(scopes, undefined).layer),
-              ),
-              { disableLogger: true },
-            ),
-          ),
-          ({ dispose }) => Effect.promise(dispose),
-        );
+        const auth = yield* makeAuth;
+        const { ticket } = yield* auth.issueTicket(scopes);
+        const origin = yield* startRouteServer(auth, browser);
+        const client = yield* HttpClient.HttpClient;
         const body = new FormData();
         for (const file of files) body.append("file", file);
-        return yield* Effect.promise(() =>
-          handler.handler(
-            new Request(
-              `http://che.test/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}`,
-              { method: "POST", body },
-            ),
+        return yield* client.execute(
+          HttpClientRequest.post(
+            `${origin}/api/preview-stream/upload?threadId=thread&tabId=tab&chooser=${chooser}&wsTicket=${encodeURIComponent(ticket)}`,
+            { body: HttpBody.formData(body) },
           ),
         );
       });
@@ -471,7 +486,7 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
       },
     ]);
     expect((yield* upload([AuthPreviewOperateScope], "stale")).status).toBe(409);
-  }),
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
 const decodeHostSetup = Schema.decodeUnknownEffect(Schema.fromJsonString(PreviewStreamHostSetup));
@@ -501,33 +516,18 @@ it.effect.each([
   },
 ])("tells viewers the command that sets up the host ($need)", ({ error, need, command }) =>
   Effect.gen(function* () {
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
-      answerFileChooser: () => Effect.succeed(false),
+    const auth = yield* makeAuth;
+    const { ticket } = yield* auth.issueTicket([AuthOrchestrationReadScope]);
+    const browser = makeTestBrowser({
       attachViewer: () => Effect.fail(new ServerBrowser.ServerBrowserLaunchError({ cause: error })),
     });
-    const services = yield* Layer.build(
-      HttpRouter.serve(
-        routeLayer.pipe(
-          Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-          Layer.provide(platformLayer),
-        ),
-        { disableListenLog: true },
-      ).pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
-        Layer.provide(makeAuth([AuthOrchestrationReadScope]).layer),
-      ),
-    );
-    const server = Context.get(services, HttpServer.HttpServer);
-    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const origin = (yield* startRouteServer(auth, browser)).replace(/^http/, "ws");
     const closed = Promise.withResolvers<{ code: number; reason: string }>();
     const messages: string[] = [];
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         const socket = new WebSocket(
-          `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=one-use-ticket`,
+          `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=${encodeURIComponent(ticket)}`,
         );
         socket.addEventListener("message", (event) => messages.push(String(event.data)));
         socket.addEventListener("close", (event) =>
@@ -561,11 +561,7 @@ it.effect("pauses and resumes frame streaming over the wire for read-only viewer
       data: new Uint8Array([id]),
       ack: Queue.offer(ackedFrames, id).pipe(Effect.asVoid),
     });
-    const browser = ServerBrowser.ServerBrowser.of({
-      clearProfile: () => Effect.void,
-      profileReporter: Effect.succeed(() => Effect.void),
-      openDownload: () => Effect.succeedNone,
-      answerFileChooser: () => Effect.succeed(false),
+    const browser = makeTestBrowser({
       attachViewer: (input) =>
         Effect.sync(() => {
           attachments.push(input);
@@ -579,20 +575,9 @@ it.effect("pauses and resumes frame streaming over the wire for read-only viewer
           };
         }),
     });
-    const services = yield* Layer.build(
-      HttpRouter.serve(
-        routeLayer.pipe(
-          Layer.provide(Layer.succeed(ServerBrowser.ServerBrowser, browser)),
-          Layer.provide(platformLayer),
-        ),
-        { disableListenLog: true },
-      ).pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
-        Layer.provide(makeAuth([AuthOrchestrationReadScope]).layer),
-      ),
-    );
-    const server = Context.get(services, HttpServer.HttpServer);
-    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const auth = yield* makeAuth;
+    const { ticket } = yield* auth.issueTicket([AuthOrchestrationReadScope]);
+    const origin = (yield* startRouteServer(auth, browser)).replace(/^http/, "ws");
     const receivedFrames: number[] = [];
     const receivedControl: string[] = [];
     let nextMessage = Promise.withResolvers<void>();
@@ -600,7 +585,7 @@ it.effect("pauses and resumes frame streaming over the wire for read-only viewer
       Effect.sync(
         () =>
           new WebSocket(
-            `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&paused=true&wsTicket=one-use-ticket`,
+            `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&paused=true&wsTicket=${encodeURIComponent(ticket)}`,
           ),
       ),
       (socket) => Effect.sync(() => socket.close()),

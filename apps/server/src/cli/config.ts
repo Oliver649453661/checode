@@ -1,4 +1,5 @@
 import { CHE_DATA_HOME_ENV_KEYS } from "@cheche/shared/DataHome";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
 import { isWildcardHost, normalizeHostname } from "@cheche/shared/hostClassification";
 import {
@@ -281,12 +282,25 @@ const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: st
 export const normalizeServerCwdArgument = Effect.fn("config.normalizeServerCwdArgument")(function* (
   argument: string,
 ) {
-  const cwd = argument.trimEnd();
+  const fullTrimmed = argument.trim();
+  if (fullTrimmed === "" || fullTrimmed === "." || fullTrimmed === "..") return fullTrimmed;
+  // Windows drops trailing spaces from file names; POSIX keeps them, so "ws " is a sibling of "ws".
+  const cwd = (yield* HostProcess.isWindows) ? argument.trimEnd() : argument;
   const trimmed = cwd.trimStart();
-  if (cwd === trimmed || trimmed === "." || trimmed === "..") return trimmed;
+  if (cwd === trimmed) return trimmed;
   const path = yield* Path.Path;
   return path.parse(yield* expandHomePath(trimmed)).root === "" ? cwd : trimmed;
 });
+
+export const prepareServerConfigDirectories = Effect.fn("config.prepareServerConfigDirectories")(
+  function* (paths: ServerConfig.ServerDerivedPaths & { readonly cwd: string }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fs.makeDirectory(paths.cwd, { recursive: true });
+    yield* ServerConfig.ensureServerDirectories(paths);
+    yield* fs.makeDirectory(path.dirname(paths.serverTracePath), { recursive: true });
+  },
+);
 
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
   flags: CliServerFlags,
@@ -305,7 +319,6 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const { findAvailablePort } = yield* NetService.NetService;
   const selectAutomaticPort = options?.selectAutomaticPort ?? findAvailablePort;
   const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
   const env = yield* EnvServerConfig;
   const normalizedFlags = {
     mode: flags.mode ?? Option.none(),
@@ -355,7 +368,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   );
   const rawCwd = Option.isSome(normalizedFlags.cwd)
     ? yield* normalizeServerCwdArgument(normalizedFlags.cwd.value)
-    : process.cwd().trim();
+    : process.cwd();
   const cwd = path.resolve(yield* expandHomePath(rawCwd));
   const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl, {
     baseDirIsExplicit: Option.isSome(explicitBaseDir),
@@ -386,9 +399,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   }
   const serverTracePath = env.traceFile ?? derivedPaths.serverTracePath;
   if (options?.prepareDirectories !== false) {
-    yield* fs.makeDirectory(cwd, { recursive: true });
-    yield* ServerConfig.ensureServerDirectories(derivedPaths);
-    yield* fs.makeDirectory(path.dirname(serverTracePath), { recursive: true });
+    yield* prepareServerConfigDirectories({ ...derivedPaths, cwd, serverTracePath });
   }
   const persistedObservabilitySettings = yield* loadPersistedObservabilitySettings(
     derivedPaths.settingsPath,

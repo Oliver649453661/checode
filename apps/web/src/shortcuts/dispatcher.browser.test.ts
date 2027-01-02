@@ -88,25 +88,24 @@ describe("command dispatcher", () => {
     expect(lower).toHaveBeenCalledOnce();
   });
 
-  it.each([{ key: "k", isComposing: true, keyCode: 75 }])(
-    "leaves a composing keydown to the IME: %o",
-    (composition) => {
-      const command = vi.fn();
-      using stack = new DisposableStack();
-      stack.defer(registerCommands({ "chat.new": command }, { keybindings }));
+  it("leaves a composing keydown to the IME", () => {
+    const command = vi.fn();
+    using stack = new DisposableStack();
+    stack.defer(registerCommands({ "chat.new": command }, { keybindings }));
 
-      const event = new KeyboardEvent("keydown", {
-        ...composition,
-        cancelable: true,
-        bubbles: true,
-      });
-      window.dispatchEvent(event);
+    const event = new KeyboardEvent("keydown", {
+      key: "k",
+      isComposing: true,
+      keyCode: 75,
+      cancelable: true,
+      bubbles: true,
+    });
+    window.dispatchEvent(event);
 
-      expect(command).not.toHaveBeenCalled();
-      expect(event.defaultPrevented).toBe(false);
-      expect(hasCommandForKeyDown(event)).toBe(false);
-    },
-  );
+    expect(command).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+    expect(hasCommandForKeyDown(event)).toBe(false);
+  });
 
   it("consumes a command chord pressed inside a confirmation without running its handler", () => {
     const command = vi.fn();

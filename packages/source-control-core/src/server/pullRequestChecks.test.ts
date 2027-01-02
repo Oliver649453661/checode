@@ -27,20 +27,17 @@ function entry(
 
 describe("dedupeChecks", () => {
   // regression: #20094 runs were compared as timestamp text, picking the older run
-  it.each([["2026-10-16T12:00:00+02:00", "2026-10-16T10:30:00Z"]])(
-    "keeps the newer instant between %s and %s in either listing order",
-    (older, newer) => {
-      const oldRun = entry("build", "success", { at: older });
-      const newRun = entry("build", "failure", { at: newer });
+  it("keeps the newer instant across timezone offsets in either listing order", () => {
+    const oldRun = entry("build", "success", { at: "2026-10-16T12:00:00+02:00" });
+    const newRun = entry("build", "failure", { at: "2026-10-16T10:30:00Z" });
 
-      expect(
-        [
-          [oldRun, newRun],
-          [newRun, oldRun],
-        ].map((runs) => dedupeChecks(runs)[0]?.status),
-      ).toEqual(["failure", "failure"]);
-    },
-  );
+    expect(
+      [
+        [oldRun, newRun],
+        [newRun, oldRun],
+      ].map((runs) => dedupeChecks(runs)[0]?.status),
+    ).toEqual(["failure", "failure"]);
+  });
 
   it("takes the higher sequence when instants tie, whichever is listed first", () => {
     const final = entry("build", "success", { at: "2026-10-12T10:14:29Z", sequence: 15 });

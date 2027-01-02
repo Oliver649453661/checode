@@ -24,10 +24,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("audit-independence"
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const fixture = yield* fs.makeTempDirectoryScoped({ prefix: "checode-audit-test-" });
+        const tracked: string[] = [];
         const write = Effect.fnUntraced(function* (relPath: string, content: string) {
           const full = path.join(fixture, relPath);
           yield* fs.makeDirectory(path.dirname(full), { recursive: true });
           yield* fs.writeFileString(full, content);
+          tracked.push(relPath);
         });
         yield* write("LICENSE", "MIT License\nCopyright (c) 2026 cheche\n");
         yield* write("assets/prod/che-black-windows.ico", "tampered-icon");
@@ -43,15 +45,6 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("audit-independence"
         yield* write("apps/web/deps/rogue-package-1.0.0.tgz", "rogue");
         yield* write("apps/mobile/deps/sneaky.ts", 'export const hidden = "t3code";\n');
 
-        const tracked = [
-          "LICENSE",
-          "assets/prod/che-black-windows.ico",
-          ".task-cache.json",
-          "apps/web/src/leak.ts",
-          "docs/user/brand.md",
-          "apps/web/deps/rogue-package-1.0.0.tgz",
-          "apps/mobile/deps/sneaky.ts",
-        ];
         const findings = yield* auditRepository(fixture, tracked);
         const tiers = new Set(findings.map((item) => item.tier));
 
@@ -59,6 +52,11 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("audit-independence"
         assert.isTrue(tiers.has("tier1-token"));
         assert.isTrue(tiers.has("tier2-brand"));
         assert.isTrue(tiers.has("tier3-integrity"));
+        const icon = findings.find(
+          (item) =>
+            item.file === "assets/prod/che-black-windows.ico" && item.tier === "tier3-integrity",
+        );
+        assert.match(icon?.detail ?? "", /SHA-256 .*does not match locked CheCode icon/);
         assert.isTrue(
           findings.some((item) => item.file === "apps/web/deps/rogue-package-1.0.0.tgz"),
         );

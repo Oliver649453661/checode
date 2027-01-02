@@ -47,7 +47,7 @@ import * as DateTime from "effect/DateTime";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowRightIcon,
-  BotIcon,
+  WorkflowIcon,
   ChevronDownIcon,
   CornerLeftUpIcon,
   GitForkIcon,
@@ -201,7 +201,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
             else setUncontrolledExpanded(next);
           }}
         >
-          <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+          <WorkflowIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
           <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
             {props.label}
           </span>
@@ -366,7 +366,7 @@ function RemoteSubagentRow(props: {
             driver={props.provider?.driver}
             provider={props.provider}
             anyInstanceBadge={props.anyInstanceBadge}
-            fallbackIcon={BotIcon}
+            fallbackIcon={WorkflowIcon}
             status={status}
           />
           <span className="min-w-0 flex-1">
@@ -882,7 +882,7 @@ export function ThreadRelationshipsPanel(props: {
     const RelationshipIcon = isParent
       ? CornerLeftUpIcon
       : isSubagent
-        ? BotIcon
+        ? WorkflowIcon
         : node?.thread?.lineage.sideChat === true
           ? MessagesSquareIcon
           : GitForkIcon;

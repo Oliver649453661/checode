@@ -124,30 +124,49 @@ export const make = Effect.gen(function* () {
     }
     const accounts = new Set<string>();
     const repositories = new Set<string>();
+    const selective: Array<{ readonly id: number; readonly login: string }> = [];
     for (const installation of installations) {
       const login = installation.account?.login.toLowerCase();
       if (login === undefined) continue;
       if (installation.repository_selection === "all") {
         accounts.add(login);
-        continue;
+      } else {
+        selective.push({ id: installation.id, login });
       }
-      for (let page = 1; ; page++) {
-        // Past the cap the list is cut short; count the whole account as reached rather than nag.
-        if (page > MAX_PAGES) {
-          accounts.add(login);
-          break;
+    }
+    const results = yield* Effect.forEach(
+      selective,
+      Effect.fnUntraced(function* (installation) {
+        const repos: Array<string> = [];
+        for (let page = 1; ; page++) {
+          // Past the cap the list is cut short; count the whole account as reached rather than nag.
+          if (page > MAX_PAGES) {
+            return { _tag: "all" as const, login: installation.login };
+          }
+          const listed = yield* readAsApp(
+            host,
+            "appInstallationRepositories",
+            `user/installations/${installation.id}/repositories?per_page=${PAGE_SIZE}&page=${page}`,
+            InstallationRepositories,
+          );
+          if (Option.isNone(listed)) return null;
+          for (const repository of listed.value.repositories) {
+            repos.push(repository.full_name.toLowerCase());
+          }
+          if (listed.value.repositories.length < PAGE_SIZE) break;
         }
-        const listed = yield* readAsApp(
-          host,
-          "appInstallationRepositories",
-          `user/installations/${installation.id}/repositories?per_page=${PAGE_SIZE}&page=${page}`,
-          InstallationRepositories,
-        );
-        if (Option.isNone(listed)) return null;
-        for (const repository of listed.value.repositories) {
-          repositories.add(repository.full_name.toLowerCase());
+        return { _tag: "selected" as const, repositories: repos };
+      }),
+      { concurrency: 4 },
+    );
+    for (const result of results) {
+      if (result === null) return null;
+      if (result._tag === "all") {
+        accounts.add(result.login);
+      } else {
+        for (const repository of result.repositories) {
+          repositories.add(repository);
         }
-        if (listed.value.repositories.length < PAGE_SIZE) break;
       }
     }
     return { accounts, repositories } satisfies AppCoverage;
@@ -204,10 +223,12 @@ export const make = Effect.gen(function* () {
     "GitHubAppAccess.credentialFor",
   )(function* (host, repository) {
     // Pinned work cannot be handed on, so only confirmed app access keeps the app credential.
-    if ((yield* coverageFor(host, repository)) === "covered") return yield* api.credential(host);
+    if ((yield* coverageFor(host, repository)) === "covered") {
+      return yield* api.credential(host, { repository });
+    }
     return yield* api
-      .credential(host, { personal: true })
-      .pipe(Effect.catch(() => api.credential(host)));
+      .credential(host, { personal: true, repository })
+      .pipe(Effect.catch(() => api.credential(host, { repository })));
   });
 
   return GitHubAppAccess.of({ reach, viewer, credentialFor });

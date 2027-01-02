@@ -38,18 +38,11 @@ function writeHistoryFixture(db: IDBDatabase, state: unknown): Promise<void> {
   });
 }
 
-it.each([
-  {
-    name: "records a visit without bringing back a deleted URL",
-    change: () => useBrowserHistoryStore.getState().recordVisit("a", "http://example.test/new", 4),
-    expected: {
-      byProjectKey: {
-        a: [{ url: "http://example.test/new", lastVisitedAt: 4 }, page],
-        b: [otherEntry],
-      },
-    },
-  },
-])("$name", async ({ change, expected }) => {
+it("records a visit without bringing back a deleted URL", async () => {
+  const expectedByProjectKey = {
+    a: [{ url: "http://example.test/new", lastVisitedAt: 4 }, page],
+    b: [otherEntry],
+  };
   await resetHistoryFixture();
   try {
     using fixture = new DisposableStack();
@@ -64,18 +57,18 @@ it.each([
       byProjectKey: { a: [page], b: [otherEntry] },
       projectKeyByThreadKey: {},
     });
-    change();
+    useBrowserHistoryStore.getState().recordVisit("a", "http://example.test/new", 4);
 
     await vi.waitFor(async () => {
       const saved = await readHistoryFixture(db);
-      expect(saved).toHaveProperty("byProjectKey", expected.byProjectKey);
+      expect(saved).toHaveProperty("byProjectKey", expectedByProjectKey);
       expect(saved).toHaveProperty(
         "projectKeyByThreadKey",
         useBrowserHistoryStore.getState().projectKeyByThreadKey,
       );
     });
     await vi.waitFor(() =>
-      expect(useBrowserHistoryStore.getState().byProjectKey).toEqual(expected.byProjectKey),
+      expect(useBrowserHistoryStore.getState().byProjectKey).toEqual(expectedByProjectKey),
     );
   } finally {
     await resetHistoryFixture();

@@ -1,3 +1,4 @@
+import { isProviderCheckPending } from "~/onboarding/providerReadiness.logic";
 import { toServerClock } from "@cheche/client-runtime/clock";
 import { deriveThreadTitleSeed } from "@cheche/client-runtime/operations";
 import { replaceComposerContextReferences } from "@cheche/shared/composerContextReferences";
@@ -450,11 +451,6 @@ export function peekRememberedThreadTimeline<T extends readonly unknown[]>(
   return (rememberedThreadTimelines.get(threadKey)?.entries as T | undefined) ?? null;
 }
 
-export function resetHeldThreadTimeline(): void {
-  rememberedThreadTimelines = new Map();
-  rememberedThreadTimelineOrder = [];
-}
-
 export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input: {
   loading: boolean;
   activeThreadKey: string | null;
@@ -616,6 +612,9 @@ export function getAntigravitySendBlockReason(
   resolve: MessageResolver = m,
 ): string | null {
   if (provider?.driver !== "antigravity") return null;
+  if (isProviderCheckPending(provider)) {
+    return resolve(msg`Checking ${{ name: "Antigravity" }}.`);
+  }
   if (!provider.installed) {
     return resolve(msg("Install Antigravity in provider settings before sending."));
   }
@@ -910,10 +909,17 @@ export function shouldShowBranchMismatchBanner(input: {
   return input.composerHasContent || input.wasShownForCurrentMismatch;
 }
 
+const MAX_SESSION_CACHE_ENTRIES = 500;
 const sessionDismissedBranchMismatchKeys = new Set<string>();
 
 export function dismissBranchMismatchForSession(key: string): void {
+  if (sessionDismissedBranchMismatchKeys.has(key)) sessionDismissedBranchMismatchKeys.delete(key);
   sessionDismissedBranchMismatchKeys.add(key);
+  while (sessionDismissedBranchMismatchKeys.size > MAX_SESSION_CACHE_ENTRIES) {
+    const oldest = sessionDismissedBranchMismatchKeys.values().next().value;
+    if (oldest === undefined) break;
+    sessionDismissedBranchMismatchKeys.delete(oldest);
+  }
 }
 
 export function isBranchMismatchDismissedForSession(key: string | null): boolean {
@@ -932,7 +938,14 @@ export function rememberCheckoutIsRepo(
   cwd: string,
   isRepo: boolean,
 ): void {
-  sessionCheckoutIsRepo.set(checkoutIsRepoKey(environmentId, cwd), isRepo);
+  const key = checkoutIsRepoKey(environmentId, cwd);
+  if (sessionCheckoutIsRepo.has(key)) sessionCheckoutIsRepo.delete(key);
+  sessionCheckoutIsRepo.set(key, isRepo);
+  while (sessionCheckoutIsRepo.size > MAX_SESSION_CACHE_ENTRIES) {
+    const oldest = sessionCheckoutIsRepo.keys().next().value;
+    if (oldest === undefined) break;
+    sessionCheckoutIsRepo.delete(oldest);
+  }
 }
 
 export function recallCheckoutIsRepo(
@@ -1489,7 +1502,9 @@ export function snapshotComposerSend(contents: ComposerSendContents) {
     messageText,
     /** What a failed send puts back in the composer: the reply returns above it, not in the text. */
     draftText: contents.replyTo
-      ? removeInlineContextReference(messageText, contents.replyTo.contextId).prompt.trimStart()
+      ? trimMessageText(
+          removeInlineContextReference(messageText, contents.replyTo.contextId).prompt,
+        )
       : messageText,
   };
 }

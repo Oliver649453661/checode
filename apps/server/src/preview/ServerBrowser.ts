@@ -102,7 +102,11 @@ import { installPdfDocumentNavigation, isPdfAssetUrl } from "./PdfDocumentNaviga
 const SERVER_HOST_CLIENT_ID = SERVER_BROWSER_AUTOMATION_CLIENT_ID;
 // Each client's report is capped, but the saved catalog is their union, so it has no cap.
 const SavedProfilesJson = Schema.fromJsonString(
-  Schema.Struct({ profiles: Schema.Array(BrowserProfile), defaultProfileId: BrowserProfileId }),
+  Schema.Struct({
+    profiles: Schema.Array(BrowserProfile),
+    defaultProfileId: BrowserProfileId,
+    hostDefaultProfileId: Schema.optionalKey(BrowserProfileId),
+  }),
 );
 const decodeSavedProfiles = Schema.decodeUnknownEffect(SavedProfilesJson);
 const encodeSavedProfiles = Schema.encodeSync(SavedProfilesJson);
@@ -383,6 +387,8 @@ export interface ServerBrowserViewer {
   readonly setPaused: (paused: boolean) => Effect.Effect<void>;
 }
 
+export { ServerBrowserPolicy } from "./ServerBrowserPage.ts";
+
 export type ProfileReporter = (input: PreviewReportProfilesInput) => Effect.Effect<void>;
 
 export class ServerBrowser extends Context.Service<
@@ -421,6 +427,10 @@ export class ServerBrowser extends Context.Service<
     readonly clearProfile: (profileId: string) => Effect.Effect<void, PreviewClearProfileError>;
 
     readonly profileReporter: Effect.Effect<ProfileReporter, never, Scope.Scope>;
+    readonly hostDefaultProfile?: BrowserProfile | undefined;
+    readonly setDefaultProfile: (
+      profileId: string | null,
+    ) => Effect.Effect<void, ServerBrowserPage.ServerBrowserOperationError>;
   }
 >()("che/preview/ServerBrowser") {}
 
@@ -498,6 +508,7 @@ interface ServerTab {
   viewerAttached: PromiseWithResolvers<void> | null;
   readonly consoleEntries: Array<PreviewAutomationConsoleEntry>;
   readonly networkEntries: Array<PreviewAutomationNetworkEntry>;
+  documentResponse?: { readonly url: string; readonly status: number } | undefined;
   readonly actionTimeline: Array<PreviewAutomationActionEvent>;
   readonly control: SessionControl;
   agentOperating: boolean;
@@ -751,6 +762,8 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
   const manager = yield* PreviewManager.PreviewManager;
+  const accessPolicy = yield* ServerBrowserPage.ServerBrowserPolicy;
+  let hostDefault: BrowserProfile | undefined;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
@@ -978,18 +991,26 @@ const make = Effect.gen(function* () {
     ]);
   };
 
-  const report = (tab: ServerTab, navStatus: PreviewNavStatus) => {
+  const report = (
+    tab: ServerTab,
+    navStatus: PreviewNavStatus,
+    details: Pick<PreviewSessionSnapshot, "httpStatus" | "authNotice"> = {},
+  ) => {
     const generation = tab.navigationGeneration;
     const loadError = tab.loadError;
+    const loadedUrl = navStatus._tag === "Success" ? tab.page.url() : null;
     void tab.cdp
       .send("Page.getNavigationHistory")
       .catch(() => null)
       .then((history) => {
         // A status the dead page still had in flight must not replace the crash.
-        if (tab.crash) return;
         if (
-          navStatus._tag === "Success" &&
-          (tab.navigationGeneration !== generation || tab.loadError !== loadError)
+          tab.crash ||
+          tab.closing ||
+          tab.navigationGeneration !== generation ||
+          tab.loadError !== loadError ||
+          (navStatus._tag === "Loading" && !tab.loading) ||
+          (loadedUrl !== null && tab.page.url() !== loadedUrl)
         )
           return;
         const index = history?.currentIndex ?? 0;
@@ -999,6 +1020,7 @@ const make = Effect.gen(function* () {
           tabId: tab.tabId,
           serverControlled: true,
           navStatus,
+          ...details,
           canGoBack: index > 0,
           canGoForward: index < count - 1,
         };
@@ -1015,19 +1037,28 @@ const make = Effect.gen(function* () {
     // A navigation that starts and fails during the title read leaves the URL unchanged.
     const generation = tab.navigationGeneration;
     const loadError = tab.loadError;
-    const title = truncatePreviewTitle(await tab.page.title().catch(() => ""));
+    const [rawTitle, details] = await Promise.all([
+      tab.page.title().catch(() => ""),
+      navigationDetails(tab),
+    ]);
+    const title = truncatePreviewTitle(rawTitle);
     if (
+      tab.closing ||
       tab.navigationGeneration !== generation ||
       tab.loadError !== loadError ||
       tab.loading ||
       tab.page.url() !== url
     )
       return;
-    report(tab, {
-      _tag: "Success",
-      url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
-      title,
-    });
+    report(
+      tab,
+      {
+        _tag: "Success",
+        url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
+        title,
+      },
+      details,
+    );
     void watchTitle(tab, title);
   };
 
@@ -1229,24 +1260,27 @@ const make = Effect.gen(function* () {
 
   // Closing the session makes the desktop destroy its webview, which drops an unload still in
   // progress, and `runBeforeUnload` resolves before it runs. So wait for the page's `pagehide`.
-  const unloadDesktopPage = async (page: Page) => {
+  // A CDP binding, not `exposeFunction`: Playwright creates that one's disposable under the page,
+  // and when the desktop destroys the webview first, the orphaned create throws uncaught.
+  const unloadDesktopPage = async ({ page, cdp }: ServerTab) => {
     const unloaded = Promise.withResolvers<void>();
     const timeout = setTimeout(unloaded.resolve, PAGE_CLOSE_GRACE_MS);
     const binding = `__chePreviewUnloaded${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+    const onBinding = ({ name }: { name: string }) => {
+      if (name === binding) unloaded.resolve();
+    };
+    cdp.on("Runtime.bindingCalled", onBinding);
     void (async () => {
-      await page.exposeFunction(binding, unloaded.resolve);
-      await page.evaluate((name) => {
-        const target = globalThis as unknown as {
-          addEventListener: (type: string, listener: () => void) => void;
-        };
-        target.addEventListener("pagehide", () =>
-          Reflect.apply(Reflect.get(target, name), target, []),
-        );
-      }, binding);
+      await cdp.send("Runtime.addBinding", { name: binding });
+      const { exceptionDetails } = await cdp.send("Runtime.evaluate", {
+        expression: `addEventListener("pagehide", () => ${binding}(""))`,
+      });
+      if (exceptionDetails) throw new Error(exceptionDetails.text);
       await page.close({ runBeforeUnload: true });
     })().catch(unloaded.resolve);
     await unloaded.promise;
     clearTimeout(timeout);
+    cdp.off("Runtime.bindingCalled", onBinding);
   };
 
   const unloadingTabs = new WeakMap<ServerTab, Promise<void>>();
@@ -1271,7 +1305,7 @@ const make = Effect.gen(function* () {
           const pending = unloadingTabs.get(tab);
           if (pending) return pending;
           tab.closing = true;
-          const unloading = unloadDesktopPage(tab.page);
+          const unloading = unloadDesktopPage(tab);
           unloadingTabs.set(tab, unloading);
           return unloading;
         }),
@@ -1392,16 +1426,17 @@ const make = Effect.gen(function* () {
           .pipe(Effect.ignore),
       );
     }
+    const profileId = snapshot.profileId ?? (desktop || adopted ? undefined : hostDefault?.id);
     const isolatedContext =
       adopted === undefined &&
       desktop === null &&
-      ((snapshot.automationOwner !== undefined && snapshot.profileId === undefined) ||
-        snapshot.profileId === INCOGNITO_BROWSER_PROFILE_ID);
+      ((snapshot.automationOwner !== undefined && profileId === undefined) ||
+        profileId === INCOGNITO_BROWSER_PROFILE_ID);
     const context =
       adopted?.page.context() ??
       desktop?.page.context() ??
       (await contexts.contextFor(
-        snapshot.profileId ?? "default",
+        profileId ?? DEFAULT_BROWSER_PROFILE_ID,
         isolatedContext ? tabKey(snapshot.threadId, snapshot.tabId) : undefined,
       ));
     if (isolatedContext) opened.push(() => context.close());
@@ -1442,7 +1477,7 @@ const make = Effect.gen(function* () {
       isolatedContext,
       desktop: desktop === null ? null : { close: desktop.close },
       desktopMissed: adopted?.desktopMissed ?? (desktopChannel.available && desktop === null),
-      profileId: snapshot.profileId,
+      profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
       fileChooser: null,
@@ -1560,6 +1595,7 @@ const make = Effect.gen(function* () {
         tab.stoppedGeneration === tab.navigationGeneration;
       tab.pendingInitialRequestUrl = null;
       navigationGenerations.set(request, ++tab.navigationGeneration);
+      tab.documentResponse = undefined;
       clearAbortedNavigation(tab);
       // A new navigation abandons a pending sign-in; release its paused request.
       if (tab.dialog?.type === "auth") {
@@ -1645,6 +1681,13 @@ const make = Effect.gen(function* () {
       report(tab, { _tag: "LoadFailed", url, title: "", code, description });
     });
     page.on("response", (response) => {
+      const request = response.request();
+      if (
+        isMainNavigation(request) &&
+        (navigationGenerations.get(request) ?? 0) === tab.navigationGeneration
+      ) {
+        tab.documentResponse = { url: response.url().split("#", 1)[0]!, status: response.status() };
+      }
       pushBounded(tab.networkEntries, {
         url: ServerBrowserPage.withoutDataPayload(response.url()),
         method: response.request().method(),
@@ -1685,7 +1728,7 @@ const make = Effect.gen(function* () {
     if (closedPendingTabs.delete(key)) {
       if (desktop) {
         tab.closing = true;
-        await unloadDesktopPage(page).catch(constVoid);
+        await unloadDesktopPage(tab).catch(constVoid);
       }
       await control.close().catch(constVoid);
       throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
@@ -2236,7 +2279,9 @@ const make = Effect.gen(function* () {
         : ("unclaimed" as const);
 
   const resolveReportedProfiles = (input: PreviewReportProfilesInput) => {
-    const profiles = resolveBrowserProfiles(input.profiles);
+    const profiles = resolveBrowserProfiles(
+      hostDefault ? [...input.profiles, hostDefault] : input.profiles,
+    );
     return {
       profiles,
       defaultProfileId:
@@ -2270,7 +2315,13 @@ const make = Effect.gen(function* () {
     readonly profiles: ReadonlyArray<BrowserProfile>;
     readonly defaultProfileId: string;
   } | null = yield* decodeSavedProfiles(savedProfiles).pipe(
-    Effect.map(resolveReportedProfiles),
+    Effect.map((loaded) => {
+      hostDefault = findBrowserProfile(
+        resolveBrowserProfiles(loaded.profiles),
+        loaded.hostDefaultProfileId,
+      );
+      return resolveReportedProfiles(loaded);
+    }),
     Effect.tapError((cause) =>
       savedProfiles === ""
         ? Effect.void
@@ -2305,11 +2356,14 @@ const make = Effect.gen(function* () {
     });
   };
 
-  const saveReportedProfiles = Effect.fn("ServerBrowser.saveReportedProfiles")(function* () {
-    if (catalogToSave === null) return;
+  const persistProfiles = Effect.fn("ServerBrowser.persistProfiles")(function* (
+    catalog: NonNullable<typeof catalogToSave>,
+    preferred: BrowserProfile | undefined,
+  ) {
     const contents = encodeSavedProfiles({
-      profiles: catalogToSave.profiles.filter((profile) => !isBuiltInBrowserProfileId(profile.id)),
-      defaultProfileId: catalogToSave.defaultProfileId,
+      profiles: catalog.profiles.filter((profile) => !isBuiltInBrowserProfileId(profile.id)),
+      defaultProfileId: catalog.defaultProfileId,
+      ...(preferred ? { hostDefaultProfileId: preferred.id } : {}),
     });
     if (contents === savedProfiles) return;
     yield* writeFileStringAtomically({ filePath: savedProfilesPath, contents }).pipe(
@@ -2319,11 +2373,51 @@ const make = Effect.gen(function* () {
           savedProfiles = contents;
         }),
       ),
+    );
+  });
+
+  const saveReportedProfiles = Effect.fn("ServerBrowser.saveReportedProfiles")(function* () {
+    if (catalogToSave === null) return;
+    yield* persistProfiles(catalogToSave, hostDefault).pipe(
       Effect.catch((cause) =>
         Effect.logWarning("failed to save reported browser profiles", { cause }),
       ),
     );
   }, saveProfilesLock.withPermits(1));
+
+  const setDefaultProfile = Effect.fn("ServerBrowser.setDefaultProfile")(
+    function* (profileId: string | null) {
+      const catalog = reportedProfiles ?? {
+        profiles: BUILT_IN_BROWSER_PROFILES,
+        defaultProfileId: DEFAULT_BROWSER_PROFILE_ID,
+      };
+      const profile =
+        profileId === null ? undefined : findBrowserProfile(catalog.profiles, profileId);
+      if (profileId !== null && !profile) {
+        return yield* new ServerBrowserPage.ServerBrowserOperationError({
+          tag: "PreviewAutomationUnknownProfileError",
+          message: "The selected browser profile is unavailable.",
+        });
+      }
+      if (hostDefault?.id === profile?.id) return;
+      yield* persistProfiles(catalog, profile).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: "Could not save the default browser profile.",
+              cause,
+            }),
+        ),
+      );
+      hostDefault = profile;
+      if (reportedProfiles === null) reportedProfiles = catalog;
+      rebuildReportedProfiles();
+      catalogToSave = reportedProfiles;
+    },
+    Effect.uninterruptible,
+    saveProfilesLock.withPermits(1),
+  );
 
   const profileReporter: ServerBrowser["Service"]["profileReporter"] = Effect.acquireRelease(
     Effect.sync(() => nextClient++),
@@ -2360,12 +2454,14 @@ const make = Effect.gen(function* () {
         name: profile.name,
         ...(profile.kind === "incognito" ? { incognito: true } : {}),
       })),
-      ...(reportedProfiles ? { defaultProfileId: reportedProfiles.defaultProfileId } : {}),
+      ...(reportedProfiles
+        ? { defaultProfileId: hostDefault?.id ?? reportedProfiles.defaultProfileId }
+        : {}),
     };
   };
 
   const resolveOpenProfile = (requested: string | undefined): string | undefined => {
-    if (requested === undefined) return reportedProfiles?.defaultProfileId;
+    if (requested === undefined) return hostDefault?.id ?? reportedProfiles?.defaultProfileId;
     const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
     const wanted = requested.toLowerCase();
     const match =
@@ -2423,6 +2519,32 @@ const make = Effect.gen(function* () {
     return loadError?.url ?? (url === "about:blank" ? null : url);
   };
 
+  const navigationDetails = async (tab: ServerTab) => {
+    if (tab.loading || loadErrorOf(tab)) return {};
+    const url = tab.page.url();
+    const generation = tab.navigationGeneration;
+    const response = tab.documentResponse;
+    const httpStatus = response?.url === url.split("#", 1)[0] ? response?.status : undefined;
+    const kind = await withinStatusDeadline(
+      ServerBrowserPage.browserAuthNotice(tab.page, url, httpStatus).catch(() => undefined),
+      () => undefined,
+    );
+    if (generation !== tab.navigationGeneration || tab.loading || url !== tab.page.url()) return {};
+    const profileId =
+      tab.profileId ??
+      (tab.isolatedContext ? INCOGNITO_BROWSER_PROFILE_ID : DEFAULT_BROWSER_PROFILE_ID);
+    const profile = findBrowserProfile(
+      reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES,
+      profileId,
+    );
+    return {
+      ...(httpStatus === undefined ? {} : { httpStatus }),
+      ...(kind
+        ? { authNotice: { kind, profileId, profileLabel: profile?.name ?? profileId } }
+        : {}),
+    };
+  };
+
   const statusWithTitle = async (
     tab: ServerTab | undefined,
     agentSessionId?: string,
@@ -2440,7 +2562,7 @@ const make = Effect.gen(function* () {
     }
     const loadError = loadErrorOf(tab);
     const statusUrl = statusUrlOf(tab, loadError);
-    const [viewport, title] = await Promise.all([
+    const [viewport, title, details] = await Promise.all([
       // A late measurement still lands in desktopViewport for the next status.
       tab.desktop
         ? withinStatusDeadline(desktopStatusViewport(tab), () => tab.desktopViewport)
@@ -2451,6 +2573,7 @@ const make = Effect.gen(function* () {
             tab.page.title().catch(() => ""),
             () => "",
           ).then((title) => title || null),
+      navigationDetails(tab),
     ]);
     const visible = isVisible(tab);
     return {
@@ -2460,6 +2583,7 @@ const make = Effect.gen(function* () {
       ...(tab.desktopMissed ? { profileWarning: DESKTOP_MISSED_WARNING } : {}),
       tabId: tab.tabId,
       url: statusUrl,
+      ...details,
       title,
       loading: tab.loading,
       ...(loadError ? { loadError } : {}),
@@ -2950,6 +3074,7 @@ const make = Effect.gen(function* () {
     deadlineMs: number,
   ): Promise<unknown> => {
     const input = request.input;
+    ServerBrowserPage.assertBrowserAccess(accessPolicy(), request.operation, "agent");
     switch (request.operation) {
       case "status":
         return statusWithTitle(
@@ -3315,7 +3440,12 @@ const make = Effect.gen(function* () {
             : ServerBrowserPage.snapshot(rendering),
         );
         const loadError = loadErrorOf(tab);
-        return loadError ? { ...snapshot, url: loadError.url, loadError } : snapshot;
+        return loadError
+          ? { ...snapshot, url: loadError.url, loadError }
+          : {
+              ...snapshot,
+              ...(snapshot.url === tab.page.url() ? await navigationDetails(tab) : {}),
+            };
       }
       case "click": {
         // Time spent queued behind other work on this tab counts against the broker's deadline.
@@ -4241,6 +4371,10 @@ const make = Effect.gen(function* () {
     attachViewer,
     clearProfile,
     profileReporter,
+    get hostDefaultProfile() {
+      return hostDefault;
+    },
+    setDefaultProfile,
     openDownload,
     answerFileChooser,
   });

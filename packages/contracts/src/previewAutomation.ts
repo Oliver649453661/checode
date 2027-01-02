@@ -4,6 +4,7 @@ import { EnvironmentId, NonBlankString, ThreadId, TrimmedNonEmptyString } from "
 import {
   PREVIEW_VIEWPORT_MAX_AREA,
   PreviewRenderedViewportSize,
+  PreviewSessionSnapshot,
   PreviewTabId,
   PreviewViewportPresetId,
   PreviewViewportSetting,
@@ -94,6 +95,8 @@ export const PreviewAutomationStatus = Schema.Struct({
   title: Schema.NullOr(Schema.String),
   loading: Schema.Boolean,
   loadError: Schema.optional(PreviewAutomationLoadError),
+  httpStatus: PreviewSessionSnapshot.fields.httpStatus,
+  authNotice: PreviewSessionSnapshot.fields.authNotice,
   control: Schema.optional(
     Schema.Struct({
       owner: PreviewAutomationTabOwner,
@@ -547,6 +550,8 @@ export const PreviewAutomationSnapshot = Schema.Struct({
   title: Schema.String,
   loading: Schema.Boolean,
   loadError: Schema.optional(PreviewAutomationLoadError),
+  httpStatus: PreviewAutomationStatus.fields.httpStatus,
+  authNotice: PreviewAutomationStatus.fields.authNotice,
   visibleText: Schema.String,
   accessibilityTree: Schema.Unknown,
   consoleEntries: Schema.Array(PreviewAutomationConsoleEntry),
@@ -740,6 +745,11 @@ const PreviewAutomationOptionalRemoteDiagnosticFields = {
   ),
   cause: Schema.optional(Schema.Defect()),
 };
+
+export class PreviewAutomationPolicyError extends Schema.TaggedError<PreviewAutomationPolicyError>()(
+  "PreviewAutomationPolicyError",
+  { ...PreviewAutomationScopeErrorFields, message: Schema.String },
+) {}
 
 export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<PreviewAutomationNoAvailableHostError>()(
   "PreviewAutomationNoAvailableHostError",
@@ -1017,6 +1027,7 @@ export const PreviewAutomationError = Schema.Union([
   PreviewAutomationRecordingDeadlineExpiredError,
   PreviewAutomationUnavailableError,
   PreviewAutomationNoAvailableHostError,
+  PreviewAutomationPolicyError,
   PreviewAutomationUnsupportedClientError,
   PreviewAutomationTabNotFoundError,
   PreviewAutomationTimeoutError,

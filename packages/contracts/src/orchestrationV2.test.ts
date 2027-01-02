@@ -22,7 +22,6 @@ import {
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ShellStreamItem,
-  OrchestrationV2SubscribeThreadInput,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
@@ -40,6 +39,9 @@ const encodeOrchestrationV2ProviderThreadJson = Schema.encodeSync(
   OrchestrationV2ProviderThreadJson,
 );
 const decodeOrchestrationV2ProviderThread = Schema.decodeUnknownSync(OrchestrationV2ProviderThread);
+const encodeThreadHistoryPage = Schema.encodeSync(
+  Schema.toCodecJson(OrchestrationV2ThreadHistoryPage),
+);
 const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
   OrchestrationV2ProviderCapabilities,
 );
@@ -223,15 +225,64 @@ describe("orchestration V2 contracts", () => {
 
     const broken = item("item-broken", "system_notice", {});
     expect(() => decodeWireItems([turnItemEvent(4, broken)])).toThrow();
-    expect(() =>
-      decodeWireItems([
+    // An unknown row beside a broken one must not make the broken one skippable.
+    for (const rows of [
+      { turnItems: [broken] },
+      { turnItems: [future, broken] },
+      { visibleTurnItems: [projected(0, future), projected(1, broken)] },
+    ]) {
+      expect(() =>
+        decodeWireItems([
+          { kind: "snapshot", snapshotSequence: 1, projection: { ...projection, ...rows } },
+        ]),
+      ).toThrow();
+    }
+  });
+
+  it("validates each known history row once when encoding a page", () => {
+    // Row objects are copied by each validation pass; a timestamp instance is passed through.
+    let timestampChecks = 0;
+    const updatedAt = new Proxy(now, {
+      get: (target, key) => {
+        if (key === "_tag") timestampChecks++;
+        return Reflect.get(target, key, target);
+      },
+    });
+    const threadId = ThreadId.make("thread-1");
+    const id = TurnItemId.make("item-1");
+    const page = encodeThreadHistoryPage({
+      snapshotSequence: 1,
+      items: [
         {
-          kind: "snapshot",
-          snapshotSequence: 1,
-          projection: { ...projection, turnItems: [broken] },
+          position: 0,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: id,
+          item: {
+            id,
+            type: "system_notice",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: null,
+            completedAt: null,
+            updatedAt,
+            message: "Hello",
+          },
         },
-      ]),
-    ).toThrow();
+      ],
+      nextCursor: null,
+      hasMoreHistory: false,
+    });
+    expect(page).toMatchObject({ items: [{ item: { updatedAt: DateTime.formatIso(now) } }] });
+    expect(timestampChecks, "redundant history row validations").toBe(1);
   });
 
   it("keeps shell synchronized completion markers wire-compatible across old and new peers", () => {
@@ -648,7 +699,6 @@ describe("thread stream text-delta contract", () => {
   const codec = Schema.toCodecJson(OrchestrationV2RpcSchemas.subscribeThread.output);
   const encodeItem = Schema.encodeSync(codec);
   const decodeItem = Schema.decodeUnknownSync(codec);
-  const decodeSubscribeInput = Schema.decodeUnknownSync(OrchestrationV2SubscribeThreadInput);
 
   it("round-trips message, turn-item, and plan text-delta frames", () => {
     const later = DateTime.makeUnsafe("2026-04-20T00:00:01.000Z");
@@ -690,15 +740,5 @@ describe("thread stream text-delta contract", () => {
       const wire = JSON.parse(JSON.stringify(encodeItem(item)));
       expect(decodeItem(wire)).toEqual(item);
     }
-  });
-
-  it("accepts acceptTextDeltas as an additive opt-in on subscribeThread", () => {
-    expect(decodeSubscribeInput({ threadId: "thread-1" })).toEqual({
-      threadId: ThreadId.make("thread-1"),
-    });
-    expect(decodeSubscribeInput({ threadId: "thread-1", acceptTextDeltas: true })).toEqual({
-      threadId: ThreadId.make("thread-1"),
-      acceptTextDeltas: true,
-    });
   });
 });

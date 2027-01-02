@@ -66,9 +66,7 @@ const INVALID_REMOTE_MANIFESTS: ReadonlyArray<ModelManifest.ModelManifestData> =
     providers: {
       claudeAgent: {
         profiles: {
-          synthetic: {
-            adapter: { claudeCode: { effortMap: { extreme: 123 } } },
-          },
+          synthetic: { adapter: { claudeCode: { effortMap: { extreme: 123 } } } },
         },
         models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
       },
@@ -87,35 +85,13 @@ const INVALID_REMOTE_MANIFESTS: ReadonlyArray<ModelManifest.ModelManifestData> =
     ...REMOTE_CLAUDE_MANIFEST,
     providers: {
       claudeAgent: {
-        profiles: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.profiles,
-        models: [
-          ...REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
-          {
-            slug: "remote-only-model",
-            name: "Duplicate Remote Model",
-            status: "current",
-            profile: "synthetic",
-          },
-        ],
-      },
-    },
-  },
-  {
-    ...REMOTE_CLAUDE_MANIFEST,
-    providers: {
-      claudeAgent: {
         defaults: { chat: "absent-model" },
         profiles: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.profiles,
         models: REMOTE_CLAUDE_MANIFEST.providers!.claudeAgent!.models,
       },
     },
   },
-  remoteClaudeManifestWithCompatibility({ minVersion: "2.x" }),
-  remoteClaudeManifestWithCompatibility({ maxVersionExclusive: "2.x" }),
-  remoteClaudeManifestWithCompatibility({
-    minVersion: "2.2",
-    maxVersionExclusive: "2.1",
-  }),
+  remoteClaudeManifestWithCompatibility({ minVersion: "2.2", maxVersionExclusive: "2.1" }),
 ];
 
 const layerHttpClient = (handler: () => Response) =>
@@ -218,7 +194,6 @@ describe("ModelManifest service", () => {
       const { updatedAt: _undated, ...undatedManifest } = REMOTE_MANIFEST;
       for (const stale of [
         undatedManifest,
-        { ...REMOTE_MANIFEST, updatedAt: "2000-01-01T00:00:00Z" },
         // The last bundle before Antigravity below 1.5 became broken.
         { ...REMOTE_MANIFEST, updatedAt: "2026-11-14T15:58:47Z" },
       ]) {

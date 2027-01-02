@@ -38,12 +38,15 @@ export function parseDelimitedPreview(
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
+  let cellHasContent = false;
   let quoted = false;
   let truncated = false;
   let rowStart = stripBom && text.charCodeAt(0) === 0xfeff ? 1 : 0;
   // At the start of a file, skip blank lines so the first nonempty record is the header.
   // Worker pages pass stripBom: false and can start on an interior blank record.
-  while (stripBom && (text[rowStart] === "\r" || text[rowStart] === "\n")) rowStart++;
+  if (stripBom) {
+    while (text[rowStart] === "\r" || text[rowStart] === "\n") rowStart++;
+  }
   const endCell = () => {
     if (cell.length > maxCellLength) {
       let end = maxCellLength;
@@ -56,17 +59,22 @@ export function parseDelimitedPreview(
     if (row.length < maxColumns) row.push(cell);
     else truncated = true;
     cell = "";
+    cellHasContent = false;
   };
+  const boundary = delimiter === "," ? /[",\r\n]/g : delimiter === ";" ? /[";\r\n]/g : /["\t\r\n]/g;
   for (let index = rowStart; index < text.length; index++) {
     const char = text[index];
     if (char === '"') {
       if (quoted && text[index + 1] === '"') {
-        if (cell.length <= maxCellLength) cell += '"';
-        else truncated = true;
+        if (row.length < maxColumns) {
+          if (cell.length <= maxCellLength) cell += '"';
+          else truncated = true;
+        }
+        cellHasContent = true;
         index++;
         continue;
       }
-      if (quoted || cell === "") {
+      if (quoted || !cellHasContent) {
         quoted = !quoted;
         continue;
       }
@@ -81,8 +89,26 @@ export function parseDelimitedPreview(
         if (rows.length === maxRows)
           return { rows, truncated: truncated || index < text.length - 1 };
       }
-    } else if (cell.length <= maxCellLength) cell += char;
-    else truncated = true;
+    } else {
+      let next: number;
+      if (quoted) {
+        const close = text.indexOf('"', index + 1);
+        next = close === -1 ? text.length : close;
+      } else {
+        boundary.lastIndex = index + 1;
+        next = boundary.exec(text)?.index ?? text.length;
+      }
+      cellHasContent = true;
+      if (row.length >= maxColumns) {
+        index = next - 1;
+        continue;
+      }
+      // Keep one code unit past the limit so endCell still sees and reports the overflow.
+      if (cell.length <= maxCellLength)
+        cell += text.slice(index, Math.min(next, index + maxCellLength + 1 - cell.length));
+      else truncated = true;
+      index = next - 1;
+    }
   }
   if (rowStart < text.length) {
     endCell();
@@ -139,7 +165,10 @@ export function createCsvPreviewDetector({ stripBom = true } = {}) {
         }
         if (quote === "quoted") {
           hasContent = true;
-          if (char === '"') quote = "closed";
+          const next = text.indexOf('"', index);
+          if (next === -1) return;
+          quote = "closed";
+          index = next;
           continue;
         }
         if (quote === "closed") {

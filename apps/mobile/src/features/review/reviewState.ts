@@ -35,13 +35,6 @@ const reviewExpandedFileIdsByThreadKeyAtom = Atom.family((threadKey: string) =>
   ),
 );
 
-const reviewRevealedLargeFileIdsByThreadKeyAtom = Atom.family((threadKey: string) =>
-  Atom.make(EMPTY_REVIEW_SECTION_FILE_IDS).pipe(
-    Atom.keepAlive,
-    Atom.withLabel(`mobile:review:revealed-large-file-ids:${threadKey}`),
-  ),
-);
-
 const reviewViewedFileIdsByThreadKeyAtom = Atom.family((threadKey: string) =>
   Atom.make(EMPTY_REVIEW_SECTION_FILE_IDS).pipe(
     Atom.keepAlive,
@@ -69,9 +62,6 @@ export interface ReviewCacheForThread {
   readonly threadKey: string | null;
   readonly selectedSectionId: string | null;
   readonly expandedFileIdsBySection: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
-  readonly revealedLargeFileIdsBySection: Readonly<
-    Record<string, ReadonlyArray<string> | undefined>
-  >;
   readonly viewedFileIdsBySection: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
 }
 
@@ -103,11 +93,6 @@ export function useReviewCacheForThread(input: {
       ? reviewExpandedFileIdsByThreadKeyAtom(threadKey)
       : EMPTY_REVIEW_SECTION_FILE_IDS_ATOM,
   );
-  const revealedLargeFileIdsBySection = useAtomValue(
-    threadKey
-      ? reviewRevealedLargeFileIdsByThreadKeyAtom(threadKey)
-      : EMPTY_REVIEW_SECTION_FILE_IDS_ATOM,
-  );
   const viewedFileIdsBySection = useAtomValue(
     threadKey ? reviewViewedFileIdsByThreadKeyAtom(threadKey) : EMPTY_REVIEW_SECTION_FILE_IDS_ATOM,
   );
@@ -116,9 +101,17 @@ export function useReviewCacheForThread(input: {
     threadKey,
     selectedSectionId,
     expandedFileIdsBySection,
-    revealedLargeFileIdsBySection,
     viewedFileIdsBySection,
   };
+}
+
+/** Opens the thread's review on a section, as a file link's Open diff does before navigating. */
+export function setReviewSelectedSectionIdForThread(
+  ref: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId },
+  sectionId: string,
+): void {
+  const threadKey = buildThreadKey(ref);
+  if (threadKey) setReviewSelectedSectionId(threadKey, sectionId);
 }
 
 export function setReviewSelectedSectionId(threadKey: string, sectionId: string | null): void {

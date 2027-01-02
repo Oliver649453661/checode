@@ -20,7 +20,8 @@ describe("resolveMarkdownMediaPreview", () => {
     });
   });
 
-  it.each(["./image.png"])("uses the draft workspace when no thread exists: %s", (href) => {
+  it("uses the draft workspace when no thread exists", () => {
+    const href = "./image.png";
     expect(
       resolveMarkdownMediaPreview(href, { ...input, threadId: undefined })?.source,
     ).toMatchObject({
@@ -38,18 +39,17 @@ describe("resolveMarkdownMediaPreview", () => {
     );
   });
 
-  it.each(["https://docs.example.com/guide.html"])(
-    "keeps ordinary remote links in the browser: %s",
-    (href) => {
-      expect(resolveMarkdownMediaPreview(href, input)).toBeNull();
-      expect(resolveMarkdownMediaPreview(href, { ...input, imageEmbed: true })).toMatchObject({
-        kind: "image",
-        source: { uri: href.startsWith("//") ? `https:${href}` : href },
-      });
-    },
-  );
+  it("keeps ordinary remote links in the browser", () => {
+    const href = "https://docs.example.com/guide.html";
+    expect(resolveMarkdownMediaPreview(href, input)).toBeNull();
+    expect(resolveMarkdownMediaPreview(href, { ...input, imageEmbed: true })).toMatchObject({
+      kind: "image",
+      source: { uri: href },
+    });
+  });
 
-  it.each(["javascript:report.csv"])("rejects blocked document links and embeds: %s", (href) => {
+  it("rejects blocked document links and embeds", () => {
+    const href = "javascript:report.csv";
     expect(resolveMarkdownMediaPreview(href, input)).toBeNull();
     expect(resolveMarkdownMediaPreview(href, { ...input, imageEmbed: true })).toBeNull();
   });
@@ -69,23 +69,21 @@ describe("resolveMarkdownMediaPreview", () => {
     },
   );
 
-  it.each([["src/main.ts:42", "/repo/src/main.ts", 42]])(
-    "keeps positioned links on the file route: %s",
-    (href, path, line) => {
-      expect(resolveMarkdownMediaPreview(href, input)).toBeNull();
-      const presentation = resolveMarkdownLinkPresentation(href);
-      expect(presentation).toMatchObject({ kind: "file", line });
-      if (presentation.kind === "file") {
-        expect(
-          presentation.path.startsWith("/") ? presentation.path : "/repo/" + presentation.path,
-        ).toBe(path);
-      }
-    },
-  );
+  it("keeps positioned links on the file route", () => {
+    const href = "src/main.ts:42";
+    expect(resolveMarkdownMediaPreview(href, input)).toBeNull();
+    const presentation = resolveMarkdownLinkPresentation(href);
+    expect(presentation).toMatchObject({ kind: "file", line: 42 });
+    if (presentation.kind === "file") {
+      expect(
+        presentation.path.startsWith("/") ? presentation.path : "/repo/" + presentation.path,
+      ).toBe("/repo/src/main.ts");
+    }
+  });
 
-  it.each(["mp3"])("resolves audio embeds as audio rather than images: %s", (extension) => {
+  it("resolves audio embeds as audio rather than images", () => {
     expect(
-      resolveMarkdownMediaPreview("/tmp/sound." + extension, { ...input, imageEmbed: true }),
+      resolveMarkdownMediaPreview("/tmp/sound.mp3", { ...input, imageEmbed: true }),
     ).toMatchObject({
       kind: "audio",
       source: { kind: "document", resource: { _tag: "media-file" } },
@@ -104,6 +102,12 @@ describe("resolveMarkdownMediaPreview", () => {
   });
 
   it("decodes document filenames once and preserves image and video embeds", () => {
+    expect(
+      resolveMarkdownMediaPreview("https://example.com/Results.XLSM?rev=2", input),
+    ).toMatchObject({
+      kind: "document",
+      source: { mimeType: "application/vnd.ms-excel.sheet.macroenabled.12" },
+    });
     expect(resolveMarkdownMediaPreview("/tmp/report%23one%2520.pdf", input)).toMatchObject({
       kind: "pdf",
       source: {

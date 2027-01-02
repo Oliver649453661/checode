@@ -1,6 +1,7 @@
 import type { AssetResource, EnvironmentId, ThreadId } from "@cheche/contracts";
 import { useMemo } from "react";
 
+import { useShownValue } from "../../lib/useShownValue";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import {
   isAbsolutePath,
@@ -40,7 +41,17 @@ export function useWorkspaceFileAssetUrlState(props: {
     if (draftCwd === null) return null;
     return { _tag: "draft-workspace-file", cwd: draftCwd, path: relativePath };
   }, [absolutePath, relativePath, props.threadId, draftCwd]);
-  const state = useAssetUrlState(props.environmentId, resource);
+  // An open file stays on screen through a dropped connection.
+  const latest = useAssetUrlState(props.environmentId, resource);
+  const shown = useShownValue(
+    JSON.stringify([props.environmentId, resource]),
+    latest._tag === "Success" ? latest.url : null,
+  );
+  const state =
+    shown !== null &&
+    (latest._tag === "Loading" || (latest._tag === "Failure" && latest.reason === "disconnected"))
+      ? { _tag: "Success" as const, url: shown }
+      : latest;
   const refresh = useRefreshAssetUrl(props.environmentId, resource);
   return { ...state, resource, refresh };
 }

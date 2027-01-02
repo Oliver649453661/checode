@@ -1,27 +1,19 @@
-import { EnvironmentId, ThreadId } from "@cheche/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@cheche/contracts";
+import type { PreparedConnection } from "@cheche/client-runtime/connection";
+import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
+import * as Option from "effect/Option";
+import { Atom } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const metadata = vi.hoisted(() => ({
-  projectId: null as string | null,
-  httpBaseUrl: null as string | null,
-}));
+import { environmentSession } from "~/state/session";
+import { environmentThreadShells } from "~/state/threads";
 
-vi.mock("~/state/entities", () => ({
-  useQuietThreadShell: () => null,
-  readThreadShell: () => (metadata.projectId ? { projectId: metadata.projectId } : null),
-}));
-vi.mock("~/state/session", () => ({
-  usePreparedConnection: () => ({ _tag: "None" }),
-  readPreparedConnection: () =>
-    metadata.httpBaseUrl ? { httpBaseUrl: metadata.httpBaseUrl } : null,
-}));
-
-import { useComposerDraftStore } from "./composerDraftStore";
 import {
   recordFaviconForThread,
   resetBrowserFaviconsForTests,
   useBrowserFaviconStore,
 } from "./browserFaviconStore";
+import { useComposerDraftStore } from "./composerDraftStore";
 
 const environmentId = EnvironmentId.make("env-1");
 const threadRef = { environmentId, threadId: ThreadId.make("thread-1") };
@@ -33,12 +25,22 @@ const favicon = (pageUrl: string, capturedAt: number, dataUrl = PNG) => ({
 });
 
 describe("browser favicon store", () => {
+  let projectId: ProjectId | null = null;
+  let httpBaseUrl: string | null = null;
+
   beforeEach(() => {
     resetBrowserFaviconsForTests();
-    metadata.projectId = null;
-    metadata.httpBaseUrl = null;
+    projectId = null;
+    httpBaseUrl = null;
     useComposerDraftStore.setState({ draftThreadsByThreadKey: {} });
+    vi.spyOn(environmentThreadShells, "threadShellAtom").mockImplementation(() =>
+      Atom.make(projectId ? ({ projectId } as EnvironmentThreadShell) : null),
+    );
+    vi.spyOn(environmentSession, "preparedConnectionValueAtom").mockImplementation(() =>
+      Atom.make(httpBaseUrl ? Option.some({ httpBaseUrl } as PreparedConnection) : Option.none()),
+    );
   });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -51,8 +53,8 @@ describe("browser favicon store", () => {
       Object.keys(Object.values(useBrowserFaviconStore.getState().pendingByThreadKey)[0] ?? {}),
     ).toHaveLength(2);
 
-    metadata.projectId = "project-1";
-    metadata.httpBaseUrl = "http://192.168.64.2:3773";
+    projectId = ProjectId.make("project-1");
+    httpBaseUrl = "http://192.168.64.2:3773";
     expect(recordFaviconForThread(threadRef, favicon("http://localhost:5173/", 3))).toBe(true);
     expect(Object.keys(useBrowserFaviconStore.getState().byKey).toSorted()).toEqual([
       "env-1:project-1 http://localhost:3000",

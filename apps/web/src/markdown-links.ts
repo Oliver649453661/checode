@@ -10,7 +10,6 @@ import {
 import { parseFileUrlHref, splitFilePathPosition } from "@cheche/shared/fileLinks";
 
 import { formatWorkspaceRelativePath } from "./filePathDisplay";
-import { isTerminalLinkActivation } from "./terminal-links";
 
 export interface MarkdownFileLinkMeta {
   filePath: string;
@@ -24,12 +23,7 @@ export interface MarkdownFileLinkMeta {
   endLine?: number;
 }
 
-export function shouldOpenMarkdownFileLinkInEditor(
-  event: Pick<MouseEvent, "metaKey" | "ctrlKey">,
-  platform?: string,
-): boolean {
-  return isTerminalLinkActivation(event, platform);
-}
+export { isTerminalLinkActivation as shouldOpenMarkdownFileLinkInEditor } from "./terminal-links";
 
 export function rewriteMarkdownFileUriHref(href: string | undefined): string | null {
   if (!href) return null;

@@ -1,10 +1,17 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
 import * as BitbucketPullRequestApi from "./BitbucketPullRequestApi.ts";
 import * as BitbucketPullRequestProvider from "./BitbucketPullRequestProvider.ts";
+
+const API_BASE = "https://api.bitbucket.org/2.0";
 
 it.effect("pages through rows that share an update instant by excluding those already sent", () =>
   Effect.gen(function* () {
@@ -25,34 +32,45 @@ it.effect("pages through rows that share an update instant by excluding those al
       links: { html: { href: `https://bitbucket.org/acme/web/pull-requests/${id}` } },
     }));
     const filters: string[] = [];
-    const provider = yield* BitbucketPullRequestProvider.make.pipe(
-      Effect.provide(
-        BitbucketPullRequestApi.layer.pipe(
-          Layer.provide(
-            Layer.mock(BitbucketApi.BitbucketApi)({
-              request: ({ url }) => {
-                const filter =
-                  new URL(url, "https://api.bitbucket.org").searchParams.get("q") ?? "";
-                filters.push(filter);
-                const [, operator, bound] = /updated_on (<=?) (\S+)/.exec(filter) ?? [];
-                const excluded = new Set(
-                  Array.from(filter.matchAll(/id != (\d+)/g), (match) => Number(match[1])),
-                );
-                const values = rows.filter(
-                  (row) =>
-                    (bound === undefined ||
-                      (operator === "<"
-                        ? micros(row.updated_on) < micros(bound)
-                        : micros(row.updated_on) <= micros(bound))) &&
-                    !excluded.has(row.id),
-                );
-                return Effect.succeed({ body: JSON.stringify({ values }), truncated: false });
-              },
-            }),
-          ),
+    const layer = BitbucketPullRequestApi.layer.pipe(
+      Layer.provide(BitbucketApi.layer),
+      Layer.provide(SourceControlRateLimit.layer),
+      Layer.provide(
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            const filter = new URL(request.url).searchParams.get("q") ?? "";
+            filters.push(filter);
+            const [, operator, bound] = /updated_on (<=?) (\S+)/.exec(filter) ?? [];
+            const excluded = new Set(
+              Array.from(filter.matchAll(/id != (\d+)/g), (match) => Number(match[1])),
+            );
+            const values = rows.filter(
+              (row) =>
+                (bound === undefined ||
+                  (operator === "<"
+                    ? micros(row.updated_on) < micros(bound)
+                    : micros(row.updated_on) <= micros(bound))) &&
+                !excluded.has(row.id),
+            );
+            return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ values })));
+          }),
         ),
       ),
+      Layer.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              CHECODE_BITBUCKET_API_BASE_URL: API_BASE,
+              CHECODE_BITBUCKET_ACCESS_TOKEN: "test-token",
+            },
+          }),
+        ),
+      ),
+      Layer.provide(TestSourceControlHost.layer()),
+      Layer.provide(NodeServices.layer),
     );
+    const provider = yield* BitbucketPullRequestProvider.make.pipe(Effect.provide(layer));
     const list = (cursor?: {
       readonly updatedBefore: string;
       readonly delivered: number;

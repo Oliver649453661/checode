@@ -5,6 +5,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 import { pathForRoot as pathFor } from "@cheche/shared/NodePath";
 import { isWindowsAbsolutePath as isWindowsStylePath } from "@cheche/shared/path";
+import { isProcessAlive } from "@cheche/shared/windowsProcessAlive";
 import { MAX_ARCHIVE_ENTRIES, validateArchiveEntryPath } from "./Archive.ts";
 import type { CliRecipe } from "./Recipes.ts";
 import { resolveLatest } from "./Releases.ts";
@@ -106,17 +107,6 @@ function recordsPath(dirs: SetupDirs): string {
 function directoryExists(runtime: LifecycleRuntime, targetPath: string): boolean {
   if (runtime.fs.exists) return runtime.fs.exists(targetPath);
   return runtime.fs.readDir(targetPath).length > 0;
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
-  }
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -982,14 +972,18 @@ async function extract(
     return;
   }
   runtime.fs.mkdir(tmpDir);
-  const isolatedEnv: NodeJS.ProcessEnv = {
-    ...baseEnv,
-    TMP: tmpDir,
-    TEMP: tmpDir,
-    TMPDIR: tmpDir,
-    CHECODE_ARCHIVE_PATH: archivePath,
-    CHECODE_DEST_DIR: targetDir,
-  };
+  const isolatedEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  if (platform === "win32") {
+    const replaced = new Set(["TMP", "TEMP", "TMPDIR", "CHECODE_ARCHIVE_PATH", "CHECODE_DEST_DIR"]);
+    for (const key of Object.keys(isolatedEnv)) {
+      if (replaced.has(key.toUpperCase())) delete isolatedEnv[key];
+    }
+  }
+  isolatedEnv.TMP = tmpDir;
+  isolatedEnv.TEMP = tmpDir;
+  isolatedEnv.TMPDIR = tmpDir;
+  isolatedEnv.CHECODE_ARCHIVE_PATH = archivePath;
+  isolatedEnv.CHECODE_DEST_DIR = targetDir;
   const result =
     archive === "zip"
       ? platform === "win32"
@@ -1104,8 +1098,12 @@ function copyTreeFallback(sourceDir: string, targetDir: string, runtime: Lifecyc
     const src = p.join(sourceDir, entry);
     const dst = p.join(targetDir, entry);
     if (runtime.fs.isFile(src)) {
-      const content = runtime.fs.readTextFile(src) ?? "";
-      runtime.fs.writeFile(dst, content);
+      if (runtime.fs.copyFile) {
+        runtime.fs.copyFile(src, dst);
+      } else {
+        const content = runtime.fs.readTextFile(src) ?? "";
+        runtime.fs.writeFile(dst, content);
+      }
     } else {
       copyTreeFallback(src, dst, runtime);
     }

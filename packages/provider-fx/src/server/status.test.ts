@@ -65,21 +65,19 @@ interface Invocation {
 /**
  * Answers `fx` invocations keyed by `FX_PROVIDER` and arguments, such as
  * `codex status --json`; the unscoped status is ` status --json`. HOME holds
- * an fx profile whose settings define `profileProviders`, or `FX_HOME` does
- * when `profileInFxHome` is set.
+ * an fx profile whose settings define `profileProviders`.
  */
 const check = (
   outputs: Record<string, string>,
   profileProviders: ReadonlyArray<string> = [],
   versionDelay: Duration.Input = 0,
   versionSpawned?: Deferred.Deferred<void>,
-  profileInFxHome = false,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "che-fx-status-" });
-    const profile = path.join(home, profileInFxHome ? "fx-home" : ".fx");
+    const profile = path.join(home, ".fx");
     yield* fileSystem.makeDirectory(profile);
     yield* fileSystem.writeFileString(
       path.join(profile, "settings.json"),
@@ -108,24 +106,14 @@ const check = (
         );
       });
     });
-    const draft = yield* checkFxProviderStatus(
-      settings,
-      profileInFxHome ? { HOME: home, FX_HOME: profile } : { HOME: home },
-    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const draft = yield* checkFxProviderStatus(settings, { HOME: home }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
     return { draft, invoked };
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 describe("checkFxProviderStatus", () => {
-  it.effect.each([
-    {
-      label: "never answers",
-      versionDelay: "Infinity",
-      status: "error",
-      version: null,
-      message: "Failed to run `fx --version`.",
-      invoked: ["--version"],
-    },
-  ] as const)("gives `fx --version` 10 s when it $label", (row) =>
+  it.effect("gives `fx --version` 10 s when it never answers", () =>
     Effect.gen(function* () {
       const versionSpawned = yield* Deferred.make<void>();
       const fiber = yield* check(
@@ -137,16 +125,16 @@ describe("checkFxProviderStatus", () => {
           "grok status --json": status("missing"),
         },
         [],
-        row.versionDelay,
+        "Infinity",
         versionSpawned,
       ).pipe(Effect.forkChild);
       yield* Deferred.await(versionSpawned);
       yield* TestClock.adjust("10 seconds");
       const { draft, invoked } = yield* Fiber.join(fiber);
-      assert.equal(draft.status, row.status);
-      assert.equal(draft.version, row.version);
-      assert.equal(draft.message, row.message);
-      assert.deepEqual(invoked.map(({ args }) => args).toSorted(), [...row.invoked].toSorted());
+      assert.equal(draft.status, "error");
+      assert.equal(draft.version, null);
+      assert.equal(draft.message, "Failed to run `fx --version`.");
+      assert.deepEqual(invoked.map(({ args }) => args).toSorted(), ["--version"]);
     }),
   );
 

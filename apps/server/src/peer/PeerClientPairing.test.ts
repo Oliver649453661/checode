@@ -3,7 +3,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   AuthAccessWriteScope,
   type AuthEnvironmentScope,
-  type AuthMcpClientAccess,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthRelayConfigureScope,
@@ -158,29 +157,27 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each(["auto"] as const)(
-  "a %s link cannot pair a client, even when the linking environment is bypassed",
-  (access: AuthMcpClientAccess) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const b = yield* serveBox();
-        const a = yield* makeLaptop;
-        yield* linkTo(a.links, b, access);
-        const phone = yield* a.client(AuthStandardClientScopes);
+it.effect("an auto link cannot pair a client, even when the linking environment is bypassed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "auto");
+      const phone = yield* a.client(AuthStandardClientScopes);
 
-        expect(yield* a.pairing.request({ environmentId: box.environmentId }, phone)).toEqual({
-          type: "unsupported",
-          reason: "link_access",
-          environmentId: box.environmentId,
-          label: "Box",
-          urls: [b.url],
-        });
-        expect(yield* Ref.get(b.bearers)).toEqual([]);
+      expect(yield* a.pairing.request({ environmentId: box.environmentId }, phone)).toEqual({
+        type: "unsupported",
+        reason: "link_access",
+        environmentId: box.environmentId,
+        label: "Box",
+        urls: [b.url],
+      });
+      expect(yield* Ref.get(b.bearers)).toEqual([]);
 
-        expect(yield* askBox(b, yield* linkTokenOf(a))).toBe(403);
-        expect(yield* b.auth.listPairingLinks()).toEqual([]);
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      expect(yield* askBox(b, yield* linkTokenOf(a))).toBe(403);
+      expect(yield* b.auth.listPairingLinks()).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("only a full-access link's own session reaches the box's pairing route", () =>

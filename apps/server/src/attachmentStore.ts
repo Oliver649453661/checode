@@ -1,7 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+
+import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 
 import type { ChatAttachment } from "@cheche/contracts";
 import {
@@ -11,10 +15,12 @@ import {
 } from "@cheche/shared/toolOutput";
 
 import {
+  attachmentStoragePaths,
   normalizeAttachmentRelativePath,
   resolveAttachmentRelativePath,
 } from "./attachmentPaths.ts";
 import { inferImageExtension, SAFE_IMAGE_FILE_EXTENSIONS } from "./imageMime.ts";
+import { makeKeyedLease } from "./workspace/workspaceLease.ts";
 
 const ATTACHMENT_FILENAME_EXTENSIONS = [...SAFE_IMAGE_FILE_EXTENSIONS, ".bin"];
 export const ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS = 80;
@@ -26,9 +32,12 @@ const ATTACHMENT_ID_PATTERN = new RegExp(
   "i",
 );
 
+const THREAD_UUID_PATTERN = new RegExp(`^${ATTACHMENT_ID_UUID_PATTERN}$`);
+
 export const PENDING_ATTACHMENT_THREAD_SEGMENT = "pending";
 const PENDING_ATTACHMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000;
+const PENDING_SWEEP_CONCURRENCY = 16;
 
 export function toSafeThreadAttachmentSegment(threadId: string): string | null {
   const segment = threadId
@@ -128,6 +137,25 @@ export function parseThreadSegmentFromAttachmentId(attachmentId: string): string
   return match[1]?.toLowerCase() ?? null;
 }
 
+/** Whether the path leads to a file attached to this thread, or to the text taken from one. */
+export const canReadThreadAttachment = (
+  fileSystem: FileSystem.FileSystem,
+  attachmentsDir: string,
+) =>
+  Effect.fn("canReadThreadAttachment")(
+    function* (threadId: string, attachmentPath: string) {
+      const file = yield* fileSystem.realPath(attachmentPath);
+      return (
+        NodePath.dirname(file) === (yield* fileSystem.realPath(attachmentsDir)) &&
+        // Names hold a cleaned id. No other id the apps or server create is cleaned into a plain UUID.
+        THREAD_UUID_PATTERN.test(threadId) &&
+        parseThreadSegmentFromAttachmentId(NodePath.basename(file).split(".", 1)[0] ?? "") ===
+          threadId
+      );
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
 /** Only this thread's ids qualify, preserving source pages when deleting a fork. */
 export function threadHtmlRenderAttachmentIds(
   threadId: string,
@@ -177,6 +205,22 @@ export function resolveAttachmentPath(input: {
   });
 }
 
+export const withAttachmentLease = makeKeyedLease();
+
+export const removeAttachmentFiles = Effect.fn("AttachmentStore.removeAttachmentFiles")(function (
+  fileSystem: FileSystem.FileSystem,
+  path: string,
+) {
+  return withAttachmentLease(
+    path,
+    Effect.validate(
+      attachmentStoragePaths(path),
+      (stored) => fileSystem.remove(stored, { force: true }),
+      { discard: true },
+    ),
+  );
+});
+
 export function resolveAttachmentPathById(input: {
   readonly attachmentsDir: string;
   readonly attachmentId: string;
@@ -199,6 +243,43 @@ export function resolveAttachmentPathById(input: {
       relativePath: `${normalizedId}${extension}`,
     });
     if (maybePath && NodeFS.existsSync(maybePath)) {
+      return maybePath;
+    }
+  }
+  return null;
+}
+
+async function pathExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await NodeFSP.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveAttachmentPathByIdAsync(input: {
+  readonly attachmentsDir: string;
+  readonly attachmentId: string;
+}): Promise<string | null> {
+  const normalizedId = normalizeAttachmentRelativePath(input.attachmentId);
+  if (!normalizedId || normalizedId.includes("/") || normalizedId.includes(".")) {
+    return null;
+  }
+  const fileExtension = parseAttachmentFileExtension(normalizedId);
+  if (fileExtension) {
+    const filePath = resolveAttachmentRelativePath({
+      attachmentsDir: input.attachmentsDir,
+      relativePath: `${normalizedId}.${fileExtension.toLowerCase()}`,
+    });
+    return filePath && (await pathExistsAsync(filePath)) ? filePath : null;
+  }
+  for (const extension of ATTACHMENT_FILENAME_EXTENSIONS) {
+    const maybePath = resolveAttachmentRelativePath({
+      attachmentsDir: input.attachmentsDir,
+      relativePath: `${normalizedId}${extension}`,
+    });
+    if (maybePath && (await pathExistsAsync(maybePath))) {
       return maybePath;
     }
   }
@@ -260,18 +341,18 @@ export function planAttachmentClaim(input: {
   };
 }
 
-export function sweepStalePendingAttachments(input: {
+export async function sweepStalePendingAttachments(input: {
   readonly attachmentsDir: string;
   readonly nowMs: number;
-}): { readonly deleted: number } {
+}): Promise<{ readonly deleted: number }> {
   let entries: string[];
   try {
-    entries = NodeFS.readdirSync(input.attachmentsDir);
+    entries = await NodeFSP.readdir(input.attachmentsDir);
   } catch {
     return { deleted: 0 };
   }
 
-  let deleted = 0;
+  const candidates: Array<{ readonly resolved: string; readonly maxAgeMs: number }> = [];
   for (const entry of entries) {
     const isPartial = entry.endsWith(".part");
     if (!isPartial) {
@@ -293,15 +374,31 @@ export function sweepStalePendingAttachments(input: {
     if (!resolved) {
       continue;
     }
-    try {
-      const maxAgeMs = isPartial ? PARTIAL_UPLOAD_MAX_AGE_MS : PENDING_ATTACHMENT_MAX_AGE_MS;
-      if (input.nowMs - NodeFS.statSync(resolved).mtimeMs > maxAgeMs) {
-        NodeFS.unlinkSync(resolved);
-        deleted += 1;
+    candidates.push({
+      resolved,
+      maxAgeMs: isPartial ? PARTIAL_UPLOAD_MAX_AGE_MS : PENDING_ATTACHMENT_MAX_AGE_MS,
+    });
+  }
+
+  let deleted = 0;
+  let nextIndex = 0;
+  const sweepWorker = async () => {
+    while (nextIndex < candidates.length) {
+      const candidate = candidates[nextIndex++]!;
+      try {
+        const info = await NodeFSP.stat(candidate.resolved);
+        if (input.nowMs - info.mtimeMs > candidate.maxAgeMs) {
+          await NodeFSP.unlink(candidate.resolved);
+          deleted += 1;
+        }
+      } catch {
+        continue;
       }
-    } catch {
-      continue;
     }
+  };
+  const workerCount = Math.min(PENDING_SWEEP_CONCURRENCY, candidates.length);
+  if (workerCount > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => sweepWorker()));
   }
 
   return { deleted };

@@ -28,6 +28,8 @@ export interface AgentScopeShape {
    * Elsewhere the scope already holds the agent.
    */
   readonly hold: (unit: string, pid: number) => Effect.Effect<void>;
+  /** Live PIDs currently inside a Windows job object, when backed by one. */
+  readonly windowsJobPids?: ((unit: string) => ReadonlyArray<number>) | undefined;
   /**
    * SIGKILLs every process in the thread's own scope, which works even while
    * the kernel throttles them. Shared scopes serve other threads and are never

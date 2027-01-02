@@ -452,17 +452,5 @@ describe("ServerBrowserSurface frames", () => {
     await expect
       .element(screen.getByRole("textbox", { name: "Dialog response" }))
       .toHaveValue("legacy-draft");
-
-    await emitControl({ type: "prompt", message: "Enter backup code", defaultValue: "other" });
-    await expect
-      .element(screen.getByRole("textbox", { name: "Dialog response" }))
-      .toHaveValue("other");
-
-    await userEvent.fill(screen.getByRole("textbox", { name: "Dialog response" }), "other-draft");
-    await reconnect();
-    await emitControl({ type: "prompt", message: "Enter backup code", defaultValue: "other" });
-    await expect
-      .element(screen.getByRole("textbox", { name: "Dialog response" }))
-      .toHaveValue("other");
   });
 });

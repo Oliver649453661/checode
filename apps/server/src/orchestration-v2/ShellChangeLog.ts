@@ -1,6 +1,7 @@
 import type { ApplicationStoredEvent, ThreadId } from "@cheche/contracts";
 
 import {
+  isPureStreamingShellDelta,
   isSubagentTranscriptEvent,
   toShellApplicationEvent,
   type ShellApplicationEvent,
@@ -77,6 +78,9 @@ export function makeShellChangeLog(maxChanges = MAX_CHANGED_AGGREGATES) {
           if (stored.sequence <= head) continue;
         }
         head = stored.sequence;
+        if (!("aggregateKind" in stored) && isPureStreamingShellDelta(stored.event)) {
+          continue;
+        }
         const key =
           "aggregateKind" in stored
             ? `project:${stored.aggregateId}`

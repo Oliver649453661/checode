@@ -26,6 +26,7 @@ import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentQueryAtomFamily,
+  isAwaitingAnswer,
 } from "./runtime.ts";
 import { createLinkedThreadRefreshesAtomFamily } from "./pullRequests.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -437,9 +438,15 @@ export interface MergedIssueList {
   /** The first environment that failed outright; the others may still have answered. */
   readonly error: string | null;
   readonly isPending: boolean;
+  readonly awaitingFirstAnswer?: boolean;
 }
 
-const NO_ISSUE_LISTS: MergedIssueList = { answers: [], error: null, isPending: false };
+const NO_ISSUE_LISTS: Required<MergedIssueList> = {
+  answers: [],
+  error: null,
+  isPending: false,
+  awaitingFirstAnswer: false,
+};
 
 function refreshFailed<Target, A, E>(
   registry: AtomRegistry.AtomRegistry,
@@ -477,18 +484,20 @@ export function createMergedIssueListAtoms<E>(
 ) {
   const empty = Atom.make(NO_ISSUE_LISTS).pipe(Atom.withLabel("issues:merged-list:empty"));
   const family = Atom.family((key: string) =>
-    Atom.make((get): MergedIssueList => {
+    Atom.make((get): Required<MergedIssueList> => {
       const answers: Array<readonly [EnvironmentId, IssueListResult]> = [];
       let error: string | null = null;
       let isPending = false;
+      let awaitingFirstAnswer = false;
       for (const target of JSON.parse(key) as ReadonlyArray<IssueListTarget>) {
         const result = get(list(target));
         isPending ||= result.waiting;
+        awaitingFirstAnswer ||= isAwaitingAnswer(result);
         if (result._tag === "Failure" && error === null) error = formatError(result.cause);
         const value = Option.getOrNull(AsyncResult.value(result));
         if (value !== null) answers.push([target.environmentId, value]);
       }
-      return { answers, error, isPending };
+      return { answers, error, isPending, awaitingFirstAnswer };
     }).pipe(Atom.withLabel(`issues:merged-list:${key}`)),
   );
   const refresh = (

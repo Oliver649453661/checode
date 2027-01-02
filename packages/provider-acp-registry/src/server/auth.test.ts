@@ -60,19 +60,26 @@ const catalog: AcpRegistrySupport.AcpRegistryCatalog["Service"] = {
 
 const makeHarness = (
   method: AcpSchema.AuthMethod,
-  failVerification = false,
-  settings = decodeSettings({ agentId: "test-agent" }),
-  providerInstanceId = instanceId,
-  authenticateError?: AcpRequestError,
-) =>
-  Effect.gen(function* () {
+  options: {
+    readonly failVerification?: boolean;
+    readonly settings?: AcpRegistrySettings;
+    readonly providerInstanceId?: ProviderInstanceId;
+    readonly authenticateError?: AcpRequestError;
+  } = {},
+) => {
+  const {
+    failVerification = false,
+    settings = decodeSettings({ agentId: "test-agent" }),
+    providerInstanceId = instanceId,
+    authenticateError,
+  } = options;
+  return Effect.gen(function* () {
     const verify = yield* Deferred.make<void>();
     const changed: boolean[] = [];
     const closed: number[] = [];
     const authenticated: string[] = [];
     const started: number[] = [];
     let runtimes = 0;
-    let version = "1.0.0";
     let terminalSpawn: PtyAdapter.PtySpawnInput | undefined;
     let data: ((data: string) => void) | undefined;
     let exit: ((event: PtyAdapter.PtyExitEvent) => void) | undefined;
@@ -100,7 +107,7 @@ const makeHarness = (
           const initialized: AcpSchema.InitializeResponse = {
             protocolVersion: 2,
             agentCapabilities: {},
-            authMethods: [{ ...method, name: `${method.name} ${version}` }],
+            authMethods: [{ ...method, name: `${method.name} 1.0.0` }],
           };
           let elicitation:
             | Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleElicitation"]>[0]
@@ -150,16 +157,7 @@ const makeHarness = (
           };
         }),
     }).pipe(
-      Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
-        ...catalog,
-        inspect: () =>
-          Effect.sync(() => ({
-            status: "ready" as const,
-            agentId: "test-agent",
-            version,
-            distribution: "binary" as const,
-          })),
-      }),
+      Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.provideService(PtyAdapter.PtyAdapter, {
         spawn: (input) =>
           Effect.sync(() => {
@@ -214,240 +212,225 @@ const makeHarness = (
       killed: () => killed,
       written,
       sizes,
-      runtimes: () => runtimes,
-      setVersion: (value: string) => {
-        version = value;
-      },
     };
-  }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
+  });
+};
 
-it.effect("keeps local credentials separate from a matching registry agent ID", () =>
-  Effect.gen(function* () {
-    const registry = yield* makeHarness(browserMethod);
-    const local = yield* makeHarness(
-      browserMethod,
-      false,
-      decodeSettings({ source: "local", commandPath: "/different/agent" }),
-      ProviderInstanceId.make("test-agent"),
-    );
-    assert.deepEqual(registry.controller.credentialBinding, {
-      owner: "provider",
-      key: "acp:test-agent",
-    });
-    assert.deepEqual(local.controller.credentialBinding, {
-      owner: "provider",
-      key: "acp:local:test-agent",
-    });
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect(
-  "discovers methods without signing in, then waits for browser consent and session verification",
-  () =>
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AcpRegistryAuth", (it) => {
+  it.effect("keeps local credentials separate from a matching registry agent ID", () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness(browserMethod);
-      assert.deepEqual(h.authenticated, []);
-      assert.deepEqual(h.started, []);
-      assert.deepEqual(h.closed, [1]);
-      const flow = yield* h.controller.start("owner", Effect.void, "browser");
-      const waiting = yield* h.phase("waiting");
-      assert.deepEqual(waiting.interaction, {
-        type: "browser",
-        id: "consent",
-        url: "https://example.com/login",
-        requiresConsent: true,
+      const registry = yield* makeHarness(browserMethod);
+      const local = yield* makeHarness(browserMethod, {
+        settings: decodeSettings({ source: "local", commandPath: "/different/agent" }),
+        providerInstanceId: ProviderInstanceId.make("test-agent"),
       });
-      yield* h.controller.respond!("owner", {
-        instanceId,
-        flowId: flow.flowId!,
-        interactionId: "consent",
-        response: { type: "browser", action: "accept" },
+      assert.deepEqual(registry.controller.credentialBinding, {
+        owner: "provider",
+        key: "acp:test-agent",
       });
-      yield* h.phase("verifying");
-      assert.deepEqual(h.changed, []);
-      yield* Deferred.succeed(h.verify, undefined);
-      yield* h.phase("succeeded");
-      assert.deepEqual(h.authenticated, ["browser"]);
-      assert.deepEqual(h.changed, [true]);
-      assert.deepEqual(h.closed, [1, 2]);
-      yield* h.controller.logout(Effect.void);
-      assert.deepEqual(h.changed, [true, false]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
+      assert.deepEqual(local.controller.credentialBinding, {
+        owner: "provider",
+        key: "acp:local:test-agent",
+      });
+    }).pipe(Effect.scoped),
+  );
 
-it.effect(
-  "runs terminal auth directly with the resolved environment and reconnects to verify",
-  () =>
+  it.effect(
+    "discovers methods without signing in, then waits for browser consent and session verification",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness(browserMethod);
+        assert.deepEqual(h.authenticated, []);
+        assert.deepEqual(h.started, []);
+        assert.deepEqual(h.closed, [1]);
+        const flow = yield* h.controller.start("owner", Effect.void, "browser");
+        const waiting = yield* h.phase("waiting");
+        assert.deepEqual(waiting.interaction, {
+          type: "browser",
+          id: "consent",
+          url: "https://example.com/login",
+          requiresConsent: true,
+        });
+        yield* h.controller.respond!("owner", {
+          instanceId,
+          flowId: flow.flowId!,
+          interactionId: "consent",
+          response: { type: "browser", action: "accept" },
+        });
+        yield* h.phase("verifying");
+        assert.deepEqual(h.changed, []);
+        yield* Deferred.succeed(h.verify, undefined);
+        yield* h.phase("succeeded");
+        assert.deepEqual(h.authenticated, ["browser"]);
+        assert.deepEqual(h.changed, [true]);
+        assert.deepEqual(h.closed, [1, 2]);
+        yield* h.controller.logout(Effect.void);
+        assert.deepEqual(h.changed, [true, false]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "runs terminal auth directly with the resolved environment and reconnects to verify",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness(terminalMethod);
+        const flow = yield* h.controller.start("owner", Effect.void, "terminal");
+        yield* h.phase("waiting");
+        assert.isTrue(h.closedBeforeTerminal());
+        assert.deepEqual(h.terminalSpawn(), {
+          shell: "/managed/agent",
+          args: ["--acp", "login"],
+          cwd: "/workspace",
+          cols: 80,
+          rows: 24,
+          env: { PATH: "/tools", OVERRIDE: "method", AGENT_HOME: "/custom/home", LOGIN: "yes" },
+        });
+        h.data("Enter code: ");
+        const output = yield* h.state(
+          (value) =>
+            value.interaction?.type === "terminal" && value.interaction.output === "Enter code: ",
+        );
+        assert.strictEqual(
+          output.interaction?.type === "terminal" && output.interaction.outputOffset,
+          12,
+        );
+        yield* h.controller.respond!("owner", {
+          instanceId,
+          flowId: flow.flowId!,
+          interactionId: "terminal",
+          response: { type: "terminal", data: "123\r", size: { cols: 100, rows: 30 } },
+        });
+        yield* h.controller.respond!("owner", {
+          instanceId,
+          flowId: flow.flowId!,
+          interactionId: "terminal",
+          response: { type: "terminal", data: "\x1b[M \x80(", binary: true },
+        });
+        assert.deepEqual(h.written, ["123\r", Buffer.from([0x1b, 0x5b, 0x4d, 0x20, 0x80, 0x28])]);
+        assert.deepEqual(h.sizes, [[100, 30]]);
+        h.exit(0);
+        yield* h.phase("verifying");
+        assert.isTrue(h.killed());
+        assert.deepEqual(h.authenticated, []);
+        yield* Deferred.succeed(h.verify, undefined);
+        yield* h.phase("succeeded");
+        assert.deepEqual(h.started, [3]);
+        assert.deepEqual(h.changed, [true]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("cancels the login PTY and rejects further terminal input", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness(terminalMethod);
-      const flow = yield* h.controller.start("owner", Effect.void, "terminal");
+      const flow = yield* h.controller.start("owner");
       yield* h.phase("waiting");
-      assert.isTrue(h.closedBeforeTerminal());
-      assert.deepEqual(h.terminalSpawn(), {
-        shell: "/managed/agent",
-        args: ["--acp", "login"],
-        cwd: "/workspace",
-        cols: 80,
-        rows: 24,
-        env: { PATH: "/tools", OVERRIDE: "method", AGENT_HOME: "/custom/home", LOGIN: "yes" },
-      });
-      h.data("Enter code: ");
-      const output = yield* h.state(
-        (value) =>
-          value.interaction?.type === "terminal" && value.interaction.output === "Enter code: ",
-      );
-      assert.strictEqual(
-        output.interaction?.type === "terminal" && output.interaction.outputOffset,
-        12,
-      );
-      yield* h.controller.respond!("owner", {
-        instanceId,
-        flowId: flow.flowId!,
-        interactionId: "terminal",
-        response: { type: "terminal", data: "123\r", size: { cols: 100, rows: 30 } },
-      });
-      yield* h.controller.respond!("owner", {
-        instanceId,
-        flowId: flow.flowId!,
-        interactionId: "terminal",
-        response: { type: "terminal", data: "\x1b[M \x80(", binary: true },
-      });
-      assert.deepEqual(h.written, ["123\r", Buffer.from([0x1b, 0x5b, 0x4d, 0x20, 0x80, 0x28])]);
-      assert.deepEqual(h.sizes, [[100, 30]]);
-      h.exit(0);
-      yield* h.phase("verifying");
+      yield* h.controller.cancel("owner", flow.flowId!);
       assert.isTrue(h.killed());
-      assert.deepEqual(h.authenticated, []);
-      yield* Deferred.succeed(h.verify, undefined);
-      yield* h.phase("succeeded");
-      assert.deepEqual(h.started, [3]);
-      assert.deepEqual(h.changed, [true]);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
+      assert.deepEqual(h.started, []);
+      assert.deepEqual(h.changed, []);
+      assert.strictEqual(
+        (yield* h.controller.respond!("owner", {
+          instanceId,
+          flowId: flow.flowId!,
+          interactionId: "terminal",
+          response: { type: "terminal", data: "late\r" },
+        }).pipe(Effect.result))._tag,
+        "Failure",
+      );
+    }).pipe(Effect.scoped),
+  );
 
-it.effect("cancels the login PTY and rejects further terminal input", () =>
-  Effect.gen(function* () {
-    const h = yield* makeHarness(terminalMethod);
-    const flow = yield* h.controller.start("owner");
-    yield* h.phase("waiting");
-    yield* h.controller.cancel("owner", flow.flowId!);
-    assert.isTrue(h.killed());
-    assert.deepEqual(h.started, []);
-    assert.deepEqual(h.changed, []);
-    assert.strictEqual(
-      (yield* h.controller.respond!("owner", {
-        instanceId,
-        flowId: flow.flowId!,
-        interactionId: "terminal",
-        response: { type: "terminal", data: "late\r" },
-      }).pipe(Effect.result))._tag,
-      "Failure",
-    );
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("does not report authentication when post-login verification fails", () =>
-  Effect.gen(function* () {
-    const h = yield* makeHarness(terminalMethod, true);
-    yield* h.controller.start("owner");
-    yield* h.phase("waiting");
-    h.exit(0);
-    yield* h.phase("verifying");
-    yield* Deferred.succeed(h.verify, undefined);
-    const failed = yield* h.phase("failed");
-    assert.deepEqual(h.changed, []);
-    assert.isTrue(h.killed());
-    assert.strictEqual(
-      failed.message,
-      "The provider could not create a session after terminal sign-in. Authentication required",
-    );
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("surfaces what the login command printed when it exits non-zero", () =>
-  Effect.gen(function* () {
-    const h = yield* makeHarness(terminalMethod);
-    yield* h.controller.start("owner", Effect.void, "terminal");
-    yield* h.phase("waiting");
-    h.data("Connect to the VPN, then sign in again.\r\n");
-    h.exit(1);
-    const failed = yield* h.phase("failed");
-    assert.strictEqual(
-      failed.message,
-      "The provider login command did not finish successfully. Connect to the VPN, then sign in again.",
-    );
-    assert.deepEqual(h.changed, []);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("surfaces the agent error message when authenticate fails with AcpRequestError", () =>
-  Effect.gen(function* () {
-    const error = new AcpRequestError({
-      method: "authenticate",
-      code: -32000,
-      errorMessage: "Connect to the VPN, then sign in again.",
-    });
-    const h = yield* makeHarness(
-      browserMethod,
-      false,
-      decodeSettings({ agentId: "test-agent" }),
-      instanceId,
-      error,
-    );
-    yield* h.controller.start("owner", Effect.void, "browser");
-    const failed = yield* h.phase("failed");
-    assert.strictEqual(
-      failed.message,
-      "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
-    );
-    assert.deepEqual(h.changed, []);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect("surfaces error.data.details when authenticate fails with a generic message", () =>
-  Effect.gen(function* () {
-    const details =
-      "Missing API key for openai auth. Provide an API key via settings (security.auth.apiKey), or set the environment variable 'OPENAI_API_KEY'.";
-    const error = new AcpRequestError({
-      method: "authenticate",
-      code: -32603,
-      errorMessage: "Internal error",
-      data: { details },
-    });
-    const h = yield* makeHarness(
-      browserMethod,
-      false,
-      decodeSettings({ agentId: "test-agent" }),
-      instanceId,
-      error,
-    );
-    yield* h.controller.start("owner", Effect.void, "browser");
-    const failed = yield* h.phase("failed");
-    assert.include(failed.message, details);
-    assert.deepEqual(h.changed, []);
-  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
-
-it.effect(
-  "surfaces the agent error message when post-sign-in verification fails for agent auth",
-  () =>
+  it.effect("does not report authentication when post-login verification fails", () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness(browserMethod, true);
-      const flow = yield* h.controller.start("owner", Effect.void, "browser");
+      const h = yield* makeHarness(terminalMethod, { failVerification: true });
+      yield* h.controller.start("owner");
       yield* h.phase("waiting");
-      yield* h.controller.respond!("owner", {
-        instanceId,
-        flowId: flow.flowId!,
-        interactionId: "consent",
-        response: { type: "browser", action: "accept" },
-      });
+      h.exit(0);
       yield* h.phase("verifying");
       yield* Deferred.succeed(h.verify, undefined);
       const failed = yield* h.phase("failed");
+      assert.deepEqual(h.changed, []);
+      assert.isTrue(h.killed());
       assert.strictEqual(
         failed.message,
-        "The provider could not create a session after sign-in. Authentication required",
+        "The provider could not create a session after terminal sign-in. Authentication required",
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("surfaces what the login command printed when it exits non-zero", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness(terminalMethod);
+      yield* h.controller.start("owner", Effect.void, "terminal");
+      yield* h.phase("waiting");
+      h.data("Connect to the VPN, then sign in again.\r\n");
+      h.exit(1);
+      const failed = yield* h.phase("failed");
+      assert.strictEqual(
+        failed.message,
+        "The provider login command did not finish successfully. Connect to the VPN, then sign in again.",
       );
       assert.deepEqual(h.changed, []);
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("surfaces the agent error message when authenticate fails with AcpRequestError", () =>
+    Effect.gen(function* () {
+      const authenticateError = new AcpRequestError({
+        method: "authenticate",
+        code: -32000,
+        errorMessage: "Connect to the VPN, then sign in again.",
+      });
+      const h = yield* makeHarness(browserMethod, { authenticateError });
+      yield* h.controller.start("owner", Effect.void, "browser");
+      const failed = yield* h.phase("failed");
+      assert.strictEqual(
+        failed.message,
+        "The ACP agent could not complete sign-in. Connect to the VPN, then sign in again.",
+      );
+      assert.deepEqual(h.changed, []);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("surfaces error.data.details when authenticate fails with a generic message", () =>
+    Effect.gen(function* () {
+      const details =
+        "Missing API key for openai auth. Provide an API key via settings (security.auth.apiKey), or set the environment variable 'OPENAI_API_KEY'.";
+      const authenticateError = new AcpRequestError({
+        method: "authenticate",
+        code: -32603,
+        errorMessage: "Internal error",
+        data: { details },
+      });
+      const h = yield* makeHarness(browserMethod, { authenticateError });
+      yield* h.controller.start("owner", Effect.void, "browser");
+      const failed = yield* h.phase("failed");
+      assert.include(failed.message, details);
+      assert.deepEqual(h.changed, []);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "surfaces the agent error message when post-sign-in verification fails for agent auth",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness(browserMethod, { failVerification: true });
+        const flow = yield* h.controller.start("owner", Effect.void, "browser");
+        yield* h.phase("waiting");
+        yield* h.controller.respond!("owner", {
+          instanceId,
+          flowId: flow.flowId!,
+          interactionId: "consent",
+          response: { type: "browser", action: "accept" },
+        });
+        yield* h.phase("verifying");
+        yield* Deferred.succeed(h.verify, undefined);
+        const failed = yield* h.phase("failed");
+        assert.strictEqual(
+          failed.message,
+          "The provider could not create a session after sign-in. Authentication required",
+        );
+        assert.deepEqual(h.changed, []);
+      }).pipe(Effect.scoped),
+  );
+});

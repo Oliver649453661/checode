@@ -21,15 +21,19 @@ const otherProjectId = ProjectId.make("project-b");
 
 describe("resolveSendEnvMode", () => {
   // regression: #21404 non-git projects send from the current checkout, git repos keep their mode
-  it.each(["worktree"] as const)("uses local for non-git projects requesting %s", (mode) => {
-    expect(resolveSendEnvMode({ requestedEnvMode: mode, isGitRepo: false })).toBe("local");
+  it("uses local for non-git projects requesting worktree", () => {
+    expect(resolveSendEnvMode({ requestedEnvMode: "worktree", isGitRepo: false })).toBe("local");
   });
 
-  it.each(["worktree"] as const)("preserves %s for git repositories", (mode) => {
-    expect(resolveSendEnvMode({ requestedEnvMode: mode, isGitRepo: true })).toBe(mode);
+  it("preserves worktree for git repositories", () => {
+    expect(resolveSendEnvMode({ requestedEnvMode: "worktree", isGitRepo: true })).toBe("worktree");
     expect(
-      resolveSendEnvMode({ requestedEnvMode: mode, isGitRepo: false, tracksGitRepositories: true }),
-    ).toBe(mode);
+      resolveSendEnvMode({
+        requestedEnvMode: "worktree",
+        isGitRepo: false,
+        tracksGitRepositories: true,
+      }),
+    ).toBe("worktree");
   });
 });
 

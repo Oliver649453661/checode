@@ -20,6 +20,7 @@ import type {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -1065,9 +1066,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   /** The nearest `.ignore` with a pattern matching `relativePath` itself decides. */
   const makeIgnoreFileDecider = () => {
     const ignoreFiles = new Map<string, IgnoreFile | undefined>();
-    const readIgnoreFile = Effect.fn("WorkspaceSearchIndex.readIgnoreFile")(function* (
-      directory: string,
-    ) {
+    const readIgnoreFile = Effect.fnUntraced(function* (directory: string) {
       if (ignoreFiles.has(directory)) return ignoreFiles.get(directory);
       const contents = yield* fileSystem
         .readFileString(path.join(cwd, directory, ".ignore"))
@@ -1076,10 +1075,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       ignoreFiles.set(directory, file);
       return file;
     });
-    return Effect.fn("WorkspaceSearchIndex.decideByIgnoreFile")(function* (
-      relativePath: string,
-      isFolder: boolean,
-    ) {
+    return Effect.fnUntraced(function* (relativePath: string, isFolder: boolean) {
       const segments = relativePath.split("/");
       for (let ancestor = segments.length - 1; ancestor >= 0; ancestor -= 1) {
         const directory = segments.slice(0, ancestor).join("/");
@@ -1136,6 +1132,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   // so a change reported while a load is in flight still triggers the next one.
   let ignoreFilesGeneration = 0;
   let ignoredPathsGeneration = 0;
+  let gitGrepPassesGeneration = 0;
   const ignoredPathsPermit = yield* Semaphore.make(1);
   const reloadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.reloadIgnoredPaths")(function* (
     onlyIfStale: boolean,
@@ -1147,6 +1144,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         const generation = ignoreFilesGeneration;
         ignoredPaths = yield* loadIgnoredPaths();
         ignoredPathsGeneration = generation;
+        gitGrepPassesGeneration += 1;
       }),
     );
   });
@@ -1249,8 +1247,42 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     });
   });
 
-  // Searches that arrive together share one scan; nothing is kept once it ends.
-  const sharedGitGrepPasses = yield* Effect.cachedWithTTL(planGitGrepPasses(), 0);
+  // Cache planned passes across rapid searches while invalidating on watcher or root-dir changes.
+  const GIT_GREP_PASSES_CACHE_TTL = Duration.seconds(20);
+  let cachedGitGrepPassesGeneration = -1;
+  let cachedGitGrepPassesRootStamp: string | undefined;
+  const readGitGrepRootStamp = Effect.promise(async () => {
+    try {
+      const info = await NodeFSP.stat(cwd, { bigint: true });
+      return `${info.mtimeNs}:${info.ctimeNs}:${info.nlink}`;
+    } catch {
+      return undefined;
+    }
+  });
+  const [sharedGitGrepPasses, invalidateSharedGitGrepPasses] =
+    yield* Effect.cachedInvalidateWithTTL(
+      Effect.gen(function* () {
+        const generation = gitGrepPassesGeneration;
+        const rootStamp = yield* readGitGrepRootStamp;
+        const passes = yield* planGitGrepPasses();
+        cachedGitGrepPassesGeneration = generation;
+        cachedGitGrepPassesRootStamp = rootStamp;
+        return passes;
+      }),
+      GIT_GREP_PASSES_CACHE_TTL,
+    );
+  const getSharedGitGrepPasses = Effect.fn("WorkspaceSearchIndex.getSharedGitGrepPasses")(
+    function* () {
+      const rootStamp = yield* readGitGrepRootStamp;
+      if (
+        cachedGitGrepPassesGeneration !== gitGrepPassesGeneration ||
+        cachedGitGrepPassesRootStamp !== rootStamp
+      ) {
+        yield* invalidateSharedGitGrepPasses;
+      }
+      return yield* sharedGitGrepPasses;
+    },
+  );
 
   const runGitGrep = Effect.fn("WorkspaceSearchIndex.runGitGrep")(function* (
     pattern: string,
@@ -1327,9 +1359,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   // `.ignore` that matches a path or one of its folders decides, as in decideByIgnoreFiles.
   const makeIgnoreFileFilter = () => {
     const decide = makeIgnoreFileDecider();
-    return Effect.fn("WorkspaceSearchIndex.isExcludedByIgnoreFiles")(function* (
-      relativePath: string,
-    ) {
+    return Effect.fnUntraced(function* (relativePath: string) {
       const segments = relativePath.split("/");
       for (let depth = 1; depth <= segments.length; depth += 1) {
         const candidate = segments.slice(0, depth).join("/");
@@ -1345,7 +1375,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     input: Omit<ProjectSearchContentsInput, "cwd">,
   ): Effect.fn.Return<Option.Option<ProjectSearchContentsResult>> {
     // Sized once per search: the regex runs below read the same files.
-    const passes = yield* sharedGitGrepPasses;
+    const passes = yield* getSharedGitGrepPasses();
     if (Option.isNone(passes)) return Option.none();
     const options = {
       ignoreCase: !input.caseSensitive,
@@ -1713,6 +1743,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   };
   const MAX_INCREMENTAL_SYMLINK_EVENTS = 256;
   const onWatchBatch = (events: ReadonlyArray<WatchEvent>) => {
+    if (events.length > 0) {
+      gitGrepPassesGeneration += 1;
+    }
     let needsFullScan = false;
     let hasSymlinkImpact = false;
     // fff answers an ignore-file edit by rescanning the folder, reported as one `rescan` event.

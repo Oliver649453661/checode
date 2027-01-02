@@ -1,21 +1,16 @@
-import { TokenStore } from "@cheche/client-runtime/authorization";
 import {
   ConnectionTransientError,
-  CredentialStore,
   makePullRequestRoutingPermissions,
-  ProfileStore,
   PullRequestRoutingPermissions,
 } from "@cheche/client-runtime/connection";
 import {
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   Persistence,
-  putRemoteDpopTokenInCatalog,
+  catalogConnectionStores,
   registerConnectionInCatalog,
-  removeCatalogValue,
   forgetRemovedConnectionsInCatalog,
   removeConnectionFromCatalog,
-  replaceCatalogValue,
   setConnectionEnabledInCatalog,
   setConnectionPinnedInCatalog,
   setRoutesInCatalog,
@@ -31,6 +26,7 @@ import { msg } from "gt-i18n";
 
 import { m as mNow } from "../i18n/messages.ts";
 import { chePlatform } from "../platform/native.ts";
+import { clearEnvironmentReviewComments } from "../state/reviewComments.ts";
 import { markStartupPhase } from "../platform/startupTrace.ts";
 
 const CONNECTION_CATALOG_KEY = "checode.connection-catalog.v1";
@@ -152,7 +148,10 @@ export const layer = Layer.effectContext(
         (environmentId, options) =>
           catalog
             .update((document) => removeConnectionFromCatalog(document, environmentId, options))
-            .pipe(Effect.mapError(targetError("remove-connection"))),
+            .pipe(
+              Effect.mapError(targetError("remove-connection")),
+              Effect.tap(() => Effect.promise(() => clearEnvironmentReviewComments(environmentId))),
+            ),
       ),
       setEnabled: Effect.fn("Persistence.ConnectionRegistrationStore.setEnabled")(
         (environmentId, enabled) =>
@@ -170,84 +169,10 @@ export const layer = Layer.effectContext(
             .pipe(Effect.mapError(targetError("set-connection-pinned"))),
       ),
     });
-    const profileStore = ProfileStore.make({
-      get: (connectionId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.profiles.find((profile) => profile.connectionId === connectionId),
-            ),
-          ),
-        ),
-      put: (profile) =>
-        catalog.update((document) => ({
-          ...document,
-          profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, profile),
-        })),
-      remove: (connectionId) =>
-        catalog.update((document) => ({
-          ...document,
-          profiles: removeCatalogValue(
-            document.profiles,
-            (value) => value.connectionId,
-            connectionId,
-          ),
-        })),
-    });
-    const credentialStore = CredentialStore.make({
-      get: (connectionId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.credentials.find((entry) => entry.connectionId === connectionId)?.credential,
-            ),
-          ),
-        ),
-      put: (connectionId, credential) =>
-        catalog.update((document) => ({
-          ...document,
-          credentials: replaceCatalogValue(document.credentials, (value) => value.connectionId, {
-            connectionId,
-            credential,
-          }),
-        })),
-      remove: (connectionId) =>
-        catalog.update((document) => ({
-          ...document,
-          credentials: removeCatalogValue(
-            document.credentials,
-            (value) => value.connectionId,
-            connectionId,
-          ),
-        })),
-    });
-    const tokenStore = TokenStore.make({
-      get: (environmentId) =>
-        catalog.read.pipe(
-          Effect.map((document) =>
-            Option.fromUndefinedOr(
-              document.remoteDpopTokens.find((token) => token.environmentId === environmentId),
-            ),
-          ),
-        ),
-      put: (token) => catalog.update((document) => putRemoteDpopTokenInCatalog(document, token)),
-      remove: (environmentId) =>
-        catalog.update((document) => ({
-          ...document,
-          remoteDpopTokens: removeCatalogValue(
-            document.remoteDpopTokens,
-            (value) => value.environmentId,
-            environmentId,
-          ),
-        })),
-    });
-
-    return Context.make(Persistence.ConnectionTargetStore, targetStore).pipe(
+    return catalogConnectionStores(catalog).pipe(
+      Context.add(Persistence.ConnectionTargetStore, targetStore),
       Context.add(Persistence.ConnectionRegistrationStore, registrationStore),
       Context.add(PullRequestRoutingPermissions, routingPermissions),
-      Context.add(ProfileStore.ConnectionProfileStore, profileStore),
-      Context.add(CredentialStore.ConnectionCredentialStore, credentialStore),
-      Context.add(TokenStore.RemoteDpopAccessTokenStore, tokenStore),
     );
   }),
 );

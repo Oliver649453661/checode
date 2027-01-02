@@ -49,7 +49,7 @@ export function ReadAloudButton({ id, text }: { id: string; text: string }) {
               toastReadAloudError(id, gt`Could not read aloud`);
             }}
           >
-            <Volume2Icon className="size-3" />
+            <Volume2Icon className="size-3.5" />
           </Button>
         }
       />

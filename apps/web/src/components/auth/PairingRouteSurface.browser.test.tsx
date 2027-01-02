@@ -7,20 +7,20 @@ const state = vi.hoisted(() => ({ connect: vi.fn() }));
 
 vi.mock("../../connection/onboarding", () => ({ connectPairing: {} }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.connect }));
-vi.mock("../../environments/primary", () => ({
-  peekPairingTokenFromUrl: () => null,
-  stripPairingTokenFromUrl: () => undefined,
-  submitServerAuthCredential: () => Promise.resolve(),
-}));
-vi.mock("../../hostedPairing", () => ({
-  readHostedPairingRequest: () => ({ host: "backend.example.com", token: "one-time", label: "" }),
-}));
 
 import { HostedPairingRouteSurface } from "./PairingRouteSurface";
 
+function visit(path: string): Disposable {
+  const previous = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  window.history.replaceState(window.history.state, "", path);
+  return {
+    [Symbol.dispose]: () => window.history.replaceState(window.history.state, "", previous),
+  };
+}
+
 it("sends a link's pairing token only after the user confirms the backend", async () => {
-  state.connect.mockReset();
-  state.connect.mockResolvedValue(AsyncResult.success(undefined));
+  using _url = visit("/pair?host=backend.example.com#token=one-time");
+  state.connect.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   await using screen = await render(<HostedPairingRouteSurface />);
 
   await expect.element(screen.getByText("https://backend.example.com")).toBeVisible();
@@ -33,4 +33,5 @@ it("sends a link's pairing token only after the user confirms the backend", asyn
       pairingCode: "one-time",
     }),
   );
+  expect(window.location.hash).toBe("");
 });

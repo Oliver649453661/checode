@@ -3,7 +3,15 @@ import { managedUpdatesDenial } from "@cheche/client-runtime/contract-labels";
 import { type DesktopBridge, type DesktopUpdateState } from "@cheche/contracts";
 import { TriangleAlertIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { type ComponentProps, type ReactNode, useId, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { settlePromise, squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import { isElectron } from "../../env";
@@ -40,9 +48,6 @@ import {
   shouldContinueDesktopUpdateCheckAnimation,
   shouldShowDesktopUpdateCheckIcon,
 } from "./DesktopUpdateStatusIcon";
-import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
-import { SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
-import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { UpdateEverythingRun, UpdateRunLocalState } from "./updateEverything.logic";
 import {
   clearSavedUpdateEverythingResult,
@@ -50,6 +55,18 @@ import {
   useUpdateEverythingRun,
 } from "./updateEverythingRun";
 import { type ReportLocalUpdateError, useUpdateEverything } from "./useUpdateEverything";
+
+const LazySidebarUpdateReleaseNotes = lazy(() =>
+  import("./SidebarUpdateReleaseNotes").then((module) => ({
+    default: module.SidebarUpdateReleaseNotes,
+  })),
+);
+const LazySidebarUpdateCapsule = lazy(() =>
+  import("./SidebarUpdateCapsule").then((module) => ({ default: module.SidebarUpdateCapsule })),
+);
+const LazyUpdateEverythingDialog = lazy(() =>
+  import("./UpdateEverythingDialog").then((module) => ({ default: module.UpdateEverythingDialog })),
+);
 
 type SidebarUpdatePopoverChangeDetails = Parameters<
   NonNullable<ComponentProps<typeof Popover>["onOpenChange"]>
@@ -424,19 +441,21 @@ function SidebarUpdateControl() {
     );
   };
 
-  const confirmDialog = (
-    <UpdateEverythingDialog
-      open={isConfirmingEverything}
-      onOpenChange={setIsConfirmingEverything}
-      version={everything.version}
-      serversOnly={localUpdateVersion === null}
-      providerCount={everything.providerCount}
-      rows={everything.rows}
-      restarts={everything.restarts}
-      checking={providerCheck === "dialog"}
-      onConfirm={() => void runEverything()}
-    />
-  );
+  const confirmDialog = isConfirmingEverything ? (
+    <Suspense fallback={null}>
+      <LazyUpdateEverythingDialog
+        open={isConfirmingEverything}
+        onOpenChange={setIsConfirmingEverything}
+        version={everything.version}
+        serversOnly={localUpdateVersion === null}
+        providerCount={everything.providerCount}
+        rows={everything.rows}
+        restarts={everything.restarts}
+        checking={providerCheck === "dialog"}
+        onConfirm={() => void runEverything()}
+      />
+    </Suspense>
+  ) : null;
 
   let control: ReactNode = null;
   if (isElectron || runsEverything || isRunningEverything) {
@@ -459,28 +478,30 @@ function SidebarUpdateControl() {
             : { status: "waiting" };
       control = (
         <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
-          <SidebarUpdateCapsule
-            run={run}
-            current={everything.machines}
-            local={local}
-            icon={statusIcon}
-            {...(run.localVersion === null && action === "install" && window.desktopBridge
-              ? {
-                  onRestart: async () => {
-                    saveUpdateEverythingResult({
-                      localVersion: localUpdateVersion,
-                      updatedServers: 0,
-                      updatedProviders: 0,
-                      failures: [],
-                      restarting: [],
-                    });
-                    if (!(await installLocalUpdate(window.desktopBridge!))) {
-                      clearSavedUpdateEverythingResult();
-                    }
-                  },
-                }
-              : {})}
-          />
+          <Suspense fallback={null}>
+            <LazySidebarUpdateCapsule
+              run={run}
+              current={everything.machines}
+              local={local}
+              icon={statusIcon}
+              {...(run.localVersion === null && action === "install" && window.desktopBridge
+                ? {
+                    onRestart: async () => {
+                      saveUpdateEverythingResult({
+                        localVersion: localUpdateVersion,
+                        updatedServers: 0,
+                        updatedProviders: 0,
+                        failures: [],
+                        restarting: [],
+                      });
+                      if (!(await installLocalUpdate(window.desktopBridge!))) {
+                        clearSavedUpdateEverythingResult();
+                      }
+                    },
+                  }
+                : {})}
+            />
+          </Suspense>
         </SidebarMenuItem>
       );
     } else {
@@ -603,7 +624,9 @@ function SidebarUpdateControl() {
                 side="top"
                 tooltipStyle
               >
-                <SidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />
+                <Suspense fallback={null}>
+                  <LazySidebarUpdateReleaseNotes shell={window.desktopBridge} state={state} />
+                </Suspense>
               </PopoverPopup>
             ) : null}
           </Popover>

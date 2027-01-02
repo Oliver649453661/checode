@@ -1,15 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
-  AuthFilesystemWriteScope,
   EnvironmentId,
   ProjectId,
   ProjectReadFileError,
   ProjectReadFileResult,
-  type AuthSessionState,
   type ScopedProjectRef,
   WS_METHODS,
 } from "@cheche/contracts";
-import { vi } from "vite-plus/test";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -18,7 +15,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Stream from "effect/Stream";
-import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -26,14 +23,9 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentProject } from "./models.ts";
 import { createProjectEnvironmentAtoms } from "./projectCommands.ts";
+
 const decodeReadFileResult = Schema.decodeUnknownSync(ProjectReadFileResult);
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
-vi.mock("./session.ts", () => ({
-  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
-}));
-const sessions = Atom.family((_id: EnvironmentId) =>
-  Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(AsyncResult.initial()),
-);
 const PROJECT_ID = ProjectId.make("scratch");
 const PROJECT = {
   id: PROJECT_ID,
@@ -42,11 +34,8 @@ const PROJECT = {
 } as EnvironmentProject;
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
-  const metadataRequests: string[][] = [];
-  const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
-    missing: false,
     contents: "old",
   };
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
@@ -61,40 +50,13 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
           [WS_METHODS.projectsEnsureScratch]: () => Effect.succeed({ projectId: PROJECT_ID }),
           [WS_METHODS.projectsReadFile]: () =>
             Effect.gen(function* () {
-              const byteLength = file.byteLength;
               yield* readResponse.wait;
-              return decodeReadFileResult(
-                readResponse.missing
-                  ? {
-                      relativePath: "foo",
-                      byteLength: 0,
-                      contents: "",
-                      truncated: false,
-                      exists: false,
-                    }
-                  : {
-                      relativePath: "foo",
-                      byteLength,
-                      contents: readResponse.contents,
-                      truncated: false,
-                    },
-              );
-            }),
-          [WS_METHODS.projectsWriteFile]: () =>
-            Effect.sync(() => {
-              file.byteLength = 10;
-              return { relativePath: "foo" };
-            }),
-          [WS_METHODS.filesystemGetMetadata]: (input: { paths: string[] }) =>
-            Effect.sync(() => {
-              metadataRequests.push(input.paths);
-              return {
-                entries: input.paths.map(() =>
-                  readResponse.missing
-                    ? null
-                    : { kind: "file" as const, byteLength: file.byteLength },
-                ),
-              };
+              return decodeReadFileResult({
+                relativePath: "foo",
+                byteLength: 5,
+                contents: readResponse.contents,
+                truncated: false,
+              });
             }),
         },
       } as unknown as RpcSession),
@@ -127,24 +89,10 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   });
   const registry = AtomRegistry.make();
   yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
-  registry.set(
-    sessions(ENVIRONMENT_ID),
-    AsyncResult.success({
-      authenticated: true,
-      auth: {
-        policy: "remote-reachable" as const,
-        bootstrapMethods: [],
-        sessionMethods: [],
-        sessionCookieName: "test",
-      },
-      scopes: [AuthFilesystemWriteScope],
-      permissions: [AuthFilesystemWriteScope],
-    }),
-  );
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return { registry, storedProject, openScratch, commands, readResponse };
 });
 
 describe("readFile", () => {

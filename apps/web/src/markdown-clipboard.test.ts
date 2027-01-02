@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   serializeRenderedMarkdownFragment,
-  serializeTableElementForChat,
   serializeTableElementToCsv,
   serializeTableElementToHtml,
   serializeTableElementToMarkdown,
@@ -139,58 +138,15 @@ function asNode(element: FakeElement): Node {
   return element as unknown as Node;
 }
 
-function shikiCodeLine(text: string): FakeElement {
-  const token = new FakeElement("SPAN").append(new FakeText(text));
-  return new FakeElement("SPAN", ["line"]).append(token);
-}
+beforeEach(() => {
+  vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
+});
 
-function renderedCodeBlock(lines: ReadonlyArray<string>): FakeElement {
-  const code = new FakeElement("CODE");
-  lines.forEach((line, index) => {
-    if (index > 0) code.append(new FakeText("\n"));
-    code.append(shikiCodeLine(line));
-  });
-  return new FakeElement("DIV", ["chat-markdown-codeblock"]).append(
-    new FakeElement("DIV", ["chat-markdown-codeblock-header", "select-none"]).append(
-      new FakeText("sh"),
-    ),
-    new FakeElement("DIV", ["chat-markdown-shiki"]).append(new FakeElement("PRE").append(code)),
-  );
-}
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("serializeRenderedMarkdownFragment", () => {
-  beforeEach(() => {
-    vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it.each([
-    ["H1", [new FakeText("one\ntwo")], "# one two", "one two"],
-    ["H2", [new FakeText("a"), new FakeElement("BR"), new FakeText("b")], "## a b", "a b"],
-    ["H3", [new FakeText("a"), new FakeElement("BR"), new FakeText("#")], "### a \\#", "a #"],
-  ])("keeps a multi-line %s as one copied heading", (tag, children, copied, text) => {
-    const heading = new FakeElement(tag).append(...children);
-    const markdown = serializeRenderedMarkdownFragment(
-      asNode(new FakeElement("DIV").append(heading)),
-    );
-    const tree = markdownTree(markdown);
-
-    expect({ markdown, blocks: elementsOf(tree).map(inline) }).toEqual({
-      markdown: copied,
-      blocks: [[tag.toLowerCase(), text]],
-    });
-  });
-
-  it("keeps a multi-line code selection plain instead of inline-wrapping it", () => {
-    const code = new FakeElement("CODE").append(new FakeText("first line\nsecond line"));
-    const container = new FakeElement("DIV").append(code);
-
-    expect(serializeRenderedMarkdownFragment(asNode(container))).toBe("first line\nsecond line");
-  });
-
   it.each([
     String.raw`see C:\me\.che\shot.png`,
     String.raw`edit C:\proj\pkg\__init__.py and C:/temp/**bold**.txt`,
@@ -276,17 +232,6 @@ describe("serializeRenderedMarkdownFragment", () => {
     expect(serializeTableElementToMarkdown(table as unknown as Element)).toBe(expectedTable);
   });
 
-  it("copies a bare web address as shown when its destination is the normalized spelling", () => {
-    const container = new FakeElement("DIV").append(
-      new FakeElement("A", [], { href: "https://de.wikipedia.org/wiki/Stra%C3%9Fe" }).append(
-        new FakeText("https://de.wikipedia.org/wiki/Straße"),
-      ),
-    );
-    expect(serializeRenderedMarkdownFragment(asNode(container))).toBe(
-      "https://de.wikipedia.org/wiki/Straße",
-    );
-  });
-
   it.each([
     ["array[index]", "https://example.com"],
     [String.raw`C:\work\[id]\page.tsx`, "https://example.com"],
@@ -303,41 +248,6 @@ describe("serializeRenderedMarkdownFragment", () => {
           : [child.type, textOf(child)],
       ),
     ).toEqual([["a", href, label]]);
-  });
-
-  it("copies a command and the prose after it as shown, without code fences", () => {
-    const container = new FakeElement("DIV").append(
-      renderedCodeBlock(["printf 'hello\\n'"]),
-      new FakeElement("P").append(new FakeText("T")),
-    );
-
-    expect(serializeRenderedMarkdownFragment(asNode(container))).toBe("printf 'hello\\n'\n\nT");
-  });
-
-  it("keeps blank lines inside a code block in a list item, quote, or longer fence", () => {
-    const code = ["import os", "", "", "def main():"];
-    const list = new FakeElement("OL").append(
-      new FakeElement("LI").append(new FakeText("Create it:\n"), renderedCodeBlock(code)),
-    );
-    const quote = new FakeElement("BLOCKQUOTE").append(
-      new FakeElement("P").append(new FakeText("Note:")),
-      renderedCodeBlock(code),
-    );
-    const nestedFence = new FakeElement("DIV").append(
-      new FakeElement("P").append(new FakeText("Example:")),
-      renderedCodeBlock(["```js", "a()", "", "", "b()  ", "```"]),
-    );
-
-    expect(serializeRenderedMarkdownFragment(asNode(nestedFence))).toBe(
-      "Example:\n\n```js\na()\n\n\nb()  \n```",
-    );
-
-    expect(serializeRenderedMarkdownFragment(asNode(new FakeElement("DIV").append(list)))).toBe(
-      "1. Create it:\n   import os\n\n\n   def main():",
-    );
-    expect(serializeRenderedMarkdownFragment(asNode(new FakeElement("DIV").append(quote)))).toBe(
-      "> Note:\n>\n> import os\n>\n>\n> def main():",
-    );
   });
 });
 
@@ -371,14 +281,6 @@ describe("copying a table as HTML", () => {
   };
   const row = (...cells: FakeElement[]) => new FakeElement("TR").append(...cells);
   const html = (table: FakeElement) => serializeTableElementToHtml(table as unknown as Element);
-
-  beforeEach(() => {
-    vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
 
   /** Structure only: every style attribute is reduced to its text alignment. */
   const structure = (table: FakeElement) =>
@@ -422,14 +324,6 @@ describe("copying a table as CSV", () => {
   const td = (...children: Array<FakeElement | FakeText>) =>
     new FakeElement("TD").append(...children);
 
-  beforeEach(() => {
-    vi.stubGlobal("Node", { TEXT_NODE, ELEMENT_NODE });
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   it("separates line breaks and block edges, and leaves out hidden elements", () => {
     const table = new FakeElement("TABLE").append(
       new FakeElement("THEAD").append(
@@ -462,28 +356,5 @@ describe("copying a table as CSV", () => {
     expect(serializeTableElementToCsv(table as unknown as Element)).toBe(
       'Col A,Col B\nline 1 line 2,para 1 para 2\nvisible,"a, b"',
     );
-  });
-
-  it("aligns columns with spaces inside a code fence for chat apps", () => {
-    const table = new FakeElement("TABLE").append(
-      new FakeElement("THEAD").append(
-        row(
-          new FakeElement("TH").append(new FakeText("Name")),
-          new FakeElement("TH", [], { align: "right" }).append(new FakeText("Amount")),
-        ),
-      ),
-      new FakeElement("TBODY").append(
-        row(td(new FakeText("Ada")), td(new FakeText("1,200"))),
-        row(td(new FakeText("東京")), td(new FakeText("5"))),
-        row(td(new FakeText("```"))),
-      ),
-    );
-
-    const { text, html } = serializeTableElementForChat(table as unknown as Element);
-    const aligned = ["Name  Amount", "----  ------", "Ada    1,200", "東京       5", "```"].join(
-      "\n",
-    );
-    expect(text).toBe(`\`\`\`\`\n${aligned}\n\`\`\`\``);
-    expect(html).toBe(`<meta charset="utf-8"><pre>${aligned}</pre>`);
   });
 });

@@ -10,12 +10,20 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildProviderEnvironmentOptions,
+  providerInstanceFieldsDropped,
   buildProviderInstanceOverridePatch,
   resolveRemoteOperateAccess,
   resolveSelectedProviderEnvironmentId,
   supportsProviderAuthQuery,
   usesManagedCliSetupSection,
 } from "./ProviderSettingsPanel.logic";
+
+it("detects an older host discarding an explicit opt-out of background usage", () => {
+  const driver = ProviderDriverKind.make("claudeAgent");
+  const request = { driver, config: { backgroundCompactionEnabled: false } };
+  expect(providerInstanceFieldsDropped(request, { driver, config: {} })).toBe(true);
+  expect(providerInstanceFieldsDropped(request, request)).toBe(false);
+});
 
 describe("buildProviderInstanceOverridePatch", () => {
   const projectId = ProjectId.make("project-a");

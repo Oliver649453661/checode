@@ -44,40 +44,60 @@ describe("openCodeToolOutput", () => {
   });
 });
 
+const baseItem = (
+  id: string,
+  title: string,
+  status: "running" | "completed" | "failed" = "completed",
+  updatedAt = "2026-11-04T00:00:00Z",
+) => ({
+  id: TurnItemId.make(id),
+  threadId: ThreadId.make("thread"),
+  runId: null,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 0,
+  status,
+  title,
+  startedAt: null,
+  completedAt: null,
+  updatedAt: DateTime.makeUnsafe(updatedAt),
+});
+
 describe("openCodeToolTurnItem", () => {
+  it("preserves exact file content for deletion", () => {
+    const item = openCodeToolTurnItem(baseItem("tool-item", "edit"), {
+      name: "edit",
+      input: { filePath: "src/index.ts", oldString: "old\n", newString: "", newText: "fallback" },
+      output: undefined,
+      completedMetadata: undefined,
+    });
+    expect(item).toMatchObject({
+      type: "file_change",
+      fileName: "src/index.ts",
+      oldStr: "old\n",
+      newStr: "",
+    });
+  });
+
   it.each([
-    {
-      name: "deletion",
-      toolName: "edit",
-      input: { oldString: "old\n", newString: "", newText: "fallback" },
-      expected: { oldStr: "old\n", newStr: "" },
-    },
-  ])("preserves exact file content for $name", ({ toolName, input, expected }) => {
-    const item = openCodeToolTurnItem(
-      {
-        id: TurnItemId.make("tool-item"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "completed",
-        title: toolName,
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
-      },
-      {
-        name: toolName,
-        input: { filePath: "src/index.ts", ...input },
-        output: undefined,
-        completedMetadata: undefined,
-      },
-    );
-    expect(item).toMatchObject({ type: "file_change", fileName: "src/index.ts", ...expected });
+    ["running", "patch", "*** Update File: src/my file.ts\r\n@@\r\n-old\r\n+new", "src/my file.ts"],
+    ["failed", "patch", "*** Add File: new.ts\n+new", "new.ts"],
+    ["running", "apply_patch", "*** Delete File: old.ts", "old.ts"],
+    ["running", "patch", "*** Delete File: a.ts\n*** Add File: b.ts\n+new", "patch"],
+    ["running", "patch", "*** Update File: a.ts\n*** Move to: b.ts", "patch"],
+  ] as const)("labels a %s %s without file metadata for %s", (status, name, body, fileName) => {
+    const base = baseItem("patch-item", name, status, "2026-12-16T00:00:00Z");
+    const output = status === "failed" ? "Patch failed: file already exists\n" : undefined;
+    const item = openCodeToolTurnItem(base, {
+      name,
+      input: { patchText: `*** Begin Patch\n${body}\n*** End Patch\n` },
+      output,
+      completedMetadata: undefined,
+    });
+    expect(item).toEqual({ ...base, type: "file_change", fileName, diffStr: output });
   });
 
   it.each([
@@ -87,66 +107,30 @@ describe("openCodeToolTurnItem", () => {
     const patch = (name: string) =>
       `Index: /workspace/${name}.txt\n${"=".repeat(67)}\n--- /workspace/${name}.txt\n+++ /workspace/${name}.txt\n@@ -0,0 +1,1 @@\n+${name}\n`;
     const diff = `${names.map(patch).join("\n")}\n`;
-    const item = openCodeToolTurnItem(
-      {
-        id: TurnItemId.make("patch-item"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "completed",
-        title: "apply_patch",
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
+    // Captured from OpenCode 1.19.4.
+    const item = openCodeToolTurnItem(baseItem("patch-item", "apply_patch"), {
+      name: "apply_patch",
+      input: { patchText: names.map((name) => `*** Add File: ${name}.txt\n+${name}`).join("\n") },
+      output: "Success. Updated the following files",
+      completedMetadata: {
+        diff,
+        files: names.map((name) => ({ filePath: `/workspace/${name}.txt`, type: "add" })),
       },
-      // Captured from OpenCode 1.19.4.
-      {
-        name: "apply_patch",
-        input: { patchText: names.map((name) => `*** Add File: ${name}.txt\n+${name}`).join("\n") },
-        output: "Success. Updated the following files",
-        completedMetadata: {
-          diff,
-          files: names.map((name) => ({ filePath: `/workspace/${name}.txt`, type: "add" })),
-        },
-      },
-    );
+    });
     const changes = names.map((name) => ({ operation: "add", path: `/workspace/${name}.txt` }));
     expect(item).toMatchObject({ fileName: "/workspace/first.txt", diffStr: diff });
     expect(item.type === "file_change" && item.changes).toEqual(listed ? changes : undefined);
   });
 
   it("splits grep output into one result per matched line", () => {
-    const item = openCodeToolTurnItem(
-      {
-        id: TurnItemId.make("grep-item"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "completed",
-        title: "grep",
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
-      },
-      {
-        name: "grep",
-        input: { pattern: "export const \\w+", path: "/repo/src" },
-        // Captured from OpenCode 2.4.1.
-        output:
-          'Found 2 matches\n/repo/src/one.ts:\n  Line 1: export const heading = "intro";\n\n\n/repo/src/two.ts:\n  Line 1: export const second = 2;',
-        completedMetadata: undefined,
-      },
-    );
+    const item = openCodeToolTurnItem(baseItem("grep-item", "grep"), {
+      name: "grep",
+      input: { pattern: "export const \\w+", path: "/repo/src" },
+      // Captured from OpenCode 2.4.1.
+      output:
+        'Found 2 matches\n/repo/src/one.ts:\n  Line 1: export const heading = "intro";\n\n\n/repo/src/two.ts:\n  Line 1: export const second = 2;',
+      completedMetadata: undefined,
+    });
     expect(item).toMatchObject({
       type: "file_search",
       pattern: "export const \\w+",

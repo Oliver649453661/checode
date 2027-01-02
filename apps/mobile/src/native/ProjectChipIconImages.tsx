@@ -10,6 +10,7 @@ import { useResolveClassNames } from "uniwind";
 import { countGlyphs, projectIconColorClassNames, type ProjectIconGlyph } from "../lib/projectIcon";
 
 const TILE_SIZE = 48;
+const MAX_CACHED_TILES = 64;
 
 interface PendingTile {
   readonly key: string;
@@ -36,7 +37,11 @@ function decodeGlyphKey(key: string): ProjectIconGlyph {
 
 function rasterize(key: string): Promise<string> {
   const existing = tiles.get(key);
-  if (existing) return existing.promise;
+  if (existing) {
+    tiles.delete(key);
+    tiles.set(key, existing);
+    return existing.promise;
+  }
   let resolve!: (uri: string) => void;
   let reject!: () => void;
   const promise = new Promise<string>((done, fail) => {
@@ -44,6 +49,11 @@ function rasterize(key: string): Promise<string> {
     reject = fail;
   });
   const tile = { key, glyph: decodeGlyphKey(key), promise, resolve, reject };
+  while (tiles.size >= MAX_CACHED_TILES) {
+    const oldest = tiles.keys().next().value;
+    if (oldest === undefined) break;
+    tiles.delete(oldest);
+  }
   tiles.set(key, tile);
   pendingTiles = [...pendingTiles, tile];
   queueMicrotask(notify);

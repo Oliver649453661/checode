@@ -11,6 +11,7 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import { fromJsonStringPretty } from "@cheche/shared/schemaJson";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
@@ -1820,14 +1821,24 @@ const report = Effect.fn("clientMetrics.report")(function* (
   });
 });
 
-/** The persistent directory runs live in: under home, since /tmp can be small. */
+/** A seeded Windows server requires its fixture on a non-system drive. */
 const workRoot = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const environment = yield* HostProcess.Environment;
   const home = environment.HOME ?? environment.USERPROFILE;
   if (home === undefined) return yield* new MetricsError({ message: "HOME is not set" });
-  const root = path.join(home, ".cache", "che-client-metrics");
+  const cache = path.join(home, ".cache", "che-client-metrics");
+  const root = (yield* HostProcess.isWindows)
+    ? [
+        cache,
+        path.resolve(import.meta.dirname, "../../../node_modules/.cache/client-metrics"),
+      ].find(isNonSystemWindowsDrivePath)
+    : cache;
+  if (!root)
+    return yield* new MetricsError({
+      message: "Set HOME to a non-system Windows drive for the client benchmark.",
+    });
   yield* fs.makeDirectory(root, { recursive: true });
   return root;
 });

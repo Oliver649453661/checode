@@ -40,7 +40,7 @@ export type FloatingWorkingStatus =
       readonly onPress: () => void;
     };
 
-/** A connection still retrying on its own; short enough for the thread header subtitle. */
+/** Initial connection or automatic retry, short enough for the thread header subtitle. */
 export function connectionRetryLabel(
   input: {
     readonly connectionError: string | null;
@@ -49,15 +49,15 @@ export function connectionRetryLabel(
   },
   resolve: MessageResolver = m,
 ): string | null {
-  if (input.connectionState === "reconnecting" && input.connectionAwaitingApproval) {
+  const { connectionState, connectionError, connectionAwaitingApproval } = input;
+  if (connectionState === "reconnecting" && connectionAwaitingApproval) {
     return resolve(msg("Awaiting device approval"));
   }
-  if (input.connectionState !== "connecting" && input.connectionState !== "reconnecting") {
+  if (connectionState !== "connecting" && connectionState !== "reconnecting") {
     return null;
   }
-  return input.connectionError === null
-    ? resolve(msg("Reconnecting…"))
-    : resolve(msg("Retrying connection…"));
+  if (connectionError !== null) return resolve(msg("Retrying connection…"));
+  return resolve(connectionState === "connecting" ? msg("Connecting…") : msg("Reconnecting…"));
 }
 
 export function connectionFloatingStatus(

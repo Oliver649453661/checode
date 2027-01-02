@@ -6,10 +6,8 @@ import type { Browser } from "@e2e-dev/web";
 
 interface CompressionHold {
   readonly release: () => void;
-  readonly releaseNext: () => void;
   readonly held: Array<() => void>;
   released: boolean;
-  releasedDecodes: number;
   compressionDecodes: number;
   inFlight: number;
 }
@@ -28,13 +26,8 @@ export const holdImageCompression = (browser: Browser) =>
         hold.released = true;
         for (const resume of hold.held.splice(0)) resume();
       },
-      releaseNext: () => {
-        hold.releasedDecodes++;
-        hold.held.shift()?.();
-      },
       held: [],
       released: false,
-      releasedDecodes: 0,
       compressionDecodes: 0,
       inFlight: 0,
     };
@@ -102,28 +95,6 @@ export const finishImageCompression = async (browser: Browser) => {
       browser.evaluate(() => {
         const hold = window.compressionHold!;
         return hold.released && hold.compressionDecodes > 0 && hold.inFlight === 0;
-      }),
-    )
-    .toBe(true);
-};
-
-/** Waits until `count` compressions are held, in the order their images were pasted. */
-export const expectHeldImageCompressions = (browser: Browser, count: number) =>
-  expect.poll(() => browser.evaluate(() => window.compressionHold!.held.length)).toBe(count);
-
-/** Lets the oldest held compression finish, keeping the rest held, and waits until it has. */
-export const finishNextImageCompression = async (browser: Browser) => {
-  await browser.evaluate(() => {
-    window.compressionHold!.releaseNext();
-    return null;
-  });
-  await expect
-    .poll(() =>
-      browser.evaluate(() => {
-        const hold = window.compressionHold!;
-        return (
-          hold.compressionDecodes === hold.releasedDecodes && hold.inFlight === hold.held.length
-        );
       }),
     )
     .toBe(true);

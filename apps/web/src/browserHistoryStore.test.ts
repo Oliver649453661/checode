@@ -1,4 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { PreparedConnection } from "@cheche/client-runtime/connection";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@cheche/client-runtime/state/shell";
 import {
   type BrowserProfileId,
   EnvironmentId,
@@ -7,46 +11,17 @@ import {
   ProjectId,
   ThreadId,
 } from "@cheche/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@cheche/contracts/settings";
+import * as Option from "effect/Option";
+import { Atom } from "effect/reactivity";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const { readPreparedConnection, entities, settingsHydration } = vi.hoisted(() => ({
-  readPreparedConnection: vi.fn<() => { httpBaseUrl: string } | null>(() => null),
-  entities: {
-    projects: [] as Array<Record<string, unknown>>,
-    shellProjectId: null as string | null,
-  },
-  settingsHydration: {
-    hydrated: true,
-    finish: () => {},
-    promise: Promise.resolve(),
-  },
-}));
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
+import { environmentProjects } from "~/state/projects";
+import { environmentSession } from "~/state/session";
+import { environmentThreadShells } from "~/state/threads";
 
-vi.mock("~/state/session", () => ({ readPreparedConnection }));
-vi.mock("~/state/entities", () => ({
-  readThreadShell: () => (entities.shellProjectId ? { projectId: entities.shellProjectId } : null),
-  readProject: (ref: { environmentId: string; projectId: string }) =>
-    entities.projects.find(
-      (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
-    ) ?? null,
-  readProjects: () => entities.projects,
-  useProjects: () => entities.projects,
-  useQuietThreadShell: () => null,
-}));
-vi.mock("./hooks/useSettings", async () => {
-  const { DEFAULT_CLIENT_SETTINGS } = await import("@cheche/contracts/settings");
-  return {
-    getClientSettings: () => DEFAULT_CLIENT_SETTINGS,
-    useClientSettings: () => DEFAULT_CLIENT_SETTINGS,
-    isClientSettingsHydrated: () => settingsHydration.hydrated,
-    ensureClientSettingsHydrated: () => settingsHydration.promise,
-  };
-});
-vi.mock("~/state/environments", () => ({
-  readPrimaryEnvironmentId: () => null,
-  usePrimaryEnvironmentId: () => null,
-}));
-
-import { useComposerDraftStore } from "./composerDraftStore";
 import {
   normalizeHistoryUrl,
   recordVisitForThread,
@@ -54,26 +29,52 @@ import {
   startPreviewTitleRecording,
   useBrowserHistoryStore,
 } from "./browserHistoryStore";
+import { useComposerDraftStore } from "./composerDraftStore";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+} from "./hooks/useSettings";
 import { applyPreviewServerSnapshot, resetPreviewStateForTests } from "./previewStateStore";
 
+let projects: EnvironmentProject[] = [];
+let shellProjectId: ProjectId | null = null;
+
 beforeEach(() => {
-  readPreparedConnection.mockReturnValue(null);
-  entities.projects = [];
-  entities.shellProjectId = null;
-  settingsHydration.hydrated = true;
-  settingsHydration.promise = Promise.resolve();
+  projects = [];
+  shellProjectId = null;
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   useComposerDraftStore.setState({ draftThreadsByThreadKey: {} });
+  vi.spyOn(environmentSession, "preparedConnectionValueAtom").mockImplementation(() =>
+    Atom.make(Option.none<PreparedConnection>()),
+  );
+  vi.spyOn(environmentThreadShells, "threadShellAtom").mockImplementation(() =>
+    Atom.make(shellProjectId ? ({ projectId: shellProjectId } as EnvironmentThreadShell) : null),
+  );
+  vi.spyOn(environmentProjects, "projectAtom").mockImplementation((ref) =>
+    Atom.make(
+      projects.find(
+        (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
+      ) ?? null,
+    ),
+  );
+  const realGet = appAtomRegistry.get.bind(appAtomRegistry);
+  vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) => {
+    if (atom === environmentProjects.projectsAtom) return projects as never;
+    if (atom === primaryEnvironmentIdAtom) return null as never;
+    return realGet(atom);
+  });
 });
-afterEach(() => vi.restoreAllMocks());
+
+afterEach(() => {
+  __resetClientSettingsPersistenceForTests();
+  vi.restoreAllMocks();
+});
 
 describe("normalizeHistoryUrl", () => {
-  it("normalizes bare loopback hosts to http and keeps path/query", () => {
+  it("normalizes loopback hosts, keeps hash routes, and strips credentials", () => {
     expect(normalizeHistoryUrl("localhost:3000/admin?tab=1")).toBe(
       "http://localhost:3000/admin?tab=1",
     );
-  });
-
-  it("preserves hash routes and strips credentials", () => {
     expect(normalizeHistoryUrl("http://localhost:3000/app#/route")).toBe(
       "http://localhost:3000/app#/route",
     );
@@ -144,14 +145,14 @@ const repoProject = {
   workspaceRoot: "/repo",
   repositoryIdentity: null,
   isScratch: false,
-};
+} as unknown as EnvironmentProject;
 
 describe("thread project resolution", () => {
   beforeEach(resetStores);
 
   it("files a browser tab's visits and titles under the thread's project with no view registering it", () => {
-    entities.projects = [repoProject];
-    entities.shellProjectId = "project-1";
+    projects = [repoProject];
+    shellProjectId = ProjectId.make("project-1");
 
     recordVisitForThread(threadRef, "http://localhost:5173/", 1);
     settle("http://localhost:5173/", "Dev App");

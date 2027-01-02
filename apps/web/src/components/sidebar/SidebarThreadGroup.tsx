@@ -5,35 +5,16 @@ import {
   threadGroups,
   type GroupDifferences,
 } from "@cheche/client-runtime/state/thread-groups";
-import { canSnooze } from "@cheche/client-runtime/state/thread-settled";
 import type { TimestampFormat } from "@cheche/contracts/settings";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import * as Schema from "effect/Schema";
-import { useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useState } from "react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
-import {
-  pickSnoozePreset,
-  resolveSnoozePresets,
-  snoozeWakeLabel,
-  type SnoozePreset,
-} from "../Sidebar.snooze";
-import { requestCustomSnooze } from "../customSnoozeDialogStore";
+import { resolveSnoozePresets, snoozeWakeLabel, type SnoozePreset } from "../Sidebar.snooze";
 import type { ScopedProjectRef, ThreadGroup } from "@cheche/contracts";
-import { T, useGT, useMessages } from "gt-react";
-import {
-  AlarmClockOffIcon,
-  ClockIcon,
-  ChevronDownIcon,
-  CircleCheckIcon,
-  EllipsisIcon,
-  PencilIcon,
-  PinIcon,
-  PinOffIcon,
-  SquarePenIcon,
-  Undo2Icon,
-  UngroupIcon,
-} from "lucide-react";
+import { useGT, useMessages } from "gt-react";
+import { ChevronDownIcon, ClockIcon, EllipsisIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import {
   animateSidebarLayoutChanges,
@@ -47,17 +28,13 @@ import {
   SIDEBAR_SORTABLE_DRAG_ENABLED,
 } from "./SidebarThreadRow";
 import { Button } from "../ui/button";
-import {
-  Menu,
-  MenuItem,
-  MenuPopup,
-  MenuSeparator,
-  MenuTrigger,
-  MenuSub,
-  MenuSubTrigger,
-  MenuSubPopup,
-  MenuItemDetail,
-} from "../ui/menu";
+import { preloadChunk } from "~/lib/chunkReloadGuard";
+
+const loadSidebarGroupMenu = () => import("./SidebarGroupMenu");
+const LazySidebarGroupMenu = lazy(() =>
+  loadSidebarGroupMenu().then((module) => ({ default: module.SidebarGroupMenu })),
+);
+const preloadSidebarGroupMenu = () => preloadChunk(loadSidebarGroupMenu);
 
 type Thread = EnvironmentThreadShell;
 interface Outline {
@@ -219,9 +196,11 @@ export function SidebarThreadGroup(props: {
   const [destinations, setDestinations] = useState<readonly ThreadGroupDestination[]>([]);
   const { environmentId } = members[0]!;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuMounted, setMenuMounted] = useState(false);
   // Right click opens the menu at the pointer; the ⋯ button opens it under the button.
   const [menuPoint, setMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const prepareMenu = () => {
+    setMenuMounted(true);
     setDestinations(props.newThreadDestinations());
     if (!snoozed)
       setPresets(resolveSnoozePresets(new Date(), props.timestampFormat, environmentId, m));
@@ -326,138 +305,73 @@ export function SidebarThreadGroup(props: {
           {props.outline.partial ? "+" : null}
         </span>
       </button>
-      <Menu
-        open={menuOpen}
-        onOpenChange={(open) => {
-          if (open) {
-            setMenuPoint(null);
-            prepareMenu();
-          }
-          setMenuOpen(open);
-        }}
-      >
-        <MenuTrigger
-          render={
+      {menuMounted || menuOpen ? (
+        <Suspense
+          fallback={
             <Button
               data-sidebar-action-for={id}
               size="icon-xs"
               variant="ghost-muted"
               aria-label={gt`Group actions for ${{ name: group.name }}`}
-            />
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+            >
+              <EllipsisIcon />
+            </Button>
           }
         >
-          <EllipsisIcon />
-        </MenuTrigger>
-        <MenuPopup
-          align={menuPoint ? "start" : "end"}
-          {...(menuPoint
-            ? {
-                sideOffset: 0,
-                anchor: {
-                  getBoundingClientRect: () =>
-                    DOMRect.fromRect({ x: menuPoint.x, y: menuPoint.y, width: 0, height: 0 }),
-                },
+          <LazySidebarGroupMenu
+            id={id}
+            groupName={group.name}
+            members={members}
+            section={section}
+            environmentId={environmentId}
+            destinations={destinations}
+            pinnable={pinnable}
+            settled={settled}
+            snoozed={snoozed}
+            canPin={props.canPin}
+            canSettle={props.canSettle}
+            canEdit={props.canEdit}
+            snoozeNow={props.snoozeNow}
+            timestampFormat={props.timestampFormat}
+            presets={presets}
+            menuOpen={menuOpen}
+            menuPoint={menuPoint}
+            onMenuOpenChange={(open) => {
+              if (open) {
+                setMenuPoint(null);
+                prepareMenu();
               }
-            : {})}
+              setMenuOpen(open);
+            }}
+            onNewThread={props.onNewThread}
+            onPin={props.onPin}
+            onSettle={props.onSettle}
+            onWake={props.onWake}
+            onSnooze={props.onSnooze}
+            onEdit={props.onEdit}
+          />
+        </Suspense>
+      ) : (
+        <Button
+          data-sidebar-action-for={id}
+          size="icon-xs"
+          variant="ghost-muted"
+          aria-label={gt`Group actions for ${{ name: group.name }}`}
+          aria-haspopup="menu"
+          aria-expanded={false}
+          onPointerEnter={preloadSidebarGroupMenu}
+          onFocus={preloadSidebarGroupMenu}
+          onClick={() => {
+            setMenuPoint(null);
+            prepareMenu();
+            setMenuOpen(true);
+          }}
         >
-          {destinations.length > 1 ? (
-            <MenuSub>
-              <MenuSubTrigger>
-                <SquarePenIcon />
-                <T>New thread in group</T>
-              </MenuSubTrigger>
-              <MenuSubPopup>
-                {destinations.map(({ projectRef, projectLabel, environmentLabel }) => (
-                  <MenuItem
-                    key={`${projectRef.environmentId}:${projectRef.projectId}`}
-                    onClick={() => props.onNewThread(projectRef)}
-                  >
-                    {projectLabel}
-                    {environmentLabel ? <MenuItemDetail>{environmentLabel}</MenuItemDetail> : null}
-                  </MenuItem>
-                ))}
-              </MenuSubPopup>
-            </MenuSub>
-          ) : (
-            <MenuItem
-              disabled={destinations.length === 0}
-              onClick={() => {
-                const [destination] = destinations;
-                if (destination) props.onNewThread(destination.projectRef);
-              }}
-            >
-              <SquarePenIcon />
-              <T>New thread in group</T>
-            </MenuItem>
-          )}
-          <MenuSeparator />
-          {pinnable ? (
-            <MenuItem disabled={!props.canPin} onClick={() => props.onPin(id)}>
-              {section === "pinned" ? <PinOffIcon /> : <PinIcon />}
-              {section === "pinned" ? <T>Unpin group</T> : <T>Pin group</T>}
-            </MenuItem>
-          ) : null}
-          <MenuItem disabled={!props.canSettle} onClick={props.onSettle}>
-            {settled ? <Undo2Icon /> : <CircleCheckIcon />}
-            {settled ? <T>Reopen group</T> : <T>Settle group</T>}
-          </MenuItem>
-          {snoozed ? (
-            <MenuItem disabled={!props.canSettle} onClick={props.onWake}>
-              <AlarmClockOffIcon />
-              <T>Wake group</T>
-            </MenuItem>
-          ) : (
-            <MenuSub>
-              <MenuSubTrigger
-                disabled={
-                  !props.canSettle || !members.every((t) => canSnooze(t, { now: props.snoozeNow }))
-                }
-              >
-                <ClockIcon />
-                <T>Snooze group</T>
-              </MenuSubTrigger>
-              <MenuSubPopup>
-                {presets.map((preset) => (
-                  <MenuItem
-                    key={preset.id}
-                    onClick={() => {
-                      const choice = pickSnoozePreset(
-                        presets,
-                        preset.id,
-                        props.timestampFormat,
-                        environmentId,
-                        m,
-                      );
-                      if (choice) props.onSnooze(choice);
-                    }}
-                  >
-                    {preset.label}
-                    <MenuItemDetail>{preset.whenLabel}</MenuItemDetail>
-                  </MenuItem>
-                ))}
-                {presets.length ? <MenuSeparator /> : null}
-                <MenuItem
-                  onClick={async () => {
-                    const choice = await requestCustomSnooze();
-                    if (choice) props.onSnooze(choice);
-                  }}
-                >
-                  <T>Custom…</T>
-                </MenuItem>
-              </MenuSubPopup>
-            </MenuSub>
-          )}
-          <MenuSeparator />
-          <MenuItem disabled={!props.canEdit} onClick={() => props.onEdit("rename")}>
-            <PencilIcon />
-            <T>Rename group</T>
-          </MenuItem>
-          <MenuItem disabled={!props.canEdit} onClick={() => props.onEdit("dissolve")}>
-            <UngroupIcon />
-            <T>Ungroup threads</T>
-          </MenuItem>
-        </MenuPopup>
-      </Menu>
+          <EllipsisIcon />
+        </Button>
+      )}
     </li>
   );
 }

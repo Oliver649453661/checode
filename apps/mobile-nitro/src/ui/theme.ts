@@ -304,7 +304,7 @@ export function useTheme(): Theme {
 }
 
 // apps/mobile's project monogram colors: Tailwind 500, on a 15% tint of itself.
-const PROJECT_ICON_COLORS: Record<ProjectIconColor, string> = {
+export const PROJECT_ICON_COLORS: Record<ProjectIconColor, string> = {
   gray: "#6b7280",
   red: "#ef4444",
   orange: "#f97316",

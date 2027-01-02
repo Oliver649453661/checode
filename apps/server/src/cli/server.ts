@@ -15,6 +15,7 @@ import * as AutomaticPort from "./automaticPort.ts";
 import {
   type CliServerFlags,
   normalizeServerCwdArgument,
+  prepareServerConfigDirectories,
   resolveServerConfig,
   sharedServerCommandFlags,
 } from "./config.ts";
@@ -30,26 +31,33 @@ const runServerCommand = Effect.fnUntraced(function* (
     readonly rejectRunningServer?: boolean;
   },
 ) {
-  // Before config resolution, which claims a port and creates directories.
   const [{ runServer }, logLevel, selectAutomaticPort] = yield* Effect.all(
     [
-      Effect.promise(() => import("../server.ts")),
+      Effect.promise(() => import("../serverStartup.ts")),
       GlobalFlag.LogLevel,
       AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer)),
     ],
     { concurrency: "unbounded" },
   );
-  const config = yield* resolveServerConfig(flags, logLevel, { ...options, selectAutomaticPort });
+  const config = yield* resolveServerConfig(flags, logLevel, {
+    ...options,
+    prepareDirectories: false,
+    selectAutomaticPort,
+  });
+  // Stored project roots are trimmed, so bootstrapping here could open a sibling instead.
+  if (config.autoBootstrapProjectFromCwd && config.cwd !== config.cwd.trimEnd()) {
+    return yield* new CliError.UserError({
+      cause:
+        "Project paths cannot end in whitespace. Rename the folder or start CheCode from another directory.",
+    });
+  }
+  yield* prepareServerConfigDirectories(config);
   const run = Effect.raceFirst(
-    runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config)),
-    awaitServiceLauncherStop().pipe(Effect.andThen(Effect.interrupt)),
-  ).pipe(
-    // Settings' Reclaim stops the server; repair once the database is closed, before the restart.
-    Effect.ensuring(
-      DatabaseMaintenance.runRequestedReclaim(config.dbPath).pipe(
-        Effect.provide(DatabaseMaintenance.layer),
-      ),
+    DatabaseMaintenance.withReclaimOnExit(
+      config,
+      runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config)),
     ),
+    awaitServiceLauncherStop().pipe(Effect.andThen(Effect.interrupt)),
   );
   if (config.mode !== "desktop" || config.desktopBootstrapToken === undefined) return yield* run;
   return yield* stopOnLauncherLoss(run);

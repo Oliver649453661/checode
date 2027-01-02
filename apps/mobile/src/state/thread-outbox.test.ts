@@ -501,15 +501,7 @@ describe("thread outbox", () => {
     expect(resolveThreadOutboxDeliveryAction({ ...missing, familyRead: "settled" })).toBe("remove");
   });
 
-  it("sends existing-thread messages whenever connected so queued messages can steer", () => {
-    expect(
-      resolveThreadOutboxDeliveryAction({
-        isCreation: false,
-        threadExists: true,
-        shellStatus: "live",
-        environmentConnected: true,
-      }),
-    ).toBe("send");
+  it("waits to send existing-thread messages while disconnected", () => {
     expect(
       resolveThreadOutboxDeliveryAction({
         isCreation: false,

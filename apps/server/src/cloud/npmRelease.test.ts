@@ -152,11 +152,13 @@ it.effect("falls back to public npm only when npm is not installed", () =>
   }),
 );
 
-it.effect.each(["--registry=https://example.com"])(
-  "rejects invalid release specs before spawning npm: %s",
-  (spec) =>
-    Effect.gen(function* () {
-      const service = yield* makeService(() => Effect.die("invalid specs must not spawn npm"));
-      expect(Result.isFailure(yield* service.get({ spec }).pipe(Effect.result))).toBe(true);
-    }),
+it.effect("rejects invalid release specs before spawning npm", () =>
+  Effect.gen(function* () {
+    const service = yield* makeService(() => Effect.die("invalid specs must not spawn npm"));
+    expect(
+      Result.isFailure(
+        yield* service.get({ spec: "--registry=https://example.com" }).pipe(Effect.result),
+      ),
+    ).toBe(true);
+  }),
 );

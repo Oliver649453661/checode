@@ -29,6 +29,11 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  ensureLoopbackNoProxy,
+  INSTANCE_PROXY_ENV_NAMES,
+  normalizeInstanceProxyUrl,
+} from "@cheche/shared/proxyEnv";
 import * as SecretResolver from "@cheche/secret-provider-core/server/SecretResolver";
 import { recipeForDriver, supportsManagedRecipe } from "@cheche/provider-setup";
 
@@ -273,12 +278,6 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
   return Option.isSome(decoded) && resolveEntryEnabled(entry, decoded.value);
 });
 
-const INSTANCE_PROXY_ENV_NAMES = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]);
-const DEFAULT_INSTANCE_NO_PROXY = "localhost,127.0.0.1,::1,[::1]";
-
-const isValidInstanceProxyUrl = (value: string | undefined): value is string =>
-  value !== undefined && /^(?:https?|socks5?):\/\//iu.test(value) && URL.canParse(value);
-
 const resolveCaseInsensitiveEnv = (
   hostEnv: NodeJS.ProcessEnv,
   overrides: ResolvedProviderInstanceEnvironment,
@@ -316,15 +315,14 @@ const acquireInstanceProxyHttpOverride = Effect.fn(
   if (!hasExplicitProxyEntry) return undefined;
 
   const envMap = resolveCaseInsensitiveEnv(yield* HostProcess.Environment, environment);
-  const rawAll = envMap.get("ALL_PROXY")?.trim();
-  const fallbackProxyAll = isValidInstanceProxyUrl(rawAll) ? rawAll : undefined;
+  const fallbackProxyAll = normalizeInstanceProxyUrl(envMap.get("ALL_PROXY"));
   const rawHttp = envMap.get("HTTP_PROXY")?.trim();
   const rawHttps = envMap.get("HTTPS_PROXY")?.trim();
-  const httpCandidate = rawHttp === undefined ? fallbackProxyAll : rawHttp;
-  const httpsCandidate = rawHttps === undefined ? fallbackProxyAll : rawHttps;
-  const httpProxy = isValidInstanceProxyUrl(httpCandidate) ? httpCandidate : "";
-  const httpsProxy = isValidInstanceProxyUrl(httpsCandidate) ? httpsCandidate : "";
-  const noProxy = envMap.get("NO_PROXY")?.trim() || DEFAULT_INSTANCE_NO_PROXY;
+  const httpProxy =
+    rawHttp === undefined ? (fallbackProxyAll ?? "") : (normalizeInstanceProxyUrl(rawHttp) ?? "");
+  const httpsProxy =
+    rawHttps === undefined ? (fallbackProxyAll ?? "") : (normalizeInstanceProxyUrl(rawHttps) ?? "");
+  const noProxy = ensureLoopbackNoProxy(envMap.get("NO_PROXY"));
 
   const dispatcher = buildInstanceProxyDispatcher({
     httpProxy,
@@ -623,6 +621,37 @@ const makeReconcile = <R>(input: {
         yield* (yield* SecretResolver.SecretResolver).read(references);
       }
 
+      const toBuild: Array<{
+        readonly instanceId: ProviderInstanceId;
+        readonly rawInstanceId: string;
+        readonly entry: ProviderInstanceConfig;
+      }> = [];
+      for (const [rawInstanceId, entry] of nextRaw) {
+        const instanceId = ProviderInstanceId.make(rawInstanceId);
+        const existing = previousEntries.get(instanceId);
+        if (existing !== undefined && !replacedIds.has(instanceId)) continue;
+        if (parkedSnapshot(instanceId, entry) !== undefined) continue;
+        toBuild.push({ instanceId, rawInstanceId, entry });
+      }
+
+      const buildResults = new Map(
+        yield* Effect.forEach(
+          toBuild,
+          ({ instanceId, rawInstanceId, entry }) =>
+            buildEntry({
+              driversById,
+              blockedReason,
+              parentScope,
+              instanceId,
+              rawInstanceId,
+              entry,
+              deferSecrets,
+              carriedSecrets: carried.get(instanceId),
+            }).pipe(Effect.map((result) => [instanceId, result] as const)),
+          { concurrency: 4 },
+        ),
+      );
+
       const builtEntries = new Map<ProviderInstanceId, LiveEntry>();
       const builtUnavailable = new Map<ProviderInstanceId, ServerProvider>();
       const builtSecretsUnreadable = new Map<ProviderInstanceId, ProviderInstanceConfig>();
@@ -661,16 +690,7 @@ const makeReconcile = <R>(input: {
           continue;
         }
 
-        const result = yield* buildEntry({
-          driversById,
-          blockedReason,
-          parentScope,
-          instanceId,
-          rawInstanceId,
-          entry,
-          deferSecrets,
-          carriedSecrets: carried.get(instanceId),
-        });
+        const result = buildResults.get(instanceId)!;
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
         } else {

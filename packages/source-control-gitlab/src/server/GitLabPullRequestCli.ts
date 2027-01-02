@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import { removeAgentCredits } from "@cheche/source-control-core/server/mergeMessage";
 import { isCommitSha } from "@cheche/source-control-core/server/pullRequestUtils";
 import {
@@ -350,6 +351,7 @@ const COMMIT_PAGE_SIZE = 100;
  * A commit's own diff endpoint never had that bug and keeps the full page.
  */
 const MERGE_REQUEST_DIFF_PAGE_SIZE = 30;
+const SMALL_DIFF_PAGE_SIZE = 20;
 const diffPageSize = (commit: string | undefined) =>
   commit === undefined ? MERGE_REQUEST_DIFF_PAGE_SIZE : MAX_PAGE_SIZE;
 const CONVERSATION_PAGES = 10;
@@ -362,7 +364,8 @@ const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 const DIFF_FILE_MAX_OUTPUT_BYTES = 1024 * 1024;
 // REST list rows carry full descriptions, so a page can pass the 1 MB default output cap.
 const MERGE_REQUEST_LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
-const CHECK_LOG_MAX_BYTES = 16 * 1024 * 1024;
+// More than enough for the shared 32k-character log limit, even with multibyte text.
+const CHECK_LOG_MAX_BYTES = 128 * 1024;
 const CHECK_IS_NOT_A_JOB = "This check does not identify a native GitLab job.";
 
 export interface GitLabDiscussionThreads {
@@ -431,6 +434,8 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly downstreamChecks?: boolean;
       /** `false` skips a fork's maintainer edits permission read, for views that never show it. */
       readonly maintainerEdits?: boolean;
+      /** Waits a few seconds for GitLab to work out conflicts, for answers that are then held. */
+      readonly settleMergeability?: boolean;
     }) => Effect.Effect<GitLabMergeRequestDetail, GitLabPullRequestCliError>;
 
     readonly readCheckLogs: (
@@ -717,6 +722,62 @@ function projectPath(repository: string): string {
   return encodeURIComponent(repository.trim());
 }
 
+/** glab can stream very large traces. Keep only the bytes near the failure. */
+function jobLogTail() {
+  const buffer = new Uint8Array(CHECK_LOG_MAX_BYTES);
+  let size = 0;
+  const append = (chunk: Uint8Array) => {
+    if (chunk.length >= buffer.length) {
+      buffer.set(chunk.subarray(chunk.length - buffer.length));
+      size = buffer.length;
+      return;
+    }
+    const offset = size % buffer.length;
+    const first = Math.min(chunk.length, buffer.length - offset);
+    buffer.set(chunk.subarray(0, first), offset);
+    buffer.set(chunk.subarray(first), 0);
+    size += chunk.length;
+  };
+  const read = (fallback: string) => {
+    if (size === 0) return fallback;
+    const decoder = new TextDecoder();
+    if (size < buffer.length) return decoder.decode(buffer.subarray(0, size));
+    const start = size % buffer.length;
+    const tail =
+      decoder.decode(buffer.subarray(start), { stream: true }) +
+      decoder.decode(buffer.subarray(0, start));
+    // The first line may be incomplete. Preserve a single long line for its final error.
+    return tail.slice(tail.indexOf("\n") + 1).trimEnd() || tail;
+  };
+  return { append, read };
+}
+
+/** A runner's + prefix continues a stream's previous line. Remove section metadata before
+ * normalizing carriage returns so a visible heading on the same line survives. */
+function readableJobTrace(trace: string): string {
+  const prefix = /^\d{4}-\d\d-\d\dT[\d:.]+Z ([\da-f]{2}[OE])([ +])/;
+  let text = NodeUtil.stripVTControlCharacters(trace);
+  if (prefix.test(text)) {
+    let previous: string | undefined;
+    const lines: string[] = [];
+    for (const line of text.split("\n")) {
+      const match = prefix.exec(line);
+      const body = match ? line.slice(match[0].length) : line;
+      if (match?.[2] === "+" && match[1] === previous && !body.startsWith("section_")) {
+        lines[lines.length - 1] += body;
+      } else {
+        lines.push(body);
+      }
+      previous = match?.[1];
+    }
+    text = lines.join("\n");
+  }
+  return text
+    .replace(/^section_(?:start|end):\d+:[^\r\n]*\r/gm, "")
+    .replace(/^section_(?:start|end):\d+:[^\r\n]*\n?/gm, "")
+    .replace(/\r\n?/g, "\n");
+}
+
 function checkJobPath(check: ProviderCheckReference): string | null {
   const [, projectId, jobId] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(check.nativeId ?? "") ?? [];
   return projectId === undefined || jobId === undefined
@@ -906,6 +967,7 @@ function graphqlListQuery(input: {
 }): { readonly query: string; readonly variables: Record<string, unknown> } {
   const filters = input.filters ?? {};
   const { required, excluded } = listableLabels(filters);
+  const iid = GitLabCli.referenceIid(input.query, "!");
   const search = input.query?.trim() ?? "";
   const author =
     input.involvement === "authored"
@@ -919,7 +981,11 @@ function graphqlListQuery(input: {
     ...(input.involvement === "reviewing"
       ? [["reviewerUsername", "String", input.viewer] as const]
       : []),
-    ...(search.length === 0 ? [] : [["search", "String", search] as const]),
+    ...(iid !== undefined
+      ? [["iids", "[String!]", [iid]] as const]
+      : search.length === 0
+        ? []
+        : [["search", "String", search] as const]),
     ...(required.length === 0 ? [] : [["labels", "[String!]", required] as const]),
     ...(filters.draft === undefined
       ? []
@@ -967,8 +1033,13 @@ function graphqlListQuery(input: {
 /** The list cursor carries GitLab's own position only when it fits the cursor's alphabet. */
 const RESUME_AFTER_PATTERN = /^[\w.:~+-]{1,128}$/u;
 
-function diffCursorPage(cursor: string): number | null {
-  return /^[1-9][0-9]{0,6}$/.test(cursor) ? Number(cursor) : null;
+function diffCursorPage(cursor: string | undefined, commit?: string) {
+  const match = /^(20:)?([1-9][0-9]{0,6})$/.exec(cursor ?? "1");
+  if (!match || (match[1] && commit !== undefined)) return null;
+  return {
+    page: Number(match[2]),
+    perPage: match[1] ? SMALL_DIFF_PAGE_SIZE : diffPageSize(commit),
+  };
 }
 
 function searchParams(search: string | undefined): ReadonlyArray<readonly [string, string]> {
@@ -984,6 +1055,8 @@ function hostSearchParams(search: string | undefined): ReadonlyArray<readonly [s
 
 const REFERENCE_PAGE_SIZE = 20;
 
+const MERGEABILITY_RECHECK_DELAYS = ["500 millis", "1 second", "2 seconds"] as const;
+
 /**
  * Recently updated issues and merge requests, by title for text. Issue and MR search cannot match
  * a number, so a numeric query also asks for that iid of each.
@@ -996,6 +1069,11 @@ export function referenceSearches(
   readonly params: ReadonlyArray<readonly [string, string]>;
 }> {
   const text = search?.trim() ?? "";
+  const explicit = sigil ?? (text.startsWith("!") ? "!" : "#");
+  const iid = GitLabCli.referenceIid(text, explicit);
+  if (iid !== undefined) {
+    return [{ kind: explicit === "!" ? "change-request" : "issue", params: [["iids[]", iid]] }];
+  }
   const numeric = /^\d+$/.test(text);
   const recent: ReadonlyArray<readonly [string, string]> = [
     ["order_by", "updated_at"],
@@ -1092,6 +1170,7 @@ export const make = Effect.gen(function* () {
     readonly path: string;
     readonly method?: string;
     readonly stdin?: string;
+    readonly onStdoutChunk?: (chunk: Uint8Array) => void;
     readonly headers?: ReadonlyArray<string>;
     readonly maxOutputBytes?: number;
     readonly timeoutMs?: number;
@@ -1110,6 +1189,7 @@ export const make = Effect.gen(function* () {
         ...(input.headers ?? []).flatMap((header) => ["--header", header]),
       ],
       ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+      ...(input.onStdoutChunk === undefined ? {} : { onStdoutChunk: input.onStdoutChunk }),
       ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     });
@@ -1130,6 +1210,7 @@ export const make = Effect.gen(function* () {
     readonly cursorAdvance: number;
   }): Effect.Effect<GitLabMergeRequestListBatch, GitLabPullRequestCliError> => {
     // GitLab's timestamp filter can repeat equal-time pages forever; use offsets.
+    const iid = GitLabCli.referenceIid(input.query, "!");
     const delivered = input.cursor?.delivered ?? 0;
     const perPage = Math.min(input.limit + 1, MAX_PAGE_SIZE);
     const firstPage = Math.floor(delivered / perPage) + 1;
@@ -1142,7 +1223,7 @@ export const make = Effect.gen(function* () {
       path: `projects/${projectPath(input.repository)}/merge_requests?${query([
         ["state", stateParam(input.state)],
         ...involvementParams(input),
-        ...searchParams(input.query),
+        ...(iid === undefined ? searchParams(input.query) : [["iids[]", iid] as const]),
         ...filterParams(input),
         ["order_by", "updated_at"],
         ["sort", "desc"],
@@ -1225,7 +1306,7 @@ export const make = Effect.gen(function* () {
     readonly host?: string | undefined;
     readonly repository: string;
     readonly number: number;
-    readonly page: number;
+    readonly cursor?: string | undefined;
     readonly commit?: string | undefined;
   }): Effect.Effect<
     GitLabMergeRequestDiffSlice & {
@@ -1233,27 +1314,38 @@ export const make = Effect.gen(function* () {
       readonly legacy: boolean;
     },
     GitLabPullRequestCliError
-  > =>
-    api({
-      cwd: input.cwd,
-      host: input.host,
-      path: `projects/${projectPath(input.repository)}/${
-        input.commit === undefined
-          ? `merge_requests/${input.number}/diffs`
-          : `repository/commits/${input.commit}/diff`
-      }?${query([
-        ["per_page", String(diffPageSize(input.commit))],
-        ["page", String(input.page)],
-      ])}`,
-      maxOutputBytes: DIFF_MAX_OUTPUT_BYTES,
-      timeoutMs: DIFF_TIMEOUT_MS,
-    }).pipe(
-      Effect.map((result) => ({ result, legacy: false })),
+  > => {
+    const cursor = diffCursorPage(input.cursor, input.commit);
+    if (!cursor) return Effect.fail(new GitLabDiffCursorError({ command: "glab", cwd: input.cwd }));
+    const base = `projects/${projectPath(input.repository)}`;
+    const endpoint =
+      input.commit === undefined
+        ? `merge_requests/${input.number}/diffs`
+        : `repository/commits/${input.commit}/diff`;
+    const read = (page: number, perPage: number, skip = 0) =>
+      api({
+        cwd: input.cwd,
+        host: input.host,
+        path: `${base}/${endpoint}?per_page=${perPage}&page=${page}`,
+        maxOutputBytes: DIFF_MAX_OUTPUT_BYTES,
+        timeoutMs: DIFF_TIMEOUT_MS,
+      }).pipe(Effect.map((result) => ({ result, legacy: false, page, perPage, skip })));
+    return read(cursor.page, cursor.perPage).pipe(
       Effect.catchTags({
         GitLabCliCommandError: (error) => {
+          if (input.commit !== undefined) return Effect.fail(error);
+          if (error.httpStatus === 500 && cursor.perPage > SMALL_DIFF_PAGE_SIZE) {
+            // Keep the row offset even when a later page fails. The smaller limit is MR-local.
+            const offset = (cursor.page - 1) * cursor.perPage;
+            return read(
+              Math.floor(offset / SMALL_DIFF_PAGE_SIZE) + 1,
+              SMALL_DIFF_PAGE_SIZE,
+              offset % SMALL_DIFF_PAGE_SIZE,
+            );
+          }
           if (
-            input.commit !== undefined ||
-            input.page !== 1 ||
+            cursor.page !== 1 ||
+            (error.httpStatus !== undefined && error.httpStatus !== 404) ||
             !isVcsProcessExitError(error.cause) ||
             error.cause.failureKind !== "not-found"
           ) {
@@ -1263,13 +1355,13 @@ export const make = Effect.gen(function* () {
           return api({
             cwd: input.cwd,
             host: input.host,
-            path: `projects/${projectPath(input.repository)}/merge_requests/${input.number}/changes?access_raw_diffs=true`,
+            path: `${base}/merge_requests/${input.number}/changes?access_raw_diffs=true`,
             maxOutputBytes: DIFF_MAX_OUTPUT_BYTES,
             timeoutMs: DIFF_TIMEOUT_MS,
-          }).pipe(Effect.map((result) => ({ result, legacy: true })));
+          }).pipe(Effect.map((result) => ({ result, legacy: true, ...cursor, skip: 0 })));
         },
       }),
-      Effect.flatMap(({ result, legacy }) => {
+      Effect.flatMap(({ result, legacy, page, perPage, skip }) => {
         // Returning no cursor for byte-truncated JSON would lose subsequent pages.
         if (result.stdoutTruncated) {
           return Effect.fail(
@@ -1277,15 +1369,13 @@ export const make = Effect.gen(function* () {
               command: "glab",
               cwd: input.cwd,
               operation: "getMergeRequestDiff",
-              cause: new Error(
-                `Page ${input.page} of the merge request diff was too large to read.`,
-              ),
+              cause: new Error(`Page ${page} of the merge request diff was too large to read.`),
             }),
           );
         }
-        const decoded = (legacy ? decodeMergeRequestChangesJson : decodeMergeRequestDiffsJson)(
-          result.stdout.trim(),
-        );
+        const decoded = legacy
+          ? decodeMergeRequestChangesJson(result.stdout.trim())
+          : decodeMergeRequestDiffsJson(result.stdout.trim(), skip);
         if (!Result.isSuccess(decoded)) {
           return Effect.fail(
             new GitLabMergeRequestReadError({
@@ -1299,17 +1389,20 @@ export const make = Effect.gen(function* () {
         const patch = decoded.success.patch;
         // Counted before decoding, so a page whose files all failed to decode still moves on
         // rather than pointing the reader back at the page it just read.
-        const morePages = !legacy && decoded.success.rawCount >= diffPageSize(input.commit);
+        const morePages = !legacy && decoded.success.rawCount >= perPage;
         return Effect.succeed({
           // Terminate slices so a hunkless header cannot run into the next slice.
           patch: patch.length === 0 ? patch : patch.replace(/\n?$/, "\n"),
           truncated: decoded.success.truncated,
-          nextCursor: morePages ? String(input.page + 1) : null,
+          nextCursor: morePages
+            ? `${perPage === SMALL_DIFF_PAGE_SIZE ? "20:" : ""}${page + 1}`
+            : null,
           withheldPaths: decoded.success.withheldPaths,
           legacy,
         });
       }),
     );
+  };
 
   /** Reads diff pages only until every header is found, for the files ranged comments sit on. */
   const patchCovering = (
@@ -1320,16 +1413,16 @@ export const make = Effect.gen(function* () {
       readonly number: number;
     },
     headers: ReadonlyArray<string>,
-    page: number,
+    cursor: string | undefined,
     collected: string,
   ): Effect.Effect<string, GitLabPullRequestCliError> =>
     headers.every((header) => `\n${collected}`.includes(`\n${header}`))
       ? Effect.succeed(collected)
-      : diffPage({ ...input, page }).pipe(
+      : diffPage({ ...input, cursor }).pipe(
           Effect.flatMap((slice) =>
             slice.nextCursor === null
               ? Effect.succeed(collected + slice.patch)
-              : patchCovering(input, headers, page + 1, collected + slice.patch),
+              : patchCovering(input, headers, slice.nextCursor, collected + slice.patch),
           ),
         );
 
@@ -1647,6 +1740,21 @@ export const make = Effect.gen(function* () {
             );
       }),
     );
+
+  // Reading a merge request makes GitLab compute conflicts; only viewers who can merge wait.
+  const settledMergeRequestDetail = Effect.fnUntraced(function* (
+    input: Parameters<typeof mergeRequestDetail>[0],
+  ) {
+    let detail = yield* mergeRequestDetail(input);
+    for (const delay of MERGEABILITY_RECHECK_DELAYS) {
+      if (!detail.mergeabilityPending || !detail.viewerCanMerge) break;
+      yield* Effect.sleep(delay);
+      const next = yield* Effect.option(mergeRequestDetail(input));
+      if (Option.isNone(next)) break;
+      detail = next.value;
+    }
+    return detail;
+  });
 
   // Best-effort: an unanswered trigger job read, or a full page that may have left out the one
   // whose pipeline failed, adds no rows and leaves the detail as it was.
@@ -2343,11 +2451,13 @@ export const make = Effect.gen(function* () {
               detail: CHECK_IS_NOT_A_JOB,
             });
           }
+          const trace = jobLogTail();
           return api({
             cwd: input.cwd,
             host: input.host,
             path: `${path}/trace`,
             maxOutputBytes: CHECK_LOG_MAX_BYTES,
+            onStdoutChunk: trace.append,
             timeoutMs: 60_000,
           }).pipe(
             Effect.map((response) => {
@@ -2360,14 +2470,15 @@ export const make = Effect.gen(function* () {
                   detail: "GitLab returned an empty log for this job.",
                 };
               }
-              const tail = tailLogLines(response.stdout, input.tailLines);
+              const text = response.stdoutTruncated ? trace.read(response.stdout) : response.stdout;
+              const tail = tailLogLines(readableJobTrace(text), input.tailLines);
               return {
                 name,
                 url,
                 log: tail.log,
                 truncated: tail.truncated || response.stdoutTruncated,
                 detail: response.stdoutTruncated
-                  ? "The log is too large; this is from its start."
+                  ? "Earlier log output omitted because this job log is too large to load in full."
                   : null,
               };
             }),
@@ -2455,7 +2566,12 @@ export const make = Effect.gen(function* () {
     getMergeRequestDetail: Effect.fn("GitLabPullRequestCli.getMergeRequestDetail")(
       function* (input) {
         const [read, extras] = yield* Effect.all(
-          [mergeRequestDetail(input), labelPermission(input)],
+          [
+            input.settleMergeability === true
+              ? settledMergeRequestDetail(input)
+              : mergeRequestDetail(input),
+            labelPermission(input),
+          ],
           { concurrency: 2 },
         );
         const labeled = { ...read, labels: colourLabels(read.labels, extras.labels) };
@@ -2633,13 +2749,16 @@ export const make = Effect.gen(function* () {
       if (input.path !== undefined) {
         return yield* withheldFileDiff({ ...target, path: input.path });
       }
-      const page = input.cursor === undefined ? 1 : diffCursorPage(input.cursor);
-      if (page === null)
-        return yield* new GitLabDiffCursorError({ command: "glab", cwd: input.cwd });
-      const { withheldPaths, legacy, ...slice } = yield* diffPage({ ...target, page });
+      const { withheldPaths, legacy, ...slice } = yield* diffPage({
+        ...target,
+        cursor: input.cursor,
+      });
       // A commit's diff has no per-file counts or raw diff to read a withheld file from.
       if (input.commit !== undefined) return slice;
-      const readable = page === 1 && !legacy ? { withheldFilesReadable: true } : {};
+      const readable =
+        (input.cursor === undefined || input.cursor === "1") && !legacy
+          ? { withheldFilesReadable: true }
+          : {};
       if (withheldPaths.length === 0) return { ...slice, ...readable };
       const stats = yield* orWhenUnanswered(mergeRequestFileStats(target), {
         files: [],
@@ -3107,7 +3226,7 @@ export const make = Effect.gen(function* () {
         );
         // Line codes only steer GitLab's highlight of a range, so an unreadable diff falls back
         // to codes without the other side's counter rather than blocking the review.
-        const patch = yield* patchCovering(input, rangedFileHeaders, 1, "").pipe(
+        const patch = yield* patchCovering(input, rangedFileHeaders, undefined, "").pipe(
           Effect.orElseSucceed(() => ""),
         );
         yield* Effect.forEach(

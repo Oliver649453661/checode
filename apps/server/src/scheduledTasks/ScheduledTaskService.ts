@@ -1094,6 +1094,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_tasks
           SET last_run_status = 'succeeded', last_run_error = NULL
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            AND pending_outcome_message_id = ${messageId} AND pending_outcome_thread_id = ${threadId}
             AND last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}
           RETURNING task_id
         `;
@@ -1102,6 +1103,7 @@ export const layer = Layer.effect(
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            AND pending_outcome_message_id = ${messageId} AND pending_outcome_thread_id = ${threadId}
             AND last_run_status = 'succeeded' AND next_run_at IS NULL
             AND json_extract(schedule_json, '$.type') = 'once'
             AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
@@ -1137,6 +1139,7 @@ export const layer = Layer.effect(
         UPDATE scheduled_tasks
         SET last_run_status = 'failed', last_run_error = ${error}
         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            AND pending_outcome_message_id = ${messageId} AND pending_outcome_thread_id = ${threadId}
           AND (last_run_status = 'succeeded'
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
         RETURNING task_id
@@ -1301,7 +1304,13 @@ export const layer = Layer.effect(
         }
         // Run now and webhook deliveries are explicit requests, so only timed runs check first.
         if (trigger === "scheduled" && active.gateScript !== undefined) {
-          const gate = yield* checkGate(active, active.gateScript);
+          // One deadline covers lookup, retries and the open process, including a remote shell.
+          const gate = yield* checkGate(active, active.gateScript).pipe(
+            Effect.timeoutOrElse({
+              duration: GATE_TIMEOUT,
+              orElse: () => Effect.succeed("Gate script timed out after " + GATE_TIMEOUT + "."),
+            }),
+          );
           if (gate === null) return { task: active, threadId: null, dispatchFailed: false };
           if (gate !== "passed") {
             yield* rescheduleMissedRun(

@@ -1,6 +1,8 @@
+import { sourceControlClients } from "@cheche/client-runtime/source-control-clients";
+import { changeRequestTermKind } from "./changeRequestTerm";
 import type { PreviewCard as PreviewCardPrimitive } from "@base-ui/react/preview-card";
 import { isAtomCommandInterrupted } from "@cheche/client-runtime/state/runtime";
-import { T, useMessages, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import { parsePullRequestAnchor, pullRequestLinkCommit } from "@cheche/shared/pullRequestAnchor";
 import type { EnvironmentId, PullRequestRef } from "@cheche/contracts";
 import {
@@ -20,7 +22,8 @@ import { useEnvironmentQuery } from "~/state/query";
 
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../ui/preview-card";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { pullRequestLinkSubject, pullRequestReviewOutcome } from "./pullRequestDetail.logic";
+import { pullRequestReviewOutcome } from "./pullRequestDetail.logic";
+import { pullRequestLinkSubject } from "./pullRequestDetailMarkdown.logic";
 import {
   PullRequestActorAvatar,
   PullRequestReviewOutcomeBadge,
@@ -56,6 +59,7 @@ export function PullRequestLinkPreview({
   onOpenFallback?: (url: string) => Promise<void>;
   fallback?: ReactNode;
 }) {
+  const gt = useGT();
   const messages = useMessages();
   const [open, setOpen] = useState(false);
   const previewActionsRef = useRef<PreviewCardPrimitive.Root.Actions | null>(null);
@@ -116,6 +120,14 @@ export function PullRequestLinkPreview({
       : link;
   const preview = previewQuery.data;
   const card = preview ?? summary;
+  const term = changeRequestTermKind(
+    sourceControlClients.get(
+      summary?.provider ??
+        sourceControlClients.parseChangeRequestUrl(card?.url ?? originalUrl)?.definition.kind,
+    ).changeRequest,
+  );
+  const itemKind =
+    term === "mr" ? gt`Merge request` : term === "cr" ? gt`Change request` : gt`Pull request`;
   const showCard = card !== null || (previewQuery.error !== null && fallback !== undefined);
   const showUrlTooltip = open && previewQuery.error !== null && !showCard;
   const state =
@@ -153,6 +165,7 @@ export function PullRequestLinkPreview({
             ) : (
               <div className="min-w-0">
                 <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
+                  <span className="shrink-0">{itemKind}</span>
                   <span className="min-w-0 truncate">{card.repository}</span>
                   <span className="shrink-0">#{card.number}</span>
                   <span aria-hidden>·</span>

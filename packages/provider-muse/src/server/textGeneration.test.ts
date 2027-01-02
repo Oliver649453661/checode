@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type { NotificationHandler } from "@muse-code/sdk";
-import { ProviderInstanceId, type ServerProviderModel } from "@cheche/contracts";
+import { ProviderInstanceId } from "@cheche/contracts";
 import { MuseSettings } from "../settings.ts";
 import { createModelSelection } from "@cheche/shared/model";
 import * as Effect from "effect/Effect";
@@ -27,8 +27,6 @@ const titleInput = {
 
 function fixture(
   onTurn?: (emit: (method: string, params: Record<string, unknown>) => void) => void,
-  acknowledgeTurn = true,
-  modelCatalog?: Effect.Effect<ReadonlyArray<ServerProviderModel>>,
 ) {
   let handler: NotificationHandler = () => {};
   let commandSequence = 0;
@@ -66,7 +64,6 @@ function fixture(
           activeTurnId = commandId;
           started.resolve();
           onTurn?.(emit);
-          if (!acknowledgeTurn) return await new Promise<Record<string, unknown>>(() => {});
           return { turnId: commandId };
         }
         return {};
@@ -86,10 +83,7 @@ function fixture(
     exited: new Promise(() => {}),
   };
   const createHost = vi.fn(async () => host);
-  const make = makeMuseTextGeneration(settings, {
-    createHost,
-    ...(modelCatalog ? { modelCatalog } : {}),
-  });
+  const make = makeMuseTextGeneration(settings, { createHost });
   return {
     host,
     createHost,

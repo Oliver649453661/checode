@@ -41,6 +41,7 @@ import * as NetService from "@cheche/shared/Net";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import { imageMimeTypeFromBytes } from "@cheche/shared/image";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { openCodeEnvironment } from "./home.ts";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
@@ -299,15 +300,35 @@ export const readOpenCodeCatalogModel = Effect.fnUntraced(function* (
   );
   if (response?.data === undefined) return undefined;
 
+  let matched: OpenCodeCatalogModel | undefined;
+  if (cache !== undefined) {
+    // Keep only compact per-model metadata; provider.list can return several megabytes.
+    for (const provider of response.data.all) {
+      for (const [modelID, catalogModel] of Object.entries(provider.models ?? {})) {
+        if (!catalogModel) continue;
+        const entry: OpenCodeCatalogModel = {
+          variants: new Set(Object.keys(catalogModel.variants ?? {})),
+          contextWindow: catalogModel.limit?.input ?? catalogModel.limit?.context,
+        };
+        const entryKey = `${provider.id}/${modelID}`;
+        cache.set(entryKey, entry);
+        if (entryKey === key) matched = entry;
+      }
+    }
+    if (!cache.has(key)) {
+      cache.set(key, undefined);
+    }
+    return matched;
+  }
+
   const catalogModel = response.data.all.find((provider) => provider.id === model.providerID)
     ?.models[model.modelID];
-  const entry: OpenCodeCatalogModel | undefined = catalogModel && {
-    variants: new Set(Object.keys(catalogModel.variants ?? {})),
-    contextWindow: catalogModel.limit?.input ?? catalogModel.limit?.context,
-  };
-  // Keep only what this model needs; provider.list can return several megabytes.
-  cache?.set(key, entry);
-  return entry;
+  return (
+    catalogModel && {
+      variants: new Set(Object.keys(catalogModel.variants ?? {})),
+      contextWindow: catalogModel.limit?.input ?? catalogModel.limit?.context,
+    }
+  );
 });
 
 export const resolveOpenCodeVariant = Effect.fnUntraced(function* (
@@ -543,13 +564,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     "OpenCodeRuntime.runOpenCodeCommand",
   )(
     function* (input) {
-      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, input.environment);
+      const environment = input.environment && openCodeEnvironment(input.environment, hostPlatform);
+      const spawnCommand = yield* resolveCommand(input.binaryPath, input.args, environment);
       const child = yield* spawner.spawn(
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
           ...(input.cwd ? { cwd: input.cwd } : {}),
-          ...(input.environment ? { env: input.environment } : { extendEnv: true }),
+          ...(environment ? { env: environment } : { extendEnv: true }),
         }),
       );
       const terminateCommandGroup =
@@ -631,22 +653,26 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         input.environment,
       );
     const args = ["serve", `--hostname=${hostname}`, `--port=${port}`];
+    const environment = input.environment && openCodeEnvironment(input.environment, hostPlatform);
     const launch = yield* agentScope.wrap({
       command: input.binaryPath,
       args,
       name: "opencode",
-      env: input.environment,
+      env: environment,
       shared: true,
     });
-    const spawnCommand = yield* resolveCommand(launch.command, launch.args, input.environment);
-    // A server Che starts always has a password; without a configured one it is generated and
-    // kept in memory.
-    const serverPassword =
-      resolveOpenCodeServerPassword({
-        external: false,
-        ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
-        ...(input.environment !== undefined ? { environment: input.environment } : {}),
-      }) || Base64Url.encode(yield* random.randomBytes(32));
+    const spawnCommand = yield* resolveCommand(launch.command, launch.args, environment);
+    // OpenCode 2 supplies OPENCODE_PASSWORD directly; 1.x requires OPENCODE_SERVER_PASSWORD.
+    const hasOpenCode2Password =
+      typeof environment?.OPENCODE_PASSWORD === "string" &&
+      environment.OPENCODE_PASSWORD.length > 0;
+    const serverPassword = hasOpenCode2Password
+      ? undefined
+      : resolveOpenCodeServerPassword({
+          external: false,
+          ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
+          ...(environment !== undefined ? { environment } : {}),
+        }) || Base64Url.encode(yield* random.randomBytes(32));
 
     // Scopes close in reverse order. Forking this before the group kill is
     // registered forgets the ledger entry only once the group is stopped.
@@ -661,11 +687,11 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           detached: hostPlatform !== "win32",
           shell: spawnCommand.shell,
           env: {
-            ...input.environment,
-            OPENCODE_SERVER_PASSWORD: serverPassword,
+            ...environment,
+            ...(serverPassword !== undefined ? { OPENCODE_SERVER_PASSWORD: serverPassword } : {}),
             // The value is set explicitly (rather than relying on inheritance) because
             // `extendEnv` is false whenever `input.environment` is provided.
-            OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(input.environment),
+            OPENCODE_CONFIG_CONTENT: resolveOpenCodeConfigContent(environment),
           },
           extendEnv: input.environment === undefined,
         }),
@@ -806,7 +832,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         createOpenCodeSdkClient({
           baseUrl: url,
           directory: input.directory,
-          serverPassword,
+          ...(serverPassword !== undefined ? { serverPassword } : {}),
         }),
         input.environment,
       )
@@ -814,7 +840,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
 
     return {
       url,
-      serverPassword,
+      ...(serverPassword !== undefined ? { serverPassword } : {}),
       version,
       isRunning: child.isRunning.pipe(Effect.orElseSucceed(() => false)),
       exitCode: child.exitCode.pipe(

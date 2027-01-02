@@ -49,13 +49,24 @@ export function LinkedEnvironmentsSection(props: {
     useCallback(() => {
       if (!hasLinks) return;
       const updateNow = () => setNowMs(Date.now());
-      updateNow();
-      const timer = setInterval(updateNow, 60_000);
+      let timer: ReturnType<typeof setInterval> | null = null;
+      const start = () => {
+        updateNow();
+        if (timer === null) timer = setInterval(updateNow, 60_000);
+      };
+      const stop = () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+      };
+      if (AppState.currentState === "active") start();
       const subscription = AppState.addEventListener("change", (state) => {
-        if (state === "active") updateNow();
+        if (state === "active") start();
+        else stop();
       });
       return () => {
-        clearInterval(timer);
+        stop();
         subscription.remove();
       };
     }, [hasLinks]),

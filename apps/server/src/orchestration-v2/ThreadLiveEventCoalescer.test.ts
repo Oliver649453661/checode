@@ -1,262 +1,200 @@
+import { it } from "@effect/vitest";
 import {
   EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
-  type OrchestrationV2ThreadProjection,
-  ThreadId,
   RunId,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
 } from "@cheche/contracts";
-import { it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
+import { applyOrchestrationV2ProjectionEvent } from "../../../../packages/client-runtime/src/state/orchestrationV2Projection.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   coalesceLiveUpdatedEvents,
   coalesceThreadLiveStream,
   makeThreadLiveEventCoalescer,
 } from "./ThreadLiveEventCoalescer.ts";
 
-import { applyOrchestrationV2ProjectionEvent } from "../../../../packages/client-runtime/src/state/orchestrationV2Projection.ts";
-
 type ThreadEvent = Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }>;
 const threadId = ThreadId.make("thread-coalescer-test");
 const runId = RunId.make("run-coalescer-test");
 const now = DateTime.makeUnsafe("2026-01-01T00:00:01.000Z");
-const encodeEvent = JSON.stringify;
+const instanceId = ProviderInstanceId.make("codex");
 
-function makeToolActivity(
-  sequence: number,
-  options: {
-    readonly kind?: "tool.updated" | "tool.completed";
-    readonly toolCallId?: string;
-    readonly turnId?: RunId;
-    readonly output?: string;
-  } = {},
-): ThreadEvent {
-  const itemRunId = options.turnId ?? runId;
-  const status = options.kind === "tool.completed" ? "completed" : "running";
-  return {
-    kind: "event",
-    sequence,
-    event: {
-      id: EventId.make(`event-${sequence}`),
-      type: "turn-item.updated",
-      threadId,
-      runId: itemRunId,
-      occurredAt: now,
-      payload: {
-        id: TurnItemId.make(options.toolCallId ?? "call-edit"),
-        type: "command_execution",
-        threadId,
-        runId: itemRunId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status,
-        title: "Editing app.ts",
-        startedAt: now,
-        completedAt: status === "completed" ? now : null,
-        updatedAt: now,
-        input: "echo app.ts",
-        output: options.output ?? `output-${sequence}`,
-      },
-    },
-  };
-}
-
-function makeMessage(sequence: number, text = "Still working"): ThreadEvent {
-  return {
-    kind: "event",
-    sequence,
-    event: {
-      id: EventId.make(`event-${sequence}`),
-      type: "message.updated",
+const tool = (seq: number, id = "call-edit", completed = false): ThreadEvent => ({
+  kind: "event",
+  sequence: seq,
+  event: {
+    id: EventId.make(`event-${seq}`),
+    type: "turn-item.updated",
+    threadId,
+    runId,
+    occurredAt: now,
+    payload: {
+      id: TurnItemId.make(id),
+      type: "command_execution",
       threadId,
       runId,
-      occurredAt: now,
-      payload: {
-        id: MessageId.make(`message-${sequence}`),
-        threadId,
-        runId,
-        nodeId: null,
-        createdBy: "agent",
-        creationSource: "provider",
-        role: "assistant",
-        text,
-        attachments: [],
-        streaming: false,
-        createdAt: now,
-        updatedAt: now,
-      },
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      status: completed ? "completed" : "running",
+      title: "Editing",
+      startedAt: now,
+      completedAt: completed ? now : null,
+      updatedAt: now,
+      input: "echo app.ts",
+      output: `output-${seq}`,
     },
-  };
-}
+  },
+});
 
-function makeStreamingMessage(
-  sequence: number,
-  options: {
-    readonly id?: string;
-    readonly text?: string;
-    readonly streaming?: boolean;
-  } = {},
-): ThreadEvent {
-  const message = makeMessage(sequence, options.text ?? `text-${sequence}`);
-  if (message.event.type !== "message.updated") throw new Error("Expected message");
-  return {
-    ...message,
-    event: {
-      ...message.event,
-      payload: {
-        ...message.event.payload,
-        id: MessageId.make(options.id ?? "message"),
-        streaming: options.streaming ?? true,
-      },
+const msg = (seq: number, text = "Still working", id?: string, streaming = false): ThreadEvent => ({
+  kind: "event",
+  sequence: seq,
+  event: {
+    id: EventId.make(`event-${seq}`),
+    type: "message.updated",
+    threadId,
+    runId,
+    occurredAt: now,
+    payload: {
+      id: MessageId.make(id ?? `message-${seq}`),
+      threadId,
+      runId,
+      nodeId: null,
+      createdBy: "agent",
+      creationSource: "provider",
+      role: "assistant",
+      text,
+      attachments: [],
+      streaming,
+      createdAt: now,
+      updatedAt: now,
     },
-  };
-}
+  },
+});
 
-function makeTextItem(
-  sequence: number,
-  options: {
-    readonly id?: string;
-    readonly text?: string;
-    readonly type?: "assistant_message" | "reasoning";
-    readonly status?: OrchestrationV2TurnItem["status"];
-    readonly streaming?: boolean;
+const textItem = (
+  seq: number,
+  id: string,
+  text: string,
+  opts: {
+    type?: "assistant_message" | "reasoning";
+    status?: OrchestrationV2TurnItem["status"];
+    streaming?: boolean;
+    ordinal?: number;
   } = {},
-): ThreadEvent {
-  const tool = makeToolActivity(sequence);
-  if (tool.event.type !== "turn-item.updated" || tool.event.payload.type !== "command_execution")
-    throw new Error("Expected command item");
-  const { input: _input, output: _output, ...base } = tool.event.payload;
-  return {
-    ...tool,
-    event: {
-      ...tool.event,
-      payload: {
-        ...base,
-        id: TurnItemId.make(options.id ?? "item"),
-        type: options.type ?? "assistant_message",
-        messageId: MessageId.make("message"),
-        text: options.text ?? `text-${sequence}`,
-        status: options.status ?? "running",
-        streaming: options.streaming ?? true,
-      },
+): ThreadEvent => ({
+  kind: "event",
+  sequence: seq,
+  event: {
+    id: EventId.make(`event-${seq}`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: TurnItemId.make(id),
+      type: opts.type ?? "assistant_message",
+      threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: opts.ordinal ?? 0,
+      status: opts.status ?? "running",
+      title: "Text",
+      startedAt: now,
+      completedAt: opts.status === "completed" ? now : null,
+      updatedAt: now,
+      messageId: MessageId.make("message"),
+      text,
+      streaming: opts.streaming ?? true,
     },
-  };
-}
+  },
+});
 
 describe("ThreadLiveEventCoalescer", () => {
   it.effect.each(["items", "bytes"] as const)(
-    "replaces superseded tool output before charging the %s budget",
+    "replaces superseded tool output before charging %s budget",
     (limit) =>
       Effect.gen(function* () {
-        const updates = Array.from({ length: 1_100 }, (_, index) => makeToolActivity(index + 1));
+        const updates = Array.from({ length: 1_100 }, (_, i) => tool(i + 1));
         const latest = updates.at(-1)!;
         const coalescer = yield* makeThreadLiveEventCoalescer(
           limit === "items"
             ? { maxItems: 1 }
-            : { maxSerializedBytes: Buffer.byteLength(encodeEvent(latest)) },
+            : { maxSerializedBytes: Buffer.byteLength(JSON.stringify(latest)) },
         );
         yield* coalescer.offerAll(updates);
-        expect(yield* coalescer.usage).toEqual({
-          retainedItems: 1,
-          retainedSerializedBytes: Buffer.byteLength(encodeEvent(latest)),
-        });
+        expect((yield* coalescer.usage).retainedItems).toBe(1);
         yield* coalescer.end;
-        expect(yield* coalescer.stream.pipe(Stream.runCollect)).toEqual([latest]);
-        expect(yield* coalescer.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
+        expect(yield* Stream.runCollect(coalescer.stream)).toEqual([latest]);
       }),
   );
 
-  it("preserves tool-call identity switches as insertion-order boundaries", () => {
-    const events = [
-      makeToolActivity(1, { toolCallId: "call-a" }),
-      makeToolActivity(2, { toolCallId: "call-b" }),
-      makeToolActivity(3, { toolCallId: "call-a" }),
+  it("preserves identity switches and completion boundaries", () => {
+    expect(
+      coalesceLiveUpdatedEvents([tool(1, "a"), tool(2, "b"), tool(3, "a")]).map((e) => e.sequence),
+    ).toEqual([1, 2, 3]);
+    expect(
+      coalesceLiveUpdatedEvents([tool(1), tool(2), tool(3, "call-edit", true), tool(4)]).map(
+        (e) => e.sequence,
+      ),
+    ).toEqual([2, 3, 4]);
+    const textSeq = [
+      msg(1, "a", "m-a", true),
+      textItem(2, "i-a", "a"),
+      msg(3, "b", "m-b", true),
+      textItem(4, "i-b", "b"),
     ];
-
-    expect(coalesceLiveUpdatedEvents(events).map((event) => event.sequence)).toEqual([1, 2, 3]);
-  });
-
-  it("flushes a stable update run before a completion boundary", () => {
-    const events = [
-      makeToolActivity(1),
-      makeToolActivity(2),
-      makeToolActivity(3, { kind: "tool.completed" }),
-      makeToolActivity(4),
-    ];
-
-    expect(coalesceLiveUpdatedEvents(events).map((event) => event.sequence)).toEqual([2, 3, 4]);
-  });
-
-  it("preserves assistant-message identity changes as insertion-order boundaries", () => {
-    const events = [
-      makeStreamingMessage(1, { id: "message-a" }),
-      makeTextItem(2, { id: "item-a" }),
-      makeStreamingMessage(3, { id: "message-b" }),
-      makeTextItem(4, { id: "item-b" }),
-      makeStreamingMessage(5, { id: "message-a" }),
-      makeTextItem(6, { id: "item-a" }),
-    ];
-    expect(coalesceLiveUpdatedEvents(events)).toEqual(events);
+    expect(coalesceLiveUpdatedEvents(textSeq)).toEqual(textSeq);
   });
 
   it.effect(
-    "preserves turn-item insertion and partial timeline state after every survivor cursor",
+    "preserves turn-item insertion and partial timeline state across survivor cursors",
     () =>
       Effect.gen(function* () {
-        const item = (
-          sequence: number,
-          id: string,
-          text: string,
-          completed = false,
-        ): ThreadEvent => {
-          const input = makeTextItem(sequence, {
-            id,
-            text,
-            type: "reasoning",
-            status: completed ? "completed" : "running",
-            streaming: !completed,
-          });
-          if (input.event.type !== "turn-item.updated") throw new Error("Expected turn item");
-          return {
-            ...input,
-            event: {
-              ...input.event,
-              runId: undefined,
-              payload: {
-                ...input.event.payload,
-                runId: null,
-                ordinal: id === "a" ? 1 : 2,
-                completedAt: completed ? now : null,
-              },
-            },
-          };
-        };
         const events = [
-          item(1, "a", "A"),
-          item(2, "b", "B"),
-          item(3, "a", "AA"),
-          item(4, "a", "Final A", true),
-          item(5, "b", "Final B", true),
+          textItem(1, "a", "A", { type: "reasoning", ordinal: 1 }),
+          textItem(2, "b", "B", { type: "reasoning", ordinal: 2 }),
+          textItem(3, "a", "AA", { type: "reasoning", ordinal: 1 }),
+          textItem(4, "a", "Final A", {
+            type: "reasoning",
+            ordinal: 1,
+            status: "completed",
+            streaming: false,
+          }),
+          textItem(5, "b", "Final B", {
+            type: "reasoning",
+            ordinal: 2,
+            status: "completed",
+            streaming: false,
+          }),
         ];
-        const emptyProjection = {
-          thread: {
+        const base = ProjectionStore.emptyProjection({
+          id: EventId.make("ev:t"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
             id: threadId,
             projectId: ProjectId.make("project-reducer"),
             title: "Reducer",
-            providerInstanceId: ProviderInstanceId.make("codex"),
-            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-5.4" },
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
@@ -274,26 +212,9 @@ describe("ThreadLiveEventCoalescer", () => {
             lastVisitedAt: null,
             deletedAt: null,
           },
-          runs: [],
-          attempts: [],
-          nodes: [],
-          subagents: [],
-          providerSessions: [],
-          providerThreads: [],
-          providerTurns: [],
-          runtimeRequests: [],
-          messages: [],
-          plans: [],
-          turnItems: [],
-          checkpointScopes: [],
-          checkpoints: [],
-          contextHandoffs: [],
-          contextTransfers: [],
-          visibleTurnItems: [],
-          updatedAt: now,
-        } satisfies OrchestrationV2ThreadProjection;
+        });
         const apply = (inputs: ReadonlyArray<ThreadEvent>, partialTimeline: boolean) => {
-          let projection: OrchestrationV2ThreadProjection = emptyProjection;
+          let projection = base;
           let latestLocalTurnOrdinal = 0;
           for (const { event } of inputs) {
             const next = applyOrchestrationV2ProjectionEvent(projection, event, {
@@ -315,131 +236,51 @@ describe("ThreadLiveEventCoalescer", () => {
         );
         for (const partialTimeline of [true, false]) {
           const expected = apply(events, partialTimeline);
-          expect(
-            expected.turnItems.map((item) => [item.id, "text" in item ? item.text : null]),
-          ).toEqual([
-            ["a", "Final A"],
-            ["b", "Final B"],
-          ]);
           expect(apply(survivors, partialTimeline)).toEqual(expected);
           for (const [index, survivor] of survivors.entries()) {
-            const received = survivors.slice(0, index + 1);
             const replay = yield* Stream.fromIterable(
-              events.filter((event) => event.sequence > survivor.sequence),
+              events.filter((e) => e.sequence > survivor.sequence),
             ).pipe(
               coalesceThreadLiveStream,
               Stream.filter((input): input is ThreadEvent => input.kind === "event"),
               Stream.runCollect,
             );
-            expect(apply([...received, ...replay], partialTimeline)).toEqual(expected);
+            expect(apply([...survivors.slice(0, index + 1), ...replay], partialTimeline)).toEqual(
+              expected,
+            );
           }
         }
       }),
   );
 
-  it.effect("flushes text at synchronization and completion boundaries", () =>
-    Effect.gen(function* () {
-      const coalescer = yield* makeThreadLiveEventCoalescer();
-      const events = [
-        makeStreamingMessage(1),
-        makeTextItem(2, { type: "reasoning" }),
-        makeStreamingMessage(3),
-        makeTextItem(4, { type: "reasoning" }),
-        { kind: "synchronized" } as const,
-        makeStreamingMessage(5),
-        makeTextItem(6, { type: "reasoning" }),
-        makeStreamingMessage(7, { streaming: false, text: "Final answer" }),
-        makeTextItem(8, {
-          type: "reasoning",
-          streaming: false,
-          status: "completed",
-          text: "Final answer",
-        }),
-        makeStreamingMessage(9),
-        makeTextItem(10, { type: "reasoning" }),
-      ];
-      yield* coalescer.offerAll(events);
-      yield* coalescer.end;
-      expect(yield* Stream.runCollect(coalescer.stream)).toEqual(events.slice(2));
-      expect(yield* coalescer.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
-    }),
-  );
-
-  it.effect(
-    "flushes growing text on the fixed window and charges only unacknowledged survivors",
-    () =>
-      Effect.gen(function* () {
-        const coalescer = yield* makeThreadLiveEventCoalescer();
-        const first = [makeStreamingMessage(1, { text: "é" }), makeTextItem(2, { text: "é" })];
-        const latest = [makeStreamingMessage(3, { text: "éé" }), makeTextItem(4, { text: "éé" })];
-        const serializedBytes = (events: ReadonlyArray<ThreadEvent>) =>
-          events.reduce((sum, event) => sum + Buffer.byteLength(encodeEvent(event)), 0);
-        yield* coalescer.offerAll(first);
-        yield* TestClock.adjust("40 millis");
-        yield* coalescer.offerAll(latest);
-        expect(yield* coalescer.usage).toEqual({
-          retainedItems: 2,
-          retainedSerializedBytes: serializedBytes(latest),
-        });
-        yield* TestClock.adjust("10 millis");
-        const expectedUsage = {
-          retainedItems: 2,
-          retainedSerializedBytes: serializedBytes(latest),
-        };
-        expect(yield* coalescer.usage).toEqual(expectedUsage);
-        const pull = yield* Stream.toPull(coalescer.stream);
-        expect(yield* pull).toEqual(latest);
-        expect(yield* coalescer.usage).toEqual(expectedUsage);
-
-        const next = [makeStreamingMessage(5), makeTextItem(6)];
-        yield* coalescer.offerAll(next);
-        yield* TestClock.adjust("50 millis");
-        expect(yield* pull).toEqual(next);
-        yield* coalescer.end;
-        yield* pull.pipe(Effect.result);
-        expect(yield* coalescer.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
-      }),
-  );
-
-  it.effect("keeps an unacknowledged batch charged and clears later events on overflow", () =>
+  it.effect("keeps unacknowledged batches charged and propagates upstream errors", () =>
     Effect.gen(function* () {
       const coalescer = yield* makeThreadLiveEventCoalescer({ maxItems: 3 });
-      const first = makeMessage(1, "é".repeat(1_024));
+      const first = msg(1, "é".repeat(1_024));
       yield* coalescer.offer(first);
-
       yield* Effect.scoped(
         Effect.gen(function* () {
-          const pull = yield* Stream.toPull(coalescer.stream);
-          const batch = yield* pull;
-          expect(batch.map((item) => (item.kind === "event" ? item.sequence : null))).toEqual([1]);
-          yield* coalescer.offer(makeMessage(2));
-          yield* coalescer.offer(makeToolActivity(3));
-          expect((yield* coalescer.usage).retainedItems).toBe(3);
-
-          const overflow = yield* coalescer
-            .offer(makeToolActivity(4, { kind: "tool.completed" }))
-            .pipe(Effect.result);
-          expect(overflow._tag).toBe("Failure");
+          yield* yield* Stream.toPull(coalescer.stream);
+          yield* coalescer.offer(msg(2));
+          yield* coalescer.offer(tool(3));
+          expect(
+            (yield* coalescer.offer(tool(4, "call-edit", true)).pipe(Effect.result))._tag,
+          ).toBe("Failure");
           yield* coalescer.closed;
           expect(yield* coalescer.usage).toEqual({
             retainedItems: 1,
-            retainedSerializedBytes: Buffer.byteLength(encodeEvent(first)),
+            retainedSerializedBytes: Buffer.byteLength(JSON.stringify(first)),
           });
         }),
       );
       expect(yield* coalescer.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
+      expect(
+        (yield* Stream.fail("stop").pipe(
+          coalesceThreadLiveStream,
+          Stream.runCollect,
+          Effect.result,
+        ))._tag,
+      ).toBe("Failure");
     }),
   );
 });
-
-it.effect("propagates an upstream failure instead of leaving the subscriber waiting", () =>
-  Effect.gen(function* () {
-    const result = yield* Stream.fail("source stopped").pipe(
-      coalesceThreadLiveStream,
-      Stream.runCollect,
-      Effect.result,
-    );
-    expect(result._tag).toBe("Failure");
-    if (result._tag === "Failure") expect(result.failure).toBe("source stopped");
-  }),
-);

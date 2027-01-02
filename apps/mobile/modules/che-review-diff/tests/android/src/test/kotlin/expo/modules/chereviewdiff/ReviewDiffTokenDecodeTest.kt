@@ -3,10 +3,12 @@ package expo.modules.chereviewdiff
 import android.app.Activity
 import android.graphics.Color
 import android.os.Looper
+import android.view.ViewGroup
 import expo.modules.kotlin.AppContext
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
@@ -21,12 +23,14 @@ import org.robolectric.annotation.LooperMode
 
 internal object TokenDecodeProbe {
   val entries = AtomicInteger()
+  val decisions = AtomicInteger()
   val publications = AtomicInteger()
 
   @Volatile var onEntry: ((Int) -> Unit)? = null
 
   fun reset() {
     entries.set(0)
+    decisions.set(0)
     publications.set(0)
     onEntry = null
   }
@@ -226,8 +230,11 @@ class ReviewDiffTokenDecodeTest {
   }
 
   @Test
-  fun cleanupAfterEntryKeepsTheExistingCurrentFullPublication() {
-    fixture { view, _ ->
+  fun cleanupAfterEntryRejectsPublicationOnTheMainThread() {
+    fixture { view, executor ->
+      view.setTokensJson(payload("seed"))
+      drain(executor)
+      assertEquals(expected(listOf("seed")), tokens(view))
       TokenDecodeProbe.reset()
       val entered = CountDownLatch(1)
       val release = Semaphore(0)
@@ -239,18 +246,98 @@ class ReviewDiffTokenDecodeTest {
         release.acquireUninterruptibly()
       }
       view.setTokensJson(payload("entered"))
-      entered.await()
       try {
+        assertTrue(entered.await(5, SECONDS))
         view.cleanup()
       } finally {
         release.release()
       }
-      worker.get().join()
+      worker.get().join(5000)
+      assertTrue(!worker.get().isAlive)
       shadowOf(Looper.getMainLooper()).idle()
       assertEquals(1, TokenDecodeProbe.entries.get())
-      assertEquals(1, TokenDecodeProbe.publications.get())
-      assertEquals(expected(listOf("entered")), tokens(view))
-      println("Passed cleanup after entry, decoder entries=1, retained full publications=1")
+      assertEquals(1, TokenDecodeProbe.decisions.get())
+      assertEquals(0, TokenDecodeProbe.publications.get())
+      assertEquals(expected(listOf("seed")), tokens(view))
+    }
+  }
+
+  @Test
+  fun cleanupRejectsEachQueuedTokenPatchOnce() {
+    fixture { view, executor ->
+      view.setTokensResetKey("tokens")
+      val ready = CountDownLatch(1)
+      val release = CountDownLatch(1)
+      val replies = mutableListOf<Boolean>()
+      val completion: (Boolean) -> Unit = { replies.add(it) }
+      executor.execute {
+        ready.countDown()
+        try {
+          release.await(10, SECONDS)
+        } catch (_: InterruptedException) {
+          Thread.currentThread().interrupt()
+        }
+      }
+      try {
+        assertTrue(ready.await(5, SECONDS))
+        view.setTokensPatchJson(patchPayload("one", 1), completion)
+        view.setTokensPatchJson(patchPayload("two", 2), completion)
+        assertTrue(replies.isEmpty())
+        view.cleanup()
+        view.cleanup()
+      } finally {
+        release.countDown()
+      }
+      assertTrue(executor.awaitTermination(5, SECONDS))
+      shadowOf(Looper.getMainLooper()).idle()
+      assertEquals(listOf(false, false), replies)
+      assertTrue(tokens(view).isEmpty())
+      view.setTokensPatchJson(patchPayload("late", 3), completion)
+      assertEquals(listOf(false, false, false), replies)
+    }
+  }
+
+  @Test
+  fun cleanupSettlesPostedPatchesEvenWhenTheFirstCallbackReentersAndThrows() {
+    fixture { view, executor ->
+      view.setTokensResetKey("tokens")
+      val replies = mutableListOf<Pair<Int, Boolean>>()
+      view.setTokensPatchJson(patchPayload("one", 1)) { accepted ->
+        replies.add(1 to accepted)
+        view.cleanup()
+        error("Disconnected synthetic callback")
+      }
+      view.setTokensPatchJson(patchPayload("two", 2)) { replies.add(2 to it) }
+      executor.submit {}.get(5, SECONDS)
+      assertTrue(replies.isEmpty())
+      view.cleanup()
+      assertEquals(listOf(1 to false, 2 to false), replies)
+      shadowOf(Looper.getMainLooper()).idle()
+      assertEquals(listOf(1 to false, 2 to false), replies)
+      assertTrue(tokens(view).isEmpty())
+    }
+  }
+
+  @Test
+  fun detachedPatchWaitsForReattachmentOrCleanup() {
+    for (destroy in listOf(true, false)) {
+      fixture { view, executor ->
+        val parent = view.parent as ViewGroup
+        view.setTokensResetKey("tokens")
+        val replies = mutableListOf<Boolean>()
+        parent.removeView(view)
+        view.setTokensPatchJson(patchPayload("held", 1)) { replies.add(it) }
+        drain(executor)
+        assertTrue(replies.isEmpty())
+        if (destroy) {
+          view.cleanup()
+          assertEquals(listOf(false), replies)
+        }
+        parent.addView(view)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(!destroy), replies)
+        assertEquals(if (destroy) emptyMap() else expected(listOf("held")), tokens(view))
+      }
     }
   }
 
@@ -269,7 +356,7 @@ class ReviewDiffTokenDecodeTest {
   }
 
   private fun drain(executor: ExecutorService) {
-    executor.submit {}.get()
+    executor.submit {}.get(5, SECONDS)
     shadowOf(Looper.getMainLooper()).idle()
   }
 

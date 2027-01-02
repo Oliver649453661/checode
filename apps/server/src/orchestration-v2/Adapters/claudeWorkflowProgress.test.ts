@@ -74,65 +74,46 @@ describe("mergeClaudeWorkflowProgress", () => {
     expect(workflow?.agents[2]).not.toHaveProperty("completedAt");
   });
 
-  it("keeps the roster through a usage-only frame", () => {
+  it("keeps roster across usage-only frames, omitted fields, and stale regressions", () => {
     const first = mergeClaudeWorkflowProgress({
       previous: undefined,
       name: "probe-wf",
-      message: snapshotFrame([phase(1, "Alpha"), agent({})], {
-        total_tokens: 100,
-        tool_uses: 1,
-        duration_ms: 40,
-      }),
+      message: snapshotFrame(
+        [
+          phase(1, "Alpha"),
+          agent({
+            attempt: 2,
+            startedAt: 1010,
+            model: "claude-opus-5[1m]",
+            promptPreview: "Current prompt",
+            tokens: 100,
+          }),
+        ],
+        { total_tokens: 100, tool_uses: 1, duration_ms: 40 },
+      ),
     });
-    const second = mergeClaudeWorkflowProgress({
+    const usageOnly = mergeClaudeWorkflowProgress({
       previous: first,
       message: snapshotFrame([], { total_tokens: 250, tool_uses: 2, duration_ms: 900 }),
     });
-    expect(second?.agents).toHaveLength(1);
-    expect(second?.phases).toHaveLength(1);
-    expect(second?.name).toBe("probe-wf");
-    expect(second?.totalTokens).toBe(250);
-  });
+    expect(usageOnly).toMatchObject({ name: "probe-wf", totalTokens: 250 });
+    expect(usageOnly?.agents).toHaveLength(1);
+    expect(usageOnly?.phases).toHaveLength(1);
 
-  it.each([
-    ["done", "start"],
-    ["start", "queued"],
-  ])("keeps member state when the same attempt regresses from %s to %s", (state, staleState) => {
-    const first = mergeClaudeWorkflowProgress({
-      previous: undefined,
-      message: snapshotFrame([
-        agent({ state, attempt: 2, startedAt: 1010, resultPreview: "Current result" }),
-      ]),
-    });
-    const second = mergeClaudeWorkflowProgress({
+    const regressedFromRunning = mergeClaudeWorkflowProgress({
       previous: first,
-      message: snapshotFrame([
-        agent({ state: staleState, attempt: 2, startedAt: 1010, resultPreview: "Old result" }),
-      ]),
+      message: snapshotFrame([agent({ state: "queued", attempt: 2, startedAt: 1010 })]),
     });
-    expect(second?.agents).toEqual(first?.agents);
-  });
+    expect(regressedFromRunning?.agents).toEqual(first?.agents);
 
-  it("retains member fields omitted by a later frame in the same attempt", () => {
-    const first = mergeClaudeWorkflowProgress({
-      previous: undefined,
-      message: snapshotFrame([
-        agent({
-          attempt: 2,
-          model: "claude-opus-5[1m]",
-          promptPreview: "Current prompt",
-          tokens: 100,
-        }),
-      ]),
-    });
-    const second = mergeClaudeWorkflowProgress({
+    const completed = mergeClaudeWorkflowProgress({
       previous: first && {
         ...first,
         agents: first.agents.map((member) => ({ ...member, effort: "xhigh", speed: "standard" })),
       },
       message: snapshotFrame([agent({ state: "done", resultPreview: "Current result" })]),
     });
-    expect(second?.agents[0]).toMatchObject({
+    expect(completed?.agents[0]).toMatchObject({
       state: "completed",
       attempt: 2,
       prompt: "Current prompt",
@@ -142,5 +123,13 @@ describe("mergeClaudeWorkflowProgress", () => {
       effort: "xhigh",
       speed: "standard",
     });
+
+    const regressedFromDone = mergeClaudeWorkflowProgress({
+      previous: completed,
+      message: snapshotFrame([
+        agent({ state: "start", attempt: 2, startedAt: 1010, resultPreview: "Old result" }),
+      ]),
+    });
+    expect(regressedFromDone?.agents).toEqual(completed?.agents);
   });
 });

@@ -1,4 +1,12 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@cheche/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  SourceControlProviderKind,
+} from "@cheche/contracts";
+import { projectHasReadyProvider, resolveNewThreadProject } from "./newThreadProject.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentProject } from "./models.ts";
@@ -109,60 +117,102 @@ function settings(
 }
 
 describe("buildProjectGroups", () => {
-  it.each(["repository"] as const)(
-    "coalesces scratch homes in %s mode without merging ordinary same-title projects",
-    (mode) => {
-      const remoteEnvironmentId = EnvironmentId.make("remote");
-      const projects = [
-        makeProject("scratch-local", "/local/scratch", {
-          title: "No project",
-          isScratch: true,
-          repositoryIdentity: null,
-        }),
-        makeProject("scratch-remote", "/remote/scratch", {
-          title: "No project",
-          environmentId: remoteEnvironmentId,
-          isScratch: true,
-        }),
-        makeProject("scratch-duplicate", "/remote/scratch/", {
-          title: "No project",
-          environmentId: remoteEnvironmentId,
-          isScratch: true,
-          repositoryIdentity: null,
-          updatedAt: "2026-07-02T00:00:00.000Z",
-        }),
-        makeProject("ordinary", "/ordinary", { title: "No project" }),
-        makeProject("reserved-collision", "/other", {
-          title: "No project",
-          repositoryIdentity: { ...repositoryIdentity, canonicalKey: "\0no-project" },
-        }),
-      ];
-      const groups = buildProjectGroups({
-        projects,
-        groupScratchProjects: true,
-        settings: settings(mode, { [derivePhysicalProjectKey(projects[0]!)]: "separate" }),
-        preferredEnvironmentId: remoteEnvironmentId,
-      });
-      expect(groups).toHaveLength(3);
-      const scratch = groups.find((group) => group.representative.isScratch)!;
-      expect(scratch.label).toBe("No project");
-      expect(scratch.representative.id).toBe(projects[2]?.id);
-      expect(scratch.members).toHaveLength(2);
-      expect(scratch.memberProjectRefs).toEqual(
-        projects.slice(0, 3).map((project) => ({
-          environmentId: project.environmentId,
-          projectId: project.id,
-        })),
-      );
-      expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[1]!), projects)).toBe(
-        scratch.key,
-      );
-      expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[3]!), projects)).toBe(
-        derivePhysicalProjectKey(projects[3]!),
-      );
-      expect(groups.filter((group) => !group.representative.isScratch)).toHaveLength(2);
-    },
-  );
+  it("moves a new thread off a machine only once none of its providers can run it", () => {
+    const local = makeProject("local", "/work/demo", { repositoryIdentity });
+    const remote = makeProject("remote", "/srv/demo", {
+      environmentId: EnvironmentId.make("remote"),
+      repositoryIdentity,
+    });
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-04-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+    };
+    const opensOn = (localProvider: ServerProvider, remoteConnected = true) =>
+      resolveNewThreadProject({
+        project: local,
+        projects: [local, remote],
+        settings: settings("repository"),
+        hasReadyProvider: (project) =>
+          project === local
+            ? projectHasReadyProvider(true, { providers: [localProvider] }, project.id)
+            : projectHasReadyProvider(remoteConnected, { providers: [provider] }, project.id),
+      }).id;
+
+    const disabled = { ...provider, enabled: false };
+    expect(opensOn(provider)).toBe("local");
+    expect(opensOn(disabled)).toBe("remote");
+    expect(opensOn(disabled, false)).toBe("local");
+    // A restarted server reports this until its first check finishes.
+    const unchecked = { installed: false, status: "warning", auth: { status: "unknown" } } as const;
+    expect(opensOn({ ...provider, ...unchecked })).toBe("local");
+    // The check finished, but found no account to run a model on. Old models stay listed.
+    const model = { slug: "old", name: "Old", isCustom: false, capabilities: null };
+    const checked = { ...provider, ...unchecked, installed: true, version: "1.0.0" };
+    expect(opensOn(checked)).toBe("remote");
+    expect(opensOn({ ...checked, models: [model] })).toBe("remote");
+    expect(opensOn({ ...checked, models: [model], modelsRetained: true })).toBe("local");
+  });
+
+  it("coalesces scratch homes in repository mode without merging ordinary same-title projects", () => {
+    const remoteEnvironmentId = EnvironmentId.make("remote");
+    const projects = [
+      makeProject("scratch-local", "/local/scratch", {
+        title: "No project",
+        isScratch: true,
+        repositoryIdentity: null,
+      }),
+      makeProject("scratch-remote", "/remote/scratch", {
+        title: "No project",
+        environmentId: remoteEnvironmentId,
+        isScratch: true,
+      }),
+      makeProject("scratch-duplicate", "/remote/scratch/", {
+        title: "No project",
+        environmentId: remoteEnvironmentId,
+        isScratch: true,
+        repositoryIdentity: null,
+        updatedAt: "2026-07-02T00:00:00.000Z",
+      }),
+      makeProject("ordinary", "/ordinary", { title: "No project" }),
+      makeProject("reserved-collision", "/other", {
+        title: "No project",
+        repositoryIdentity: { ...repositoryIdentity, canonicalKey: "\0no-project" },
+      }),
+    ];
+    const groups = buildProjectGroups({
+      projects,
+      groupScratchProjects: true,
+      settings: settings("repository", { [derivePhysicalProjectKey(projects[0]!)]: "separate" }),
+      preferredEnvironmentId: remoteEnvironmentId,
+    });
+    expect(groups).toHaveLength(3);
+    const scratch = groups.find((group) => group.representative.isScratch)!;
+    expect(scratch.label).toBe("No project");
+    expect(scratch.representative.id).toBe(projects[2]?.id);
+    expect(scratch.members).toHaveLength(2);
+    expect(scratch.memberProjectRefs).toEqual(
+      projects.slice(0, 3).map((project) => ({
+        environmentId: project.environmentId,
+        projectId: project.id,
+      })),
+    );
+    expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[1]!), projects)).toBe(
+      scratch.key,
+    );
+    expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[3]!), projects)).toBe(
+      derivePhysicalProjectKey(projects[3]!),
+    );
+    expect(groups.filter((group) => !group.representative.isScratch)).toHaveLength(2);
+  });
 
   it("preserves every physical clone as a selectable member in repository modes", () => {
     const projects = [

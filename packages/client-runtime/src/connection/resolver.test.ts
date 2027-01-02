@@ -12,6 +12,8 @@ import * as Ref from "effect/Ref";
 import * as ConnectionResolver from "./resolver.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import * as TokenStore from "../authorization/tokenStore.ts";
+import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
   BearerConnectionCredential,
   type ConnectionCatalogEntry,
@@ -21,6 +23,7 @@ import {
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
+  ConnectionBlockedError,
   ConnectionTransientError,
   PrimaryConnectionTarget,
   SshConnectionTarget,
@@ -35,10 +38,6 @@ import {
 } from "./pullRequestRoutingPermissions.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
-const ENDPOINT = {
-  httpBaseUrl: "https://environment.example.test",
-  wsBaseUrl: "wss://environment.example.test",
-};
 const SSH_TARGET: DesktopSshEnvironmentTarget = {
   alias: "development",
   hostname: "development.example.test",
@@ -54,67 +53,102 @@ function catalogEntry(
 }
 
 const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((options?: {
-  readonly profiles?: ReadonlyArray<ConnectionProfile>;
   readonly profileStore?: ConnectionProfileStore.ConnectionProfileStore["Service"];
   readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
-  readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
-  readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
-  readonly primaryBearerToken?: string;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
+  readonly onAuthorize?: () => void;
   readonly descriptorProtocolVersion?: number | null | undefined;
 }) => {
-  const profiles = new Map(
-    (options?.profiles ?? []).map((profile) => [profile.connectionId, profile]),
+  const profiles = new Map<string, ConnectionProfile>();
+  const tokens = new Map<EnvironmentId, TokenStore.RemoteDpopAccessToken>();
+  const profileStore =
+    options?.profileStore ??
+    ConnectionProfileStore.ConnectionProfileStore.of({
+      get: (connectionId) => Effect.sync(() => Option.fromNullishOr(profiles.get(connectionId))),
+      put: (profile) => Effect.sync(() => void profiles.set(profile.connectionId, profile)),
+      remove: (connectionId) => Effect.sync(() => void profiles.delete(connectionId)),
+    });
+  const credentialLayer = ConnectionCredentialStore.layerMemory(options?.credentials);
+  const fetchFn = ((input) => {
+    const url = String(input);
+    if (url.endsWith("/api/auth/websocket-ticket/rpc")) {
+      options?.onAuthorize?.();
+      return Promise.resolve(
+        Response.json({
+          ticket: "ssh",
+          expiresAt: "2030-01-01T00:00:00.000Z",
+        }),
+      );
+    }
+    return Promise.resolve(
+      Response.json({
+        environmentId: ENVIRONMENT_ID,
+        label: "Compatible environment",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0-test",
+        ...(options?.descriptorProtocolVersion === undefined
+          ? { orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION }
+          : options.descriptorProtocolVersion === null
+            ? {}
+            : { orchestrationProtocolVersion: options.descriptorProtocolVersion }),
+        capabilities: { repositoryIdentity: true },
+      }),
+    );
+  }) satisfies typeof fetch;
+  const httpLayer = RpcHttp.layerRemoteHttpClient(fetchFn);
+  const signerLayer = Layer.succeed(
+    ManagedRelay.ManagedRelayDpopSigner,
+    ManagedRelay.ManagedRelayDpopSigner.of({
+      thumbprint: Effect.succeed("test-thumbprint"),
+      createProof: (proof) => Effect.succeed(`proof:${proof.url}`),
+    }),
   );
-  const credentials = new Map(options?.credentials ?? []);
-
-  const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
-    get: (connectionId) => Effect.succeed(Option.fromNullishOr(profiles.get(connectionId))),
-    put: (profile) => Effect.sync(() => void profiles.set(profile.connectionId, profile)),
-    remove: (connectionId) => Effect.sync(() => void profiles.delete(connectionId)),
-  });
-  const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
-    get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
-    put: (connectionId, credential) =>
-      Effect.sync(() => void credentials.set(connectionId, credential)),
-    remove: (connectionId) => Effect.sync(() => void credentials.delete(connectionId)),
-  });
-  const remote = RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.of({
-    authorizeBearer:
-      options?.authorizeBearer ??
-      ((input) =>
-        Effect.succeed({
-          environmentId: input.expectedEnvironmentId,
-          label: "Authorized bearer environment",
-          httpBaseUrl: input.httpBaseUrl,
-          socketUrl: "wss://authorized.example.test/ws?wsTicket=bearer",
-          httpAuthorization: {
-            _tag: "Bearer" as const,
-            token: input.bearerToken,
-          },
-        })),
-    authorizeDpop:
-      options?.authorizeDpop ??
-      ((input) =>
-        Effect.succeed({
-          environmentId: input.expectedEnvironmentId,
-          label: "Authorized relay environment",
-          httpBaseUrl: ENDPOINT.httpBaseUrl,
-          socketUrl: "wss://authorized.example.test/ws?wsTicket=dpop",
-          httpAuthorization: {
-            _tag: "Dpop" as const,
-            accessToken: "dpop-access-token",
-            expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
-          },
-        })),
-    authorizeDpopHttp: () => Effect.die("unused"),
-    authorizeDirectDpop: () => Effect.die("unused"),
-    authorizeDirectDpopHttp: () => Effect.die("unused"),
-    rememberCheckedDescriptor: () => Effect.void,
-    renewDpopBeforeExpiry: () => Effect.die("unused"),
-  });
+  const authDeps = Layer.mergeAll(
+    httpLayer,
+    signerLayer,
+    ManagedRelay.layer({ relayUrl: "", clientId: "che-web" }).pipe(
+      Layer.provide(Layer.merge(signerLayer, httpLayer)),
+    ),
+    credentialLayer,
+    Layer.succeed(
+      ClientCapabilities.CloudSession,
+      ClientCapabilities.CloudSession.of({
+        identity: Effect.succeedNone,
+        clerkToken: Effect.fail(
+          new ConnectionBlockedError({
+            reason: "authentication",
+            detail: "Not signed in during resolver test.",
+          }),
+        ),
+      }),
+    ),
+    Layer.succeed(
+      ClientCapabilities.RelayDeviceIdentity,
+      ClientCapabilities.RelayDeviceIdentity.of({ deviceId: Effect.succeedNone }),
+    ),
+    Layer.succeed(
+      ClientCapabilities.ClientPresentation,
+      ClientCapabilities.ClientPresentation.of({
+        metadata: { label: "Test Client", deviceType: "desktop", surface: "web" },
+      }),
+    ),
+    Layer.succeed(
+      TokenStore.RemoteDpopAccessTokenStore,
+      TokenStore.RemoteDpopAccessTokenStore.of({
+        get: (environmentId) => Effect.sync(() => Option.fromNullishOr(tokens.get(environmentId))),
+        put: (token) => Effect.sync(() => void tokens.set(token.environmentId, token)),
+        remove: (environmentId) => Effect.sync(() => void tokens.delete(environmentId)),
+      }),
+    ),
+  );
   const ssh = ClientCapabilities.SshEnvironmentGateway.of({
-    provision: () => Effect.die("unused"),
+    provision: () =>
+      Effect.fail(
+        new ConnectionBlockedError({
+          reason: "configuration",
+          detail: "SSH provisioning is unavailable in resolver tests.",
+        }),
+      ),
     prepare:
       options?.prepareSsh ??
       (() =>
@@ -131,39 +165,13 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   });
 
   const layerDependencies = Layer.mergeAll(
-    RpcHttp.layerRemoteHttpClient((() =>
-      Promise.resolve(
-        Response.json({
-          environmentId: ENVIRONMENT_ID,
-          label: "Compatible environment",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0-test",
-          ...(options?.descriptorProtocolVersion === undefined
-            ? { orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION }
-            : options.descriptorProtocolVersion === null
-              ? {}
-              : { orchestrationProtocolVersion: options.descriptorProtocolVersion }),
-          capabilities: { repositoryIdentity: true },
-        }),
-      )) satisfies typeof fetch),
-    Layer.succeed(
-      ConnectionProfileStore.ConnectionProfileStore,
-      options?.profileStore ?? profileStore,
-    ),
-    Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, credentialStore),
+    authDeps,
+    RemoteEnvironmentAuthorization.layer.pipe(Layer.provide(authDeps)),
+    Layer.succeed(ConnectionProfileStore.ConnectionProfileStore, profileStore),
     Layer.succeed(
       ClientCapabilities.PrimaryEnvironmentAuth,
-      ClientCapabilities.PrimaryEnvironmentAuth.of({
-        bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
-      }),
+      ClientCapabilities.PrimaryEnvironmentAuth.of({ bearerToken: Effect.succeedNone }),
     ),
-    Layer.succeed(
-      ClientCapabilities.ClientPresentation,
-      ClientCapabilities.ClientPresentation.of({
-        metadata: { label: "Test Client", deviceType: "desktop", surface: "web" },
-      }),
-    ),
-    Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, remote),
     Layer.succeed(ClientCapabilities.SshEnvironmentGateway, ssh),
   );
 
@@ -303,16 +311,17 @@ describe("ConnectionResolver", () => {
               Effect.andThen(scenario === "revocation-failed" ? Effect.fail(failure) : Effect.void),
             ),
         });
-        let savedProfile: ConnectionProfile = profile;
+        const savedProfiles = new Map<string, ConnectionProfile>([[profile.connectionId, profile]]);
         const layerBroker = yield* makeDependencies({
           profileStore: {
-            get: () => Effect.sync(() => Option.some(savedProfile)),
+            get: (connectionId) =>
+              Effect.sync(() => Option.fromNullishOr(savedProfiles.get(connectionId))),
             put: (value) =>
               Effect.sync(() => {
                 calls.push("profile");
-                savedProfile = value;
+                savedProfiles.set(value.connectionId, value);
               }),
-            remove: () => Effect.die("unused"),
+            remove: (connectionId) => Effect.sync(() => void savedProfiles.delete(connectionId)),
           },
           prepareSsh: () =>
             Effect.succeed({
@@ -324,17 +333,9 @@ describe("ConnectionResolver", () => {
               },
               bearerToken: "ssh-bearer",
             }),
-          authorizeBearer: (input) =>
-            Effect.sync(() => {
-              calls.push("authorize");
-              return {
-                environmentId: input.expectedEnvironmentId,
-                label: "SSH",
-                httpBaseUrl: input.httpBaseUrl,
-                socketUrl: "ws://127.0.0.1:4010/ws?wsTicket=ssh",
-                httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
-              };
-            }),
+          onAuthorize: () => {
+            calls.push("authorize");
+          },
         });
         const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
           Effect.provide(layerBroker),
@@ -344,11 +345,13 @@ describe("ConnectionResolver", () => {
           .pipe(Effect.provideService(PullRequestRoutingPermissions, permissions));
         if (scenario === "revocation-failed") {
           expect(yield* Effect.flip(prepare)).toBe(failure);
-          expect(savedProfile).toBe(profile);
+          expect(savedProfiles.get(profile.connectionId)).toBe(profile);
           expect(calls).toEqual(["revoke"]);
         } else {
           expect((yield* prepare).socketUrl).toContain("wsTicket=ssh");
-          expect(savedProfile).toMatchObject({ target: preparedTarget });
+          expect(savedProfiles.get(profile.connectionId)).toMatchObject({
+            target: preparedTarget,
+          });
           expect(calls).toEqual(
             scenario === "unchanged"
               ? ["profile", "authorize"]

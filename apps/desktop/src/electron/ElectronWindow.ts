@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -30,6 +31,14 @@ function windowsForegroundFocusTarget(window: Electron.BrowserWindow) {
     bounds: Electron.screen.dipToScreenRect(window, window.getBounds()),
     contentBounds: Electron.screen.dipToScreenRect(window, window.getContentBounds()),
   };
+}
+
+function safeWindowId(window: Electron.BrowserWindow): number | null {
+  try {
+    return typeof window.id === "number" ? window.id : null;
+  } catch {
+    return null;
+  }
 }
 
 async function isWindowsBrowserWindowForeground(window: Electron.BrowserWindow): Promise<boolean> {
@@ -107,6 +116,9 @@ export class ElectronWindowOperationError extends Schema.TaggedError<ElectronWin
   }
 }
 
+// Normally milliseconds. A hung page never answers, and quitting must not wait for it.
+const MAIN_WINDOW_CLOSE_TIMEOUT = Duration.seconds(1);
+
 export class ElectronWindow extends Context.Service<
   ElectronWindow,
   {
@@ -123,6 +135,7 @@ export class ElectronWindow extends Context.Service<
     readonly prepareReveal: (window: Electron.BrowserWindow) => Effect.Effect<boolean>;
     readonly reveal: (window: Electron.BrowserWindow) => Effect.Effect<void>;
     readonly sendAll: (channel: string, ...args: readonly unknown[]) => Effect.Effect<void>;
+    /** Closes the main window first, so its page can save what it still holds. */
     readonly destroyAll: Effect.Effect<void>;
     readonly syncAllAppearance: <E, R>(
       sync: (
@@ -145,6 +158,18 @@ export const make = Effect.gen(function* () {
     return windowsForegroundFocus;
   };
   const captureRevealWindows = new Set<number>();
+  const watchedForClose = new WeakSet<Electron.BrowserWindow>();
+  const watchWindowClose = (window: Electron.BrowserWindow) => {
+    if (platform !== "win32" || watchedForClose.has(window) || typeof window.once !== "function") {
+      return;
+    }
+    watchedForClose.add(window);
+    const windowId = window.id;
+    window.once("closed", () => {
+      captureRevealWindows.delete(windowId);
+      windowsForegroundFocus?.forget(windowId);
+    });
+  };
   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
@@ -162,18 +187,20 @@ export const make = Effect.gen(function* () {
       }),
   }).pipe(Effect.orDie);
 
-  const isWindowDestroyed = (window: Electron.BrowserWindow) =>
-    Effect.try({
+  const isWindowDestroyed = (window: Electron.BrowserWindow) => {
+    const windowId = safeWindowId(window);
+    return Effect.try({
       try: () => window.isDestroyed(),
       catch: (cause) =>
         new ElectronWindowOperationError({
           operation: "inspect-window",
           platform,
-          windowId: window.id,
+          windowId,
           channel: null,
           cause,
         }),
     }).pipe(Effect.orDie);
+  };
 
   const liveMain = Effect.gen(function* () {
     const main = yield* Ref.get(mainWindowRef);
@@ -181,6 +208,16 @@ export const make = Effect.gen(function* () {
       return Option.none<Electron.BrowserWindow>();
     }
     return main;
+  });
+
+  // `destroy()` skips `beforeunload`, where the page saves pending drafts.
+  const closeMain = Effect.gen(function* () {
+    const main = yield* liveMain;
+    if (Option.isNone(main)) return;
+    yield* Effect.callback<void>((resume) => {
+      main.value.once("closed", () => resume(Effect.void));
+      main.value.close();
+    }).pipe(Effect.timeoutOption(MAIN_WINDOW_CLOSE_TIMEOUT));
   });
 
   const currentMainOrFirst = Effect.gen(function* () {
@@ -210,7 +247,11 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     }).pipe(Effect.orDie);
-    if (Option.isSome(focused) && !(yield* isWindowDestroyed(focused.value))) {
+    if (
+      Option.isSome(focused) &&
+      !auxiliaryWindows.has(focused.value) &&
+      !(yield* isWindowDestroyed(focused.value))
+    ) {
       return focused;
     }
     return yield* currentMainOrFirst;
@@ -248,6 +289,7 @@ export const make = Effect.gen(function* () {
           if (options.titleBarOverlay !== undefined && options.titleBarOverlay !== false) {
             titleBarOverlayWindows.add(window);
           }
+          watchWindowClose(window);
           return window;
         },
         catch: (cause) => new ElectronWindowCreateError({ options: diagnosticOptions, cause }),
@@ -275,22 +317,28 @@ export const make = Effect.gen(function* () {
         if (platform !== "win32" || window.isDestroyed()) {
           return false;
         }
+        watchWindowClose(window);
         captureRevealWindows.add(window.id);
         return ensureWindowsForegroundFocus()
           .prepare(windowsForegroundFocusTarget(window))
           .catch(() => false);
       });
     }),
-    reveal: Effect.fn("ElectronWindow.reveal")(function (window) {
-      return Effect.tryPromise({
-        try: async () => {
+    reveal: Effect.fn("ElectronWindow.reveal")(function* (window) {
+      const windowId = safeWindowId(window);
+      const foregroundActivationError = yield* Effect.tryPromise({
+        try: async (): Promise<{ readonly cause: unknown } | undefined> => {
           if (window.isDestroyed()) {
-            return;
+            return undefined;
           }
 
-          const captureReveal = platform === "win32" && captureRevealWindows.delete(window.id);
+          const captureReveal =
+            platform === "win32" && windowId !== null && captureRevealWindows.delete(windowId);
           const shellHostedForeground =
             captureReveal && (await isWindowsShellHostedForeground().catch(() => false));
+          if (window.isDestroyed()) {
+            return undefined;
+          }
 
           if (window.isMinimized()) {
             window.restore();
@@ -319,55 +367,98 @@ export const make = Effect.gen(function* () {
               await windowsForegroundFocus
                 ?.focus(windowsForegroundFocusTarget(window))
                 .catch(() => false);
+              if (window.isDestroyed()) {
+                return undefined;
+              }
             }
             try {
               await activateWindowsForeground(window.getNativeWindowHandle());
             } catch {
+              if (window.isDestroyed()) {
+                return undefined;
+              }
               const needsFocus = !(await isWindowsBrowserWindowForeground(window));
-              if (needsFocus && !window.isDestroyed()) {
+              if (window.isDestroyed()) {
+                return undefined;
+              }
+              if (needsFocus) {
                 await windowsForegroundFocus
                   ?.focus(windowsForegroundFocusTarget(window))
                   .catch(() => false);
+                if (window.isDestroyed()) {
+                  return undefined;
+                }
               }
-              if (!window.isDestroyed()) {
+              // Foreground activation is best-effort on Windows (e.g. UAC/elevated foreground windows).
+              try {
                 await activateWindowsForeground(window.getNativeWindowHandle());
+              } catch (cause) {
+                return { cause };
               }
             }
           }
+
+          return undefined;
         },
         catch: (cause) =>
           new ElectronWindowOperationError({
             operation: "reveal-window",
             platform,
-            windowId: window.id,
+            windowId,
             channel: null,
             cause,
           }),
       }).pipe(Effect.orDie);
+
+      if (foregroundActivationError !== undefined) {
+        yield* Effect.logWarning("Windows refused foreground activation during window reveal.", {
+          windowId,
+          cause: foregroundActivationError.cause,
+        });
+      }
     }),
     sendAll:
       /* Window broadcasts run for streamed updates; avoid a span per broadcast. */
       Effect.fnUntraced(function* (channel, ...args) {
         for (const window of yield* listWindows) {
-          if (yield* isWindowDestroyed(window)) {
-            continue;
-          }
+          const windowId = safeWindowId(window);
           yield* Effect.try({
-            try: () => window.webContents.send(channel, ...args),
+            try: () => {
+              if (window.isDestroyed()) {
+                return;
+              }
+              const webContents = window.webContents;
+              if (webContents?.isDestroyed?.() === true) {
+                return;
+              }
+              webContents.send(channel, ...args);
+            },
             catch: (cause) =>
               new ElectronWindowOperationError({
                 operation: "send-window-message",
                 platform,
-                windowId: window.id,
+                windowId,
                 channel,
                 cause,
               }),
-          }).pipe(Effect.orDie);
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Failed to send message to Electron window.", {
+                windowId: error.windowId,
+                channel,
+                cause: error.cause,
+              }),
+            ),
+          );
         }
       }),
     destroyAll: Effect.gen(function* () {
-      let firstFailure: Cause.Cause<never> | undefined;
+      const closed = yield* Effect.exit(closeMain);
+      let firstFailure: Cause.Cause<never> | undefined = Exit.isFailure(closed)
+        ? closed.cause
+        : undefined;
       for (const window of yield* listWindows) {
+        const windowId = safeWindowId(window);
         if (yield* isWindowDestroyed(window)) {
           continue;
         }
@@ -378,7 +469,7 @@ export const make = Effect.gen(function* () {
               new ElectronWindowOperationError({
                 operation: "destroy-window",
                 platform,
-                windowId: window.id,
+                windowId,
                 channel: null,
                 cause,
               }),

@@ -8,11 +8,12 @@ import {
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 
 import { AppBar, type AppBarMenu } from "../../components/ui/AppBar";
 import { m } from "../../i18n/messages";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/ui/FilePreviewModal";
+import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
 import { useAttachmentDocument } from "../../lib/attachmentDocument";
 import { nativeViewerErrorMessage } from "../../lib/attachmentDownload";
 import { isFileBackedComposerAttachment } from "../../lib/composerImages";
@@ -256,6 +257,35 @@ export function AttachmentFileScreen(props: AttachmentFileScreenProps) {
     );
   }
 
+  const androidVideoSource: VideoPreviewSource | null =
+    Platform.OS === "android" && document.kind === "video"
+      ? localAttachment && localAttachment.type === "file"
+        ? { type: "local", attachment: localAttachment }
+        : environmentId && resource._tag === "attachment"
+          ? {
+              type: "media",
+              name: params.name,
+              mimeType: params.mimeType,
+              environmentId,
+              resource,
+              actionsSource: {
+                name: params.name,
+                mimeType: params.mimeType,
+                environmentId,
+                resource,
+              },
+            }
+          : uri
+            ? {
+                type: "media",
+                name: params.name,
+                mimeType: params.mimeType,
+                uri,
+                actionsSource: { name: params.name, mimeType: params.mimeType, uri },
+              }
+            : null
+      : null;
+
   return (
     <View className="flex-1 bg-sheet">
       <AppBar title={params.name} subtitle={subtitle} onBack={handleBack} menus={[fileMenu]} />
@@ -271,7 +301,9 @@ export function AttachmentFileScreen(props: AttachmentFileScreenProps) {
           setNativeOpen(true);
         }}
       />
-      {nativeOpen && nativeSource ? (
+      {nativeOpen && androidVideoSource ? (
+        <VideoPreviewModal source={androidVideoSource} onRequestClose={handleNativeClose} />
+      ) : nativeOpen && nativeSource ? (
         <FilePreviewModal
           source={nativeSource}
           onRequestClose={handleNativeClose}

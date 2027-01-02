@@ -22,6 +22,7 @@ import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 import kotlin.math.max
@@ -151,6 +152,8 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
   private var panY = 0f
   private var lastX = 0f
   private var lastY = 0f
+  private var activePointerId = MotionEvent.INVALID_POINTER_ID
+  private var wasScaling = false
   private var loadGeneration = 0L
   private var currentUrl: String? = null
 
@@ -169,6 +172,10 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
         applyTransform()
         return true
       }
+
+      override fun onScaleEnd(detector: ScaleGestureDetector) {
+        wasScaling = true
+      }
     },
   )
 
@@ -180,6 +187,9 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
           resetZoom()
         } else {
           zoomScale = 2.5f
+          // The view scales about its center, so this pan keeps the tapped point under the finger.
+          panX = (e.x - width * 0.5f) * (1f - zoomScale)
+          panY = (e.y - height * 0.5f) * (1f - zoomScale)
           applyTransform()
         }
         return true
@@ -201,34 +211,108 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
   private fun applyTransform() {
     scaleX = zoomScale
     scaleY = zoomScale
-    val maxX = (width * (zoomScale - 1f)) * 0.5f
-    val maxY = (height * (zoomScale - 1f)) * 0.5f
+    // FIT_CENTER letterboxes the image, so pan only as far as the image itself overflows the view.
+    var imageWidth = width.toFloat()
+    var imageHeight = height.toFloat()
+    val intrinsicWidth = drawable?.intrinsicWidth ?: 0
+    val intrinsicHeight = drawable?.intrinsicHeight ?: 0
+    if (intrinsicWidth > 0 && intrinsicHeight > 0) {
+      val fit = min(imageWidth / intrinsicWidth, imageHeight / intrinsicHeight)
+      imageWidth = intrinsicWidth * fit
+      imageHeight = intrinsicHeight * fit
+    }
+    val maxX = max(0f, (imageWidth * zoomScale - width) * 0.5f)
+    val maxY = max(0f, (imageHeight * zoomScale - height) * 0.5f)
     panX = panX.coerceIn(-maxX, maxX)
     panY = panY.coerceIn(-maxY, maxY)
     translationX = panX
     translationY = panY
   }
 
-  override fun onTouchEvent(event: MotionEvent): Boolean {
-    scaleDetector.onTouchEvent(event)
-    gestureDetector.onTouchEvent(event)
-    if (isZoomed || event.pointerCount > 1) {
-      parent?.requestDisallowInterceptTouchEvent(true)
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    if (w > 0 && h > 0) {
+      applyTransform()
     }
-    when (event.actionMasked) {
-      MotionEvent.ACTION_DOWN -> {
-        lastX = event.x
-        lastY = event.y
+  }
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    // Local coordinates shift with this view's own zoom and pan, which both detectors and pan deltas
+    // would read as finger movement. Parent coordinates stay put under a still finger.
+    val stableEvent = MotionEvent.obtain(event)
+    stableEvent.transform(matrix)
+    try {
+      scaleDetector.onTouchEvent(stableEvent)
+      gestureDetector.onTouchEvent(event)
+      if (isZoomed || stableEvent.pointerCount > 1) {
+        parent?.requestDisallowInterceptTouchEvent(true)
       }
-      MotionEvent.ACTION_MOVE -> {
-        if (isZoomed && !scaleDetector.isInProgress) {
-          panX += event.x - lastX
-          panY += event.y - lastY
-          applyTransform()
+      when (stableEvent.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          activePointerId = stableEvent.getPointerId(0)
+          lastX = stableEvent.getX(0)
+          lastY = stableEvent.getY(0)
+          wasScaling = false
         }
-        lastX = event.x
-        lastY = event.y
+        MotionEvent.ACTION_MOVE -> {
+          if (scaleDetector.isInProgress) {
+            wasScaling = true
+          } else if (wasScaling) {
+            wasScaling = false
+            var index = stableEvent.findPointerIndex(activePointerId)
+            if (index < 0 && stableEvent.pointerCount > 0) {
+              index = 0
+              activePointerId = stableEvent.getPointerId(0)
+            }
+            if (index >= 0) {
+              lastX = stableEvent.getX(index)
+              lastY = stableEvent.getY(index)
+            }
+          } else {
+            val index = stableEvent.findPointerIndex(activePointerId)
+            if (index >= 0) {
+              val x = stableEvent.getX(index)
+              val y = stableEvent.getY(index)
+              if (isZoomed) {
+                panX += x - lastX
+                panY += y - lastY
+                applyTransform()
+              }
+              lastX = x
+              lastY = y
+            }
+          }
+        }
+        MotionEvent.ACTION_POINTER_UP -> {
+          val pointerIndex = stableEvent.actionIndex
+          val pointerId = stableEvent.getPointerId(pointerIndex)
+          if (pointerId == activePointerId) {
+            val newIndex = if (pointerIndex == 0) 1 else 0
+            if (newIndex < stableEvent.pointerCount) {
+              activePointerId = stableEvent.getPointerId(newIndex)
+              lastX = stableEvent.getX(newIndex)
+              lastY = stableEvent.getY(newIndex)
+            } else {
+              activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
+          } else if (wasScaling && !scaleDetector.isInProgress) {
+            val index = stableEvent.findPointerIndex(activePointerId)
+            if (index >= 0) {
+              lastX = stableEvent.getX(index)
+              lastY = stableEvent.getY(index)
+            }
+          }
+          if (!scaleDetector.isInProgress) {
+            wasScaling = false
+          }
+        }
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          activePointerId = MotionEvent.INVALID_POINTER_ID
+          wasScaling = false
+        }
       }
+    } finally {
+      stableEvent.recycle()
     }
     return true
   }
@@ -282,7 +366,14 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
             File(Uri.parse(urlString).path ?: "").takeIf { it.isFile }?.readBytes()
           }
           else -> {
-            URL(urlString).openStream().use { it.readBytes() }
+            val connection = URL(urlString).openConnection() as HttpURLConnection
+            try {
+              connection.connectTimeout = 15_000
+              connection.readTimeout = 15_000
+              connection.inputStream.use { it.readBytes() }
+            } finally {
+              connection.disconnect()
+            }
           }
         }
         bytes?.let { decodeBytes(it, urlString) }
@@ -290,7 +381,11 @@ private class ZoomableImageView(context: Context) : ImageView(context) {
       if (bitmap != null) {
         bitmapCache.put(urlString, bitmap)
         mainHandler.post {
-          if (loadGeneration == gen) setImageBitmap(bitmap)
+          if (loadGeneration == gen) {
+            setImageBitmap(bitmap)
+            // A zoom made while loading was clamped to the view; clamp it to the image now.
+            applyTransform()
+          }
         }
       }
     }

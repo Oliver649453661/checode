@@ -61,6 +61,7 @@ interface RendererRecord {
 
 interface TrackedRenderer {
   readonly webContents: Electron.WebContents;
+  readonly webContentsId: number;
   identity: RendererIdentity;
   pid: number | null;
   creationTimeMs: number | null;
@@ -147,7 +148,7 @@ const make = Effect.fn("DesktopRendererHistory.make")(function* () {
       mainSessionStartedAtUnixMs,
       timestampUnixMs: clock.currentTimeMillisUnsafe(),
       event,
-      webContentsId: renderer.webContents.id,
+      webContentsId: renderer.webContentsId,
       ...renderer.identity,
       rendererPid: renderer.pid,
       rendererPidSource,
@@ -167,11 +168,12 @@ const make = Effect.fn("DesktopRendererHistory.make")(function* () {
   const register = (webContents: Electron.WebContents, identity: RendererIdentity) =>
     Effect.sync(() => {
       if (!accepting || webContents.isDestroyed()) return;
+      const webContentsId = webContents.id;
       const boundedIdentity: RendererIdentity = {
         surface: identity.surface,
         ...(identity.tabId === undefined ? {} : { tabId: identity.tabId.slice(0, 128) }),
       };
-      const existing = active.get(webContents.id);
+      const existing = active.get(webContentsId);
       if (existing !== undefined) {
         if (
           existing.identity.surface !== boundedIdentity.surface ||
@@ -208,24 +210,30 @@ const make = Effect.fn("DesktopRendererHistory.make")(function* () {
       };
       const onDestroyed = () => {
         record(renderer, "destroyed");
-        active.delete(webContents.id);
+        active.delete(webContentsId);
         renderer.removeListeners();
       };
       const renderer: TrackedRenderer = {
         webContents,
+        webContentsId,
         identity: boundedIdentity,
         pid: null,
         creationTimeMs: null,
         memory: null,
         gone: false,
         removeListeners: () => {
-          webContents.removeListener("dom-ready", onDomReady);
-          webContents.removeListener("devtools-opened", onDevToolsOpened);
-          webContents.removeListener("render-process-gone", onGone);
-          webContents.removeListener("destroyed", onDestroyed);
+          try {
+            if (webContents.isDestroyed()) return;
+            webContents.removeListener("dom-ready", onDomReady);
+            webContents.removeListener("devtools-opened", onDevToolsOpened);
+            webContents.removeListener("render-process-gone", onGone);
+            webContents.removeListener("destroyed", onDestroyed);
+          } catch {
+            // Electron can throw if a renderer is destroyed during listener cleanup.
+          }
         },
       };
-      active.set(webContents.id, renderer);
+      active.set(webContentsId, renderer);
       webContents.on("dom-ready", onDomReady);
       webContents.on("devtools-opened", onDevToolsOpened);
       webContents.on("render-process-gone", onGone);

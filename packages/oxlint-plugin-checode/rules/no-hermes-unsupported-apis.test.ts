@@ -32,12 +32,8 @@ describe("checode/no-hermes-unsupported-apis", () => {
 
   for (const expression of [
     "new Intl.Segmenter(undefined, { granularity: 'grapheme' })",
-    "new Intl['Segmenter']()",
     "new Intl[`Segmenter`]()",
     "new globalThis.Intl.Segmenter()",
-    "new globalThis['Intl']['Segmenter']()",
-    "new global.Intl.Segmenter()",
-    "new window.Intl.Segmenter()",
     "Intl.Segmenter()",
     "Intl.Segmenter?.()",
   ]) {

@@ -1,34 +1,26 @@
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import { runAtomCommand, squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
-import { limitRecoveryOwnsSnooze } from "@cheche/client-runtime/state/thread-execution";
-import type { EnvironmentId } from "@cheche/contracts";
 import {
-  CHATGPT_USAGE_LIMIT_CODE,
-  CHATGPT_USAGE_URL,
-  CHATGPT_WORKSPACE_ADMIN_REQUEST,
-  CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
-} from "@cheche/shared/usageLimits";
+  type UsageRecoveryChange,
+  usageRecoveryNotice,
+  usageRecoverySchedule,
+} from "@cheche/client-runtime/state/usage";
+import type { EnvironmentId } from "@cheche/contracts";
+import { CHATGPT_USAGE_URL, CHATGPT_WORKSPACE_ADMIN_REQUEST } from "@cheche/shared/usageLimits";
 import { msg } from "gt-i18n";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { Switch } from "../settings/controls.tsx";
 import { Text, View } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { copyText, chePlatform } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { useDeadlinePassed } from "../../state/threadList.ts";
+import { useDeadlinePassed, useNowAfter } from "../../state/threadList.ts";
 import { threadEnvironment } from "../../state/threads.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
-
-const formatResetDate = (iso: string) =>
-  new Date(iso).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 
 /**
  * apps/mobile's UsageLimitRecoveryCard above the composer: a failed run's usage limit, with
@@ -37,66 +29,38 @@ const formatResetDate = (iso: string) =>
 export function UsageLimitRecoveryCard(props: {
   readonly thread: EnvironmentThreadShell;
   readonly environmentId: EnvironmentId;
+  readonly canOperate: boolean;
+  readonly onSwitchAccount?: () => void;
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const { thread, environmentId } = props;
+  const { thread, environmentId, canOperate, onSwitchAccount } = props;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [actionPending, setActionPending] = useState(false);
-  const resetAt = thread.runtime?.usageLimitResetAt ?? null;
-  const canSchedule =
-    thread.settledOverride !== "settled" &&
-    resetAt !== null &&
-    Date.parse(resetAt) > Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+  const saving = useRef(false);
+  const [change, setChange] = useState<UsageRecoveryChange | null>(null);
+  const expired = useDeadlinePassed(change?.expires ?? null);
+  const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
+  const schedule = usageRecoverySchedule(thread, nowMs, expired ? null : change);
+  const { runId, recovery, resetAt, canSchedule, scheduled, displayAt } = schedule;
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
-  const runId = thread.latestRun?.runId;
-  const recovery = thread.limitRecovery;
-  const scheduled =
-    recovery?.runId === runId && recovery?.resetAt === resetAt && recovery?.autoResume;
-  const displayAt =
-    canSchedule &&
-    scheduled &&
-    resetAt &&
-    thread.snoozedUntil &&
-    Date.parse(thread.snoozedUntil) > Date.parse(resetAt)
-      ? thread.snoozedUntil
-      : resetAt;
   const displayPassed = useDeadlinePassed(displayAt === null ? null : Date.parse(displayAt));
-  const code = thread.runtime?.lastErrorCode;
-  // OpenAI's partner guidelines specify the ChatGPT notice and its action.
-  const workspaceLimit = code === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
-  const chatGptLimit = workspaceLimit || code === CHATGPT_USAGE_LIMIT_CODE;
-  if (
-    thread.runtime?.status !== "failed" ||
-    // Older servers report ChatGPT sharing limits as provider errors.
-    (thread.runtime.lastErrorClass !== "usage_limit" && !chatGptLimit) ||
-    !runId
-  )
-    return null;
-  const resumesUpcoming = canSchedule && scheduled && !displayPassed;
-  const shownAt = resumesUpcoming ? displayAt : resetAt;
-  const resetDate = shownAt ? formatResetDate(shownAt) : null;
-  const resetText =
-    resetDate === null
-      ? null
-      : resumesUpcoming
-        ? m(msg`Resumes ${{ date: resetDate }}.`)
-        : resetPassed
-          ? m(msg`Reset ${{ date: resetDate }}.`)
-          : m(msg`Resets ${{ date: resetDate }}.`);
-  const snoozed =
-    limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil: thread.snoozedUntil }) &&
-    !resetPassed;
+  const notice = usageRecoveryNotice(thread, schedule, { resetPassed, displayPassed, copied }, m);
+  if (!notice) return null;
+  const { workspaceLimit, chatGptLimit, message, retryText, snoozed } = notice;
 
-  async function toggle(action: "resume" | "snooze") {
-    if (!resetAt || !runId || !canSchedule) return;
+  async function toggle(action: "resume" | "snooze", enabled = !scheduled) {
+    if (!canOperate || saving.current || !resetAt || !runId || !canSchedule) return;
     if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
       setError(mNow(msg("The reset time has passed. Retry the thread manually.")));
       return;
     }
+    saving.current = true;
     setPending(true);
+    if (action === "resume")
+      setChange({ requestId: recovery?.requestId, resetAt, enabled, expires: Date.now() + 5000 });
     setError(null);
     const result = await runAtomCommand(appAtomRegistry, threadEnvironment.updateMetadata, {
       environmentId,
@@ -105,12 +69,14 @@ export function UsageLimitRecoveryCard(props: {
         limitRecovery: {
           runId,
           resetAt,
-          ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
+          ...(action === "resume" ? { autoResume: enabled } : { snooze: !snoozed }),
         },
       },
     });
+    saving.current = false;
     setPending(false);
     if (result._tag === "Failure") {
+      if (action === "resume") setChange(null);
       setError(
         errorDisplayMessage(squashAtomCommandFailure(result), mNow) ??
           mNow(msg("Could not change limit recovery.")),
@@ -143,27 +109,6 @@ export function UsageLimitRecoveryCard(props: {
             .finally(() => setActionPending(false));
         },
       };
-  const message = workspaceLimit
-    ? copied
-      ? m(msg("Request copied. Send it to your workspace admin."))
-      : m(
-          msg(
-            "You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.",
-          ),
-        )
-    : chatGptLimit
-      ? (resetText ?? m(msg("Review your usage settings in ChatGPT.")))
-      : resetDate !== null
-        ? resumesUpcoming
-          ? m(msg`Usage limit reached. Resumes ${{ date: resetDate }}.`)
-          : resetPassed
-            ? m(msg`Usage limit reached. Reset ${{ date: resetDate }}.`)
-            : m(msg`Usage limit reached. Resets ${{ date: resetDate }}.`)
-        : m(
-            msg(
-              "Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.",
-            ),
-          );
 
   return (
     <View
@@ -188,7 +133,12 @@ export function UsageLimitRecoveryCard(props: {
         <Text fontSize={14} color={chatGptLimit ? theme.muted : theme.warningForeground}>
           {message}
         </Text>
-        {chatGptLimit || canSchedule ? (
+        {retryText !== null ? (
+          <Text fontSize={14} color={theme.muted}>
+            {retryText}
+          </Text>
+        ) : null}
+        {chatGptLimit || (canOperate && canSchedule) || onSwitchAccount ? (
           // The margins cancel the 44 pt touch height so the links sit 8 pt under the text.
           <View
             layout={{
@@ -202,19 +152,35 @@ export function UsageLimitRecoveryCard(props: {
             {chatGptLimit ? (
               <RecoveryAction label={action.label} disabled={actionPending} onPress={action.run} />
             ) : null}
-            {canSchedule ? (
+            {onSwitchAccount ? (
+              <RecoveryAction
+                label={m(msg("Switch account"))}
+                disabled={pending}
+                onPress={onSwitchAccount}
+              />
+            ) : null}
+            {canOperate && canSchedule ? (
               <>
-                <RecoveryAction
-                  label={
-                    scheduled
-                      ? m(msg("Cancel auto-resume"))
-                      : resetPassed
-                        ? m(msg("Resume now"))
-                        : m(msg("Resume at reset"))
-                  }
-                  disabled={pending}
-                  onPress={() => void toggle("resume")}
-                />
+                {resetPassed && !scheduled ? (
+                  <RecoveryAction
+                    label={m(msg("Resume now"))}
+                    disabled={pending}
+                    onPress={() => void toggle("resume", true)}
+                  />
+                ) : (
+                  <View
+                    layout={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }}
+                  >
+                    <Text fontSize={14} color={theme.foreground}>
+                      {m(msg("Auto-continue"))}
+                    </Text>
+                    <Switch
+                      value={scheduled}
+                      disabled={pending}
+                      onChange={(value) => void toggle("resume", value)}
+                    />
+                  </View>
+                )}
                 <RecoveryAction
                   label={snoozed ? m(msg("Wake now")) : m(msg("Snooze until reset"))}
                   disabled={pending || (!snoozed && resetPassed)}

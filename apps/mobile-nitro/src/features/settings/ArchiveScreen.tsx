@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { createOrchestrationEnvironmentAtoms } from "@cheche/client-runtime/state/orchestration";
+import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import { orderPinnedEnvironmentsFirst } from "@cheche/client-runtime/state/presentation";
 import { runAtomCommand, squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import {
@@ -22,9 +22,9 @@ import { useEffect, useState } from "react";
 import { msg } from "gt-i18n";
 import { Text, View } from "nitro-ui-renderer";
 
-import { connectionAtomRuntime } from "../../connection/runtime.ts";
 import { m as mNow, type MessageResolver, useMessages } from "../../i18n/messages.ts";
-import { environmentCatalog, environmentShell } from "../../state/environments.ts";
+import { environmentCatalog } from "../../state/environments.ts";
+import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { readEnvironmentScope } from "../../state/server.ts";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads.ts";
@@ -37,12 +37,8 @@ import { relativeTime } from "../home/threadRowStatus.ts";
 import { useNowMinuteMs } from "../usage/UsageLimits.tsx";
 import { Note, SettingsPage } from "./controls.tsx";
 
-const orchestration = createOrchestrationEnvironmentAtoms(connectionAtomRuntime, {
-  shellState: environmentShell.stateValueAtom,
-});
-
 const archivedSnapshotAtom = (environmentId: EnvironmentId) =>
-  orchestration.archivedShellSnapshot({ environmentId, input: {} });
+  orchestrationEnvironment.archivedShellSnapshot({ environmentId, input: {} });
 
 // The trial has no thread-tag filter setting, so no tag hides a thread.
 const NO_HIDDEN_TAGS = Atom.make<ReadonlyArray<string> | null>(null);
@@ -150,7 +146,7 @@ async function runThreadAction(
   const failure = squashAtomCommandFailure(result);
   const message =
     failure instanceof Error && failure.message.trim() !== ""
-      ? failure.message
+      ? (errorDisplayMessage(failure, mNow) ?? failure.message)
       : action === "unarchive"
         ? mNow(msg("The thread could not be unarchived."))
         : mNow(msg("The thread could not be deleted."));

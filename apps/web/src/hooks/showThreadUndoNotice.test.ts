@@ -10,8 +10,6 @@ import {
 } from "./showThreadUndoNotice";
 import * as ThreadUndo from "@cheche/client-runtime/state/thread-undo";
 
-vi.mock("../lib/announce", () => ({ announce: vi.fn(), cancelAnnouncement: vi.fn() }));
-
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   vi.runAllTimers();

@@ -54,6 +54,36 @@ import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
 
 export function HomeRouteScreen() {
+  const nativePrimaryColumn = use(NativePrimaryColumnContext);
+  const { layout, startNewTask } = useAdaptiveWorkspaceLayout();
+  const navigation = useNavigation();
+  // Return before mounting thread-list hooks and subscriptions when split view owns the sidebar list.
+  if (layout.usesSplitView && !nativePrimaryColumn) {
+    return (
+      <HomeSplitEmptyDetail
+        onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
+        onStartNewTask={startNewTask}
+      />
+    );
+  }
+  return <HomeRouteContent />;
+}
+
+function HomeSplitEmptyDetail(props: {
+  readonly onAddConnection: () => void;
+  readonly onStartNewTask: () => void;
+}) {
+  const { state: catalogState } = useWorkspaceState();
+  return (
+    <WorkspaceListEmptyDetail
+      hasConnections={catalogState.hasConnections}
+      onAddConnection={props.onAddConnection}
+      onStartNewTask={props.onStartNewTask}
+    />
+  );
+}
+
+function HomeRouteContent() {
   const gt = useGT();
   const m = useMessages();
   const nativePrimaryColumn = use(NativePrimaryColumnContext);
@@ -184,16 +214,6 @@ export function HomeRouteScreen() {
     setSelection(effectiveSelection);
   }
 
-  if (layout.usesSplitView && !nativePrimaryColumn) {
-    return (
-      <WorkspaceListEmptyDetail
-        hasConnections={catalogState.hasConnections}
-        onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
-        onStartNewTask={startNewTask}
-      />
-    );
-  }
-
   return (
     <>
       <WorkspaceListHeader
@@ -250,6 +270,16 @@ export function HomeRouteScreen() {
         onSelectPendingTask={openPendingTask}
         onDeletePendingTask={confirmDeletePendingTask}
         onNewThreadOnBranch={handleNewThreadOnBranch}
+        onNewThreadInGroup={(group, projectRef) =>
+          selectThreadRoute({
+            draft: {
+              requestId: uuidv4(),
+              environmentId: String(projectRef.environmentId),
+              projectId: String(projectRef.projectId),
+              group,
+            },
+          })
+        }
         onNewThreadInProject={(project) => {
           selectThreadRoute({
             draft: {

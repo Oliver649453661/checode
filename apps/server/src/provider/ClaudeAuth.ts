@@ -20,11 +20,12 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { resolveClaudeHomePath } from "./Drivers/ClaudeHome.ts";
+import { claudeAccountJournal, stageClaudeReauth } from "./Drivers/ClaudeReauth.ts";
 
 /**
- * Sign-in runs the unmodified `claude auth login` and only passes the one-time code from claude.ai
- * to its stdin. CheCode never reads, stores, or sends Claude's credentials: success is the CLI's
- * exit code plus `claude auth status`.
+ * The CLI exchanges the one-time code. A managed folder gets a staged re-login
+ * so cancelling or signing in to a different account cannot replace its credentials.
  */
 const CLAUDE_AUTH_METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {
@@ -47,12 +48,23 @@ const CLAUDE_AUTH_METHODS: ReadonlyArray<ProviderAuthMethod> = [
   },
 ];
 
+const isProviderSetupError = Schema.is(ProviderSetupError);
 const STATUS_TIMEOUT = "30 seconds";
+const OPENED_URL_FALLBACK_GRACE = "1 second";
 const MAX_URL_LENGTH = 16_384;
 const MAX_CODE_LENGTH = 4_096;
 const SIGN_IN_HOSTS = /(?:^|\.)(?:claude\.ai|claude\.com|anthropic\.com)$/u;
+// Strips CSI and OSC terminal escape sequences before scanning printed CLI output for sign-in links.
+const ANSI_ESCAPE = /\u001b(?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-9;?]*[ -/]*[@-~])/gu;
+const HTTPS_TOKEN = /https:\/\/\S+/gu;
+const TRAILING_URL_PUNCTUATION = /[.,;:!?)>\]"']+$/u;
 
-const AuthStatus = Schema.fromJsonString(Schema.Struct({ loggedIn: Schema.Boolean }));
+const AuthStatus = Schema.fromJsonString(
+  Schema.Struct({
+    loggedIn: Schema.Boolean,
+    email: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
 const decodeAuthStatus = Schema.decodeUnknownOption(AuthStatus);
 
 /** A sign-in page link the CLI printed or opened; anything else is ignored. */
@@ -68,6 +80,31 @@ export function claudeSignInUrl(value: string): string | undefined {
     : undefined;
 }
 
+/** Extracts the first valid Claude sign-in URL from CLI output (stripping ANSI escapes). */
+export function extractClaudeSignInUrl(text: string): string | undefined {
+  for (const match of text.replace(ANSI_ESCAPE, "").matchAll(HTTPS_TOKEN)) {
+    const valid = claudeSignInUrl(match[0].replace(TRAILING_URL_PUNCTUATION, ""));
+    if (valid !== undefined) return valid;
+  }
+  return undefined;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/** True when the sign-in URL redirects back to a local listener instead of showing a code to paste. */
+export function claudeSignInUsesLoopbackCallback(value: string): boolean {
+  const redirect = URL.parse(value)?.searchParams.get("redirect_uri");
+  const parsed = redirect ? URL.parse(redirect) : null;
+  return (
+    parsed !== null &&
+    parsed.protocol === "http:" &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    parsed.port !== "0" &&
+    LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase().replace(/\.$/u, ""))
+  );
+}
+
 function quoteShellArgument(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -79,6 +116,11 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
   readonly binaryPath: string;
   /** The instance's Claude environment, including CLAUDE_CONFIG_DIR when it has its own home. */
   readonly environment: NodeJS.ProcessEnv;
+  readonly savedAccount?: {
+    readonly directory: string;
+    readonly email: Effect.Effect<string | undefined>;
+    readonly clear: Effect.Effect<void>;
+  };
   /** Re-probes the provider after its sign-in changed. */
   readonly onChanged: Effect.Effect<void>;
 }) {
@@ -114,9 +156,12 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
   });
 
   /** Runs a short `claude auth` command to the end and returns its exit code and stdout. */
-  const runAuthCommand = Effect.fnUntraced(function* (args: ReadonlyArray<string>) {
+  const runAuthCommand = Effect.fnUntraced(function* (
+    args: ReadonlyArray<string>,
+    environment = options.environment,
+  ) {
     return yield* Effect.gen(function* () {
-      const child = yield* spawnClaude(args, options.environment, home);
+      const child = yield* spawnClaude(args, environment, home);
       const [stdout, , exitCode] = yield* Effect.all(
         [
           collectUint8StreamText({ stream: child.stdout, maxBytes: 64 * 1024 }),
@@ -128,16 +173,6 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
       return { exitCode: Number(exitCode), stdout: stdout.text };
     }).pipe(Effect.scoped, Effect.timeoutOption(STATUS_TIMEOUT), Effect.map(Option.getOrUndefined));
   });
-
-  const isSignedIn = runAuthCommand(["auth", "status", "--json"]).pipe(
-    Effect.map(
-      (result) =>
-        result !== undefined &&
-        result.exitCode === 0 &&
-        Option.exists(decodeAuthStatus(result.stdout), (status) => status.loggedIn),
-    ),
-    Effect.orElseSucceed(() => false),
-  );
 
   const authenticate = Effect.fn("ClaudeAuth.authenticate")(function* (
     methodId: string,
@@ -159,7 +194,36 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
       );
     const capturedPath = path.join(directory, "url");
     const env: NodeJS.ProcessEnv = { ...options.environment };
+    const staged = options.savedAccount
+      ? yield* stageClaudeReauth({
+          instanceId: options.instanceId,
+          directory: options.savedAccount.directory,
+          expectedEmail: yield* options.savedAccount.email,
+          fileBacked: platform !== "darwin" && !env.CLAUDE_SECURESTORAGE_CONFIG_DIR,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.mapError((error) =>
+            isProviderSetupError(error)
+              ? error
+              : failure("start", "Could not safely stage the saved Claude login."),
+          ),
+        )
+      : undefined;
+    if (staged) env.CLAUDE_CONFIG_DIR = staged.directory;
     const openedUrl = yield* Deferred.make<string>();
+    const readCaptured = fileSystem.readFileString(capturedPath).pipe(
+      Effect.map((text) =>
+        text
+          .split(/\r?\n/u)
+          .map(claudeSignInUrl)
+          .find((u) => u !== undefined),
+      ),
+      Effect.orElseSucceed(() => undefined),
+      Effect.flatMap((url) =>
+        url === undefined ? Effect.void : Deferred.succeed(openedUrl, url).pipe(Effect.asVoid),
+      ),
+    );
     // Cleared when the folder watch fails, so the flow uses the link the CLI prints.
     let capturing = capturesBrowser;
     if (capturesBrowser) {
@@ -168,7 +232,7 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
       yield* fileSystem
         .writeFileString(
           helper,
-          `#!/bin/sh\nprintf '%s\\n' "$1" > ${quoteShellArgument(partial)} && mv ${quoteShellArgument(partial)} ${quoteShellArgument(capturedPath)}\n`,
+          `#!/bin/sh\nprintf '%s\\n' "$@" > ${quoteShellArgument(partial)} && mv ${quoteShellArgument(partial)} ${quoteShellArgument(capturedPath)}\n`,
           { mode: 0o700 },
         )
         .pipe(
@@ -177,13 +241,6 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
           ),
         );
       env.BROWSER = helper;
-      const readCaptured = fileSystem.readFileString(capturedPath).pipe(
-        Effect.map((text) => claudeSignInUrl(text)),
-        Effect.orElseSucceed(() => undefined),
-        Effect.flatMap((url) =>
-          url === undefined ? Effect.void : Deferred.succeed(openedUrl, url).pipe(Effect.asVoid),
-        ),
-      );
       const watching = yield* Deferred.make<void>();
       const markWatching = () => Deferred.doneUnsafe(watching, Exit.void);
       yield* fileSystem.watch(directory, { onReady: markWatching }).pipe(
@@ -214,7 +271,7 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     const child = yield* spawnClaude(["auth", "login", `--${methodId}`], env, directory).pipe(
       Effect.mapError((cause) => failure("start", "Could not start Claude Code sign-in.", cause)),
     );
-    changePending = true;
+    changePending = staged === undefined;
     const exited = yield* child.exitCode.pipe(
       Effect.map(Number),
       Effect.mapError((cause) =>
@@ -234,7 +291,7 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
       Stream.decodeText(),
       Stream.splitLines,
       Stream.runForEach((line) => {
-        const url = line.trim().startsWith("https://") ? claudeSignInUrl(line) : undefined;
+        const url = extractClaudeSignInUrl(line);
         return url === undefined
           ? Effect.void
           : Deferred.succeed(printedUrl, url).pipe(Effect.asVoid);
@@ -250,10 +307,35 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
       ),
     );
     const useOpenedUrl = sameMachine && capturing;
-    const url = yield* Effect.raceFirst(
-      Deferred.await(useOpenedUrl ? openedUrl : printedUrl),
+    // If Claude skips $BROWSER in server mode (e.g. headless/SSH), fall back to the printed link.
+    const [url, fromOpenedBrowser] = yield* Effect.raceFirst(
+      useOpenedUrl
+        ? Effect.raceFirst(
+            Deferred.await(openedUrl).pipe(
+              Effect.map((u): readonly [string, boolean] => [u, true]),
+            ),
+            Deferred.await(printedUrl).pipe(
+              Effect.flatMap((u) =>
+                Effect.sleep(OPENED_URL_FALLBACK_GRACE).pipe(
+                  Effect.andThen(readCaptured),
+                  Effect.andThen(Deferred.poll(openedUrl)),
+                  Effect.flatMap((opt) =>
+                    Option.isSome(opt)
+                      ? opt.value.pipe(
+                          Effect.map((opened): readonly [string, boolean] => [opened, true]),
+                        )
+                      : Effect.succeed<readonly [string, boolean]>([u, false]),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : Deferred.await(printedUrl).pipe(
+            Effect.map((u): readonly [string, boolean] => [u, false]),
+          ),
       stoppedEarly,
     );
+    const acceptsCodeCallback = !fromOpenedBrowser || !claudeSignInUsesLoopbackCallback(url);
     let submitted = false;
     yield* context.setInteraction(
       {
@@ -261,13 +343,12 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
         id: context.flowId,
         url,
         requiresConsent: false,
-        // The localhost link needs no code. claude.ai's code page shows one to paste back.
-        acceptsCallback: !useOpenedUrl,
+        // A localhost redirect completes automatically; claude.ai's code page shows a code to paste back.
+        acceptsCallback: acceptsCodeCallback,
       },
       undefined,
-      useOpenedUrl
-        ? undefined
-        : // Untraced, and never logged: the argument is the one-time code.
+      acceptsCodeCallback
+        ? // Untraced, and never logged: the argument is the one-time code.
           Effect.fnUntraced(function* (pasted: string) {
             const code = pasted.trim();
             if (submitted) {
@@ -285,7 +366,8 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
             submitted = true;
             yield* Queue.offer(stdin, `${code}\n`);
             yield* context.verifying;
-          }),
+          })
+        : undefined,
     );
 
     const exitCode = yield* Fiber.join(exited);
@@ -295,17 +377,52 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     if (exitCode !== 0) {
       return yield* failure("start", "Claude Code could not finish sign-in. Start sign-in again.");
     }
-    if (!(yield* isSignedIn)) {
+    const result = yield* runAuthCommand(["auth", "status", "--json"], env).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    const status =
+      result?.exitCode === 0 ? Option.getOrUndefined(decodeAuthStatus(result.stdout)) : undefined;
+    if (!status?.loggedIn) {
       return yield* failure(
         "start",
         "Claude Code did not report a signed-in account. Start sign-in again.",
       );
     }
+    if (staged) {
+      yield* staged.commit(status.email ?? undefined).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError((error) =>
+          isProviderSetupError(error)
+            ? error
+            : failure("start", "Could not save the verified Claude login."),
+        ),
+        Effect.andThen(options.onChanged),
+      );
+    }
   });
 
+  const { journalPath, withLock } = claudeAccountJournal(
+    path,
+    options.savedAccount?.directory ??
+      (yield* resolveClaudeHomePath({ homePath: "" }, options.environment)),
+    options.instanceId,
+  );
   const logout = Effect.gen(function* () {
-    const result = yield* runAuthCommand(["auth", "logout"]).pipe(
-      Effect.mapError((cause) => failure("logout", "Could not sign out of Claude Code.", cause)),
+    const result = yield* withLock(
+      "logout",
+      Effect.gen(function* () {
+        const result = yield* runAuthCommand(["auth", "logout"]).pipe(
+          Effect.mapError((cause) =>
+            failure("logout", "Could not sign out of Claude Code.", cause),
+          ),
+        );
+        if (result?.exitCode === 0) {
+          yield* fileSystem.remove(journalPath, { force: true }).pipe(Effect.ignore({ log: true }));
+          if (options.savedAccount) yield* options.savedAccount.clear;
+        }
+        return result;
+      }),
     );
     yield* options.onChanged;
     if (result?.exitCode !== 0) {

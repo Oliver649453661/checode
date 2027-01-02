@@ -1,7 +1,8 @@
+import { resolveEffectiveProviderBinary } from "@cheche/shared/DataHome";
 import {
-  resolveEffectiveProviderBinary,
-  withInAppProviderEnvironment,
-} from "@cheche/shared/DataHome";
+  mergeEnvironmentVariables,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
 import {
@@ -40,7 +41,6 @@ import {
 } from "@cheche/provider-core/server/adapterDriver";
 import { makeProviderFailure } from "@cheche/provider-core/server/failure";
 import type * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import type * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
@@ -249,9 +249,24 @@ const applyKiroModel = Effect.fn("KiroAdapterV2.applyKiroModel")(function* (
   if (requested === current) {
     return current;
   }
-  yield* runtime.setConfigOption(modelOption?.id ?? KIRO_MODEL_CONFIG_ID, requested, {
-    allowUnlistedValue: true,
-  });
+  const hasEmptyCatalog = modelOption?.type === "select" && selectValues(modelOption).length === 0;
+  yield* runtime
+    .setConfigOption(modelOption?.id ?? KIRO_MODEL_CONFIG_ID, requested, {
+      allowUnlistedValue: true,
+    })
+    .pipe(
+      Effect.mapError((cause) =>
+        hasEmptyCatalog && cause._tag === "AcpRequestError" && cause.code === -32602
+          ? new EffectAcpErrors.AcpTransportError({
+              operation: "call-rpc",
+              method: "session/set_config_option",
+              detail:
+                "Kiro could not load its model catalog (likely a network or proxy failure). Check your connection and retry.",
+              cause,
+            })
+          : cause,
+      ),
+    );
   return requested;
 });
 
@@ -544,11 +559,13 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
     options.makeRuntime ??
     ((input: AcpAdapterV2RuntimeInput) => {
       const { runtimePolicy: _runtimePolicy, processEnvironment, ...runtimeInput } = input;
-      return makeKiroAcpRuntime({
-        ...runtimeInput,
-        settings: options.settings,
-        environment: { ...options.environment, ...processEnvironment },
-      });
+      return Effect.flatMap(HostProcess.Platform, (platform) =>
+        makeKiroAcpRuntime({
+          ...runtimeInput,
+          settings: options.settings,
+          environment: mergeEnvironmentVariables(options.environment, processEnvironment, platform),
+        }),
+      );
     });
   const stripSteeringNote = makeKiroSteeringNoteFilter();
   return {
@@ -627,8 +644,11 @@ export const makeKiroAdapterV2Driver = (
       const hostEnvironment = yield* HostProcess.Environment;
       const homeDirectory = yield* HostProcess.HomeDirectory;
       const platform = yield* HostProcess.Platform;
-      const mergedEnv = yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment);
-      const baseEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
+      const baseEnv = yield* resolveInAppProviderEnvironment(
+        host.paths.baseDir,
+        input.environment,
+        hostEnvironment,
+      );
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
       const makeNativeLogger = yield* makeAcpNativeLoggerFactory();

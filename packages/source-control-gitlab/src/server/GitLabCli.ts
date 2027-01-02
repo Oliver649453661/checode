@@ -1,4 +1,6 @@
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -29,7 +31,14 @@ import {
 } from "./gitLabMergeRequests.ts";
 import * as SourceControlProvider from "@cheche/source-control-core/server/SourceControlProvider";
 
+/** Only a bare reference is an IID. Branches and longer text retain their exact spelling. */
+export function referenceIid(value: string | undefined, sigil: "#" | "!"): string | undefined {
+  const match = /^([#!])(\d+)$/.exec(value?.trim() ?? "");
+  return match?.[1] === sigil ? match[2] : undefined;
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
+const RESOURCE_NOT_FOUND = "GitLab project or resource not found.";
 const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 // GitLab allows ~1M-character descriptions; glab's JSON escaping (`\u003c`) can grow one sixfold.
 const MERGE_REQUEST_LIST_MAX_BYTES = 8_000_000;
@@ -130,10 +139,16 @@ export class GitLabMergeRequestNotFoundError extends Schema.TaggedError<GitLabMe
 
 export class GitLabCliCommandError extends Schema.TaggedError<GitLabCliCommandError>()(
   "GitLabCliCommandError",
-  { ...gitLabCliExecutionErrorContext, userFacingDetail: Schema.optional(Schema.String) },
+  {
+    ...gitLabCliExecutionErrorContext,
+    userFacingDetail: Schema.optional(Schema.String),
+    httpStatus: Schema.optionalKey(Schema.Int),
+  },
 ) {
   get detail(): string {
-    return "GitLab CLI command failed.";
+    return isVcsProcessExitError(this.cause) && this.cause.failureKind === "not-found"
+      ? RESOURCE_NOT_FOUND
+      : "GitLab CLI command failed.";
   }
 
   override get message(): string {
@@ -313,6 +328,7 @@ export class GitLabCli extends Context.Service<
       readonly timeoutMs?: number;
       /** Keeps sensitive payloads out of argv. */
       readonly stdin?: string;
+      readonly onStdoutChunk?: (chunk: Uint8Array) => void;
       readonly maxOutputBytes?: number;
     }) => Effect.Effect<SourceControlHost.SourceControlProcessOutput, GitLabCliError>;
 
@@ -482,7 +498,7 @@ function parseRepositoryLookup(repository: string): {
   }
 }
 
-// glab prints a missing project or merge request as a bare 404, and an expired
+// glab prints a missing project or merge request as HTTP 404, and an expired
 // OAuth login as an `invalid_grant` refresh failure without suggesting `glab auth login`.
 const classifyGlabFailure = (stderr: string): VcsProcessExitFailureKind | null => {
   const normalized = stderr.toLowerCase();
@@ -490,7 +506,7 @@ const classifyGlabFailure = (stderr: string): VcsProcessExitFailureKind | null =
     return "authentication";
   }
 
-  if (normalized.includes("not found") || normalized.includes("404")) {
+  if (normalized.includes("not found") || /\bhttp 404\b/.test(normalized)) {
     return "not-found";
   }
 
@@ -528,31 +544,44 @@ export const make = Effect.gen(function* () {
   const defaultGitLabHost = defaultHost(environment);
   const defaultHostname = defaultGitLabHost.replace(/:\d+$/, "");
 
+  const remotesCache = yield* Cache.makeWith(
+    (cwd: string) =>
+      process
+        .run({
+          operation: "GitLabCli.remotes",
+          command: "git",
+          args: ["remote", "-v"],
+          cwd,
+          allowNonZeroExit: true,
+        })
+        .pipe(
+          Effect.map((result) =>
+            result.stdout.split("\n").some((line) => {
+              const remote = parseGitRemoteHost(line.trim().split(/\s+/)[1] ?? "");
+              if (remote === null) return false;
+              // HTTP(S) remotes include ports, so match host+port to prevent cross-port token leaks.
+              return /^https?:\/\//i.test(remote.remoteUrl)
+                ? remote.host !== defaultGitLabHost
+                : remote.hostname !== defaultHostname;
+            }),
+          ),
+        ),
+    {
+      capacity: 64,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.seconds(30) : Duration.zero),
+    },
+  );
+
   // With no host named, glab picks one from the checkout's remotes.
   const checkoutHasOtherHost = (cwd: string) =>
-    process
-      .run({
-        operation: "GitLabCli.remotes",
-        command: "git",
-        args: ["remote", "-v"],
-        cwd,
-        allowNonZeroExit: true,
-      })
-      .pipe(
-        Effect.map((result) =>
-          result.stdout.split("\n").some((line) => {
-            const remote = parseGitRemoteHost(line.trim().split(/\s+/)[1] ?? "");
-            return remote !== null && remote.hostname !== defaultHostname;
-          }),
-        ),
-        Effect.orElseSucceed(() => true),
-      );
+    Cache.get(remotesCache, cwd).pipe(Effect.orElseSucceed(() => true));
 
   // Untraced: every caller is a named `GitLabCli.*` span already.
   const run = Effect.fnUntraced(function* (
     input: Parameters<GitLabCli["Service"]["execute"]>[0],
     mapError: (error: VcsError) => GitLabCliError,
   ) {
+    let httpStatus: number | undefined;
     const namedHosts = [input.host, input.callerNamedHost].filter((host) => host !== undefined);
     const withholdToken =
       namedHosts.length > 0
@@ -569,13 +598,31 @@ export const make = Effect.gen(function* () {
           ...(input.host === undefined ? {} : { GITLAB_HOST: input.host }),
           ...(withholdToken ? WITHOUT_ENVIRONMENT_TOKEN : {}),
         },
-        classifyFailure: classifyGlabFailure,
-        notFoundDetail: "Merge request not found.",
+        classifyFailure: (stderr) => {
+          // VcsProcess discards the raw stderr after classification.
+          const status = /\bHTTP(?:\/\d+(?:\.\d+)?)?\s+(\d{3})\b/i.exec(stderr)?.[1];
+          httpStatus = status === undefined ? undefined : Number(status);
+          return classifyGlabFailure(stderr);
+        },
+        notFoundDetail: RESOURCE_NOT_FOUND,
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+        ...(input.onStdoutChunk === undefined
+          ? {}
+          : {
+              onStdoutChunk: input.onStdoutChunk,
+              outputMode: "truncate" as const,
+            }),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       })
-      .pipe(Effect.mapError(mapError));
+      .pipe(
+        Effect.mapError((cause) => {
+          const error = mapError(cause);
+          return httpStatus !== undefined && error._tag === "GitLabCliCommandError"
+            ? new GitLabCliCommandError({ ...error, cause: error.cause, httpStatus })
+            : error;
+        }),
+      );
   });
 
   const execute: GitLabCli["Service"]["execute"] = (input) =>
@@ -716,7 +763,14 @@ export const make = Effect.gen(function* () {
       return executeMergeRequest({
         cwd: input.cwd,
         reference: input.reference,
-        args: ["mr", "view", "--output", "json", "--", input.reference],
+        args: [
+          "mr",
+          "view",
+          "--output",
+          "json",
+          "--",
+          referenceIid(input.reference, "!") ?? input.reference,
+        ],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
         Effect.flatMap((raw) =>
@@ -930,7 +984,7 @@ export const make = Effect.gen(function* () {
       return executeMergeRequest({
         cwd: input.cwd,
         reference: input.reference,
-        args: ["mr", "checkout", "--", input.reference],
+        args: ["mr", "checkout", "--", referenceIid(input.reference, "!") ?? input.reference],
       }).pipe(Effect.asVoid);
     }),
   });

@@ -8,12 +8,9 @@ import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import * as browserDefaults from "~/browser/browserDefaults";
-import {
-  BrowserSettingsReadError,
-  openFileInPreview,
-  openUrlInPreview,
-} from "~/browser/openFileInPreview";
+import { BrowserSettingsReadError, openUrlInPreview } from "~/browser/openFileInPreview";
 import * as previewRuntime from "~/browser/previewRuntime";
+import * as browserHistory from "~/browserHistoryStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import {
   hostRightPanel,
@@ -27,6 +24,7 @@ import {
 } from "~/previewStateStore";
 
 import { addBrowserSurface } from "./addBrowserSurface";
+import { openDiscoveredPort } from "./openDiscoveredPort";
 import { openPreviewSession } from "./openPreviewSession";
 
 const threadRef = {
@@ -58,6 +56,33 @@ afterEach(() => {
 });
 
 describe("openPreviewSession", () => {
+  it.each([openPreviewSession, openUrlInPreview])(
+    "lets the host select a server profile unless the caller selected one",
+    async (open) => {
+      vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
+      const openPreview = vi.fn(async () => AsyncResult.success(snapshot));
+      const input = { openPreview, threadRef, url: "https://example.com/" };
+      await open(input);
+      expect(openPreview).toHaveBeenLastCalledWith({
+        environmentId: threadRef.environmentId,
+        input: expect.objectContaining({
+          runtime: "server",
+          profileId: "default",
+          preferHostDefault: true,
+        }),
+      });
+      await open({ ...input, profileId: "incognito" });
+      expect(openPreview).toHaveBeenLastCalledWith({
+        environmentId: threadRef.environmentId,
+        input: expect.objectContaining({ profileId: "incognito" }),
+      });
+      expect(openPreview).toHaveBeenLastCalledWith({
+        environmentId: threadRef.environmentId,
+        input: expect.not.objectContaining({ preferHostDefault: true }),
+      });
+    },
+  );
+
   it("duplicates a browser beside its source using its URL, profile, viewport and runtime", async () => {
     const source: PreviewSessionSnapshot = {
       ...snapshot,
@@ -155,50 +180,66 @@ describe("openPreviewSession", () => {
 });
 
 describe("openUrlInPreview from a link", () => {
-  it.each(["link"] as const)(
-    "opens a side chat's %s in the parent's browser panel after the pane unmounts",
-    async (entryPoint) => {
-      const sideChatRef = { ...threadRef, threadId: "side-chat" as ScopedThreadRef["threadId"] };
-      const unhost = hostRightPanel(sideChatRef, threadRef);
-      const openPreview = vi.fn(async () => AsyncResult.success(snapshot));
-      vi.spyOn(previewRuntime, "isPreviewAvailableFor").mockReturnValue(true);
-      vi.spyOn(browserDefaults, "resolveBrowserDefaults").mockImplementation(async () => {
-        unhost();
-        return browserDefaults.getBrowserDefaults();
-      });
-
-      if (entryPoint === "link") {
-        await openUrlInPreview({
-          openPreview,
-          threadRef: sideChatRef,
-          url: "https://example.com/",
-        });
-      } else {
-        await openFileInPreview({
-          threadRef: sideChatRef,
-          filePath: "/repo/index.html",
-          workspaceRoot: "/repo",
-          httpBaseUrl: "http://localhost:3000",
-          createAssetUrl: async () => {
-            unhost();
-            return AsyncResult.success({ relativeUrl: "/assets/index.html", expiresAt: 0 });
-          },
-          openPreview,
-        });
-      }
-
-      expect(openPreview).toHaveBeenCalledWith(
-        expect.objectContaining({
-          input: expect.objectContaining({ threadId: threadRef.threadId }),
-        }),
-      );
-      expect(readThreadPreviewState(threadRef).activeTabId).toBe(snapshot.tabId);
-      expect(readThreadPreviewState(sideChatRef).sessions).toEqual({});
-      expect(
-        selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, threadRef)?.kind,
-      ).toBe("preview");
+  it.each(["link", "discovered port"])(
+    "records a %s only for the profile the host opened",
+    async (entry) => {
+      vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
+      const recordVisit = vi
+        .spyOn(browserHistory, "recordVisitForThread")
+        .mockImplementation(() => {});
+      const url = "http://localhost:5173/";
+      const open = (profileId: string) => {
+        const openPreview = async () => AsyncResult.success({ ...snapshot, profileId });
+        return entry === "link"
+          ? openUrlInPreview({ threadRef, url, openPreview, recordVisit })
+          : openDiscoveredPort({
+              threadRef,
+              port: {
+                host: "localhost",
+                port: 5173,
+                url,
+                processName: null,
+                pid: null,
+                terminal: null,
+              },
+              openPreview,
+            });
+      };
+      await open("incognito");
+      expect(readThreadPreviewState(threadRef).snapshot?.profileId).toBe("incognito");
+      expect(recordVisit).not.toHaveBeenCalled();
+      await open("work");
+      expect(recordVisit).toHaveBeenCalledExactlyOnceWith(threadRef, url);
     },
   );
+
+  it("opens a side chat's link in the parent's browser panel after the pane unmounts", async () => {
+    const sideChatRef = { ...threadRef, threadId: "side-chat" as ScopedThreadRef["threadId"] };
+    const unhost = hostRightPanel(sideChatRef, threadRef);
+    const openPreview = vi.fn(async () => AsyncResult.success(snapshot));
+    vi.spyOn(previewRuntime, "isPreviewAvailableFor").mockReturnValue(true);
+    vi.spyOn(browserDefaults, "resolveBrowserDefaults").mockImplementation(async () => {
+      unhost();
+      return browserDefaults.getBrowserDefaults();
+    });
+
+    await openUrlInPreview({
+      openPreview,
+      threadRef: sideChatRef,
+      url: "https://example.com/",
+    });
+
+    expect(openPreview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ threadId: threadRef.threadId }),
+      }),
+    );
+    expect(readThreadPreviewState(threadRef).activeTabId).toBe(snapshot.tabId);
+    expect(readThreadPreviewState(sideChatRef).sessions).toEqual({});
+    expect(
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, threadRef)?.kind,
+    ).toBe("preview");
+  });
 
   // regression: #16961 a background link open switched the active preview tab
   it("keeps the current tab active for a background open", async () => {

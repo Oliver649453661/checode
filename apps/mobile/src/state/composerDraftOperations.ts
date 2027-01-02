@@ -1,3 +1,9 @@
+import {
+  type AttachmentAddition,
+  beginAttachmentAddition,
+  endAttachmentAddition,
+} from "@cheche/client-runtime/state/attachments";
+
 const operationsByDraftKey = new Map<string, Set<AbortController>>();
 
 export function hasComposerDraftOperations(draftKey: string): boolean {
@@ -12,7 +18,10 @@ export function hasComposerDraftOperations(draftKey: string): boolean {
 export function startComposerDraftOperation(draftKey: string): {
   readonly signal: AbortSignal;
   readonly finish: () => void;
+  /** Keeps what this work attaches ahead of anything that joins a draft while it runs. */
+  readonly addition: AttachmentAddition;
 } {
+  const addition = beginAttachmentAddition();
   const controller = new AbortController();
   const operations = operationsByDraftKey.get(draftKey) ?? new Set();
   operations.add(controller);
@@ -20,11 +29,13 @@ export function startComposerDraftOperation(draftKey: string): {
   return {
     signal: controller.signal,
     finish: () => {
+      endAttachmentAddition(addition);
       operations.delete(controller);
       if (operations.size === 0 && operationsByDraftKey.get(draftKey) === operations) {
         operationsByDraftKey.delete(draftKey);
       }
     },
+    addition,
   };
 }
 

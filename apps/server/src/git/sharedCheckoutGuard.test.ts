@@ -20,7 +20,7 @@ const trackedProjectId = ProjectId.make("project-tracked");
 const trackedNestedProjectId = ProjectId.make("project-tracked-nested");
 const missingTrackedProjectId = ProjectId.make("project-tracked-missing");
 
-const thread = (
+const makeThread = (
   title: string,
   overrides: {
     readonly projectId?: ProjectId;
@@ -38,56 +38,44 @@ const thread = (
     overrides.activityRunStatus === undefined ? "running" : overrides.activityRunStatus,
 });
 
-describe("busyThreadsInCheckout", () => {
-  it("finds running local threads in the project root checkout", () => {
-    const busy = busyThreadsInCheckout({
-      checkoutPaths: ["/repo"],
-      projectIds: new Set([projectId]),
-      threads: [
-        thread("local running"),
-        thread("local idle", { activityRunStatus: null }),
-        thread("worktree running", { worktreePath: "/worktrees/a" }),
-        thread("other project", { projectId: otherProjectId }),
-      ],
-    });
+const defaultProjects = [
+  { id: projectId, workspaceRoot: "/repo" },
+  { id: nestedProjectId, workspaceRoot: "/repo/packages/app" },
+  { id: childRepositoryProjectId, workspaceRoot: "/repo/child" },
+  {
+    id: trackedProjectId,
+    workspaceRoot: "/workspace",
+    trackedFolders: [{ path: "/repo", name: "repo" }],
+  },
+  {
+    id: trackedNestedProjectId,
+    workspaceRoot: "/workspace-nested",
+    trackedFolders: [{ path: "/repo/packages/lib", name: "lib" }],
+  },
+  {
+    id: missingTrackedProjectId,
+    workspaceRoot: "/workspace-missing",
+    trackedFolders: [{ path: "/repo/missing", name: "missing" }],
+  },
+  { id: otherProjectId, workspaceRoot: "/other" },
+];
 
-    expect(busy.map(({ title }) => title)).toEqual(["local running"]);
-  });
-
-  it("finds running threads that share a worktree", () => {
-    const busy = busyThreadsInCheckout({
-      checkoutPaths: ["/worktrees/a"],
-      projectIds: new Set(),
-      threads: [
-        thread("same worktree", { worktreePath: "/worktrees/a", activityRunStatus: "waiting" }),
-        thread("other worktree", { worktreePath: "/worktrees/b" }),
-        thread("local running"),
-      ],
-    });
-
-    expect(busy.map(({ title }) => title)).toEqual(["same worktree"]);
-  });
-});
-
-describe("assertCheckoutIdle", () => {
-  const guardLayer = (input: {
-    readonly repositoryRoot: string | ((cwd: string) => string | null);
-    readonly threads: ReadonlyArray<ReturnType<typeof thread>>;
-    readonly projects?: ReadonlyArray<{
-      readonly id: ProjectId;
-      readonly workspaceRoot: string;
-      readonly trackedFolders?: ReadonlyArray<{
-        readonly path: string;
-        readonly name: string;
-      }>;
-    }>;
-    readonly failWorktreeLookup?: boolean;
-    readonly taskFolder?: { readonly root: string; readonly projectPath: string };
-  }) =>
-    Layer.mergeAll(
-      NodeServices.layer,
-      Layer.mock(GitWorkflowService.GitWorkflowService)({
-        repositoryRoot: (cwd) =>
+const guardLayer = (input: {
+  readonly repositoryRoot: string | ((cwd: string) => string | null);
+  readonly threads: ReadonlyArray<ReturnType<typeof makeThread>>;
+  readonly projects?: ReadonlyArray<{
+    readonly id: ProjectId;
+    readonly workspaceRoot: string;
+    readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
+  }>;
+  readonly taskFolder?: { readonly root: string; readonly projectPath: string };
+}) =>
+  Layer.mergeAll(
+    NodeServices.layer,
+    Layer.succeed(
+      GitWorkflowService.GitWorkflowService,
+      GitWorkflowService.GitWorkflowService.of({
+        repositoryRoot: (cwd: string) =>
           Effect.succeed(
             typeof input.repositoryRoot === "function"
               ? input.repositoryRoot(cwd)
@@ -97,67 +85,85 @@ describe("assertCheckoutIdle", () => {
                   ? "/repo/child"
                   : input.repositoryRoot,
           ),
-      }),
-      Layer.mock(ProjectService.ProjectService)({
-        snapshot: Effect.succeed({
-          projects: input.projects ?? [
-            { id: projectId, workspaceRoot: "/repo" },
-            { id: nestedProjectId, workspaceRoot: "/repo/packages/app" },
-            { id: childRepositoryProjectId, workspaceRoot: "/repo/child" },
-            {
-              id: trackedProjectId,
-              workspaceRoot: "/workspace",
-              trackedFolders: [{ path: "/repo", name: "repo" }],
-            },
-            {
-              id: trackedNestedProjectId,
-              workspaceRoot: "/workspace-nested",
-              trackedFolders: [{ path: "/repo/packages/lib", name: "lib" }],
-            },
-            {
-              id: missingTrackedProjectId,
-              workspaceRoot: "/workspace-missing",
-              trackedFolders: [{ path: "/repo/missing", name: "missing" }],
-            },
-            { id: otherProjectId, workspaceRoot: "/other" },
-          ],
-        } as never),
-      }),
-      Layer.mock(TaskFolders.TaskFolders)({
-        find: (target) =>
+      } as unknown as GitWorkflowService.GitWorkflowService["Service"]),
+    ),
+    Layer.succeed(
+      ProjectService.ProjectService,
+      ProjectService.ProjectService.of({
+        snapshot: Effect.succeed({ projects: input.projects ?? defaultProjects }),
+      } as unknown as ProjectService.ProjectService["Service"]),
+    ),
+    Layer.succeed(
+      TaskFolders.TaskFolders,
+      TaskFolders.TaskFolders.of({
+        find: (target: string) =>
           Effect.succeed(
-            (input.taskFolder && target.startsWith(input.taskFolder.root)
-              ? input.taskFolder
-              : null) as never,
+            input.taskFolder && target.startsWith(input.taskFolder.root) ? input.taskFolder : null,
           ),
-      }),
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
-        getShellSnapshot: (options) =>
-          options?.worktreePath !== undefined && input.failWorktreeLookup
-            ? Effect.fail("worktree lookup failed" as never)
-            : Effect.succeed(
-                (() => {
-                  const matching = input.threads.filter(
-                    (candidate) =>
-                      (options?.projectId === undefined ||
-                        candidate.projectId === options.projectId) &&
-                      (options?.worktreePath === undefined ||
-                        candidate.worktreePath === options.worktreePath),
-                  );
-                  return {
-                    threads: matching.filter((candidate) => !candidate.archived),
-                    archivedThreads: matching.filter((candidate) => candidate.archived),
-                  } as never;
-                })(),
-              ),
-      }),
-    );
+      } as unknown as TaskFolders.TaskFolders["Service"]),
+    ),
+    Layer.succeed(
+      ThreadManagementService.ThreadManagementService,
+      ThreadManagementService.ThreadManagementService.of({
+        getShellSnapshot: (options?: {
+          readonly projectId?: ProjectId;
+          readonly worktreePath?: string;
+        }) => {
+          const matching = input.threads.filter(
+            (candidate) =>
+              (options?.projectId === undefined || candidate.projectId === options.projectId) &&
+              (options?.worktreePath === undefined ||
+                candidate.worktreePath === options.worktreePath),
+          );
+          return Effect.succeed({
+            threads: matching.filter((candidate) => !candidate.archived),
+            archivedThreads: matching.filter((candidate) => candidate.archived),
+          });
+        },
+      } as unknown as ThreadManagementService.ThreadManagementService["Service"]),
+    ),
+  );
 
+describe("busyThreadsInCheckout", () => {
+  it("matches running local threads by project and worktree threads by path", () => {
+    expect(
+      busyThreadsInCheckout({
+        checkoutPaths: ["/repo"],
+        projectIds: new Set([projectId]),
+        threads: [
+          makeThread("local running"),
+          makeThread("local idle", { activityRunStatus: null }),
+          makeThread("worktree running", { worktreePath: "/worktrees/a" }),
+          makeThread("other project", { projectId: otherProjectId }),
+        ],
+      }).map(({ title }) => title),
+    ).toEqual(["local running"]);
+
+    expect(
+      busyThreadsInCheckout({
+        checkoutPaths: ["/worktrees/a"],
+        projectIds: new Set(),
+        threads: [
+          makeThread("same worktree", {
+            worktreePath: "/worktrees/a",
+            activityRunStatus: "waiting",
+          }),
+          makeThread("other worktree", { worktreePath: "/worktrees/b" }),
+          makeThread("local running"),
+        ],
+      }).map(({ title }) => title),
+    ).toEqual(["same worktree"]);
+  });
+});
+
+describe("assertCheckoutIdle", () => {
   it.effect("refuses a switch from a subdirectory of a busy checkout", () =>
     Effect.gen(function* () {
       const error = yield* assertCheckoutIdle("test", "/repo/src").pipe(
         Effect.flip,
-        Effect.provide(guardLayer({ repositoryRoot: "/repo", threads: [thread("local running")] })),
+        Effect.provide(
+          guardLayer({ repositoryRoot: "/repo", threads: [makeThread("local running")] }),
+        ),
       );
       expect(error.detail).toContain("'local running'");
     }),
@@ -179,7 +185,7 @@ describe("assertCheckoutIdle", () => {
                   trackedFolders: [{ path: "/shop/api", name: "api" }],
                 },
               ],
-              threads: [thread("working on api", { worktreePath: "/tasks/a/shop" })],
+              threads: [makeThread("working on api", { worktreePath: "/tasks/a/shop" })],
               taskFolder: { root: "/tasks/a", projectPath: "/tasks/a/shop" },
             }),
           ),
@@ -196,10 +202,10 @@ describe("assertCheckoutIdle", () => {
           guardLayer({
             repositoryRoot: "/repo",
             threads: [
-              thread("nested running", { projectId: nestedProjectId }),
-              thread("archived running", { archived: true }),
-              thread("other running", { projectId: otherProjectId }),
-              thread("child repository running", { projectId: childRepositoryProjectId }),
+              makeThread("nested running", { projectId: nestedProjectId }),
+              makeThread("archived running", { archived: true }),
+              makeThread("other running", { projectId: otherProjectId }),
+              makeThread("child repository running", { projectId: childRepositoryProjectId }),
             ],
           }),
         ),
@@ -219,18 +225,17 @@ describe("assertCheckoutIdle", () => {
           guardLayer({
             repositoryRoot: "/repo",
             threads: [
-              thread("tracked running", { projectId: trackedProjectId }),
-              thread("tracked nested running", { projectId: trackedNestedProjectId }),
-              thread("tracked worktree running", {
+              makeThread("tracked running", { projectId: trackedProjectId }),
+              makeThread("tracked nested running", { projectId: trackedNestedProjectId }),
+              makeThread("tracked worktree running", {
                 projectId: trackedProjectId,
                 worktreePath: "/worktrees/a",
               }),
-              thread("tracked missing running", { projectId: missingTrackedProjectId }),
+              makeThread("tracked missing running", { projectId: missingTrackedProjectId }),
             ],
           }),
         ),
       );
-      // Exactly these two: a third busy thread would read "and 1 more".
       expect(error.detail).toMatch(
         /^('tracked running' and 'tracked nested running'|'tracked nested running' and 'tracked running') are still working/,
       );
@@ -243,7 +248,7 @@ describe("assertCheckoutIdle", () => {
         Effect.flip,
         Effect.provide(
           guardLayer({
-            repositoryRoot: (cwd) =>
+            repositoryRoot: (cwd: string) =>
               cwd.toLowerCase().startsWith("c:\\repo\\") ? "C:\\repo" : null,
             projects: [
               {
@@ -263,9 +268,9 @@ describe("assertCheckoutIdle", () => {
               },
             ],
             threads: [
-              thread("win tracked running", { projectId: trackedProjectId }),
-              thread("win nested running", { projectId: trackedNestedProjectId }),
-              thread("win prefix other running", { projectId: otherProjectId }),
+              makeThread("win tracked running", { projectId: trackedProjectId }),
+              makeThread("win nested running", { projectId: trackedNestedProjectId }),
+              makeThread("win prefix other running", { projectId: otherProjectId }),
             ],
           }),
         ),
@@ -278,11 +283,9 @@ describe("assertCheckoutIdle", () => {
 
   it.effect("refuses a switch in a freshly discovered child repo before snapshot sync", () =>
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
+      const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const tempRoot = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "che-shared-guard-test-",
-      });
+      const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "che-shared-guard-test-" });
       const workspace = path.join(tempRoot, "workspace");
       const otherWorkspace = path.join(tempRoot, "other-workspace");
       const newRepo = path.join(workspace, "new-repo");
@@ -294,9 +297,9 @@ describe("assertCheckoutIdle", () => {
         path.join(newRepo, ".git"),
         path.join(ignoredRepo, ".git"),
       ]) {
-        yield* fileSystem.makeDirectory(dir, { recursive: true });
+        yield* fs.makeDirectory(dir, { recursive: true });
       }
-      yield* fileSystem.writeFileString(
+      yield* fs.writeFileString(
         path.join(workspace, "che.json"),
         JSON.stringify({ ignoreRepositories: ["ignored-repo"] }),
       );
@@ -306,30 +309,18 @@ describe("assertCheckoutIdle", () => {
         { id: otherProjectId, workspaceRoot: otherWorkspace, trackedFolders: [] },
       ];
       const threads = [
-        thread("workspace local running", { projectId: trackedProjectId }),
-        thread("sibling local running", { projectId: otherProjectId }),
+        makeThread("workspace local running", { projectId: trackedProjectId }),
+        makeThread("sibling local running", { projectId: otherProjectId }),
       ];
 
       const error = yield* assertCheckoutIdle("test", newRepoSrc).pipe(
         Effect.flip,
-        Effect.provide(
-          guardLayer({
-            repositoryRoot: newRepo,
-            projects,
-            threads,
-          }),
-        ),
+        Effect.provide(guardLayer({ repositoryRoot: newRepo, projects, threads })),
       );
       expect(error.detail).toMatch(/^'workspace local running' is still working/);
 
       yield* assertCheckoutIdle("test", ignoredRepo).pipe(
-        Effect.provide(
-          guardLayer({
-            repositoryRoot: ignoredRepo,
-            projects,
-            threads,
-          }),
-        ),
+        Effect.provide(guardLayer({ repositoryRoot: ignoredRepo, projects, threads })),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -340,12 +331,12 @@ describe("assertCheckoutIdle", () => {
         guardLayer({
           repositoryRoot: "/repo",
           threads: [
-            thread("local idle", { activityRunStatus: null }),
-            thread("tracked worktree running", {
+            makeThread("local idle", { activityRunStatus: null }),
+            makeThread("tracked worktree running", {
               projectId: trackedProjectId,
               worktreePath: "/worktrees/a",
             }),
-            thread("tracked missing running", { projectId: missingTrackedProjectId }),
+            makeThread("tracked missing running", { projectId: missingTrackedProjectId }),
           ],
         }),
       ),

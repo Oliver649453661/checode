@@ -70,14 +70,17 @@ describe("declining approvals before sending", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 
-  it.each([AsyncResult.failure(Cause.fail("decline failed"))])(
-    "does not send when a decline is unsuccessful: %s",
-    async (response) => {
-      const send = vi.fn();
-      if (await declinePendingApprovals([approval], async () => response)) send();
-      expect(send).not.toHaveBeenCalled();
-    },
-  );
+  it("does not send when a decline is unsuccessful", async () => {
+    const send = vi.fn();
+    if (
+      await declinePendingApprovals([approval], async () =>
+        AsyncResult.failure(Cause.fail("decline failed")),
+      )
+    ) {
+      send();
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("skips approvals the provider can no longer answer", async () => {
     const respond = vi.fn(async () => AsyncResult.success(undefined));
@@ -158,7 +161,7 @@ describe("announcing resolved thread requests", () => {
     announce([{ id: first, status: "cancelled" }, pending(second)]);
     announce([
       { id: first, status: "cancelled" },
-      { id: second, status: "resolved" },
+      { id: second, status: "resolved", answers: { color: "Red" } },
     ]);
 
     expect(recorder.events).toEqual([
@@ -166,6 +169,25 @@ describe("announcing resolved thread requests", () => {
       { environmentId, threadId, pendingRequestIds: [second], unansweredRequestIds: [first] },
       { environmentId, threadId, pendingRequestIds: [], unansweredRequestIds: [first] },
     ]);
+  });
+
+  it("counts a question that settles without answers as unanswered", () => {
+    using recorder = record();
+    const announce = makeThreadRequestsResolvedAnnouncer(environmentId, threadId);
+    const answered = { id: second, status: "resolved" as const, answers: { color: "Red" } };
+
+    announce([
+      { id: first, status: "pending" },
+      { id: second, status: "pending" },
+    ]);
+    announce([{ id: first, status: "resolved" }, answered]);
+
+    expect(recorder.events.at(-1)).toEqual({
+      environmentId,
+      threadId,
+      pendingRequestIds: [],
+      unansweredRequestIds: [first],
+    });
   });
 });
 

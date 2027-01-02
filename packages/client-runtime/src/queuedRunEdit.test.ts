@@ -97,29 +97,19 @@ describe("makeQueuedRunEditStore", () => {
 });
 
 describe("makeQueuedRunsAtom", () => {
-  const thread = (overrides: { archivedAt?: string | null; deletedAt?: string | null } = {}) => ({
-    id: "thread-1",
-    archivedAt: null,
-    deletedAt: null,
-    ...overrides,
-  });
+  const thread = { id: "thread-1", archivedAt: null, deletedAt: null };
 
   function setupWatched() {
     const registry = AtomRegistry.make();
-    const snapshot = Atom.make<{ threads: ReadonlyArray<ReturnType<typeof thread>> } | null>({
-      threads: [thread()],
+    const snapshot = Atom.make<{ threads: ReadonlyArray<typeof thread> } | null>({
+      threads: [thread],
     });
-    let detailReads = 0;
-    const detailStatus = Atom.make("live");
     const detail = Atom.make<ReadonlyArray<QueuedRunStatus> | null>(queued());
     const runs = makeQueuedRunsAtom({
       threadId: "thread-1",
       snapshot,
-      detailStatus,
-      runs: Atom.make((get) => {
-        detailReads += 1;
-        return get(detail);
-      }),
+      detailStatus: Atom.make("live"),
+      runs: detail,
     });
     const store = makeQueuedRunEditStore<{ readonly runId: RunId }>({
       registry,
@@ -127,15 +117,7 @@ describe("makeQueuedRunsAtom", () => {
     });
     const exits: Array<string> = [];
     store.begin("env:thread", { runId: RUN }, { runs, onRunLeftQueue: (key) => exits.push(key) });
-    return {
-      registry,
-      snapshot,
-      detailStatus,
-      detail,
-      store,
-      exits,
-      detailReads: () => detailReads,
-    };
+    return { registry, snapshot, detail, exits };
   }
 
   it("waits while the thread detail is unknown", () => {

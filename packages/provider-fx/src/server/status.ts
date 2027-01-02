@@ -8,6 +8,11 @@ import { fxUsageLimits } from "./usageLimits.ts";
 import { makeUnavailableUsageLimits } from "@cheche/provider-core/server/usageLimits";
 import { createModelCapabilities } from "@cheche/shared/model";
 import { resolveSpawnCommand } from "@cheche/shared/shell";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import {
+  mergeEnvironmentVariables,
+  readEnvironmentValue,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -250,9 +255,14 @@ const readFxConfiguredBackends = Effect.fn("readFxConfiguredBackends")(function*
   environment: NodeJS.ProcessEnv,
 ) {
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   // fx keeps its profile in `FX_HOME` when set, else `~/.fx`.
-  const fxHome = environment.FX_HOME?.trim();
-  const home = environment.HOME?.trim();
+  const fxHome = readEnvironmentValue(environment, "FX_HOME", platform)?.trim();
+  const home =
+    readEnvironmentValue(environment, "HOME", platform)?.trim() ||
+    (platform === "win32"
+      ? readEnvironmentValue(environment, "USERPROFILE", platform)?.trim()
+      : undefined);
   const profile = fxHome ? fxHome : home ? path.join(home, ".fx") : undefined;
   if (profile === undefined) return [];
   const fileSystem = yield* FileSystem.FileSystem;
@@ -278,7 +288,12 @@ const probeFxBackend = Effect.fn("probeFxBackend")(function* (
   environment: NodeJS.ProcessEnv,
   backend: { readonly id: string; readonly name: string; readonly login?: string },
 ) {
-  const env = { ...environment, FX_PROVIDER: backend.id, FX_MODEL: FX_DEFAULT_MODEL_SLUG };
+  const platform = yield* HostProcess.Platform;
+  const env = mergeEnvironmentVariables(
+    environment,
+    { FX_PROVIDER: backend.id, FX_MODEL: FX_DEFAULT_MODEL_SLUG },
+    platform,
+  );
   const status = Option.getOrUndefined(
     Option.flatMap(yield* readFxCli(settings, ["status", "--json"], env), decodeFxStatus),
   );

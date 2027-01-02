@@ -15,33 +15,21 @@ import {
   decodePipelineStageChecksJson,
 } from "./gitLabMergeRequestJson.ts";
 
-function listJson(entries: ReadonlyArray<Record<string, unknown>>): string {
-  return JSON.stringify(
-    entries.map((entry) => ({
-      iid: 1,
-      title: "Add the merge requests page",
-      web_url: "https://gitlab.com/acme/web/-/merge_requests/1",
-      source_branch: "feat/page",
-      target_branch: "main",
-      created_at: "2026-07-01T00:00:00Z",
-      updated_at: "2026-07-02T00:00:00Z",
-      ...entry,
-    })),
-  );
-}
+const baseMr = {
+  iid: 1,
+  title: "Add the merge requests page",
+  web_url: "https://gitlab.com/acme/web/-/merge_requests/1",
+  source_branch: "feat/page",
+  target_branch: "main",
+  created_at: "2026-07-01T00:00:00Z",
+  updated_at: "2026-07-02T00:00:00Z",
+};
 
-function detailJson(entry: Record<string, unknown>): string {
-  return JSON.stringify({
-    iid: 1,
-    title: "Add the merge requests page",
-    web_url: "https://gitlab.com/acme/web/-/merge_requests/1",
-    source_branch: "feat/page",
-    target_branch: "main",
-    created_at: "2026-07-01T00:00:00Z",
-    updated_at: "2026-07-02T00:00:00Z",
-    ...entry,
-  });
-}
+const listJson = (entries: ReadonlyArray<Record<string, unknown>>): string =>
+  JSON.stringify(entries.map((entry) => ({ ...baseMr, ...entry })));
+
+const detailJson = (entry: Record<string, unknown>): string =>
+  JSON.stringify({ ...baseMr, ...entry });
 
 function expectSuccess<A>(result: Result.Result<A, unknown>): A {
   expect(Result.isSuccess(result)).toBe(true);
@@ -151,23 +139,15 @@ describe("decodeMergeRequestDetailJson", () => {
 });
 
 describe("decodePipelineStageChecksJson", () => {
-  function stagesJson(
-    stages: ReadonlyArray<Record<string, unknown> | null> | null,
-    hasNextPage = false,
-    projectId?: string,
-  ): string {
+  function stagesJson(stages: ReadonlyArray<Record<string, unknown> | null>): string {
     return JSON.stringify({
       data: {
         project: {
           mergeRequest: {
-            headPipeline:
-              stages === null
-                ? null
-                : {
-                    path: "/fork/web/-/pipelines/9",
-                    ...(projectId === undefined ? {} : { project: { id: projectId } }),
-                    stages: { nodes: stages, pageInfo: { hasNextPage } },
-                  },
+            headPipeline: {
+              path: "/fork/web/-/pipelines/9",
+              stages: { nodes: stages, pageInfo: { hasNextPage: false } },
+            },
           },
         },
       },
@@ -654,5 +634,13 @@ describe("decodeMergeRequestWatchFingerprintJson", () => {
     expect(read({ userNotesCount: 3 })?.remarks).not.toBe(base?.remarks);
     // A target branch moving on leaves merge_status at can_be_merged on fast-forward projects.
     expect(read({ detailedMergeStatus: "NEED_REBASE" })?.status).not.toBe(base?.status);
+  });
+
+  // GitLab leaves approvals out of userNotesCount and ONLY_COMMENTS notes, but activity reports them.
+  it("moves remarks when a reviewer approves or withdraws an approval", () => {
+    const approvedBy = (...usernames: ReadonlyArray<string>) =>
+      read({ approvedBy: { nodes: usernames.map((username) => ({ username })) } });
+
+    expect(approvedBy("reviewer")?.remarks).not.toBe(approvedBy()?.remarks);
   });
 });

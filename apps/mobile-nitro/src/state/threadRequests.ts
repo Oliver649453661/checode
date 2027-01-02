@@ -24,6 +24,7 @@ import type {
 } from "@cheche/contracts";
 import { Atom } from "effect/reactivity";
 
+import { appendUnsentAnswers } from "./composerDrafts.ts";
 import { appAtomRegistry } from "./registry.ts";
 import { environmentThreadDetails, threadEnvironment } from "./threads.ts";
 
@@ -40,8 +41,14 @@ export const respondingRequestsAtom = Atom.make<Readonly<Record<string, true>>>(
 );
 
 // Another device, an interrupt or the turn ending can resolve a request; its drafts go with it.
-onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds }) => {
+onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
   const drafts = appAtomRegistry.get(userInputDraftsAtom);
+  const answers = unansweredRequestIds.flatMap((id) =>
+    Object.values(drafts[userInputDraftKey(environmentId, threadId, id)] ?? {})
+      .map((answer) => answer.customAnswer?.trim() ?? "")
+      .filter(Boolean),
+  );
+  if (answers.length > 0) void appendUnsentAnswers(`${environmentId}:${threadId}`, answers);
   const pruned = pruneResolvedUserInputDrafts(drafts, environmentId, threadId, pendingRequestIds);
   if (pruned !== drafts) appAtomRegistry.set(userInputDraftsAtom, pruned);
 });

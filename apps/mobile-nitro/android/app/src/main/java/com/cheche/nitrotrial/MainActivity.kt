@@ -43,6 +43,11 @@ class MainActivity : NitroActivity() {
     return super.dispatchKeyEvent(event)
   }
 
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (!hasFocus) HybridCheUIKit.releaseJumpModifier()
+  }
+
   private fun isLaunchedFromHistory(intent: Intent?): Boolean =
     intent != null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
 

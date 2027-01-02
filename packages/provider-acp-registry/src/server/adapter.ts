@@ -25,11 +25,11 @@ import { readCustomModelEntries } from "@cheche/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@cheche/shared/nodeRuntime";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -51,7 +51,10 @@ import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.
 import * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
 import { makeAcpNativeLoggerFactory } from "@cheche/provider-acp/server/nativeLogging";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import {
+  mergeEnvironmentVariables,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import { makeProviderFailure } from "@cheche/provider-core/server/failure";
 import {
@@ -90,6 +93,21 @@ export interface AcpRegistryAdapterV2Options {
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
+// ACP added this error in schema-v1.36.0 (unstable), after the pinned schema.
+const ACP_QUOTA_EXCEEDED = -32003;
+// Without an offset the time would be read in the server's zone, and Date rolls February 30 into March.
+const hasQuotaReset = Schema.is(
+  Schema.Struct({
+    resetsAt: Schema.String.check(
+      Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i),
+      Schema.makeFilter((value) => {
+        const day = value.slice(0, 10);
+        return Option.exists(DateTime.make(day), (date) => DateTime.formatIsoDateUtc(date) === day);
+      }),
+    ),
+  }),
+);
+
 // Mistral Vibe's application rate-limit code, outside ACP.
 const MISTRAL_VIBE_RATE_LIMITED = -31001;
 
@@ -122,18 +140,18 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
 }
 
 export function acpRegistryPromptFailure(agentId: string, cause: unknown) {
+  if (!isAcpRequestError(cause)) return makeProviderFailure({ cause, class: "provider_error" });
+
+  const quotaExceeded = cause.code === ACP_QUOTA_EXCEEDED;
   return makeProviderFailure({
     cause,
-    ...(isAcpRequestError(cause)
-      ? {
-          message: cause.errorMessage,
-          code: String(cause.code),
-          class:
-            agentId === "mistral-vibe" && cause.code === MISTRAL_VIBE_RATE_LIMITED
-              ? ("usage_limit" as const)
-              : ("provider_error" as const),
-        }
-      : { class: "provider_error" as const }),
+    message: cause.errorMessage,
+    code: String(cause.code),
+    class:
+      quotaExceeded || (agentId === "mistral-vibe" && cause.code === MISTRAL_VIBE_RATE_LIMITED)
+        ? "usage_limit"
+        : "provider_error",
+    resetAt: quotaExceeded && hasQuotaReset(cause.data) ? cause.data.resetsAt : null,
   });
 }
 
@@ -146,7 +164,7 @@ function makeAcpRegistryRuntime(
   ): Effect.Effect<
     AcpSessionRuntime.AcpSessionRuntime["Service"],
     EffectAcpErrors.AcpError,
-    ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
+    ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   > =>
     Effect.gen(function* () {
       const { processEnvironment, ...runtimeInput } = input;
@@ -161,25 +179,21 @@ function makeAcpRegistryRuntime(
               }),
           ),
         );
-      const context = yield* Layer.build(
-        AcpSessionRuntime.layer({
-          ...runtimeInput,
-          spawn:
-            processEnvironment === undefined
-              ? resolved.spawn
-              : {
-                  ...resolved.spawn,
-                  env: { ...resolved.spawn.env, ...processEnvironment },
-                },
-          ...(options.settings.authMethodId ? { authMethodId: options.settings.authMethodId } : {}),
-          customModels: readCustomModelEntries(options.settings.customModels).map(
-            (entry) => entry.slug,
-          ),
-        }),
-      );
-      return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
-        Effect.provide(context),
-      );
+      const platform = yield* HostProcess.Platform;
+      return yield* AcpSessionRuntime.make({
+        ...runtimeInput,
+        spawn:
+          processEnvironment === undefined
+            ? resolved.spawn
+            : {
+                ...resolved.spawn,
+                env: mergeEnvironmentVariables(resolved.spawn.env, processEnvironment, platform),
+              },
+        ...(options.settings.authMethodId ? { authMethodId: options.settings.authMethodId } : {}),
+        customModels: readCustomModelEntries(options.settings.customModels).map(
+          (entry) => entry.slug,
+        ),
+      });
     });
 }
 
@@ -453,6 +467,7 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
   defaultConfig: (): AcpRegistrySettings => DEFAULT_ACP_REGISTRY_SETTINGS,
   create: Effect.fn("AcpRegistryAdapterV2Driver.create")(
     function* (input: ProviderAdapterDriverCreateInput<AcpRegistrySettings>) {
+      const host = yield* ProviderHost.ProviderHost;
       const hostEnvironment = yield* HostProcess.Environment;
       const selfInvocation = yield* resolveSelfInvocation();
       const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
@@ -460,7 +475,11 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
       return yield* makeAcpRegistryAdapterV2({
         instanceId: input.instanceId,
         settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+        environment: yield* resolveInAppProviderEnvironment(
+          host.paths.baseDir,
+          input.environment,
+          hostEnvironment,
+        ),
         selfInvocation,
         continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
         nativeLogging: (threadId) =>

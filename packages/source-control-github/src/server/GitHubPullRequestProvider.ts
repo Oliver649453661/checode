@@ -49,7 +49,7 @@ function withViewerRequested<T extends { readonly reviewRequestLogins: ReadonlyA
     : item;
 }
 
-const CAPABILITIES: PullRequestCapabilities = {
+const CAPABILITIES: PullRequestCapabilities & { readonly artifacts: boolean } = {
   diff: true,
   comment: true,
   actions: [...definition.changeRequestActions],
@@ -70,6 +70,7 @@ const CAPABILITIES: PullRequestCapabilities = {
   },
   reviewers: { request: true, listCandidates: true, searchCandidates: true },
   edit: { changeRequest: true, comment: true, maintainerEdits: true },
+  artifacts: true,
   stacks: true,
   stackActions: true,
   stackAutoMerge: true,
@@ -83,8 +84,6 @@ const CAPABILITIES: PullRequestCapabilities = {
 const UNAVAILABLE_REQUIREMENT = {
   missing:
     "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`.",
-  unauthenticated:
-    "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings → Source control & issues.",
 };
 
 /**
@@ -137,11 +136,18 @@ function gitHubProviderFailure(
       return { reason: "unauthenticated" };
     case "GitHubApiRateLimitError":
       return {
+        rateLimitResource: error.resource,
+        ...(error.rateLimitRecorded ? { rateLimitRecorded: true } : {}),
         reason: "rate-limited",
         ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
       };
     case "SourceControlRateLimitPausedError":
-      return { reason: "rate-limited", retryAt: error.retryAt };
+      return {
+        rateLimitResource: error.resource,
+        rateLimitRecorded: true,
+        reason: "rate-limited",
+        ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
+      };
     case "GitHubApiResponseError":
       return {
         reason: GitHubRequestPolicy.isForbiddenResponse(error) ? "forbidden" : "failed",
@@ -259,9 +265,10 @@ class SearchCoverage {
   constructor(
     host: string,
     repository: string,
+    credentialFingerprint: string,
     lookup: Effect.Effect<boolean, GitHubPullRequestApi.GitHubPullRequestApiError>,
   ) {
-    this.key = `${host.toLowerCase()}\n${repository.trim().toLowerCase()}`;
+    this.key = `${host.toLowerCase()}\n${repository.trim().toLowerCase()}\n${credentialFingerprint}`;
     this.lookup = lookup;
   }
 
@@ -278,6 +285,19 @@ const rendersEmpty = (body: string): boolean =>
 
 export const make = Effect.gen(function* () {
   const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+  const policy = yield* GitHubRequestPolicy.GitHubRequestPolicy;
+  const credentialFingerprintOf = Effect.fn("GitHubPullRequestProvider.credentialFingerprintOf")(
+    function* (host: string) {
+      const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
+      if (pinned !== null) return pinned.credentialFingerprint;
+      const scope = yield* SourceControlRateLimit.CredentialScope;
+      if (scope !== "") return scope;
+      return yield* policy.credential(host).pipe(
+        Effect.map((held) => held.fingerprint),
+        Effect.orElseSucceed(() => ""),
+      );
+    },
+  );
 
   // GitHub does not index every repository for search: a renamed one answers for its old name
   // with silence rather than with an error. Where search has any pull request for a repository it
@@ -290,10 +310,12 @@ export const make = Effect.gen(function* () {
   const coverageOf = (
     input: Parameters<NonNullable<PullRequestProviderApi["listChangeRequestsAcross"]>>[0],
     repository: string,
+    credentialFingerprint: string,
   ) =>
     new SearchCoverage(
       input.host,
       repository,
+      credentialFingerprint,
       Effect.suspend(() =>
         cli.searchPullRequests({
           cwd: input.cwd,
@@ -310,10 +332,12 @@ export const make = Effect.gen(function* () {
     input: Parameters<NonNullable<PullRequestProviderApi["listChangeRequestsAcross"]>>[0],
     batch: GitHubPullRequestApi.GitHubPullRequestSearchBatch,
   ) {
+    const credentialFingerprint = yield* credentialFingerprintOf(input.host);
     // A repository a page has rows for is covered without asking.
     yield* Effect.forEach(
       batch.items,
-      (item) => Cache.set(searchCoverage, coverageOf(input, item.repository), true),
+      (item) =>
+        Cache.set(searchCoverage, coverageOf(input, item.repository, credentialFingerprint), true),
       { discard: true },
     );
     const answered = new Set(batch.items.map((item) => item.repository.trim().toLowerCase()));
@@ -327,7 +351,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.filter(
       silent,
       (repository) =>
-        Cache.get(searchCoverage, coverageOf(input, repository)).pipe(
+        Cache.get(searchCoverage, coverageOf(input, repository, credentialFingerprint)).pipe(
           Effect.map((covered) => !covered),
           Effect.orElseSucceed(() => true),
         ),
@@ -408,49 +432,81 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const provider: PullRequestProviderApi = {
+  const asRepository = (input: {
+    readonly host: string;
+    readonly repository?: string | undefined;
+  }) => ({ host: input.host, repository: input.repository?.trim() || null });
+
+  const provider = {
     kind: SourceControlProviderKind.make("github"),
     capabilities: CAPABILITIES,
     unavailableRequirement: UNAVAILABLE_REQUIREMENT,
     readsPublicHostWithoutCheckout: true,
     batchesReads: true,
     mergeMessageRewrite: removeAgentCredits,
+    // Repositories read with one credential share a viewer and batched reads.
+    credentialScope: ({ host, repository }) => policy.credentialScope(host, repository),
     getRoutingIdentity: (input) =>
-      cli.getRoutingIdentity(input).pipe(Effect.mapError(fail("routeIdentity"))),
+      policy
+        .withRepositoryAccount(asRepository(input), cli.getRoutingIdentity(input))
+        .pipe(Effect.mapError(fail("routeIdentity"))),
     withVerifiedCredential: (input, use) =>
-      cli
-        .withVerifiedCredential(input, (identity) => use(identity).pipe(Effect.result))
+      policy
+        .withRepositoryAccount(
+          asRepository(input),
+          cli.withVerifiedCredential(input, (identity) => use(identity).pipe(Effect.result)),
+        )
         .pipe(Effect.mapError(fail("routeIdentity")), Effect.flatMap(Effect.fromResult)),
 
     getViewer: (input) =>
-      cli
-        .getViewerLogin({ cwd: input.cwd, host: input.host ?? "github.com" })
+      policy
+        .withRepositoryAccount(
+          asRepository({ host: input.host ?? "github.com", repository: input.repository }),
+          cli.getViewerLogin({ cwd: input.cwd, host: input.host ?? "github.com" }),
+        )
         .pipe(Effect.mapError(fail("getViewer"))),
 
     listChangeRequests: (input) =>
-      cli
-        .listPullRequests({
-          cwd: input.cwd,
-          repository: input.repository,
-          host: input.host,
-          state: input.state,
-          involvement: input.involvement,
-          viewer: input.viewer,
-          limit: input.limit,
-          query: input.query,
-          cursor: input.cursor,
-          filters: input.filters,
-        })
-        .pipe(
-          Effect.mapError(fail("listChangeRequests")),
-          Effect.map((page) => ({
-            ...page,
-            items: page.items.map((item) => ({
-              ...(page.continues ? withViewerRequested(item, input) : item),
-              author: withAvatar(item.author, new Map<string, string>(), input.host),
-            })),
-          })),
+      credentialFingerprintOf(input.host).pipe(
+        Effect.flatMap((credentialFingerprint) =>
+          cli.listPullRequests({
+            cwd: input.cwd,
+            repository: input.repository,
+            host: input.host,
+            state: input.state,
+            involvement: input.involvement,
+            viewer: input.viewer,
+            limit: input.limit,
+            query: input.query,
+            cursor: input.cursor,
+            filters: input.filters,
+            searchCovers: Cache.get(
+              searchCoverage,
+              coverageOf(
+                {
+                  cwd: input.cwd,
+                  host: input.host,
+                  repositories: [input.repository],
+                  state: input.state,
+                  involvement: input.involvement,
+                  viewer: input.viewer,
+                  limit: input.limit,
+                },
+                input.repository,
+                credentialFingerprint,
+              ),
+            ),
+          }),
         ),
+        Effect.mapError(fail("listChangeRequests")),
+        Effect.map((page) => ({
+          ...page,
+          items: page.items.map((item) => ({
+            ...(page.continues ? withViewerRequested(item, input) : item),
+            author: withAvatar(item.author, new Map<string, string>(), input.host),
+          })),
+        })),
+      ),
 
     listChangeRequestsAcross: (input) =>
       cli
@@ -479,6 +535,8 @@ export const make = Effect.gen(function* () {
             })),
           ),
         ),
+
+    forgetListedChangeRequests: cli.forgetPullRequestLists,
 
     listChangeRequestStats: (input) =>
       cli
@@ -557,6 +615,8 @@ export const make = Effect.gen(function* () {
         Effect.mapError(fail("getChangeRequest")),
       ),
 
+    getChangeRequestArtifacts: (input) =>
+      cli.getPullRequestArtifacts(input).pipe(Effect.mapError(fail("getChangeRequestArtifacts"))),
     getChangeRequestActivity: (input) => {
       const threadRead = cli.listReviewThreadComments(input).pipe(
         Effect.catchIf(
@@ -577,7 +637,6 @@ export const make = Effect.gen(function* () {
               reviewers: [],
               avatarsByLogin: new Map<string, string>(),
               botLogins: new Set<string>(),
-              commits: [],
               viewer: { canUpdate: true, didAuthor: false },
             }),
         ),
@@ -587,15 +646,6 @@ export const make = Effect.gen(function* () {
       }).pipe(
         Effect.mapError(fail("getChangeRequestActivity")),
         Effect.map(([pullRequest, reviewThreads]): ProviderChangeRequestActivity => {
-          const commitStats = new Map(
-            pullRequest.commits.map(({ oid, additions, deletions, changedFiles }) => [
-              oid,
-              {
-                ...(additions === undefined ? {} : { additions, deletions }),
-                ...(changedFiles === undefined ? {} : { changedFiles }),
-              },
-            ]),
-          );
           return {
             author: withAvatar(
               pullRequest.author,
@@ -605,12 +655,8 @@ export const make = Effect.gen(function* () {
             ),
             reviewers: reviewThreads.reviewers,
             reactions: reviewThreads.reactions,
-            commits: (reviewThreads.commits.length > 0
-              ? reviewThreads.commits
-              : pullRequest.commits
-            ).map((commit) => ({
+            commits: pullRequest.commits.map((commit) => ({
               ...commit,
-              ...commitStats.get(commit.oid),
               authors: commit.authors?.map(
                 (author) =>
                   withAvatar(
@@ -637,7 +683,7 @@ export const make = Effect.gen(function* () {
                   input.host,
                   reviewThreads.botLogins,
                 ),
-                reactions: comment.reactions ?? reviewThreads.reactionsById.get(comment.id) ?? [],
+                reactions: reviewThreads.reactionsById.get(comment.id) ?? comment.reactions ?? [],
                 editedAt: reviewThreads.editedAtById.get(comment.id) ?? comment.editedAt ?? null,
               }))
               .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
@@ -648,6 +694,7 @@ export const make = Effect.gen(function* () {
               ...thread,
               comments: thread.comments.map((comment) => ({
                 ...comment,
+                reactions: reviewThreads.reactionsById.get(comment.id) ?? comment.reactions,
                 author: withAvatar(
                   comment.author,
                   reviewThreads.avatarsByLogin,
@@ -836,7 +883,69 @@ export const make = Effect.gen(function* () {
           resolved: input.resolved,
         })
         .pipe(Effect.mapError(fail("setThreadResolution"))),
-  };
+  } satisfies PullRequestProviderApi;
 
-  return provider;
+  // Batched callers group by credentialScope, so every repository shares the first one's account.
+  const owned =
+    <I extends { readonly host: string }, A>(
+      call: (input: I) => Effect.Effect<A, PullRequestProviderError>,
+      repositoryOf: (input: I) => string | undefined,
+    ) =>
+    (input: I) =>
+      policy.withRepositoryAccount(
+        asRepository({ host: input.host, repository: repositoryOf(input) }),
+        call(input),
+      );
+  const inRepository =
+    <I extends ProviderRepositoryRef, Args extends ReadonlyArray<unknown>, A>(
+      call: (input: I, ...args: Args) => Effect.Effect<A, PullRequestProviderError>,
+    ) =>
+    (input: I, ...args: Args) =>
+      policy.withRepositoryAccount(asRepository(input), call(input, ...args));
+
+  const scoped: PullRequestProviderApi = {
+    ...provider,
+    listChangeRequests: inRepository(provider.listChangeRequests),
+    listChangeRequestsAcross: owned(
+      provider.listChangeRequestsAcross,
+      (input) => input.repositories[0],
+    ),
+    listChangeRequestStats: owned(
+      provider.listChangeRequestStats,
+      (input) => input.changeRequests[0]?.repository,
+    ),
+    getChangeRequestSummary: inRepository(provider.getChangeRequestSummary),
+    getChangeRequestStack: inRepository(provider.getChangeRequestStack),
+    getChangeRequestArtifacts: inRepository(provider.getChangeRequestArtifacts),
+    getChangeRequestWatchFingerprint: inRepository(provider.getChangeRequestWatchFingerprint),
+    getChangeRequestPreview: inRepository(provider.getChangeRequestPreview),
+    getChangeRequestChecks: inRepository(provider.getChangeRequestChecks),
+    getChangeRequest: inRepository(provider.getChangeRequest),
+    getChangeRequestActivity: inRepository(provider.getChangeRequestActivity),
+    getReviewThreadComments: inRepository(provider.getReviewThreadComments),
+    getViewerPermissions: inRepository(provider.getViewerPermissions),
+    getDiff: inRepository(provider.getDiff),
+    getDiffFileContents: inRepository(provider.getDiffFileContents),
+    getFilesViewed: inRepository(provider.getFilesViewed),
+    getFileStats: inRepository(provider.getFileStats),
+    setFilesViewed: inRepository(provider.setFilesViewed),
+    listReviewerCandidates: inRepository(provider.listReviewerCandidates),
+    setReviewerRequest: inRepository(provider.setReviewerRequest),
+    listLabelCandidates: inRepository(provider.listLabelCandidates),
+    listRepositoryLabels: inRepository(provider.listRepositoryLabels),
+    searchRepositoryAuthors: inRepository(provider.searchRepositoryAuthors),
+    searchRepositoryReferences: inRepository(provider.searchRepositoryReferences),
+    setLabels: inRepository(provider.setLabels),
+    runAction: inRepository(provider.runAction),
+    getCheckLogs: inRepository(provider.getCheckLogs),
+    rerunChecks: inRepository(provider.rerunChecks),
+    updateChangeRequest: inRepository(provider.updateChangeRequest),
+    comment: inRepository(provider.comment),
+    updateComment: inRepository(provider.updateComment),
+    submitReview: inRepository(provider.submitReview),
+    replyToThread: inRepository(provider.replyToThread),
+    setReaction: inRepository(provider.setReaction),
+    setThreadResolution: inRepository(provider.setThreadResolution),
+  };
+  return scoped;
 });

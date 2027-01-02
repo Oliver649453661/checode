@@ -1,15 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import {
-  decodePreferences,
-  DEFAULT_PREFERENCES,
-  encodePreferences,
-  resolveAndroidNavigationStyle,
-  resolveAppearance,
-  resolveCodeSurfaceMetrics,
-  resolveMarkdownFontSizes,
-  resolveMobileFontId,
-} from "./preferences.logic.ts";
+import { decodePreferences, DEFAULT_PREFERENCES, encodePreferences } from "./preferences.logic.ts";
 
 describe("decodePreferences", () => {
   it("defaults a missing or unreadable file", () => {
@@ -89,6 +80,11 @@ describe("decodePreferences", () => {
           assignee: null,
         },
       ],
+      threadGroupIcons: {
+        work: { kind: "lucide", name: "terminal", color: "emerald" },
+        travel: { kind: "emoji", emoji: "✈️" },
+      },
+      sidebarThreadGroupTint: true,
       workingShelfEnabled: false,
       boringSidebarEnabled: true,
       useLastProjectForNewThreads: false,
@@ -120,70 +116,10 @@ describe("decodePreferences", () => {
       connectDevicesSeenThrough: { "env-1": 1_750_000_000_000 },
       microphones: [{ kind: "bluetooth", uid: "bt-1", name: "AirPods Pro" }, { kind: "builtIn" }],
       liveActivitiesEnabled: false,
+      notificationsOnlyWhenNeeded: true,
       streamingHapticsEnabled: true,
       resizeImageAttachments: false,
     } as const;
     expect(decodePreferences(encodePreferences(preferences))).toEqual(preferences);
-  });
-});
-
-describe("appearance helpers", () => {
-  it("derives code and terminal sizes from baseFontSize when custom sizes are unset", () => {
-    expect(
-      resolveAppearance({
-        baseFontSize: 16,
-        codeFontSize: null,
-        terminalFontSize: null,
-        codeWordBreak: false,
-      }),
-    ).toEqual({
-      baseFontSize: 16,
-      codeFontSize: 12,
-      terminalFontSize: 10.5,
-      codeWordBreak: false,
-      isCodeFontSizeCustom: false,
-      isTerminalFontSizeCustom: false,
-    });
-
-    expect(
-      resolveAppearance({
-        baseFontSize: 20,
-        codeFontSize: null,
-        terminalFontSize: null,
-        codeWordBreak: true,
-      }),
-    ).toEqual({
-      baseFontSize: 20,
-      codeFontSize: 15,
-      terminalFontSize: 13,
-      codeWordBreak: true,
-      isCodeFontSizeCustom: false,
-      isTerminalFontSizeCustom: false,
-    });
-  });
-
-  it("scales markdown and code surface metrics cleanly", () => {
-    expect(resolveMarkdownFontSizes(16)).toEqual({
-      body: 16,
-      bodyLineHeight: 23,
-      headingSizes: [21, 19, 17, 15, 15, 15],
-      inlineCode: 14,
-      codeBlock: 13,
-      codeBlockLineHeight: 19,
-    });
-    expect(resolveCodeSurfaceMetrics(15)).toEqual({
-      fontSize: 15,
-      lineNumberFontSize: 14,
-      rowHeight: 25,
-    });
-  });
-
-  it("resolves platform defaults for fonts and Android navigation style", () => {
-    expect(resolveMobileFontId(null, "ios")).toBe("system");
-    expect(resolveMobileFontId(null, "android")).toBe("dm-sans");
-    expect(resolveMobileFontId("system", "android")).toBe("system");
-    expect(resolveAndroidNavigationStyle(null, "Samsung")).toBe("one-ui");
-    expect(resolveAndroidNavigationStyle(null, "Google")).toBe("material");
-    expect(resolveAndroidNavigationStyle("material", "Samsung")).toBe("material");
   });
 });

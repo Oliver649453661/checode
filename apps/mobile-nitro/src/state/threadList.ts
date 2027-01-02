@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { deadlineStore, minuteTick } from "@cheche/client-runtime/clock";
 import { enabledEnvironmentIds } from "@cheche/client-runtime/state/connections";
-import { createOrchestrationEnvironmentAtoms } from "@cheche/client-runtime/state/orchestration";
 import { createEnvironmentSummaryAtoms } from "@cheche/client-runtime/state/presentation";
 import {
   createEnvironmentServerConfigsAtom,
@@ -30,8 +29,8 @@ import { normalizeThreadSearchQuery } from "@cheche/shared/String";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
-import { connectionAtomRuntime } from "../connection/runtime.ts";
 import { environmentCatalog, environmentPresentations, environmentShell } from "./environments.ts";
+import { orchestrationEnvironment } from "./orchestration.ts";
 import { environmentSession, serverEnvironment, sessionHasScope } from "./server.ts";
 
 export interface OperateScopeState {
@@ -115,10 +114,6 @@ export const workspaceStateAtom = Atom.make((get) =>
     hasSyncingConnectedEnvironment: get(hasSyncingConnectedEnvironmentAtom),
   }),
 ).pipe(Atom.withLabel("nitro:workspace-state"));
-
-const orchestrationEnvironment = createOrchestrationEnvironmentAtoms(connectionAtomRuntime, {
-  shellState: environmentShell.stateValueAtom,
-});
 
 const threadSearch = createThreadSearchResultsAtomFamily({
   getSearchAtom: (environmentId, input) =>

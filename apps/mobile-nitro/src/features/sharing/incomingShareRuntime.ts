@@ -12,10 +12,11 @@ import { chePlatform } from "../../platform/native.ts";
 import { addSharedAttachmentFiles } from "../../state/composerAttachments.ts";
 import { readComposerDraft, waitForComposerDraftsLoaded } from "../../state/composerDrafts.ts";
 import { environmentCatalog } from "../../state/environments.ts";
-import { beginNewChat, newChatDraftAtom } from "../../state/newChat.ts";
+import { beginNewChat, newChatDraftAtom, newChatSent, updateNewChat } from "../../state/newChat.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentProjects } from "../../state/threads.ts";
 import { chooseOption, showAlert } from "../../ui/uikit.ts";
+import { newChatTargetsAtom } from "../newChat/newChatContext.ts";
 import { queueComposerDraft } from "../thread/Composer.tsx";
 import {
   mergeSharedText,
@@ -33,10 +34,24 @@ let waitingForTarget: ParsedIncomingShare | null = null;
 
 function resolveNewChatEnvironmentId(): EnvironmentId | null {
   const draft = appAtomRegistry.get(newChatDraftAtom);
+  const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
+  const targets = appAtomRegistry.get(newChatTargetsAtom);
+  if (targets.length > 0) {
+    const targetById = new Map(targets.map((entry) => [entry.environmentId, entry]));
+    const defaultTargets = [...catalog.entries.keys()].flatMap((id) => {
+      const entry = targetById.get(id);
+      return entry !== undefined ? [entry] : [];
+    });
+    const orderedTargets = defaultTargets.length > 0 ? defaultTargets : targets;
+    const target =
+      (draft?.environmentId ? targetById.get(draft.environmentId) : undefined) ??
+      orderedTargets.find((entry) => entry.connected) ??
+      orderedTargets[0];
+    if (target !== undefined) return target.environmentId;
+  }
   if (draft?.environmentId) return draft.environmentId;
   const firstProject = appAtomRegistry.get(environmentProjects.projectsAtom)[0];
   if (firstProject) return firstProject.environmentId;
-  const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
   const firstEntry = catalog.entries.values().next().value;
   return firstEntry?.target.environmentId ?? null;
 }
@@ -81,15 +96,41 @@ async function presentShare(share: ParsedIncomingShare): Promise<boolean> {
     if (choice < 0) return false;
   }
 
+  const sending = activeRoute.name === "NewChat" ? appAtomRegistry.get(newChatDraftAtom) : null;
+  // A share that arrives mid-send goes to the next draft, not the thread being sent.
+  if (sending !== null) await newChatSent(sending.threadId);
   let draft = appAtomRegistry.get(newChatDraftAtom);
-  if (activeRoute.name !== "NewChat" || draft === null) {
+  const sentDraftReplaced =
+    sending !== null && draft !== null && draft.threadId !== sending.threadId;
+  const needsFreshDraft =
+    appAtomRegistry.get(activeNavigationRouteAtom).name !== "NewChat" || draft === null;
+  if (needsFreshDraft) {
     beginNewChat();
+    draft = appAtomRegistry.get(newChatDraftAtom);
+  }
+  // Keep the environment the sent draft was on when the replacement draft left it unset.
+  if (
+    (needsFreshDraft || sentDraftReplaced) &&
+    sending?.environmentId &&
+    draft?.environmentId === null
+  ) {
+    updateNewChat({ environmentId: sending.environmentId });
     draft = appAtomRegistry.get(newChatDraftAtom);
   }
   const environmentId = resolveNewChatEnvironmentId();
   if (draft === null || environmentId === null) {
     openNewChatWithDraft();
     return false;
+  }
+  if (draft.environmentId === null) {
+    updateNewChat({ environmentId });
+  } else if (draft.environmentId !== environmentId) {
+    updateNewChat({
+      environmentId,
+      projectId: null,
+      baseBranch: null,
+      repositories: null,
+    });
   }
 
   openNewChatWithDraft();

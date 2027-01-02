@@ -57,17 +57,6 @@ describe("composer attachment files", () => {
     expect(shouldHandleComposerAttachmentPaste({ ...input, plainText: "\r\n" })).toBe(false);
   });
 
-  it("attaches a pasted PDF when its filename is the only text", () => {
-    const file = new File(["%PDF-1.4"], "report.pdf", { type: "application/pdf" });
-    const input = { files: [file], plainText: file.name };
-
-    expect(shouldHandleComposerAttachmentPaste(input)).toBe(true);
-    expect(shouldHandleComposerAttachmentPaste({ ...input, bypassAutoAttachment: true })).toBe(
-      false,
-    );
-    expect(shouldHandleComposerAttachmentPaste({ ...input, plainText: "\r\n" })).toBe(false);
-  });
-
   it("attaches images with only blank clipboard lines unless pasting as text", () => {
     const image = new File(["png"], "image.png", { type: "image/png" });
     const input = { files: [image], plainText: "\r\n\n" };

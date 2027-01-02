@@ -300,22 +300,25 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
       operation: string,
       assignees: ReadonlyArray<string>,
     ): Effect.Effect<ReadonlyArray<number>, IssueTrackerError> =>
-      Effect.forEach(assignees, (assignee) =>
-        /^[1-9]\d*$/.test(assignee)
-          ? Effect.succeed(Number(assignee))
-          : read({
-              cwd: input.cwd,
-              host: input.host,
-              operation,
-              path: `users?${query([["username", assignee]])}`,
-              decode: decodeUserIdsJson,
-            }).pipe(
-              Effect.flatMap(([id]) =>
-                id === undefined
-                  ? Effect.fail(refused(operation, `GitLab has no user named ${assignee}.`))
-                  : Effect.succeed(id),
+      Effect.forEach(
+        assignees,
+        (assignee) =>
+          /^[1-9]\d*$/.test(assignee)
+            ? Effect.succeed(Number(assignee))
+            : read({
+                cwd: input.cwd,
+                host: input.host,
+                operation,
+                path: `users?${query([["username", assignee]])}`,
+                decode: decodeUserIdsJson,
+              }).pipe(
+                Effect.flatMap(([id]) =>
+                  id === undefined
+                    ? Effect.fail(refused(operation, `GitLab has no user named ${assignee}.`))
+                    : Effect.succeed(id),
+                ),
               ),
-            ),
+        { concurrency: 4 },
       );
 
     const paged = (path: string, page: number) =>
@@ -448,6 +451,7 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
           return yield* refused("listIssues", "The cursor was not one GitLab handed out.");
         }
         const perPage = Math.min(Math.max(input.limit, 1), PAGE_SIZE);
+        const iid = GitLabCli.referenceIid(input.query, "#");
         const text = input.query?.trim() ?? "";
         const alsoAssignedTo =
           input.involvement === "assigned" && input.assignee !== undefined
@@ -462,7 +466,11 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
             ...involvementParams(input),
             // GitLab's own `search` matches title and description, URL-encoded like every other
             // value here, so no text in it can become a parameter of its own.
-            ...(text.length === 0 ? [] : [["search", text] as const]),
+            ...(iid !== undefined
+              ? [["iids[]", iid] as const]
+              : text.length === 0
+                ? []
+                : [["search", text] as const]),
             ...(input.labels === undefined || input.labels.length === 0
               ? []
               : [["labels", input.labels.join(",")] as const]),

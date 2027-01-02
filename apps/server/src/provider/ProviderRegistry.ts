@@ -37,6 +37,7 @@ import * as ModelManifest from "./ModelManifest.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell, refreshWindowsPath } from "../os-jank.ts";
+import { refreshWindowsSystemProxy } from "../outboundHttp.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import {
@@ -391,7 +392,10 @@ export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,
   nextProvider: ServerProvider,
 ): ServerProvider => {
-  if (!previousProvider) {
+  if (
+    !previousProvider ||
+    previousProvider.auth.subscriptionSharing !== nextProvider.auth.subscriptionSharing
+  ) {
     return nextProvider;
   }
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
@@ -447,10 +451,31 @@ export const mergeProviderSnapshot = (
   };
 };
 
+const stripVolatileProviderTimestamps = (
+  provider: ServerProvider,
+): Omit<ServerProvider, "checkedAt"> => {
+  const { checkedAt: _checkedAt, ...rest } = provider;
+  return rest;
+};
+
+const hasProviderChangedSemantically = (
+  previousProvider: ServerProvider | undefined,
+  nextProvider: ServerProvider,
+): boolean =>
+  previousProvider === undefined ||
+  !Equal.equals(
+    stripVolatileProviderTimestamps(previousProvider),
+    stripVolatileProviderTimestamps(nextProvider),
+  );
+
 const haveProvidersChanged = (
   previousProviders: ReadonlyArray<ServerProvider>,
   nextProviders: ReadonlyArray<ServerProvider>,
-): boolean => !Equal.equals(previousProviders, nextProviders);
+): boolean =>
+  previousProviders.length !== nextProviders.length ||
+  nextProviders.some((next, index) =>
+    hasProviderChangedSemantically(previousProviders[index], next),
+  );
 
 const correlateSnapshotWithSource = (
   source: ProviderSnapshotSource,
@@ -667,9 +692,10 @@ export const layer = Layer.effect(
       const [previousProviders, providers, providersToPersist] = yield* Ref.modify(
         providersRef,
         (previousProviders) => {
-          const mergedProviders = new Map(
+          const previousByInstance = new Map(
             previousProviders.map((provider) => [snapshotInstanceKey(provider), provider] as const),
           );
+          const mergedProviders = new Map(previousByInstance);
           const updatedKeys = new Set<ProviderInstanceId>();
 
           for (const provider of nextProvidersWithUpdateState) {
@@ -688,9 +714,13 @@ export const layer = Layer.effect(
               classifyCompatibility(provider, manifest),
             ),
           );
-          const providersToPersist = providers.filter((provider) =>
-            updatedKeys.has(snapshotInstanceKey(provider)),
-          );
+          const providersToPersist = providers.filter((provider) => {
+            const key = snapshotInstanceKey(provider);
+            return (
+              updatedKeys.has(key) &&
+              hasProviderChangedSemantically(previousByInstance.get(key), provider)
+            );
+          });
           return [[previousProviders, providers, providersToPersist] as const, providers];
         },
       );
@@ -858,10 +888,18 @@ export const layer = Layer.effect(
         .getInstance(instance.instanceId)
         .pipe(Effect.map((current) => current === instance));
 
-    const refreshOneSource = Effect.fn("refreshOneSource")(function* (instance: ProviderInstance) {
+    const refreshOneSource = Effect.fn("refreshOneSource")(function* (
+      instance: ProviderInstance,
+      options?: { readonly skipMaintenanceRefresh?: boolean },
+    ) {
       const providerSource = buildSnapshotSource(instance);
       // Enrichment can publish a newer snapshot before refresh returns its pre-enrichment probe.
-      const probe = yield* providerSource.refresh.pipe(
+      const refreshEffect =
+        options?.skipMaintenanceRefresh === true &&
+        instance.snapshot.refreshAfterMaintenance !== undefined
+          ? instance.snapshot.refreshAfterMaintenance
+          : providerSource.refresh;
+      const probe = yield* refreshEffect.pipe(
         Effect.andThen(providerSource.getSnapshot),
         Effect.exit,
       );
@@ -884,25 +922,39 @@ export const layer = Layer.effect(
     const readHostPath = () => hostEnvironment.PATH ?? hostEnvironment.Path ?? hostEnvironment.path;
     const lastHostPathRef = yield* Ref.make(readHostPath());
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const hostPlatform = yield* HostProcess.Platform;
+    const hostArch = yield* HostProcess.Architecture;
     const refreshHostPath = yield* refreshWindowsPath().pipe(
       Effect.andThen(refreshPathFromLoginShell()),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.andThen(
         Effect.suspend(() => {
           const path = readHostPath();
-          return Ref.getAndSet(lastHostPathRef, path).pipe(Effect.map((last) => last !== path));
+          const proxyChanged = refreshWindowsSystemProxy({
+            platform: hostPlatform,
+            arch: hostArch,
+            env: hostEnvironment,
+          });
+          return Ref.getAndSet(lastHostPathRef, path).pipe(
+            Effect.map((last) => ({ pathChanged: last !== path, proxyChanged })),
+          );
         }),
       ),
-      Effect.flatMap((changed) =>
-        changed
+      Effect.flatMap(({ pathChanged, proxyChanged }) =>
+        pathChanged || proxyChanged
           ? Ref.get(providersRef).pipe(
-              Effect.flatMap((providers) =>
-                instanceRegistryMutator.rebuild(
-                  providers
-                    .filter((provider) => provider.enabled && !provider.installed)
-                    .map((provider) => provider.instanceId),
-                ),
-              ),
+              Effect.flatMap((providers) => {
+                const toRebuild = providers
+                  .filter(
+                    (provider) =>
+                      provider.enabled &&
+                      (!provider.installed || (proxyChanged && provider.status !== "ready")),
+                  )
+                  .map((provider) => provider.instanceId);
+                return toRebuild.length > 0
+                  ? instanceRegistryMutator.rebuild(toRebuild)
+                  : Effect.void;
+              }),
             )
           : Effect.void,
       ),
@@ -1120,7 +1172,7 @@ export const layer = Layer.effect(
       yield* Effect.forEach(
         instances.filter((instance) => !failedInstances.has(instance.instanceId)),
         (instance) =>
-          refreshOneSource(instance).pipe(
+          refreshOneSource(instance, { skipMaintenanceRefresh: true }).pipe(
             Effect.catchCause((cause) => recoverInstanceFailure(instance.instanceId, cause)),
           ),
         { concurrency: "unbounded", discard: true },

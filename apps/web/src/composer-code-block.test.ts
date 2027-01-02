@@ -97,17 +97,21 @@ describe("exitCodeBlockOnClosingFence", () => {
 });
 
 describe("indentCodeBlock", () => {
-  it("indents every line a selection touches", () => {
-    const editor = codeEditor("one\ntwo\nthree", { from: 1, to: 9 });
-    indentCodeBlock(editor.state, "in", (tr) => editor.view.dispatch(tr));
-    expect(textOf(editor)).toBe("  one\n  two\n  three");
-  });
-
-  it("outdents every line a selection touches", () => {
-    const editor = codeEditor("  one\n  two", { from: 2, to: 9 });
-    indentCodeBlock(editor.state, "out", (tr) => editor.view.dispatch(tr));
-    expect(textOf(editor)).toBe("one\ntwo");
-  });
+  it.each([
+    ["one\ntwo\nthree", 1, 9, "in", "  one\n  two\n  three", 3, 15],
+    ["  one\n  two", 2, 9, "out", "one\ntwo", 0, 5],
+    ["  a\n  b", 2, 5, "out", "a\nb", 0, 2],
+    ["one\ntwo", 7, 0, "in", "  one\n  two", 11, 2],
+  ] as const)(
+    "maps selection endpoints when shifting %j from %i to %i %s",
+    (code, anchor, head, direction, expected, nextAnchor, nextHead) => {
+      const editor = codeEditor(code, { from: anchor, to: head });
+      indentCodeBlock(editor.state, direction, (tr) => editor.view.dispatch(tr));
+      expect(textOf(editor)).toBe(expected);
+      expect(editor.state.selection.anchor - 1).toBe(nextAnchor);
+      expect(editor.state.selection.head - 1).toBe(nextHead);
+    },
+  );
 
   it.each([
     ["LF", "```\na\n\nb\n```", "```\n  a\n\n  b\n```"],
@@ -130,20 +134,6 @@ describe("indentCodeBlock", () => {
     expect(indentCodeBlock(editor.state, "out", (tr) => editor.view.dispatch(tr))).toBe(true);
     expect(textOf(editor)).toBe("one\ntwo");
   });
-
-  it.each([
-    ["  a\n  b", 2, 5, "out", "a\nb", 0, 2],
-    ["one\ntwo", 7, 0, "in", "  one\n  two", 11, 2],
-  ] as const)(
-    "maps selection endpoints when shifting %j from %i to %i %s",
-    (code, anchor, head, direction, expected, nextAnchor, nextHead) => {
-      const editor = codeEditor(code, { from: anchor, to: head });
-      indentCodeBlock(editor.state, direction, (tr) => editor.view.dispatch(tr));
-      expect(textOf(editor)).toBe(expected);
-      expect(editor.state.selection.anchor - 1).toBe(nextAnchor);
-      expect(editor.state.selection.head - 1).toBe(nextHead);
-    },
-  );
 });
 
 describe("convertCodeFenceOnEnter", () => {

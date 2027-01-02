@@ -35,6 +35,7 @@ import * as Ndjson from "effect/encoding/Ndjson";
 
 import { eventVersion as messageVersion } from "./NativeTelemetryClient.ts";
 import * as ServerConfig from "../config.ts";
+import { LauncherLossTrigger } from "../launcherWatch.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
 
@@ -285,6 +286,14 @@ const isProtocolMismatch = Schema.is(DesktopTelemetryProtocolMismatch);
 const isDecodeFailed = Schema.is(DesktopTelemetryDecodeFailed);
 const isStreamFailed = Schema.is(DesktopTelemetryStreamFailed);
 
+function isPipeClosedCause(cause: unknown): boolean {
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause
+      ? (cause as { readonly code?: unknown }).code
+      : undefined;
+  return code === "ECONNRESET" || code === "EPIPE" || code === "EOF";
+}
+
 function isDesktopTelemetryContactStale(
   lastContactAtMs: Option.Option<number>,
   nowMs: number,
@@ -312,9 +321,7 @@ function initialDesktopTelemetryContactAt(
   return desktopTelemetryFd === undefined ? Option.none() : Option.some(nowMs);
 }
 
-const recordDesktopTelemetrySampleHealth = Effect.fn(
-  "resourceTelemetry.desktopTelemetryReceiver.recordSampleHealth",
-)(function* (
+const recordDesktopTelemetrySampleHealth = Effect.fnUntraced(function* (
   health: Ref.Ref<DesktopTelemetryReceiverHealth>,
   healthChanges: PubSub.PubSub<DesktopTelemetryReceiverHealth>,
   sampledAt: DateTime.Utc,
@@ -423,6 +430,7 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
   const config = yield* ServerConfig.ServerConfig;
   const environment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
+  const notifyLauncherLoss = yield* LauncherLossTrigger;
   const shellEnvironment = yield* makeDesktopShellEnvironmentUpdates(environment, platform);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const latest = yield* Ref.make(Option.none<DesktopHostTelemetrySnapshot>());
@@ -648,12 +656,33 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
           lastError: Option.some(new DesktopTelemetryStreamClosed({ fd }).message),
         })),
       ),
+      Effect.andThen(
+        Effect.sync(() => {
+          // On Windows desktop launches, telemetry pipe EOF signals Electron main exited/crashed.
+          if (platform === "win32" && config.mode === "desktop") {
+            notifyLauncherLoss?.();
+          }
+        }),
+      ),
       Effect.catch((error) =>
         updateHealth((current): DesktopTelemetryReceiverHealth => ({
           ...current,
           status: "degraded",
           lastError: Option.some(error.message),
-        })),
+        })).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (
+                platform === "win32" &&
+                config.mode === "desktop" &&
+                isStreamFailed(error) &&
+                isPipeClosedCause(error.cause)
+              ) {
+                notifyLauncherLoss?.();
+              }
+            }),
+          ),
+        ),
       ),
       Effect.forkScoped,
     );

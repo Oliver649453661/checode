@@ -20,10 +20,22 @@ import {
   applyShellStreamEvents,
   applyShellStreamEventsWithStatus,
   applyShellStreamThreadPatch,
+  getThreadShellSingleReplacement,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
 } from "./shellReducer.ts";
+
+const prLink = (number: number): ThreadPullRequestLink => ({
+  host: "github.com",
+  repository: "Oliver649453661/checode",
+  number,
+  url: `https://github.com/Oliver649453661/checode/pull/${number}`,
+  source: "agent",
+  linkedAt: "2026-06-20T00:00:00.000Z",
+  snapshot: null,
+  stack: null,
+});
 
 const repositoryIdentity = {
   canonicalKey: "github.com/example/repo",
@@ -126,16 +138,7 @@ describe("applyShellStreamEvent", () => {
 });
 
 describe("reuseUnchangedThreadShells", () => {
-  const link: ThreadPullRequestLink = {
-    host: "github.com",
-    repository: "Oliver649453661/checode",
-    number: 3,
-    url: "https://github.com/Oliver649453661/checode/pull/3",
-    source: "agent",
-    linkedAt: "2026-06-20T00:00:00.000Z",
-    snapshot: null,
-    stack: null,
-  };
+  const link = prLink(3);
   const linked = { ...v2ThreadShell, pullRequests: [link] };
   const other = { ...v2ThreadShell, id: ThreadId.make("thread-other"), title: "Other" };
 
@@ -391,21 +394,117 @@ describe("applyShellStreamEvents", () => {
     expect(multi.snapshot.snapshotSequence).toBe(5);
     expect(multi.snapshot.threads[0]?.title).toBe("Applied before gap");
   });
+
+  it("preserves unchanged collection references on single-event updates and removals", () => {
+    const seed = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 4,
+      projects: [v2Project],
+      threads: [a, b],
+      archivedThreads: [],
+    };
+    const patched = applyShellStreamEventsWithStatus(seed, [
+      {
+        kind: "thread.patched",
+        sequence: 5,
+        location: "active",
+        threadId: a.id,
+        patch: { itemCount: 7 },
+      },
+    ]);
+    expect(patched.missingPatchTarget).toBe(false);
+    expect(patched.snapshot.threads[0]?.itemCount).toBe(7);
+    expect(patched.snapshot.threads[1]).toBe(b);
+    expect(patched.snapshot.archivedThreads).toBe(seed.archivedThreads);
+
+    const updated = applyShellStreamEvent(patched.snapshot, {
+      kind: "thread.updated",
+      sequence: 6,
+      location: "active",
+      thread: { ...b, title: "Updated B" },
+    });
+    expect(updated.threads[0]).toBe(patched.snapshot.threads[0]);
+    expect(updated.archivedThreads).toBe(seed.archivedThreads);
+
+    const removedAbsent = applyShellStreamEvent(updated, {
+      kind: "thread.removed",
+      sequence: 7,
+      location: "active",
+      threadId: ThreadId.make("absent"),
+    });
+    expect(removedAbsent.threads).toBe(updated.threads);
+    expect(removedAbsent.archivedThreads).toBe(seed.archivedThreads);
+
+    // Cursor heartbeats around a single row change stay on the fast path and preserve other refs.
+    const withCursors = applyShellStreamEventsWithStatus(seed, [
+      { kind: "cursor", sequence: 5 },
+      {
+        kind: "thread.patched",
+        sequence: 6,
+        location: "active",
+        threadId: a.id,
+        patch: { itemCount: 9 },
+      },
+      { kind: "cursor", sequence: 7 },
+    ]);
+    expect(withCursors.missingPatchTarget).toBe(false);
+    expect(withCursors.snapshot.snapshotSequence).toBe(7);
+    expect(withCursors.snapshot.threads[0]?.itemCount).toBe(9);
+    expect(withCursors.snapshot.threads[1]).toBe(b);
+    expect(withCursors.snapshot.projects).toBe(seed.projects);
+    expect(getThreadShellSingleReplacement(seed.threads, withCursors.snapshot.threads)).toEqual({
+      index: 0,
+      prevRow: a,
+      nextRow: withCursors.snapshot.threads[0],
+    });
+  });
+
+  it("keeps projects reference-stable for no-op project.updated events in multi-event batches", () => {
+    const projectWithIdentity = { ...v2Project, repositoryIdentity };
+    const seed = {
+      ...v2ShellSnapshot,
+      snapshotSequence: 4,
+      projects: [projectWithIdentity],
+      threads: [a, b],
+      archivedThreads: [],
+    };
+    const next = applyShellStreamEvents(seed, [
+      {
+        kind: "project.updated",
+        sequence: 5,
+        project: { ...v2Project, repositoryIdentity: null },
+      },
+      {
+        kind: "thread.patched",
+        sequence: 6,
+        location: "active",
+        threadId: a.id,
+        patch: { itemCount: 5 },
+      },
+      {
+        kind: "thread.patched",
+        sequence: 7,
+        location: "active",
+        threadId: a.id,
+        patch: { itemCount: 6 },
+      },
+    ]);
+    expect(next.projects).toBe(seed.projects);
+    expect(next.threads[0]?.itemCount).toBe(6);
+    expect(getThreadShellSingleReplacement(seed.threads, next.threads)).toEqual({
+      index: 0,
+      prevRow: a,
+      nextRow: next.threads[0],
+    });
+  });
 });
 
 describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
   const encodeHttp = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ShellHttpSnapshot));
   const decodeHttp = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2ShellHttpSnapshot));
-  const link: ThreadPullRequestLink = {
-    host: "github.com",
-    repository: "Oliver649453661/checode",
-    number: 99,
-    url: "https://github.com/Oliver649453661/checode/pull/99",
-    source: "agent",
-    linkedAt: "2026-06-20T00:00:00.000Z",
-    snapshot: null,
-    stack: null,
-  };
+  const encodeCompactWire = (snapshot: OrchestrationV2ShellHttpSnapshot) =>
+    JSON.parse(JSON.stringify(encodeHttp({ ...snapshot, compactShell: true, idTable: true })));
+  const link = prLink(99);
 
   it.live(
     "preserves absent pullRequests separately from [] so reuseUnchangedThreadShells retains prior links",
@@ -418,7 +517,7 @@ describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
           id: omittedId,
           lineage: { ...v2ThreadShell.lineage, rootThreadId: omittedId },
         };
-        const snapshot: OrchestrationV2ShellHttpSnapshot = {
+        const wire = encodeCompactWire({
           ...v2ShellSnapshot,
           snapshotSequence: 12,
           threads: [
@@ -431,10 +530,7 @@ describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
             },
             omittedThread,
           ],
-        };
-        const wire = JSON.parse(
-          JSON.stringify(encodeHttp({ ...snapshot, compactShell: true, idTable: true })),
-        );
+        });
 
         const decoded: DeferredShellSnapshot =
           yield* decodeShellSnapshotDeferringPullRequests(wire);
@@ -447,17 +543,11 @@ describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
         expect(decoded.loadPullRequests).toBeDefined();
 
         const previousSnapshot = decodeHttp(
-          JSON.parse(
-            JSON.stringify(
-              encodeHttp({
-                ...v2ShellSnapshot,
-                snapshotSequence: 11,
-                threads: [{ ...v2ThreadShell, pullRequests: [link] }],
-                compactShell: true,
-                idTable: true,
-              }),
-            ),
-          ),
+          encodeCompactWire({
+            ...v2ShellSnapshot,
+            snapshotSequence: 11,
+            threads: [{ ...v2ThreadShell, pullRequests: [link] }],
+          }),
         );
         const previousLinked = previousSnapshot.threads[0]!;
         const reusedDeferred = reuseUnchangedThreadShells(previousSnapshot, decoded);
@@ -470,36 +560,26 @@ describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
         expect(filled.has(omittedId)).toBe(false);
 
         const { pullRequests: _stripped, ...withoutPullRequests } = v2ThreadShell;
-        const omittedWire = JSON.parse(
-          JSON.stringify(
-            encodeHttp({
+        const decodedOmitted: DeferredShellSnapshot =
+          yield* decodeShellSnapshotDeferringPullRequests(
+            encodeCompactWire({
               ...v2ShellSnapshot,
               snapshotSequence: 13,
               threads: [withoutPullRequests],
-              compactShell: true,
-              idTable: true,
             }),
-          ),
-        );
-        const decodedOmitted: DeferredShellSnapshot =
-          yield* decodeShellSnapshotDeferringPullRequests(omittedWire);
+          );
         expect(decodedOmitted.loadPullRequests).toBeUndefined();
         expect(decodedOmitted.threads[0]?.pullRequests).toBeUndefined();
         const reusedOmitted = reuseUnchangedThreadShells(previousSnapshot, decodedOmitted);
         expect(reusedOmitted.threads[0]).toBe(previousLinked);
 
-        const explicitEmptyWire = JSON.parse(
-          JSON.stringify(
-            encodeHttp({
-              ...v2ShellSnapshot,
-              snapshotSequence: 14,
-              threads: [{ ...v2ThreadShell, pullRequests: [] }],
-              compactShell: true,
-              idTable: true,
-            }),
-          ),
+        const decodedExplicitEmpty = decodeHttp(
+          encodeCompactWire({
+            ...v2ShellSnapshot,
+            snapshotSequence: 14,
+            threads: [{ ...v2ThreadShell, pullRequests: [] }],
+          }),
         );
-        const decodedExplicitEmpty = decodeHttp(explicitEmptyWire);
         expect(decodedExplicitEmpty.threads[0]?.pullRequests).toEqual([]);
         const replacedWithEmpty = reuseUnchangedThreadShells(
           previousSnapshot,
@@ -507,6 +587,19 @@ describe("decodeShellSnapshotDeferringPullRequests with compact wire", () => {
         );
         expect(replacedWithEmpty.threads[0]).not.toBe(previousLinked);
         expect(replacedWithEmpty.threads[0]?.pullRequests).toEqual([]);
+
+        // Non-common rows (extra keys, untrimmed ids) fall back to Effect Schema cleanly.
+        const unusualWire = encodeCompactWire({
+          ...v2ShellSnapshot,
+          snapshotSequence: 15,
+          threads: [v2ThreadShell],
+        });
+        unusualWire.threads[0].unexpectedKey = "drop-me";
+        const decodedUnusual = yield* decodeShellSnapshotDeferringPullRequests(unusualWire);
+        expect(decodedUnusual.threads[0]?.id).toBe(v2ThreadShell.id);
+        expect("unexpectedKey" in (decodedUnusual.threads[0] as Record<string, unknown>)).toBe(
+          false,
+        );
       }),
   );
 });

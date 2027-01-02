@@ -36,6 +36,13 @@ whenever changing wire schemas, RPC streaming, compression, config/settings/shel
 query/subscription wiring; CI publishes all three measurements in the single PR comment managed by
 [`thread-transfer-report.yml`](../../.github/workflows/thread-transfer-report.yml).
 
+The client budget allows no automatic patch refetch when the server confirms identical
+file fingerprints. A manual refresh or a missing fingerprint still requires a read.
+Session stop and checkpoint rollback may each read one metadata slice. Extra reads, extra
+fields and checkpoint file lists count against a zero budget. Older reports counted
+unfingerprinted patches and every projection request, so compare these two metrics only
+between runs using the same fixtures.
+
 Core wire invariants:
 
 - **Bounded windows.** Cold opens, history pages, and resume catch-ups enforce byte and row bounds
@@ -88,6 +95,11 @@ like a person. `--help` lists the cases and groups `--cases` takes. It launches 
 Chromium headless shell, which installing dependencies does not download; install it once per
 machine for the pinned `playwright-core` with `node scripts/node_modules/playwright-core/cli.js
 install --only-shell chromium`.
+
+On Windows, `run` and `ab` use the checkout's `node_modules/.cache/client-metrics` when
+the home directory is on the system drive. Use a non-system drive for the checkout or set
+`HOME` for the benchmark process. The temporary Git repository trusts its own test CA
+with Schannel, so the benchmark needs no change to system trust or global Git settings.
 
 - The harness, seed and replay agent come from the script, so an older checkout works as A; a case
   it cannot run is skipped and named. `compare` refuses files whose workload (cases, rounds, long

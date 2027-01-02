@@ -62,7 +62,7 @@ function ThreadHandoffDialog({
   const [picked, setPicked] = useState<EnvironmentId | null>(null);
   const options = targets.data?.options ?? [];
   const chosen = defaultHandoffTarget(options, picked);
-  const needsProject = chosen?.projectSelectionRequired === true;
+  const needsProject = targets.data?.scratch !== true && chosen?.projectSelectionRequired === true;
   const project = useHandoffProject(
     threadRef,
     chosen?.environmentId,
@@ -80,7 +80,7 @@ function ThreadHandoffDialog({
       input: {
         threadId: threadRef.threadId,
         environmentId: chosen.environmentId,
-        ...(projectId === undefined ? {} : { projectId }),
+        ...(needsProject && projectId !== undefined ? { projectId } : {}),
       },
     }).then((result) => {
       if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;

@@ -68,6 +68,7 @@ export function WorktreeBaseBranchPicker({
       environmentId,
       cwd: open ? cwd : null,
       query: sanitizeNewRefName(query),
+      excludeOtherWorktrees: false,
     },
     messages,
   );
@@ -78,7 +79,7 @@ export function WorktreeBaseBranchPicker({
     cwd && value && startFromOrigin && listedSelectedRef === undefined
       ? vcsEnvironment.listRefs({
           environmentId,
-          input: { cwd, query: value, limit: 10 },
+          input: { cwd, query: value, limit: 10, excludeOtherWorktrees: false },
         })
       : null,
   );

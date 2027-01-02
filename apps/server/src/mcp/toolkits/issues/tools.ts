@@ -1,5 +1,6 @@
 import {
   IssueCapabilities,
+  IssueLinkMetadata,
   IssueCommentAudience,
   IssueListState,
   IssueOperationError,
@@ -144,6 +145,10 @@ const IssueIdentity = { ...IssueKeyIdentity, url: Schema.String };
 const IssueIdentityAfterWrite = { ...IssueKeyIdentity, url: Schema.optional(Schema.String) };
 
 export const IssueEntry = Schema.Struct({
+  kind: IssueLinkMetadata.fields.kind,
+  blocked: IssueLinkMetadata.fields.blocked,
+  openBlockerCount: IssueLinkMetadata.fields.openBlockerCount,
+  labelDetails: IssueLinkMetadata.fields.labels,
   ...IssueIdentity,
   displayKey: Schema.String,
   title: Schema.String,
@@ -165,6 +170,10 @@ export const ListIssuesResult = Schema.Struct({
 export type ListIssuesResult = typeof ListIssuesResult.Type;
 
 export const ReadIssueResult = Schema.Struct({
+  kind: IssueLinkMetadata.fields.kind,
+  blocked: IssueLinkMetadata.fields.blocked,
+  openBlockerCount: IssueLinkMetadata.fields.openBlockerCount,
+  labelDetails: IssueLinkMetadata.fields.labels,
   ...IssueIdentity,
   displayKey: Schema.String,
   title: Schema.String,
@@ -212,6 +221,7 @@ export type CreateIssueResult = typeof CreateIssueResult.Type;
 export const IssueWriteResult = Schema.Struct({ ...IssueIdentityAfterWrite });
 
 export const ThreadIssueEntry = Schema.Struct({
+  ...IssueLinkMetadata.fields,
   ...IssueIdentity,
   source: ThreadIssueLinkSource,
   /** As the tracker named the issue when it was linked; `read_issue` has its current state. */

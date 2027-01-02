@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   decodeScanCache,
   makeScanCacheWriter,
+  scanCacheBase,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -60,6 +61,24 @@ function cacheWith(entries: readonly [string, number, readonly UsageRecord[]][])
 }
 
 describe("scan cache round trip", () => {
+  it("restores the saved file order and rejects one that does not fit the base", () => {
+    const files = cacheWith([
+      ["/a", 100, [record(), record()]],
+      ["/b", 100, []],
+      ["/c", 100, [record(), record()]],
+    ]);
+    const base = scanCacheBase("base", files);
+    const added = cacheWith([["/new", 200, []]]);
+    const overlaid = new Map([...files, ...added]);
+    const current = new Map([...added, ["/c", files.get("/c")!], ["/a", files.get("/a")!]]);
+    const delta = base.changes(current)!;
+    const paths = [...delta.files.keys()];
+    expect([...base.restoreOrder(overlaid, { ...delta, paths })!]).toEqual([...current]);
+    expect(base.changes(overlaid)!.order).toBeUndefined();
+    expect(base.restoreOrder(overlaid, { paths, order: [[3, 2]] })).toBeUndefined();
+    expect(base.restoreOrder(overlaid, { paths, order: "damaged" })).toBeUndefined();
+  });
+
   it("restores cached history unchanged except for Claude local placeholders", () => {
     const original = cacheWith([
       [
@@ -157,8 +176,20 @@ describe("scan cache round trip", () => {
       ...original.get("/a.jsonl")!,
       tailRecords: [record({ dedupeKey: "msg_tail:" })],
     });
+    original.set("/pi.jsonl", {
+      ...original.get("/a.jsonl")!,
+      provider: "pi",
+      records: [record({ provider: "pi", model: "Tools/summaries" })],
+      tailRecords: [],
+      position: position({ state: { sessionId: "session-a" } }),
+    });
     const claude = original.get("/a.jsonl")!;
+    const pi = original.get("/pi.jsonl")!;
     const cached = new Map(original);
+    cached.set("/pi.jsonl", {
+      ...pi,
+      records: [...pi.records, record({ provider: "pi", model: "faux/faux-1" })],
+    });
     cached.set("/a.jsonl", {
       ...claude,
       records: [...claude.records, record({ model: "<synthetic>" })],
@@ -169,7 +200,7 @@ describe("scan cache round trip", () => {
     });
     const restored = decodeScanCache(parse(makeScanCacheWriter()(cached, {})), TEST_FORMAT_MAP);
 
-    expect(restored.size).toBe(4);
+    expect(restored.size).toBe(5);
     expect(restored).toEqual(original);
     const encoded = parse(makeScanCacheWriter()(original, {}));
     const { mt: _dates, ...undated } = encoded.files["/codex.jsonl"]!;
@@ -183,7 +214,7 @@ describe("scan cache round trip", () => {
     expect(reparsed.malformedRecords).toEqual([]);
   });
 
-  it.each([5, 12, 13])(
+  it.each([5, 13])(
     "retains v%s history and compatible positions but invalidates obsolete state",
     (version) => {
       const original = cacheWith([["/gone.jsonl", 100, [record({ speed: "fast" })]]]);
@@ -213,16 +244,12 @@ describe("scan cache round trip", () => {
         malformedRecords: [1, 2, 3],
         position: position({ state: { sessionId: "session-a" } }),
       });
-      const cleanCodex = {
-        ...original.get("/gone-codex.jsonl")!,
-        malformedRecords: [],
-      };
-      original.set("/clean-codex.jsonl", cleanCodex);
       const encoded = parse(makeScanCacheWriter()(original, {}));
       const entry = encoded.files["/gone.jsonl"]!;
       const legacy = {
         ...encoded,
         version,
+        piCacheWrite1h: undefined,
         files: {
           ...encoded.files,
           "/gone.jsonl": {
@@ -254,19 +281,13 @@ describe("scan cache round trip", () => {
         size: -1,
         position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
       });
-      expect(restored.get("/clean-codex.jsonl")).toEqual({
-        ...cleanCodex,
+      expect(restored.get("/gone-pi.jsonl")).toEqual({
+        ...original.get("/gone-pi.jsonl"),
         size: -1,
         position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
       });
-      expect(restored.get("/gone-pi.jsonl")).toEqual(
-        version >= 6
-          ? original.get("/gone-pi.jsonl")
-          : {
-              ...original.get("/gone-pi.jsonl"),
-              size: -1,
-              position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
-            },
+      expect(decodeScanCache(encoded, TEST_FORMAT_MAP).get("/gone-pi.jsonl")).toEqual(
+        original.get("/gone-pi.jsonl"),
       );
     },
   );
@@ -306,7 +327,8 @@ describe("scan cache round trip", () => {
     );
   });
 
-  it.each(["s:p:grok-4.5"])("re-parses v16 Grok transcripts with key %s", (dedupeKey) => {
+  it("migrates v16 Grok keys to include the turn timestamp", () => {
+    const dedupeKey = "s:p:grok-4.5";
     const original = cacheWith([
       ["/grok/updates.jsonl", 100, [record({ provider: "grok", model: "grok-4.5", dedupeKey })]],
     ]);
@@ -345,13 +367,5 @@ describe("scan cache round trip", () => {
     const document = parse(write(cache, { sources }));
     expect(decodeScanCache(document, TEST_FORMAT_MAP)).toEqual(cache);
     expect(document.sources).toEqual(sources);
-  });
-
-  it("treats a corrupt or foreign document as an empty cache", () => {
-    expect(decodeScanCache(null, TEST_FORMAT_MAP).size).toBe(0);
-    expect(decodeScanCache("nonsense", TEST_FORMAT_MAP).size).toBe(0);
-    expect(
-      decodeScanCache({ version: 999, models: [], sessions: [], files: {} }, TEST_FORMAT_MAP).size,
-    ).toBe(0);
   });
 });

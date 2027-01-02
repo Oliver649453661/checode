@@ -4,6 +4,7 @@ import type {
   EnvironmentServerConfig,
 } from "@cheche/client-runtime/connection";
 import { buildProjectGroups } from "@cheche/client-runtime/state/project-grouping";
+import { hasToolsSettings } from "@cheche/client-runtime/tools-settings";
 import type { EnvironmentId } from "@cheche/contracts";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
@@ -14,9 +15,7 @@ import { environmentPresentations } from "../../state/environments.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentProjects } from "../../state/threads.ts";
-import { GroupedSection } from "../../ui/Grouped.tsx";
 import type { NavigationFilter } from "../../ui/NavigationBar.tsx";
-import { ChoiceRow } from "./controls.tsx";
 import { toggleSettingsEnvironment } from "./scopedServerSettings.ts";
 
 export interface SettingsTarget {
@@ -55,11 +54,6 @@ const selectedSettingsProjectKeyAtom = Atom.make<string | null>(null).pipe(
   Atom.withLabel("nitro:settings-project-key"),
 );
 
-const chosenEnvironmentAtom = Atom.make<EnvironmentId | null>(null).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("nitro:settings-environment"),
-);
-
 export function selectSettingsProject(projectKey: string | null): void {
   appAtomRegistry.set(selectedSettingsProjectKeyAtom, projectKey);
 }
@@ -75,7 +69,6 @@ export function toggleSettingsScopeEnvironment(
   const current = appAtomRegistry.get(selectedEnvironmentIdsAtom);
   const next = toggleSettingsEnvironment(current, availableTargets, environmentId);
   appAtomRegistry.set(selectedEnvironmentIdsAtom, next);
-  appAtomRegistry.set(chosenEnvironmentAtom, environmentId);
 }
 
 /** Multi-environment + project-group scope filter for Settings and Server Settings, matching RN. */
@@ -137,17 +130,6 @@ export function useSettingsScopeFilter() {
   };
 }
 
-/** The environment single-target pages edit: the one picked last, else the first connected. */
-export function useSettingsTarget(): {
-  readonly targets: ReadonlyArray<SettingsTarget>;
-  readonly target: SettingsTarget | null;
-} {
-  const targets = useAtomValue(settingsTargetsAtom);
-  const chosen = useAtomValue(chosenEnvironmentAtom);
-  const target = targets.find((entry) => entry.environmentId === chosen) ?? targets[0] ?? null;
-  return { targets, target };
-}
-
 /**
  * The Settings header filter menu: chooses which connected environments and optional project scope
  * server-backed pages edit.
@@ -158,6 +140,7 @@ export function useSettingsEnvironmentMenu(): {
     readonly onSelect: (id: string) => void;
   } | null;
   readonly noServerTargets: boolean;
+  readonly hasToolsSettings: boolean;
 } {
   const m = useMessages();
   const {
@@ -175,7 +158,11 @@ export function useSettingsEnvironmentMenu(): {
   const projectGroup = m(msg({ context: "filter menu heading" })`Project`);
   const items: NavigationFilter[] = [];
 
-  if (availableTargets.length >= 2) {
+  // A selection whose environments are all gone keeps the menu so the user can pick a remaining one.
+  if (
+    availableTargets.length >= 2 ||
+    (availableTargets.length > 0 && selectedTargets.length === 0)
+  ) {
     items.push({
       id: "env:all",
       title: m(msg("All environments")),
@@ -211,6 +198,9 @@ export function useSettingsEnvironmentMenu(): {
 
   return {
     noServerTargets: selectedTargets.length === 0,
+    hasToolsSettings: selectedTargets.some((target) =>
+      hasToolsSettings(target.serverConfig.settings),
+    ),
     filters:
       items.length === 0
         ? null
@@ -237,25 +227,4 @@ export function useSettingsEnvironmentMenu(): {
             },
           },
   };
-}
-
-/** Lists the connected environments when there is more than one to pick from. */
-export function EnvironmentPicker(props: {
-  readonly targets: ReadonlyArray<SettingsTarget>;
-  readonly selected: SettingsTarget | null;
-}) {
-  const m = useMessages();
-  if (props.targets.length < 2) return null;
-  return (
-    <GroupedSection title={m(msg("Environment"))}>
-      {props.targets.map((target) => (
-        <ChoiceRow
-          key={target.environmentId}
-          title={target.label}
-          selected={target.environmentId === props.selected?.environmentId}
-          onPress={() => appAtomRegistry.set(chosenEnvironmentAtom, target.environmentId)}
-        />
-      ))}
-    </GroupedSection>
-  );
 }

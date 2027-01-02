@@ -8,7 +8,7 @@ import {
   type TextDirection,
 } from "@cheche/shared/textDirection";
 import { useNavigation } from "@react-navigation/native";
-import { Plural, T, useGT, Var, plural, part } from "gt-react-native";
+import { T, useGT, plural, part } from "gt-react-native";
 import { useRef } from "react";
 import { Platform, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
 import Animated, {
@@ -44,6 +44,7 @@ export interface PendingUserInputCardProps {
   readonly workspaceRoot: string | null;
   readonly canOperateThread: boolean;
   readonly pendingUserInput: PendingUserInput;
+  readonly pendingInputCount: number;
   readonly maxHeight: DerivedValue<number>;
   readonly collapsed: boolean;
   readonly onToggleCollapsed: () => void;
@@ -124,6 +125,16 @@ function QuestionText(props: {
 export function PendingUserInputCard(props: PendingUserInputCardProps) {
   const gt = useGT();
   const questionCount = props.pendingUserInput.questions.length;
+  const questionLabel = gt`${plural(
+    { count: questionCount },
+    {
+      one: part`${{ count: questionCount }} question`,
+      other: part`${{ count: questionCount }} questions`,
+    },
+  )}`;
+  const firstTopic = props.pendingUserInput.questions[0]?.header.trim();
+  const queueLabel =
+    props.pendingInputCount > 1 ? gt`${{ count: props.pendingInputCount }} requests pending` : null;
   const canRespond = props.pendingUserInput.responseCapability !== "not_resumable";
   const isResponding = props.respondingUserInputId === props.pendingUserInput.requestId;
   const responseDisabled = !canRespond || isResponding;
@@ -200,30 +211,27 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
             other: part`Expand user input, ${{ count: questionCount }} questions`,
           },
         )}`}
+        accessibilityHint={queueLabel ?? undefined}
         onPress={props.onToggleCollapsed}
         className="min-h-10 flex-1 flex-row items-center gap-2 active:opacity-70"
       >
-        <Text className="font-che-bold text-2xs uppercase tracking-[1.1px] text-foreground-secondary">
-          <T>User input needed</T>
+        <SymbolView
+          name="text.bubble"
+          size={17}
+          tintColorClassName="accent-icon-subtle"
+          type="monochrome"
+        />
+        <Text numberOfLines={1} className="min-w-0 flex-1 font-che-bold text-sm text-foreground">
+          {firstTopic || questionLabel}
         </Text>
-        <Text className="font-sans text-xs text-foreground-muted">
-          <T>
-            <Plural
-              n={questionCount}
-              one={
-                <>
-                  <Var>{questionCount}</Var> question
-                </>
-              }
-            >
-              <Var>{questionCount}</Var> questions
-            </Plural>
-          </T>
-        </Text>
-        <View className="flex-1" />
+        {queueLabel || (firstTopic && questionCount > 1) ? (
+          <Text numberOfLines={1} className="shrink font-sans text-xs text-foreground-muted">
+            {queueLabel ?? questionLabel}
+          </Text>
+        ) : null}
         <SymbolView
           name="chevron.up"
-          size={12}
+          size={14}
           tintColorClassName={"accent-icon-subtle"}
           type="monochrome"
         />
@@ -240,25 +248,35 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
       className="overflow-hidden gap-2.5 rounded-[20px] border border-border bg-card-alt p-4"
       style={cardAnimatedStyle}
     >
-      <View className="flex-row items-start gap-2">
+      <View className="flex-row items-center gap-2">
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt`Collapse user input`}
+          accessibilityHint={queueLabel ? `${questionLabel}, ${queueLabel}` : questionLabel}
           onPress={props.onToggleCollapsed}
-          className="flex-1 flex-row items-start gap-2"
+          className="min-h-10 flex-1 flex-row items-center gap-2"
         >
-          <View className="flex-1 gap-2.5">
-            <Text className="font-che-bold text-2xs uppercase tracking-[1.1px] text-foreground-secondary">
-              <T>User input needed</T>
+          <SymbolView
+            name="text.bubble"
+            size={18}
+            tintColorClassName="accent-icon-subtle"
+            type="monochrome"
+          />
+          <Text
+            numberOfLines={1}
+            className="min-w-0 flex-1 font-che-bold text-base text-foreground"
+          >
+            {questionLabel}
+          </Text>
+          {queueLabel ? (
+            <Text numberOfLines={1} className="shrink font-sans text-xs text-foreground-muted">
+              {queueLabel}
             </Text>
-            <Text className="font-che-bold text-lg text-foreground">
-              <T>Fill in the pending answers</T>
-            </Text>
-          </View>
+          ) : null}
           <View className="h-8 w-8 items-center justify-center rounded-full bg-subtle-strong">
             <SymbolView
               name="chevron.down"
-              size={13}
+              size={15}
               tintColorClassName={"accent-icon-subtle"}
               type="monochrome"
             />
@@ -380,7 +398,9 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         })}
       </ScrollView>
       <Button
-        label={gt`Submit answers`}
+        label={
+          props.pendingUserInput.questions.length === 1 ? gt`Submit answer` : gt`Submit answers`
+        }
         fullWidth
         tone={props.answers ? "primary" : "secondary"}
         disabled={!props.canOperateThread || responseDisabled || props.answers === null}

@@ -3,74 +3,31 @@ import {
   AuthTerminalOperateScope,
   EnvironmentId,
   ProjectId,
-  type AuthEnvironmentScope,
   type ManagedPolicySummary,
+  type ServerConfig,
   type WorktreeLayoutCommand,
 } from "@cheche/contracts";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import * as Effect from "effect/Effect";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const environmentId = EnvironmentId.make("environment:layout");
-const projectId = ProjectId.make("project:layout");
-
-const state = vi.hoisted(() => ({
-  scopes: new Set<string>(),
-  commands: [] as WorktreeLayoutCommand[] | null,
-  policy: undefined as ManagedPolicySummary | undefined,
-  approveFails: false,
-  approved: [] as unknown[],
-}));
-
-vi.mock(import("@cheche/client-runtime/state/runtime"), async (original) => ({
-  ...(await original()),
-  runAtomCommand: (async (_registry: unknown, command: string, value: { input: unknown }) => {
-    if (command === "read") {
-      return state.commands === null
-        ? { _tag: "Failure", cause: new Error("unavailable") }
-        : { _tag: "Success", value: { commands: state.commands } };
-    }
-    state.approved.push(value.input);
-    return state.approveFails
-      ? { _tag: "Failure", cause: new Error("refused") }
-      : { _tag: "Success", value: { commands: [] } };
-  }) as never,
-  squashAtomCommandFailure: ((result: { cause: unknown }) => result.cause) as never,
-}));
-vi.mock(
-  import("./state/filesystem"),
-  () =>
-    ({
-      filesystemEnvironment: { readLayoutCommands: "read", approveLayoutCommands: "approve" },
-    }) as never,
-);
-vi.mock(
-  import("./state/session"),
-  () =>
-    ({
-      readEnvironmentScope: (_: EnvironmentId, scope: AuthEnvironmentScope) =>
-        state.scopes.has(scope),
-    }) as never,
-);
-vi.mock(
-  import("./state/presentation"),
-  () =>
-    ({
-      environmentPresentations: { serverConfigsAtom: "server-configs" },
-    }) as never,
-);
-vi.mock(
-  import("./rpc/atomRegistry"),
-  () =>
-    ({
-      appAtomRegistry: { get: () => new Map([[environmentId, { managedPolicy: state.policy }]]) },
-    }) as never,
-);
-
+import { appAtomRegistry } from "./rpc/atomRegistry";
+import { filesystemEnvironment } from "./state/filesystem";
+import { environmentPresentations } from "./state/presentation";
+import * as session from "./state/session";
 import {
   ensureWorktreeLayoutApproved,
   readWorktreeLayoutApprovalState,
   respondToWorktreeLayoutApproval,
   subscribeWorktreeLayoutApprovalHost,
 } from "./worktreeLayoutApproval";
+
+const environmentId = EnvironmentId.make("environment:layout");
+const projectId = ProjectId.make("project:layout");
+
+let scopes = new Set<string>();
+let commands: WorktreeLayoutCommand[] | null = [];
+let policy: ManagedPolicySummary | undefined;
+let approved: unknown[] = [];
 
 const create: WorktreeLayoutCommand = {
   kind: "create",
@@ -90,28 +47,51 @@ const untilAsked = () =>
 const respond = (approved: boolean) =>
   respondToWorktreeLayoutApproval(readWorktreeLayoutApprovalState().request!.id, approved);
 
+const mountHost = () => ({ [Symbol.dispose]: subscribeWorktreeLayoutApprovalHost(() => {}) });
+
 describe("worktree layout approval before a worktree thread starts", () => {
   beforeEach(() => {
-    state.scopes = new Set([AuthFilesystemReadScope, AuthTerminalOperateScope]);
-    state.commands = [create, remove];
-    state.policy = undefined;
-    state.approveFails = false;
-    state.approved = [];
+    scopes = new Set([AuthFilesystemReadScope, AuthTerminalOperateScope]);
+    commands = [create, remove];
+    policy = undefined;
+    approved = [];
+    vi.spyOn(session, "readEnvironmentScope").mockImplementation((_, scope) => scopes.has(scope));
+    const originalGet = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === environmentPresentations.serverConfigsAtom
+        ? (new Map([[environmentId, { managedPolicy: policy } as ServerConfig]]) as ReturnType<
+            typeof originalGet
+          >)
+        : originalGet(atom),
+    );
+    vi.spyOn(filesystemEnvironment.readLayoutCommands, "run").mockImplementation(() =>
+      commands === null
+        ? Effect.fail(new Error("unavailable") as never)
+        : Effect.succeed({ commands }),
+    );
+    vi.spyOn(filesystemEnvironment.approveLayoutCommands, "run").mockImplementation((_, value) => {
+      approved.push(value.input);
+      return Effect.succeed({ commands: [] });
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("shows both unapproved commands and records the texts shown once the user approves", async () => {
-    const unmount = subscribeWorktreeLayoutApprovalHost(() => {});
+    using _host = mountHost();
     const outcome = ensure();
     await untilAsked();
     expect(readWorktreeLayoutApprovalState().request).toMatchObject({
       projectTitle: "Shop",
       commands: [create, remove],
     });
-    expect(state.approved).toEqual([]);
+    expect(approved).toEqual([]);
 
     respond(true);
     await expect(outcome).resolves.toEqual({ status: "proceed" });
-    expect(state.approved).toEqual([
+    expect(approved).toEqual([
       {
         projectId,
         approvals: [
@@ -120,82 +100,78 @@ describe("worktree layout approval before a worktree thread starts", () => {
         ],
       },
     ]);
-    unmount();
   });
 
   it("asks only about the command whose text is not approved", async () => {
-    state.commands = [{ ...create, approved: true }, remove];
-    const unmount = subscribeWorktreeLayoutApprovalHost(() => {});
+    commands = [{ ...create, approved: true }, remove];
+    using _host = mountHost();
     const outcome = ensure();
     await untilAsked();
     expect(readWorktreeLayoutApprovalState().request?.commands).toEqual([remove]);
     respond(true);
     await outcome;
-    expect(state.approved).toEqual([
+    expect(approved).toEqual([
       { projectId, approvals: [{ kind: "remove", command: remove.command }] },
     ]);
-    unmount();
   });
 
   it("records nothing and stops the send when the user cancels", async () => {
-    const unmount = subscribeWorktreeLayoutApprovalHost(() => {});
+    using _host = mountHost();
     const outcome = ensure();
     await untilAsked();
     respond(false);
     await expect(outcome).resolves.toEqual({ status: "cancelled" });
-    expect(state.approved).toEqual([]);
-    unmount();
+    expect(approved).toEqual([]);
   });
 
   it("drops an answer to a request that another one replaced", async () => {
-    const unmount = subscribeWorktreeLayoutApprovalHost(() => {});
+    using _host = mountHost();
     const first = ensure();
     await untilAsked();
     const shown = readWorktreeLayoutApprovalState().request!;
     // The file changes and a second send asks while the first is still on screen.
-    state.commands = [{ ...create, command: "./scripts/other.sh" }];
+    commands = [{ ...create, command: "./scripts/other.sh" }];
     const second = ensure();
     await expect(first).resolves.toEqual({ status: "cancelled" });
     await vi.waitFor(() => expect(readWorktreeLayoutApprovalState().request).not.toBe(shown));
 
     respondToWorktreeLayoutApproval(shown.id, true);
     expect(readWorktreeLayoutApprovalState().open).toBe(true);
-    expect(state.approved).toEqual([]);
+    expect(approved).toEqual([]);
 
     respond(false);
     await expect(second).resolves.toEqual({ status: "cancelled" });
-    expect(state.approved).toEqual([]);
-    unmount();
+    expect(approved).toEqual([]);
   });
 
   it("does not ask when every command is approved, or the project declares none", async () => {
-    state.commands = [{ ...create, approved: true }];
+    commands = [{ ...create, approved: true }];
     await expect(ensure()).resolves.toEqual({ status: "proceed" });
-    state.commands = [];
+    commands = [];
     await expect(ensure()).resolves.toEqual({ status: "proceed" });
     expect(readWorktreeLayoutApprovalState().open).toBe(false);
   });
 
   it("stops with a reason on a connection that cannot approve", async () => {
-    state.scopes = new Set([AuthFilesystemReadScope]);
+    scopes = new Set([AuthFilesystemReadScope]);
     const outcome = await ensure();
     expect(outcome.status).toBe("blocked");
-    expect(state.approved).toEqual([]);
+    expect(approved).toEqual([]);
   });
 
   it("leaves the answer to the server when the commands cannot be read or policy turns them off", async () => {
-    state.commands = null;
+    commands = null;
     await expect(ensure()).resolves.toEqual({ status: "proceed" });
-    state.commands = [create];
-    state.policy = {
+    commands = [create];
+    policy = {
       organization: "Example Corp",
       lockedSettings: [],
       limits: { worktreeLayoutCommands: false },
     };
     await expect(ensure()).resolves.toEqual({ status: "proceed" });
-    state.scopes = new Set([AuthTerminalOperateScope]);
-    state.policy = undefined;
+    scopes = new Set([AuthTerminalOperateScope]);
+    policy = undefined;
     await expect(ensure()).resolves.toEqual({ status: "proceed" });
-    expect(state.approved).toEqual([]);
+    expect(approved).toEqual([]);
   });
 });

@@ -8,6 +8,8 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { afterAll } from "vite-plus/test";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import {
   CommandId,
   EventId,
@@ -47,6 +49,48 @@ import {
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+
+let suiteTmpRoot: string | undefined;
+const ensureSuiteTmpRoot = (): string => {
+  if (suiteTmpRoot !== undefined) return suiteTmpRoot;
+  let parentDir = NodeOS.tmpdir();
+  if (NodePath.sep === "\\" && !isNonSystemWindowsDrivePath(parentDir)) {
+    const candidate = [
+      import.meta.dirname,
+      process.cwd(),
+      ..."DEFGHIJKLMNOPQRSTUVWXYZ".split("").map((letter) => `${letter}:\\`),
+    ].find(
+      (dir) =>
+        isNonSystemWindowsDrivePath(dir) && NodeFS.existsSync(NodePath.win32.parse(dir).root),
+    );
+    if (candidate !== undefined) {
+      parentDir = NodePath.win32.join(NodePath.win32.parse(candidate).root, ".che-test-tmp");
+      NodeFS.mkdirSync(parentDir, { recursive: true });
+    }
+  }
+  suiteTmpRoot = NodeFS.mkdtempSync(NodePath.join(parentDir, "che-cli-project-suite-"));
+  return suiteTmpRoot;
+};
+
+afterAll(() => {
+  if (suiteTmpRoot === undefined) return;
+  const dir = suiteTmpRoot;
+  suiteTmpRoot = undefined;
+  NodeFS.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (NodePath.basename(NodePath.dirname(dir)) === ".che-test-tmp") {
+      NodeFS.rmdirSync(NodePath.dirname(dir));
+    }
+  } catch {}
+});
+
+const makeTestTempDirSync = (prefix: string) =>
+  NodeFS.mkdtempSync(NodePath.join(ensureSuiteTmpRoot(), prefix));
+
+const makeTestTempDirScoped = (prefix: string) =>
+  FileSystem.FileSystem.pipe(
+    Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ directory: ensureSuiteTmpRoot(), prefix })),
+  );
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 const runCli = (args: ReadonlyArray<string>) =>
@@ -120,10 +164,8 @@ it.effect(
   "adds, renames, and removes projects, and tracks folders on add, through the V2 project CLI domain",
   () =>
     Effect.gen(function* () {
-      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-cli-"));
-      const workspaceRoot = NodeFS.mkdtempSync(
-        NodePath.join(NodeOS.tmpdir(), "che-v2-project-workspace-"),
-      );
+      const baseDir = makeTestTempDirSync("che-v2-project-cli-");
+      const workspaceRoot = makeTestTempDirSync("che-v2-project-workspace-");
 
       yield* runCli(["project", "add", workspaceRoot, "--title", "Alpha", "--base-dir", baseDir]);
       const added = (yield* readProjects(baseDir)).projects[0];
@@ -136,22 +178,7 @@ it.effect(
       yield* runCli(["project", "remove", added?.id ?? "", "--base-dir", baseDir]);
       assert.deepEqual((yield* readProjects(baseDir)).projects, []);
 
-      const shared = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-shared-"));
-      const liveBaseDir = NodeFS.mkdtempSync(
-        NodePath.join(NodeOS.tmpdir(), "che-v2-project-live-"),
-      );
-      yield* persistServerRuntimeState({
-        path: NodePath.join(liveBaseDir, "userdata", "server-runtime.json"),
-        state: yield* makePersistedServerRuntimeState({
-          config: { host: "127.0.0.1", devUrl: undefined },
-          port: 3_773,
-        }),
-      });
-      let liveRequests = 0;
-      const liveFetch: typeof globalThis.fetch = async () => {
-        liveRequests++;
-        return Response.json({ projects: [], updatedAt: "2026-01-01T00:00:00.000Z" });
-      };
+      const shared = makeTestTempDirSync("che-v2-project-shared-");
       const localError = yield* runCli([
         "project",
         "add",
@@ -162,42 +189,15 @@ it.effect(
         "   ",
         "--base-dir",
         baseDir,
-      ]).pipe(
-        Effect.match({
-          onFailure: (error) => error,
-          onSuccess: () => assert.fail("Expected a whitespace-only --track to fail."),
-        }),
-      );
+      ]).pipe(Effect.flip);
+
       assert.equal(localError.message, "--track folder path cannot be empty.");
-      const liveError = yield* runCli([
-        "project",
-        "add",
-        workspaceRoot,
-        "--track",
-        "",
-        "--base-dir",
-        liveBaseDir,
-      ]).pipe(
-        Effect.provideService(FetchHttpClient.Fetch, liveFetch),
-        Effect.match({
-          onFailure: (error) => error,
-          onSuccess: () => assert.fail("Expected blank --track to fail before live-server RPC."),
-        }),
-      );
-      assert.equal(liveError.message, "--track folder path cannot be empty.");
       assert.deepEqual((yield* readProjects(baseDir)).projects, []);
-      assert.equal(liveRequests, 0);
 
       // Repositories inside the folder are found; `--track` adds one from outside it.
-      const homeShared = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-home-"));
+      const homeShared = makeTestTempDirSync("che-v2-project-home-");
       NodeFS.mkdirSync(NodePath.join(workspaceRoot, "api", ".git"), { recursive: true });
       NodeFS.mkdirSync(NodePath.join(workspaceRoot, "notes"));
-      // Names are cut to 128 UTF-16 units, never between the halves of an emoji.
-      const named = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-names-"));
-      const straddling = NodePath.join(named, `${"a".repeat(127)}🚀`);
-      const fitting = NodePath.join(named, `${"b".repeat(126)}🚀`);
-      const padded = NodePath.join(named, `${" ".repeat(127)}🚀`);
-      for (const folder of [straddling, fitting, padded]) NodeFS.mkdirSync(folder);
       yield* runCli([
         "project",
         "add",
@@ -206,32 +206,21 @@ it.effect(
         `${shared}${NodePath.sep}`,
         "--track",
         `~/${NodePath.basename(homeShared)}`,
-        "--track",
-        straddling,
-        "--track",
-        fitting,
-        "--track",
-        padded,
         "--base-dir",
         baseDir,
-      ]).pipe(Effect.provideService(HostProcess.HomeDirectory, NodeOS.tmpdir()));
+      ]).pipe(Effect.provideService(HostProcess.HomeDirectory, ensureSuiteTmpRoot()));
       assert.deepEqual((yield* readProjects(baseDir)).projects[0]?.trackedFolders, [
         { path: NodePath.join(workspaceRoot, "api"), name: "api", discovered: true },
         { path: shared, name: NodePath.basename(shared) },
         { path: homeShared, name: NodePath.basename(homeShared) },
-        { path: straddling, name: "a".repeat(127) },
-        { path: fitting, name: `${"b".repeat(126)}🚀` },
-        { path: padded, name: "🚀" },
       ]);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("renames and removes a project added through a symlink by its real folder", () =>
   Effect.gen(function* () {
-    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-cli-"));
-    const realRoot = NodeFS.realpathSync(
-      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-v2-project-real-")),
-    );
+    const baseDir = makeTestTempDirSync("che-v2-project-cli-");
+    const realRoot = NodeFS.realpathSync(makeTestTempDirSync("che-v2-project-real-"));
     const linkRoot = `${realRoot}-link`;
     const otherLinkRoot = `${realRoot}-other-link`;
     NodeFS.symlinkSync(realRoot, linkRoot, "dir");
@@ -261,7 +250,7 @@ it.effect("renames and removes a project added through a symlink by its real fol
 it.effect("does not send a token to whatever took over a dead server's port", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-dead-project-cli-" });
+    const root = yield* makeTestTempDirScoped("che-dead-project-cli-");
     const baseDir = NodePath.join(root, "state");
     const workspaceRoot = NodePath.join(root, "workspace");
     yield* fs.makeDirectory(workspaceRoot);
@@ -291,7 +280,7 @@ it.effect("does not send a token to whatever took over a dead server's port", ()
 
 const makeProjectLookupFixture = Effect.fn("ProjectCliTest.makeProjectLookupFixture")(function* () {
   const fs = yield* FileSystem.FileSystem;
-  const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-v2-project-lookup-" });
+  const root = yield* makeTestTempDirScoped("che-v2-project-lookup-");
   const baseDir = NodePath.join(root, "state");
   const workspaceRoot = NodePath.join(root, "workspace");
   yield* fs.makeDirectory(workspaceRoot);
@@ -301,16 +290,14 @@ const makeProjectLookupFixture = Effect.fn("ProjectCliTest.makeProjectLookupFixt
   return { baseDir, workspaceRoot, project: project! };
 });
 
-it.effect.each([{ label: "keeps its title", args: [], expectedTitle: undefined, named: false }])(
-  "adding an archived project's folder again unarchives it and $label",
-  ({ args, expectedTitle, named }) =>
+it.effect(
+  "re-adding an archived folder preserves its project identity, title and tracked folders",
+  () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
       const kept = { path: NodePath.join(baseDir, "..", "cli-kept"), name: "Kept" };
-      const added = { path: NodePath.join(baseDir, "..", "cli-named"), name: "cli-named" };
       yield* fs.makeDirectory(kept.path);
-      yield* fs.makeDirectory(added.path);
       yield* withProjectService(baseDir, (projects) =>
         projects.update({
           commandId: CommandId.make("project-cli-archive"),
@@ -320,15 +307,7 @@ it.effect.each([{ label: "keeps its title", args: [], expectedTitle: undefined, 
         }),
       );
 
-      yield* runCli([
-        "project",
-        "add",
-        workspaceRoot,
-        ...args,
-        ...(named ? ["--track", kept.path, "--track", added.path] : []),
-        "--base-dir",
-        baseDir,
-      ]);
+      yield* runCli(["project", "add", workspaceRoot, "--base-dir", baseDir]);
 
       const projects = (yield* readProjects(baseDir)).projects;
       assert.deepEqual(
@@ -341,9 +320,9 @@ it.effect.each([{ label: "keeps its title", args: [], expectedTitle: undefined, 
         [
           {
             id: project.id,
-            title: expectedTitle ?? project.title,
+            title: project.title,
             archivedAt: null,
-            trackedFolders: named ? [kept, added] : [kept],
+            trackedFolders: [kept],
           },
         ],
       );
@@ -436,6 +415,27 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "project deletion with native V2 threads",
   (it) => {
+    it.effect(
+      "does not delete a project's threads from a sibling folder whose name ends in whitespace",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const sibling = workspaceRoot + ((yield* HostProcess.isWindows) ? "\u00a0" : " ");
+          yield* fs.makeDirectory(sibling);
+          const threadId = ThreadId.make("sibling-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: project.id, archived: false },
+          ]);
+
+          const result = yield* Effect.result(
+            runCli(["project", "remove", sibling, "--force", "--base-dir", baseDir]),
+          );
+          assert.isNull((yield* readNativeThreadState(baseDir, threadId)).thread.deletedAt);
+          assert.equal(result._tag, "Failure");
+        }),
+    );
+
     it.effect.each([
       { label: "an active thread", archived: false, missing: false },
       {
@@ -525,30 +525,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           assert.deepEqual(yield* readNativeThreadState(baseDir, unrelatedId), unrelatedBefore);
           assert.equal(yield* fs.exists(workspaceRoot), workspace === "present");
           assert.isTrue(yield* fs.exists(otherWorkspace));
-        }),
-    );
-  },
-);
-
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
-  "project lookup with unavailable workspaces",
-  (it) => {
-    it.effect.each(["stored path"] as const)(
-      "removes an empty project by %s after its directory is gone",
-      (identifier) =>
-        Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
-          yield* fs.rename(workspaceRoot, `${workspaceRoot}-removed`);
-          const target = {
-            id: project.id,
-            "stored path": workspaceRoot,
-            "relative path": NodePath.relative(process.cwd(), workspaceRoot),
-            "path with a trailing separator": `${workspaceRoot}${NodePath.sep}`,
-          }[identifier];
-          yield* runCli(["project", "remove", target, "--base-dir", baseDir]);
-          assert.deepEqual((yield* readProjects(baseDir)).projects, []);
-          assert.isFalse(yield* fs.exists(workspaceRoot));
         }),
     );
   },

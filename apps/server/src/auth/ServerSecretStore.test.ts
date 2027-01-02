@@ -11,6 +11,8 @@ import * as PlatformError from "effect/PlatformError";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as Path from "effect/Path";
 
 const layerServerConfig = () =>
   ServerConfig.layerTest(process.cwd(), { prefix: "che-secret-store-test-" });
@@ -60,6 +62,27 @@ const layerConcurrentCreateSecretStore = () =>
   );
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStore.layer", (it) => {
+  it.effect("writes no plaintext if Windows cannot verify the opened file's ACL", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const empty = path.join(dir, "empty");
+      const writer = yield* ServerSecretStore.privateFiles.pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          open: (_, options) => fs.open(empty, options),
+        }),
+      );
+      const denied = yield* writer
+        .write(path.join(dir, "missing"), Uint8Array.of(1))
+        .pipe(Effect.flip);
+      assert.equal(denied._tag, "SecretStoreSecureError");
+      assert.equal(Number((yield* fs.stat(empty)).size), 0);
+    }),
+  );
+
   it.effect("reuses an existing secret instead of regenerating it", () =>
     Effect.gen(function* () {
       const secretStore = yield* ServerSecretStore.ServerSecretStore;

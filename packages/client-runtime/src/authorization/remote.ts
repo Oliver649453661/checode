@@ -102,15 +102,9 @@ export const appendClientConnectionParams = (
       url.searchParams.set("clientDeviceModel", clientMetadata.deviceModel);
     }
   }
-  if (connectionMethod) {
-    url.searchParams.set("connectionMethod", connectionMethod);
-  }
-  if (owners?.connect) {
-    url.searchParams.set("clientOwner", owners.connect);
-  }
-  if (owners?.device) {
-    url.searchParams.set("clientDevice", owners.device);
-  }
+  if (connectionMethod) url.searchParams.set("connectionMethod", connectionMethod);
+  if (owners?.connect) url.searchParams.set("clientOwner", owners.connect);
+  if (owners?.device) url.searchParams.set("clientDevice", owners.device);
 };
 
 export const exchangeRemoteDpopAccessToken = Effect.fn(
@@ -268,7 +262,7 @@ export const issueRemoteDpopWebSocketTicket = Effect.fn(
   );
 });
 
-function rpcSocketUrl(wsBaseUrl: string): URL {
+export function rpcSocketUrl(wsBaseUrl: string): URL {
   const url = new URL(wsBaseUrl);
   if (url.pathname === "" || url.pathname === "/") {
     url.pathname = "/ws";
@@ -276,37 +270,39 @@ function rpcSocketUrl(wsBaseUrl: string): URL {
   return url;
 }
 
-export const resolveDirectBearerWebSocketConnection = Effect.fn(
-  "clientRuntime.authorization.resolveDirectBearerWebSocketConnection",
-)(function* (input: {
+interface SocketEndpoint {
   readonly wsBaseUrl: string;
-  readonly bearerToken: string;
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly connectionMethod?: ClientConnectionMethod;
-}) {
-  const url = rpcSocketUrl(input.wsBaseUrl);
-  appendClientConnectionParams(
-    url,
-    input.clientMetadata,
-    input.connectionMethod,
-    yield* readClientOwnerParams,
-  );
+}
+
+function clientSocketUrl(
+  { clientMetadata, connectionMethod, wsBaseUrl }: SocketEndpoint,
+  owners: ClientOwnerParams,
+  url = rpcSocketUrl(wsBaseUrl),
+) {
+  appendClientConnectionParams(url, clientMetadata, connectionMethod, owners);
+  return url.toString();
+}
+
+export const resolveDirectBearerWebSocketConnection = Effect.fn(
+  "clientRuntime.authorization.resolveDirectBearerWebSocketConnection",
+)(function* (input: SocketEndpoint & { readonly bearerToken: string }) {
   return {
-    socketUrl: url.toString(),
+    socketUrl: clientSocketUrl(input, yield* readClientOwnerParams),
     socketHeaders: { authorization: `Bearer ${input.bearerToken}` },
   };
 });
 
 export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
   "clientRuntime.authorization.resolveRemoteWebSocketConnectionUrl",
-)(function* (input: {
-  readonly wsBaseUrl: string;
-  readonly httpBaseUrl: string;
-  readonly bearerToken: string;
-  readonly clientMetadata?: AuthClientPresentationMetadata;
-  readonly connectionMethod?: ClientConnectionMethod;
-  readonly timeoutMs?: number;
-}) {
+)(function* (
+  input: SocketEndpoint & {
+    readonly httpBaseUrl: string;
+    readonly bearerToken: string;
+    readonly timeoutMs?: number;
+  },
+) {
   const issued = yield* issueRemoteWebSocketTicket({
     httpBaseUrl: input.httpBaseUrl,
     bearerToken: input.bearerToken,
@@ -316,52 +312,40 @@ export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
 
   const url = rpcSocketUrl(input.wsBaseUrl);
   url.searchParams.set("wsTicket", Redacted.value(issued.ticket));
-  appendClientConnectionParams(
-    url,
-    input.clientMetadata,
-    input.connectionMethod,
-    yield* readClientOwnerParams,
-  );
-  return url.toString();
+  return clientSocketUrl(input, yield* readClientOwnerParams, url);
 });
 
 /**
  * A DPoP client's RPC ticket is bound to its key, so the upgrade carries a
- * proof too. A WebSocket cannot set headers, so it rides in the `dpop` query
+ * proof too. On sockets without header support it rides in the `dpop` query
  * parameter and names the socket URL as the HTTP request the server sees.
  */
 export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
   "clientRuntime.authorization.resolveRemoteDpopWebSocketConnectionUrl",
-)(function* <E>(input: {
-  readonly wsBaseUrl: string;
-  readonly httpBaseUrl: string;
-  readonly accessToken: string;
-  readonly createProof: (input: {
-    readonly method: "GET" | "POST";
-    readonly url: string;
+)(function* <E>(
+  input: SocketEndpoint & {
+    readonly httpBaseUrl: string;
     readonly accessToken: string;
-  }) => Effect.Effect<string, E>;
-  readonly clientMetadata?: AuthClientPresentationMetadata;
-  readonly connectionMethod?: ClientConnectionMethod;
-  readonly timeoutMs?: number;
-}) {
-  const ticketProof = yield* input.createProof({
-    method: "POST",
-    url: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath("rpc")),
-    accessToken: input.accessToken,
-  });
+    readonly createProof: (input: {
+      readonly method: "GET" | "POST";
+      readonly url: string;
+      readonly accessToken: string;
+    }) => Effect.Effect<string, E>;
+    readonly timeoutMs?: number;
+  },
+) {
+  const proof = (use?: AuthWebSocketTicketUse) =>
+    input.createProof({
+      method: "POST",
+      url: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath(use)),
+      accessToken: input.accessToken,
+    });
   const issued = yield* issueRemoteDpopWebSocketTicket({
     httpBaseUrl: input.httpBaseUrl,
     accessToken: input.accessToken,
-    dpopProof: ticketProof,
+    dpopProof: yield* proof("rpc"),
     use: "rpc",
-    fallbackProof: Effect.suspend(() =>
-      input.createProof({
-        method: "POST",
-        url: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath(undefined)),
-        accessToken: input.accessToken,
-      }),
-    ),
+    fallbackProof: Effect.suspend(() => proof()),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
   const url = rpcSocketUrl(input.wsBaseUrl);
@@ -372,11 +356,5 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
   });
   url.searchParams.set("wsTicket", Redacted.value(issued.ticket));
   url.searchParams.set("dpop", upgradeProof);
-  appendClientConnectionParams(
-    url,
-    input.clientMetadata,
-    input.connectionMethod,
-    yield* readClientOwnerParams,
-  );
-  return url.toString();
+  return clientSocketUrl(input, yield* readClientOwnerParams, url);
 });

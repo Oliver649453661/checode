@@ -6,6 +6,8 @@
  * @module provider-fx/server/skills
  */
 import type { ServerProviderSkill } from "@cheche/contracts";
+import { readEnvironmentValue } from "@cheche/provider-core/server/instanceEnvironment";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -345,9 +347,13 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
 }): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
-  // fx reads skills only under a set HOME, and compares HOME and the
-  // workspace by their real paths.
-  const configuredHome = input.environment.HOME?.trim();
+  const platform = yield* HostProcess.Platform;
+  // fx reads skills under HOME (and USERPROFILE on Windows), comparing real paths.
+  const configuredHome =
+    readEnvironmentValue(input.environment, "HOME", platform)?.trim() ||
+    (platform === "win32"
+      ? readEnvironmentValue(input.environment, "USERPROFILE", platform)?.trim()
+      : undefined);
   if (!configuredHome) return [];
   const fileSystem = yield* FileSystem.FileSystem;
   const realPath = (target: string) =>

@@ -23,11 +23,52 @@ interface ToolResult {
   readonly failed: boolean;
 }
 
-function readResult(value: unknown, depth = 0): ToolResult {
+// Matches @cheche/shared/toolOutput envelope parse limits so plain or huge outputs skip JSON.parse.
+const MAX_PARSED_BYTES = 16_384;
+const MAX_THREAD_READ_PARSED_BYTES = 128 * 1024;
+
+function firstNonWhitespaceCode(value: string): number {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+      return code;
+    }
+  }
+  return -1;
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function readResult(value: unknown, depth = 0, maxBytes = MAX_PARSED_BYTES): ToolResult {
   if (depth > 4) return { failed: false };
   if (typeof value === "string") {
+    if (value.length > maxBytes) return { failed: false };
+    const first = firstNonWhitespaceCode(value);
+    if (first !== 0x7b && first !== 0x5b) return { failed: false };
+    if (value.length * 3 > maxBytes && utf8ByteLength(value) > maxBytes) {
+      return { failed: false };
+    }
     try {
-      return readResult(JSON.parse(value), depth + 1);
+      return readResult(JSON.parse(value), depth + 1, maxBytes);
     } catch {
       return { failed: false };
     }
@@ -38,7 +79,7 @@ function readResult(value: unknown, depth = 0): ToolResult {
     for (const block of value) {
       const record = asRecord(block);
       const text = record?.text ?? asRecord(record?.content)?.text;
-      const result = readResult(asRecord(text)?.text ?? text, depth + 1);
+      const result = readResult(asRecord(text)?.text ?? text, depth + 1, maxBytes);
       data ??= result.data;
       failed ||= result.failed;
     }
@@ -53,7 +94,7 @@ function readResult(value: unknown, depth = 0): ToolResult {
     record.error != null;
   const content = record.structuredContent ?? record.content;
   if (content !== undefined) {
-    const result = readResult(content, depth + 1);
+    const result = readResult(content, depth + 1, maxBytes);
     return { ...(result.data ? { data: result.data } : {}), failed: failed || result.failed };
   }
   return { data: record, failed };
@@ -132,8 +173,9 @@ export function summarizeCheToolCalls(
   calls: ReadonlyArray<CheToolSummaryCall>,
   resolve: M = mFallback,
 ): { label: string; failedCount: number } {
+  const outputMaxBytes = action === "thread-read" ? MAX_THREAD_READ_PARSED_BYTES : MAX_PARSED_BYTES;
   const results = calls.map((call) => {
-    const result = readResult(call.output);
+    const result = readResult(call.output, 0, outputMaxBytes);
     return {
       input: readInput(call.input),
       output: result.data,

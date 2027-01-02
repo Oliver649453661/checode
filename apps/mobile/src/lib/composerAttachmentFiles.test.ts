@@ -10,19 +10,17 @@ const CURRENT_CONTAINER = "22222222-2222-4222-8222-222222222222";
 const FILE_NAME = "33333333-3333-4333-8333-333333333333-report%20%252F%20%23.pdf";
 
 describe("owned attachment paths", () => {
-  it.each(["file:///var/mobile/Containers/Data/Application/"])(
-    "resolves saved files after an iOS container move under %s",
-    (prefix) => {
-      const oldUri = `${prefix}${OLD_CONTAINER}/Documents/che-composer-attachments/${FILE_NAME}`;
-      const documentUri = `${prefix}${CURRENT_CONTAINER}/Documents/`;
-      const currentUri = `${documentUri}che-composer-attachments/${FILE_NAME}`;
+  it("resolves saved files after an iOS container move", () => {
+    const prefix = "file:///var/mobile/Containers/Data/Application/";
+    const oldUri = `${prefix}${OLD_CONTAINER}/Documents/che-composer-attachments/${FILE_NAME}`;
+    const documentUri = `${prefix}${CURRENT_CONTAINER}/Documents/`;
+    const currentUri = `${documentUri}che-composer-attachments/${FILE_NAME}`;
 
-      expect(resolveOwnedComposerAttachmentFileUri(oldUri, documentUri)).toBe(currentUri);
-      expect(composerAttachmentFileReferenceKey(oldUri)).toBe(
-        composerAttachmentFileReferenceKey(currentUri),
-      );
-    },
-  );
+    expect(resolveOwnedComposerAttachmentFileUri(oldUri, documentUri)).toBe(currentUri);
+    expect(composerAttachmentFileReferenceKey(oldUri)).toBe(
+      composerAttachmentFileReferenceKey(currentUri),
+    );
+  });
 
   it.each([
     `file:///private/var/mobile/Containers/Shared/FileProvider/other/Documents/che-composer-attachments/${FILE_NAME}`,

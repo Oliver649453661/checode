@@ -30,7 +30,12 @@ export function writeVoiceGrant(grant: VoiceGrant | null) {
   try {
     markerFile().writeSync(grant?.id ?? "");
   } catch (cause) {
-    SecureStore.setItem(key, "null", deviceOnly);
+    try {
+      SecureStore.setItem(key, "null", deviceOnly);
+    } catch {
+      // Neither store was cleared, so the old grant may still be valid on restart.
+      throw cause;
+    }
     if (grant) throw cause;
     return;
   }

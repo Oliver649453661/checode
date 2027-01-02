@@ -3,6 +3,7 @@ import type {
   ChatAttachment,
   ServerSettings,
   ServerSettingsError,
+  ThreadId,
 } from "@cheche/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -49,6 +50,11 @@ export class ProviderHost extends Context.Service<
     readonly awaitServerReady?: Effect.Effect<void>;
     /** Absolute attachment path, or null if the ID does not resolve inside attachmentsDir. */
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
+    /** Whether the absolute path is a file attached to this thread, or the text taken from one. */
+    readonly canReadThreadAttachment?: (
+      threadId: ThreadId,
+      attachmentPath: string,
+    ) => Effect.Effect<boolean>;
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     /**
      * Counts a running agent for local server discovery, so listeners carrying its

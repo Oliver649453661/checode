@@ -50,6 +50,9 @@ const UPDATE_PROGRESS_INTERVAL = Duration.seconds(1);
 const UPDATE_PROGRESS_MAX_LENGTH = 200;
 // An installer may write for minutes without a line ending; only its tail matters.
 const UPDATE_PARTIAL_LINE_MAX_LENGTH = 4_096;
+const UPDATE_DRAIN_TIMEOUT = Duration.seconds(5);
+const UPDATE_BUSY_MESSAGE =
+  "Active turns or a running server are using this provider. Finish or stop them, then try updating again.";
 
 export interface ProviderMaintenanceCommandResult {
   readonly stdout: string;
@@ -834,7 +837,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 }
                 const attempted = installationGate.tryUpdate
                   ? yield* installationGate.tryUpdate(sharingInstances, runGatedCommand)
-                  : Option.some(yield* installationGate.update(sharingInstances, runGatedCommand));
+                  : Option.none<ProviderMaintenanceCommandResult>();
                 if (Option.isNone(attempted)) {
                   yield* Ref.set(settled, true);
                   const providers = yield* setUpdateState(null);
@@ -843,7 +846,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 result = attempted.value;
               } else {
                 yield* setRunningMessage("Waiting for running provider work to finish.");
-                result = yield* installationGate.update(sharingInstances, runGatedCommand);
+                result = yield* installationGate.update(sharingInstances, runGatedCommand, {
+                  drainTimeout: UPDATE_DRAIN_TIMEOUT,
+                  onTimeout: Effect.fail(
+                    new ProviderMaintenanceCommandError({ message: UPDATE_BUSY_MESSAGE }),
+                  ),
+                });
               }
             }
             const finishedAt = yield* nowIso;

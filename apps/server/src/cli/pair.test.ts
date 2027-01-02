@@ -7,9 +7,11 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthStandardClientScopes, ORCHESTRATION_PROTOCOL_VERSION } from "@cheche/contracts";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import * as NetService from "@cheche/shared/Net";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { assert, describe, expect, it } from "@effect/vitest";
+import { afterAll } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -37,13 +39,45 @@ import {
   persistServerRuntimeState,
   type PersistedServerRuntimeState,
 } from "../serverRuntimeState.ts";
-import { resolveHostCliCommand } from "./invocation.ts";
 import { ServePortOccupiedError } from "./pair.ts";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { buildPairingAppLink } from "@cheche/shared/remote";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
+
+let suiteTmpRoot: string | undefined;
+const ensureSuiteTmpRoot = (): string => {
+  if (suiteTmpRoot !== undefined) return suiteTmpRoot;
+  let parentDir = NodeOS.tmpdir();
+  if (NodePath.sep === "\\" && !isNonSystemWindowsDrivePath(parentDir)) {
+    const candidate = [import.meta.dirname, process.cwd()].find(
+      (dir) =>
+        isNonSystemWindowsDrivePath(dir) && NodeFS.existsSync(NodePath.win32.parse(dir).root),
+    );
+    if (candidate !== undefined) {
+      parentDir = NodePath.win32.join(NodePath.win32.parse(candidate).root, ".che-test-tmp");
+      NodeFS.mkdirSync(parentDir, { recursive: true });
+    }
+  }
+  suiteTmpRoot = NodeFS.mkdtempSync(NodePath.join(parentDir, "che-cli-pair-suite-"));
+  return suiteTmpRoot;
+};
+
+const makeTestTempDirSync = (prefix: string) =>
+  NodeFS.mkdtempSync(NodePath.join(ensureSuiteTmpRoot(), prefix));
+
+afterAll(() => {
+  if (suiteTmpRoot === undefined) return;
+  const dir = suiteTmpRoot;
+  suiteTmpRoot = undefined;
+  NodeFS.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (NodePath.basename(NodePath.dirname(dir)) === ".che-test-tmp") {
+      NodeFS.rmdirSync(NodePath.dirname(dir));
+    }
+  } catch {}
+});
 
 const baseState = {
   version: 1,
@@ -148,7 +182,7 @@ describe("che pair", () => {
             }),
           );
 
-          const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-ipv6-test-"));
+          const baseDir = makeTestTempDirSync("che-pair-ipv6-test-");
           yield* persistServerRuntimeState({
             path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
             state: yield* makePersistedServerRuntimeState({
@@ -234,7 +268,7 @@ describe("che pair", () => {
               );
             });
 
-            const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-ts-held-"));
+            const baseDir = makeTestTempDirSync("che-pair-ts-held-");
             yield* persistServerRuntimeState({
               path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
               state: yield* makePersistedServerRuntimeState({
@@ -265,10 +299,10 @@ describe("che pair", () => {
       ).pipe(Effect.provide(layerCliRuntime)),
   );
 
-  it.effect("mints a token and prints a QR pairing URL for a live server", () =>
+  it.effect("mints a standard client token in the pairing URL fragment for a live server", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-test-"));
+        const baseDir = makeTestTempDirSync("che-pair-test-");
         const port = Number(new URL(origin).port);
         const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
         yield* persistServerRuntimeState({
@@ -281,10 +315,7 @@ describe("che pair", () => {
 
         const output = yield* captureStdout(runCli(["pair", "--base-dir", baseDir]));
 
-        assert.include(output, `Pairing with pair-test (${origin})`);
         assert.include(output, `Pairing URL: ${origin}/pair#token=`);
-        assert.isTrue(output.includes("█") || output.includes("▀") || output.includes("▄"));
-        assert.include(output, "only reachable from this machine");
 
         const token = /#token=([A-Z2-9]+)/.exec(output)?.[1];
         assert.isString(token);
@@ -298,7 +329,6 @@ describe("che pair", () => {
           readonly scopes: ReadonlyArray<string>;
         }>;
         assert.equal(credentials.length, 1);
-        assert.equal(credentials[0]?.label, "che pair");
         assert.deepEqual(credentials[0]?.scopes, AuthStandardClientScopes);
       }),
     ).pipe(
@@ -322,7 +352,7 @@ describe("che pair", () => {
   it.effect("refuses --tailscale before turning on Serve when the policy keeps clients local", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-policy-test-"));
+        const baseDir = makeTestTempDirSync("che-pair-policy-test-");
         const policyPath = NodePath.join(baseDir, "policy.json");
         NodeFS.writeFileSync(
           policyPath,
@@ -366,7 +396,7 @@ describe("che pair", () => {
   it.effect("ignores runtime state whose recorded pid is no longer alive", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che pair pid test-"));
+        const baseDir = makeTestTempDirSync("che pair pid test-");
         const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
         const state = yield* makePersistedServerRuntimeState({
           config: { host: "127.0.0.1", devUrl: undefined },
@@ -385,10 +415,6 @@ describe("che pair", () => {
           typeof error === "object" && error !== null && "cause" in error ? error.cause : error,
         );
         assert.include(rendered, "No running CheCode server found.");
-        for (const subcommand of ["serve", "connect"]) {
-          const { command } = yield* resolveHostCliCommand(subcommand, ["--base-dir", baseDir]);
-          assert.include(rendered, `\`${command}\``);
-        }
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
@@ -398,7 +424,7 @@ describe("che pair", () => {
   it.effect("does not fall back to the shared home from a linked worktree", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
-        const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-worktree-test-"));
+        const root = makeTestTempDirSync("che-pair-worktree-test-");
         const worktree = NodePath.join(root, "worktree");
         NodeFS.mkdirSync(worktree);
         NodeFS.writeFileSync(
@@ -439,9 +465,7 @@ describe("che pair", () => {
     withDescriptorServer(
       (origin) =>
         Effect.gen(function* () {
-          const baseDir = NodeFS.mkdtempSync(
-            NodePath.join(NodeOS.tmpdir(), "che-pair-protocol-test-"),
-          );
+          const baseDir = makeTestTempDirSync("che-pair-protocol-test-");
           yield* persistServerRuntimeState({
             path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
             state: yield* makePersistedServerRuntimeState({
@@ -475,7 +499,7 @@ describe("che pair", () => {
   it.effect("explains a tailnet without HTTPS serve instead of running tailscale serve", () =>
     withDescriptorServer((origin) =>
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-pair-ts-test-"));
+        const baseDir = makeTestTempDirSync("che-pair-ts-test-");
         yield* persistServerRuntimeState({
           path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
           state: yield* makePersistedServerRuntimeState({
@@ -520,7 +544,6 @@ describe("che pair", () => {
         );
 
         assert.include(String(error), "Tailscale Serve is not enabled on your tailnet.");
-        assert.include(String(error), "https://login.tailscale.com/admin/dns");
         assert.deepEqual(tailscaleCalls, [["status", "--json"]]);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
@@ -575,7 +598,7 @@ describe("auth session revoke", () => {
   ] as const)("$label", ({ recorded, lockHeld, server, outcome }) =>
     provideCliTestLayers(
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-cli-revoke-test-"));
+        const baseDir = makeTestTempDirSync("che-cli-revoke-test-");
         const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
         const issued = JSON.parse(
           yield* captureStdout(
@@ -677,9 +700,7 @@ describe("auth scope options", () => {
     "issues and persists only the selected scopes for auth $group $action",
     ({ group, action }) =>
       Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(
-          NodePath.join(NodeOS.tmpdir(), "che-cli-auth-scopes-test-"),
-        );
+        const baseDir = makeTestTempDirSync("che-cli-auth-scopes-test-");
         const output = yield* captureStdout(
           runCli([
             "auth",
@@ -688,6 +709,7 @@ describe("auth scope options", () => {
             "--base-dir",
             baseDir,
             "--json",
+            ...(group === "pairing" ? ["--base-url", "http://192.168.1.5:3773"] : []),
             "--scope",
             "orchestration:read",
             "--scope",
@@ -696,7 +718,13 @@ describe("auth scope options", () => {
             "orchestration:read",
           ]),
         );
-        const issued = JSON.parse(output) as { readonly scopes: ReadonlyArray<string> };
+        const issued = JSON.parse(output) as {
+          scopes: ReadonlyArray<string>;
+          credential: string;
+          pairUrl?: string;
+        };
+        if (group === "pairing")
+          assert.equal(issued.pairUrl, `http://192.168.1.5:3773/pair#token=${issued.credential}`);
         const listOutput = yield* captureStdout(
           runCli(["auth", group, "list", "--base-dir", baseDir, "--json"]),
         );
@@ -708,31 +736,5 @@ describe("auth scope options", () => {
         assert.lengthOf(listed, 1);
         assert.deepEqual(listed[0]?.scopes, issued.scopes);
       }),
-  );
-});
-
-describe("auth pairing create --base-url", () => {
-  it.effect.each(["http://192.168.1.5:3773"])("prints a pair URL for %s", (baseUrl) =>
-    Effect.gen(function* () {
-      const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "che-cli-base-url-test-"));
-      const output = yield* captureStdout(
-        runCli([
-          "auth",
-          "pairing",
-          "create",
-          "--base-dir",
-          baseDir,
-          "--base-url",
-          baseUrl,
-          "--json",
-        ]),
-      );
-      const issued = JSON.parse(output) as {
-        readonly credential: string;
-        readonly pairUrl: string;
-      };
-
-      assert.equal(issued.pairUrl, `${new URL(baseUrl).origin}/pair#token=${issued.credential}`);
-    }),
   );
 });

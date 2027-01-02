@@ -4,6 +4,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { isProcessAlive } from "@cheche/shared/shell";
+
+import { missingDatabaseError } from "./databaseMigrationHead.ts";
 
 export class V2DatabaseImportError extends Schema.TaggedError<V2DatabaseImportError>()(
   "V2DatabaseImportError",
@@ -15,16 +18,6 @@ export class V2DatabaseImportError extends Schema.TaggedError<V2DatabaseImportEr
 }
 
 const isV2DatabaseImportError = Schema.is(V2DatabaseImportError);
-
-const isProcessAlive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM";
-  }
-};
 
 // V1 files predate auto_vacuum, and a page backup would keep that. VACUUM INTO compacts the copy and
 // enables incremental mode, so the server can return freed pages; the worker keeps it off the event loop.
@@ -68,6 +61,9 @@ export const initializeV2Database = Effect.fn("initializeV2Database")(function* 
   yield* removeAbandonedCopies(directory).pipe(Effect.ignore({ log: true }));
   yield* Effect.gen(function* () {
     if (yield* fs.exists(destinationPath)) return;
+    // Preserve an orphaned V2 WAL or dangling link before importing legacy V1 state over it.
+    const missing = missingDatabaseError(destinationPath);
+    if (missing) return yield* missing;
     if (!(yield* fs.exists(sourcePath))) return;
     const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
       directory,
@@ -98,7 +94,7 @@ export const initializeV2Database = Effect.fn("initializeV2Database")(function* 
   }).pipe(
     Effect.scoped,
     Effect.mapError((cause) =>
-      isV2DatabaseImportError(cause)
+      isV2DatabaseImportError(cause) || cause._tag === "MigrationError"
         ? cause
         : new V2DatabaseImportError({ sourcePath, destinationPath, cause }),
     ),

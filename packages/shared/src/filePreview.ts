@@ -13,7 +13,7 @@ import { GENERIC_MIME_TYPES } from "./image.ts";
 import { createLegacyTextEncodingDetector, type LegacyTextEncoding } from "./legacyTextEncoding.ts";
 export { createLegacyTextEncodingDetector, type LegacyTextEncoding } from "./legacyTextEncoding.ts";
 import { parseUrl } from "./url.ts";
-import { videoMimeType } from "./video.ts";
+import { isAsxPlaylistName, isGoModuleFile, videoMimeType } from "./video.ts";
 
 const EPUB_PREVIEW_PATH = "/epub-preview.html";
 
@@ -87,9 +87,14 @@ export function filePreviewKind(
   )
     return "font";
   if (mime.startsWith("image/")) return "image";
+  // PLS and ASX playlists are text that no browser plays; Chromium still labels them audio/* or video/*.
+  if (mime === "audio/x-scpls" || mime === "audio/x-ms-asx" || isAsxPlaylistName(name))
+    return "text";
+  if (isGoModuleFile(name, mime)) return "text";
   if (mime.startsWith("video/") && !generic) return "video";
   if (mime.startsWith("audio/")) return "audio";
   if (generic) {
+    if (isKnownBinaryFile(name)) return "unsupported";
     if (extension === ".pdf") return "pdf";
     if (/^\.html?$/.test(extension)) return "html";
     if (/^\.(md|markdown|mdown|mkd|mdx)$/.test(extension)) return "markdown";
@@ -121,6 +126,15 @@ export function filePreviewKind(
   )
     return "text";
   return "unsupported";
+}
+
+const KNOWN_BINARY_EXTENSIONS = new Set([".apk", ".aab", ".ipa", ".exe", ".msi", ".whl", ".nupkg"]);
+
+/** Extensions that are always non-text binaries and should skip text reads. */
+export function isKnownBinaryFile(path: string): boolean {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return false;
+  return KNOWN_BINARY_EXTENSIONS.has(path.slice(dot).toLowerCase());
 }
 
 const BINARY_MIME_TYPES = new Map([
@@ -164,39 +178,64 @@ export function binaryPreviewKind(file: {
 
 export const FILE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 
-const OFFICE_MIME_TYPES = {
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  odt: "application/vnd.oasis.opendocument.text",
-  ods: "application/vnd.oasis.opendocument.spreadsheet",
-  odp: "application/vnd.oasis.opendocument.presentation",
-  rtf: "application/rtf",
-  epub: "application/epub+zip",
-  ipynb: "application/x-ipynb+json",
+// The viewer reads the OOXML document data only. Macro-enabled containers keep
+// their own MIME when shared, but use the same preview as the plain format.
+export const OPEN_XML_MIME_TYPES = {
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".docm": "application/vnd.ms-word.document.macroenabled.12",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xlsm": "application/vnd.ms-excel.sheet.macroenabled.12",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".pptm": "application/vnd.ms-powerpoint.presentation.macroenabled.12",
 } as const;
 
-export type OfficePreviewKind = keyof typeof OFFICE_MIME_TYPES;
+const OFFICE_MIME_TYPES = {
+  ...OPEN_XML_MIME_TYPES,
+  ".odt": "application/vnd.oasis.opendocument.text",
+  ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+  ".odp": "application/vnd.oasis.opendocument.presentation",
+  ".rtf": "application/rtf",
+  ".epub": "application/epub+zip",
+  ".ipynb": "application/x-ipynb+json",
+} as const;
+
+type OfficeExtension = keyof typeof OFFICE_MIME_TYPES;
+export type OfficePreviewKind =
+  | "docx"
+  | "xlsx"
+  | "pptx"
+  | "odt"
+  | "ods"
+  | "odp"
+  | "rtf"
+  | "epub"
+  | "ipynb";
+
+const OFFICE_BY_EXTENSION = new Map<string, OfficePreviewKind>();
+const OFFICE_BY_MIME = new Map<string, OfficePreviewKind>([["text/rtf", "rtf"]]);
+for (const [extension, mime] of Object.entries(OFFICE_MIME_TYPES)) {
+  const kind = extension.slice(1).replace(/^(doc|xls|ppt)m$/, "$1x") as OfficePreviewKind;
+  OFFICE_BY_EXTENSION.set(extension, kind);
+  OFFICE_BY_MIME.set(mime, kind);
+}
 
 export function officePreviewKind(file: {
   readonly name: string;
   readonly mimeType?: string;
 }): OfficePreviewKind | null {
   const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  if (mime === "text/rtf") return "rtf";
-  for (const kind of Object.keys(OFFICE_MIME_TYPES) as OfficePreviewKind[]) {
-    if (mime === OFFICE_MIME_TYPES[kind]) return kind;
-    if (
-      (!mime ||
-        GENERIC_MIME_TYPES.has(mime) ||
-        mime === "text/plain" ||
-        ((kind === "docx" || kind === "xlsx" || kind === "pptx") &&
-          (mime === "application/x-ole-storage" || mime === "application/cdfv2")) ||
-        (kind === "ipynb" && mime === "application/json")) &&
-      file.name.toLowerCase().endsWith(`.${kind}`)
-    )
-      return kind;
-  }
+  const explicit = OFFICE_BY_MIME.get(mime);
+  if (explicit) return explicit;
+  const kind = OFFICE_BY_EXTENSION.get(file.name.slice(file.name.lastIndexOf(".")).toLowerCase());
+  if (!kind) return null;
+  if (!mime || GENERIC_MIME_TYPES.has(mime) || mime === "text/plain") return kind;
+  if (
+    (kind === "docx" || kind === "xlsx" || kind === "pptx") &&
+    (mime === "application/x-ole-storage" || mime === "application/cdfv2")
+  )
+    return kind;
+  if (kind === "rtf" && mime === "application/msword") return kind;
+  if (kind === "ipynb" && mime === "application/json") return kind;
   return null;
 }
 
@@ -250,16 +289,14 @@ export function isWorkspaceFontPreviewPath(path: string): boolean {
 
 export function hostPreviewMimeTypeFromExtension(extension: string): string | null {
   if (!/^\.[a-z0-9-]+$/i.test(extension)) return null;
+  const ext = extension.toLowerCase();
   return (
-    mediaMimeTypeFromExtension(extension) ??
-    audioMimeTypeFromExtension(extension) ??
-    BROWSER_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
-    FONT_MIME_TYPE_BY_EXTENSION.get(extension.toLowerCase()) ??
-    BINARY_MIME_TYPES.get(extension.toLowerCase()) ??
-    (Object.hasOwn(OFFICE_MIME_TYPES, extension.toLowerCase().slice(1))
-      ? OFFICE_MIME_TYPES[extension.toLowerCase().slice(1) as OfficePreviewKind]
-      : null) ??
-    null
+    mediaMimeTypeFromExtension(ext) ??
+    audioMimeTypeFromExtension(ext) ??
+    BROWSER_MIME_TYPE_BY_EXTENSION.get(ext) ??
+    FONT_MIME_TYPE_BY_EXTENSION.get(ext) ??
+    BINARY_MIME_TYPES.get(ext) ??
+    (Object.hasOwn(OFFICE_MIME_TYPES, ext) ? OFFICE_MIME_TYPES[ext as OfficeExtension] : null)
   );
 }
 

@@ -14,8 +14,10 @@ import {
   PlayIcon,
   CornerUpRightIcon,
   ListPlusIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatContextWindowTokens } from "~/lib/contextWindow";
@@ -64,6 +66,7 @@ interface ComposerPrimaryActionsProps {
   canResume?: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
+  onRemoveEmptyQueuedEdit?: (() => void) | undefined;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
@@ -276,6 +279,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
+  onRemoveEmptyQueuedEdit,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -293,16 +297,43 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ? { onPointerDown: preventPointerFocus }
     : undefined;
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
-  const shortcutModifiers = useShortcutModifierState();
+  const isMac = isMacPlatform(navigator.platform);
+  const key = isMac ? "metaKey" : "ctrlKey";
+  const keyboard = useShortcutModifierState()[key];
+  const [pointer, setPointer] = useState<boolean | null>(null);
+
+  // Paste clears shortcut hints for dictation. Over Send, preview what a click would do.
+  const syncPointer: PointerEventHandler<HTMLButtonElement> = (event) => {
+    const override = event[key] === keyboard ? null : event[key];
+    if (override !== pointer) setPointer(override);
+  };
+
+  // Send can be replaced by Stop without a pointerleave or a change to the keyboard snapshot.
+  const watchModifier = useStableCallback((button: HTMLButtonElement | null) => {
+    const view = button?.ownerDocument.defaultView;
+    if (!view) return;
+    const controller = new AbortController();
+    const capture = { capture: true, signal: controller.signal };
+    const clear = () => setPointer(null);
+    const onKey = (event: KeyboardEvent) => {
+      setPointer((current) => (event[key] === current ? current : null));
+    };
+    view.addEventListener("keydown", onKey, capture);
+    view.addEventListener("keyup", onKey, capture);
+    view.addEventListener("paste", clear, capture);
+    view.addEventListener("blur", clear, { signal: controller.signal });
+    return () => {
+      controller.abort();
+      clear();
+    };
+  });
   const isQueuing =
     !isEditingQueuedMessage &&
     resolveComposerDispatchMode({
       running: isRunning,
       activeTurnDefault: followUpBehavior,
       canSteer,
-      alternateModifier: isMacPlatform(navigator.platform)
-        ? shortcutModifiers.metaKey
-        : shortcutModifiers.ctrlKey,
+      alternateModifier: pointer ?? keyboard,
     }) === "queue";
   const alternateAction = alternateComposerDispatchAction(followUpBehavior);
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
@@ -410,6 +441,33 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     );
   }
 
+  // An empty edit can be removed deliberately, never by submitting an empty form.
+  if (isEditingQueuedMessage && !hasSendableContent && onRemoveEmptyQueuedEdit && !isSendHeld) {
+    return withStopButton(
+      <>
+        {children}
+        <SharedTooltipTrigger
+          label={gt`Remove from queue`}
+          render={
+            <Button
+              type="button"
+              variant="ghost-destructive"
+              size="icon-sm-pill"
+              disabled={
+                isSendDisabled || isEnvironmentUnavailable || isSendBusy || isPreparingWorktree
+              }
+              aria-label={gt`Remove queued message`}
+              onClick={onRemoveEmptyQueuedEdit}
+              {...pointerFocusProps}
+            />
+          }
+        >
+          <Trash2Icon aria-hidden="true" className="size-4.5" />
+        </SharedTooltipTrigger>
+      </>,
+    );
+  }
+
   const showResume = canResume && !hasSendableContent && !isEditingQueuedMessage;
 
   const compactTokens =
@@ -441,7 +499,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               ? gt`Updating queued message`
               : gt`Submitting message`
             : null));
-  const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
+  const modifier = isMac ? "⌘" : "Ctrl";
   const dispatchTooltip =
     alternateAction === "queue"
       ? alternateShortcutLabel
@@ -470,6 +528,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
       )}
       {...pointerFocusProps}
+      ref={pointer === null ? undefined : watchModifier}
+      onPointerEnter={syncPointer}
+      onPointerMove={syncPointer}
+      onPointerDownCapture={syncPointer}
+      onPointerLeave={() => setPointer(null)}
       onClick={(event) => {
         if (stopPhase === "landed") {
           event.preventDefault();
@@ -498,19 +561,19 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       {isBusyOrHeld ? (
         <Spinner size="sm" aria-hidden="true" />
       ) : showResume ? (
-        <PlayIcon className="size-4 fill-current" aria-hidden="true" />
+        <PlayIcon className="size-4.5 fill-current" aria-hidden="true" />
       ) : isEditingQueuedMessage ? (
-        <CheckIcon className="size-4" aria-hidden="true" />
+        <CheckIcon className="size-4.5" aria-hidden="true" />
       ) : isRunning && isQueuing ? (
-        <ListPlusIcon className="size-4" aria-hidden="true" />
+        <ListPlusIcon className="size-4.5" aria-hidden="true" />
       ) : isRunning ? (
-        <CornerUpRightIcon className="size-4" aria-hidden="true" />
+        <CornerUpRightIcon className="size-4.5" aria-hidden="true" />
       ) : (
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 14 14" fill="none" aria-hidden="true">
           <path
             d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
             stroke="currentColor"
-            strokeWidth="1.8"
+            strokeWidth="1.65"
             strokeLinecap="round"
             strokeLinejoin="round"
           />

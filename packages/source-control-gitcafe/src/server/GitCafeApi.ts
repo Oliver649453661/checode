@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import { collectUint8StreamText } from "@cheche/provider-core/server/collectStreamText";
 
 import * as GitCafeCredentials from "./GitCafeCredentials.ts";
 import * as GitCafeHosts from "./gitCafeHosts.ts";
@@ -15,6 +16,7 @@ import * as GitCafeHosts from "./gitCafeHosts.ts";
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 const MAX_REDIRECTS = 3;
 const TIMEOUT = Duration.seconds(30);
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export const GitCafeApiFailure = Schema.Literals([
   "missing-tool",
@@ -166,10 +168,20 @@ export const make = Effect.gen(function* () {
             // fetch would carry the bearer token to any redirect target.
             Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
           );
+        const collected = yield* collectUint8StreamText({
+          stream: response.stream,
+          maxBytes: MAX_RESPONSE_BYTES,
+        }).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "EmptyBodyError",
+            () => Effect.succeed({ text: "", truncated: false, bytes: 0, invalidUtf8: false }),
+          ),
+        );
         return {
           status: response.status,
           location: response.headers.location,
-          text: yield* response.text,
+          text: collected.text,
+          truncated: collected.truncated,
         };
       }).pipe(
         Effect.timeout(TIMEOUT),
@@ -188,9 +200,18 @@ export const make = Effect.gen(function* () {
       url = next;
       response = yield* send(url);
     }
-    const { status, text } = response;
+    const { status, text, truncated } = response;
     yield* Effect.annotateCurrentSpan({ "http.response.status_code": status });
-    if (status >= 200 && status < 300) return text;
+    if (status >= 200 && status < 300) {
+      if (truncated) {
+        return yield* fail({
+          status,
+          reason: "failed",
+          detail: "GitCafe sent a response too large to read.",
+        });
+      }
+      return text;
+    }
     // The source may hold a newer token than the one that was refused.
     if (status === 401) yield* credentials.invalidate(host);
     const problem = Option.getOrUndefined(decodeProblem(text));

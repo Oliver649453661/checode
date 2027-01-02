@@ -3,10 +3,10 @@ import { installComposerAttachmentUploads } from "./state/composer-attachment-up
 import { installThreadOutboxDelivery } from "./state/threadOutboxDelivery";
 import * as Linking from "expo-linking";
 import * as SplashScreen from "expo-splash-screen";
-import { requireNativeModule } from "expo";
-import { useLocale } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
-import { AppState, Platform, StatusBar } from "react-native";
+import { requireOptionalNativeModule } from "expo";
+import { msg, useLocale } from "gt-react-native";
+import { Component, useEffect, useRef, useState, type ReactNode } from "react";
+import { AppState, Platform, Pressable, StatusBar, Text as NativeText, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -38,6 +38,7 @@ import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
 } from "./features/agent-awareness/notificationNavigation";
+import { installLocalAgentNotifications } from "./features/agent-awareness/localNotifications";
 import {
   installAppShortcuts,
   republishAppShortcuts,
@@ -50,15 +51,27 @@ import {
 } from "./features/settings/appearance/AppearancePreferencesProvider";
 import { RootStack, rootPathnameFromState, workspaceLocationFromState } from "./Stack";
 import { I18nProvider } from "./i18n/I18nProvider";
+import { m } from "./i18n/messages";
 import { DEFAULT_LOCALE } from "./i18n/locales";
 import { appAtomRegistry } from "./state/atom-registry";
+import { scopedThreadKey } from "@cheche/client-runtime/environment";
+import { subscribeMovedThreadDrafts } from "@cheche/client-runtime/state/peerLinks";
 import { environmentCatalog } from "./connection/catalog";
 import { prewarmDpopProofKeyPair } from "./features/cloud/dpop";
-import { subscribeComposerDraftModelReconciliation } from "./state/use-composer-drafts";
+import {
+  moveComposerDraftContent,
+  subscribeComposerDraftModelReconciliation,
+  unsentComposerDraftKeysAtom,
+} from "./state/use-composer-drafts";
 import { environmentThreadShells, foregroundReturnsAtom, threadEnvironment } from "./state/threads";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
-import { consumeInitialAppURL, restoreDraftLinkState, shouldHandleAppLink } from "./lib/appLinking";
+import {
+  consumeInitialAppURL,
+  restoreDraftLinkState,
+  shouldHandleAppLink,
+  takeCachedAndroidNotificationPath,
+} from "./lib/appLinking";
 import { consumeAndroidLaunchIntent } from "./native/androidLaunchIntent";
 import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
@@ -153,9 +166,19 @@ const appLinking = {
   ],
   config: { initialRouteName: "Home" },
   filter: (url: string) => shouldHandleAppLink(url, hasCloudPublicConfig()),
+  ...(Platform.OS === "android" && {
+    subscribe(listener: (url: string) => void) {
+      const subscription = Linking.addEventListener("url", ({ url }) => {
+        if (rootNavigationRef.isReady()) takeCachedAndroidNotificationPath(Linking, url);
+        listener(url);
+      });
+      return () => subscription.remove();
+    },
+  }),
   getInitialURL: async () =>
     (await consumeInitialAppURL({
       getInitialURL: () => Linking.getInitialURL(),
+      getLinkingURL: () => Linking.getLinkingURL(),
       clearInitialURL: () => Linking.clearInitialURL(),
       consumeNativeLaunchIntent: () => consumeAndroidLaunchIntent("url"),
       cloudConfigured: hasCloudPublicConfig(),
@@ -210,6 +233,11 @@ function handleNavigationStateChange(state: NavigationState | undefined): void {
 function handleNavigationReady(): void {
   handleNavigationStateChange(rootNavigationRef.getRootState());
   flushRootNavigationQueue();
+  if (Platform.OS === "android") {
+    // Expo caches a tap even when the URL event arrives before navigation mounts.
+    const path = takeCachedAndroidNotificationPath(Linking);
+    if (path) linkToAppPath(path);
+  }
 }
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
@@ -240,6 +268,14 @@ const appServiceDisposers = [
     shellStateAtom: environmentShell.stateAtom,
     pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
   }),
+  subscribeMovedThreadDrafts({
+    registry: appAtomRegistry,
+    draftKeysAtom: unsentComposerDraftKeysAtom,
+    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+    threadRefsAtom: environmentThreadShells.threadRefsAtom,
+    catalogValueAtom: environmentCatalog.catalogValueAtom,
+    move: (from, to) => moveComposerDraftContent(scopedThreadKey(from), scopedThreadKey(to)),
+  }),
   installAppearanceRuntime(),
   installSubscriptionUsageRefresh(),
   installPermissionUpdateNotice(),
@@ -247,6 +283,7 @@ const appServiceDisposers = [
   installComposerAttachmentUploads(),
   startIncomingShareInbox(),
   installAgentNotificationNavigation(linkToAppPath),
+  installLocalAgentNotifications(),
   installAppShortcuts(linkToAppPath),
   installAppUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),
@@ -304,17 +341,69 @@ function QuickActionsLanguage() {
   return null;
 }
 
+class RootErrorBoundary extends Component<
+  { readonly children: ReactNode },
+  { readonly error: Error | null }
+> {
+  override state: { readonly error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  override render() {
+    if (this.state.error) {
+      return (
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            backgroundColor: "#0a0a0a",
+            gap: 12,
+          }}
+        >
+          <NativeText style={{ color: "#ffffff", fontSize: 18, fontWeight: "700" }}>
+            CheCode
+          </NativeText>
+          <NativeText style={{ color: "#a1a1aa", fontSize: 14, textAlign: "center" }}>
+            {this.state.error.message}
+          </NativeText>
+          <Pressable
+            onPress={() => this.setState({ error: null })}
+            style={{
+              marginTop: 8,
+              paddingHorizontal: 20,
+              paddingVertical: 10,
+              borderRadius: 999,
+              backgroundColor: "#ffffff",
+            }}
+          >
+            <NativeText style={{ color: "#0a0a0a", fontWeight: "600" }}>
+              {m(msg("Try again"))}
+            </NativeText>
+          </Pressable>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
-    <RegistryContext.Provider value={appAtomRegistry}>
-      <CloudAuthProvider>
-        <AppearancePreferencesProvider>
-          <I18nProvider>
-            <AppContent />
-          </I18nProvider>
-        </AppearancePreferencesProvider>
-      </CloudAuthProvider>
-    </RegistryContext.Provider>
+    <RootErrorBoundary>
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <CloudAuthProvider>
+          <AppearancePreferencesProvider>
+            <I18nProvider>
+              <AppContent />
+            </I18nProvider>
+          </AppearancePreferencesProvider>
+        </CloudAuthProvider>
+      </RegistryContext.Provider>
+    </RootErrorBoundary>
   );
 }
 
@@ -325,9 +414,11 @@ function AppContent() {
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- matches the Android navigation bar to the app theme, as StatusBar does for the status bar
   useEffect(() => {
     if (Platform.OS !== "android") return;
-    void requireNativeModule<{ setNavigationBarStyle(light: boolean): Promise<void> }>(
+    void requireOptionalNativeModule<{ setNavigationBarStyle(light: boolean): Promise<void> }>(
       "CheNativeControls",
-    ).setNavigationBarStyle(themeAppearance === "light");
+    )
+      ?.setNavigationBarStyle(themeAppearance === "light")
+      .catch(() => {});
   }, [themeAppearance]);
 
   return (
@@ -342,7 +433,7 @@ function AppContent() {
         onTouchEndCapture={perfProbe?.touchEnd}
         onTouchCancelCapture={perfProbe?.touchEnd}
       >
-        <KeyboardProvider statusBarTranslucent>
+        <KeyboardProvider statusBarTranslucent navigationBarTranslucent>
           <SafeAreaProvider>
             <StatusBar barStyle={themeAppearance === "dark" ? "light-content" : "dark-content"} />
             {/* native-stack needs the theme's dark flag to select dark native headers. */}

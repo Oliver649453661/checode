@@ -42,6 +42,7 @@ Intl.PluralRules.prototype.select = function (this: Intl.PluralRules, value: num
 if (Platform.OS === "android") {
   const collator = new Intl.Collator();
   const localeCompare = String.prototype.localeCompare;
+  // oxlint-disable-next-line no-extend-native -- Hermes Android builds a new JNI collator per call; share one default collator
   String.prototype.localeCompare = function (
     this: string,
     that: string,
@@ -113,12 +114,15 @@ if (Platform.OS === "android") {
         local ? new Date(this.getTime() - this.getTimezoneOffset() * 60_000) : this,
       );
     };
+  // oxlint-disable-next-line no-extend-native -- Hermes Android builds a new JNI formatter per call; share cached formatters
   Date.prototype.toLocaleString = cachedDateMethod(Date.prototype.toLocaleString, "any", "all");
+  // oxlint-disable-next-line no-extend-native -- Hermes Android builds a new JNI formatter per call; share cached formatters
   Date.prototype.toLocaleDateString = cachedDateMethod(
     Date.prototype.toLocaleDateString,
     "date",
     "date",
   );
+  // oxlint-disable-next-line no-extend-native -- Hermes Android builds a new JNI formatter per call; share cached formatters
   Date.prototype.toLocaleTimeString = cachedDateMethod(
     Date.prototype.toLocaleTimeString,
     "time",

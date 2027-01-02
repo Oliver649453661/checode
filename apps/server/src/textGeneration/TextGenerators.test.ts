@@ -1,3 +1,5 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { it } from "@effect/vitest";
 import {
   type ManagedPolicySummary,
@@ -31,7 +33,8 @@ const layer = (generator: Partial<TextGeneratorConfig>, policy?: ManagedPolicySu
       ),
     ),
     Layer.provide(FetchHttpClient.layer),
-    Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+    Layer.provide(SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 
 const request = {
@@ -75,30 +78,6 @@ it.effect.each([
       Effect.provideService(FetchHttpClient.Fetch, upstream),
     );
     expect(result).toEqual({ title: "Fix login" });
-    expect(yield* generators.runner(ProviderInstanceId.make("codex"))).toBeUndefined();
-
-    upstream.mockResolvedValueOnce(
-      Response.json({ error: { message: "Incorrect API key provided" } }, { status: 401 }),
-    );
-    const failure = yield* Effect.flip(
-      run!(request).pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
-    );
-    expect(failure.detail).toMatch(/rejected the API key: Incorrect API key provided$/);
-  }),
-);
-
-it.effect("a turned-off text generator fails instead of calling its API", () =>
-  Effect.gen(function* () {
-    const upstream = vi.fn<typeof fetch>();
-    const generators = yield* TextGenerators.TextGenerators.pipe(
-      Effect.provide(layer({ enabled: false, label: "OpenRouter" })),
-    );
-    const run = yield* generators.runner(ID);
-    const failure = yield* Effect.flip(
-      run!(request).pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
-    );
-    expect(failure.detail).toBe("OpenRouter is off. Turn it on in Settings → Providers.");
-    expect(upstream).not.toHaveBeenCalled();
   }),
 );
 
@@ -143,16 +122,6 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
       { url: "https://new.test/v1/models", auth: null },
     ]);
 
-    // Listing alone proves nothing about the key on some APIs; a test asks the model itself.
-    const tested = yield* generators
-      .listModels({ id: ID, test: true, model: "chosen/model" })
-      .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
-    expect(tested.testedModel).toBe("chosen/model");
-    expect(seen.at(-1)).toEqual({
-      url: "https://api.test/v1/chat/completions",
-      auth: "Bearer saved-key",
-    });
-
     // An allow-list names agent drivers only, so no unsaved config may reach an API either.
     const managed = yield* TextGenerators.TextGenerators.pipe(
       Effect.provide(
@@ -187,4 +156,24 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
     expect(refused.detail).toContain("policy");
     expect(seen).toHaveLength(requestsBefore);
   }),
+);
+
+it.effect.each([401, 403, 404] as const)(
+  "preserves HTTP %s status on TextGenerationError.cause for retry classification",
+  (status) =>
+    Effect.gen(function* () {
+      const upstream = vi.fn<typeof fetch>(async () =>
+        Response.json({ error: { message: "upstream failure" } }, { status }),
+      );
+      const generators = yield* TextGenerators.TextGenerators.pipe(
+        Effect.provide(layer({ kind: "openaiCompatible", apiKey: "bad-key" })),
+      );
+      const run = yield* generators.runner(ID);
+      expect(run).toBeDefined();
+      const error = yield* run!(request).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, upstream),
+        Effect.flip,
+      );
+      expect(error.cause).toMatchObject({ _tag: "TextGeneratorRequestError", status });
+    }),
 );

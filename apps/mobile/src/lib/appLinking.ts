@@ -23,6 +23,7 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
  */
 export async function consumeInitialAppURL(input: {
   readonly getInitialURL: () => Promise<string | null>;
+  readonly getLinkingURL?: () => string | null;
   readonly clearInitialURL?: () => void;
   readonly consumeNativeLaunchIntent: () => Promise<boolean> | boolean;
   readonly cloudConfigured: boolean;
@@ -32,6 +33,9 @@ export async function consumeInitialAppURL(input: {
   if (!url) return null;
   if (input.isAndroid && shouldHandleAppLink(url, input.cloudConfigured)) {
     try {
+      // A newer tap may have replaced the launch intent while getInitialURL was pending.
+      const cached = input.getLinkingURL?.();
+      if (cached && cached !== url) return url;
       input.clearInitialURL?.();
     } catch (error) {
       console.warn("[app-linking] failed to clear initial URL", error);
@@ -53,6 +57,24 @@ export async function consumeInitialAppURL(input: {
  */
 const CLOUD_ONLY_LINK_PATH =
   /^[a-z][\w+.-]*:\/*(?:[^/]*\/--\/)?(?:connect-onboarding|settings\/(?:auth|waitlist))\/*$/i;
+
+/** Converts the cached Android notification URL to an app-relative thread path. */
+export function takeCachedAndroidNotificationPath(
+  linking: { getLinkingURL(): string | null; clearInitialURL(): void },
+  receivedURL?: string,
+): string | undefined {
+  const url = linking.getLinkingURL();
+  if (!url || (receivedURL !== undefined && receivedURL !== url)) return undefined;
+  const path = /^checode(?:-dev|-preview)?:\/\/(threads\/[^/?#]+\/[^/?#]+)$/.exec(url)?.[1];
+  if (!path) return undefined;
+  linking.clearInitialURL();
+  try {
+    decodeURI(path);
+    return `/${path}`;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * A file path param spanning every remaining segment. React Navigation 7 has no `:param*`

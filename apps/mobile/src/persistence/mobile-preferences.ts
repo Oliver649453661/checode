@@ -1,4 +1,4 @@
-import { ReadAloudSettings } from "@cheche/contracts";
+import { ProjectIconOverride, ReadAloudSettings } from "@cheche/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -138,6 +138,10 @@ export interface Preferences {
   readonly pullRequestActivityVisibility?: PullRequestActivityVisibility;
   readonly pullRequestMergeMethod?: PullRequestMergeMethod;
   readonly liveActivitiesEnabled?: boolean;
+  /** Local OS alerts when Cheche Connect push is unconfigured; unset means enabled once permission is granted. */
+  readonly localNotificationsEnabled?: boolean;
+  /** Push only approvals, questions and failures; finished turns stay quiet. */
+  readonly notificationsOnlyWhenNeeded?: boolean;
   readonly themeId?: MobileThemeId;
   readonly lightThemeId?: MobileThemeId;
   readonly darkThemeId?: MobileThemeId;
@@ -176,6 +180,9 @@ export interface Preferences {
   readonly toolCallVisibility?: ToolCallVisibility;
   /** Thread list card layout, stored like the web client's `sidebarRowLayout`. */
   readonly threadRowLayout?: Readonly<Record<string, ReadonlyArray<string>>>;
+  /** The wire group has an id and name. Icon choices are per device. */
+  readonly threadGroupIcons?: Readonly<Record<string, ProjectIconOverride>>;
+  readonly sidebarThreadGroupTint?: boolean;
   readonly workingShelfEnabled?: boolean;
   readonly boringSidebarEnabled?: boolean;
   /** The kind of question the Workflows tab's Needs you list was last narrowed to. */
@@ -252,6 +259,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     pullRequestActivityVisibility?: PullRequestActivityVisibility;
     pullRequestMergeMethod?: PullRequestMergeMethod;
     liveActivitiesEnabled?: boolean;
+    localNotificationsEnabled?: boolean;
+    notificationsOnlyWhenNeeded?: boolean;
     themeId?: MobileThemeId;
     lightThemeId?: MobileThemeId;
     darkThemeId?: MobileThemeId;
@@ -282,6 +291,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     projectGroupingMode?: SidebarProjectGroupingMode;
     toolCallVisibility?: ToolCallVisibility;
     threadRowLayout?: Readonly<Record<string, ReadonlyArray<string>>>;
+    threadGroupIcons?: Readonly<Record<string, ProjectIconOverride>>;
+    sidebarThreadGroupTint?: boolean;
     workingShelfEnabled?: boolean;
     boringSidebarEnabled?: boolean;
     workflowQuestionKind?: string;
@@ -336,6 +347,12 @@ function sanitizePreferences(parsed: Preferences): Preferences {
 
   if (typeof parsed.liveActivitiesEnabled === "boolean") {
     preferences.liveActivitiesEnabled = parsed.liveActivitiesEnabled;
+  }
+  if (typeof parsed.localNotificationsEnabled === "boolean") {
+    preferences.localNotificationsEnabled = parsed.localNotificationsEnabled;
+  }
+  if (typeof parsed.notificationsOnlyWhenNeeded === "boolean") {
+    preferences.notificationsOnlyWhenNeeded = parsed.notificationsOnlyWhenNeeded;
   }
   if (
     typeof parsed.themeId === "string" &&
@@ -459,6 +476,15 @@ function sanitizePreferences(parsed: Preferences): Preferences {
       ),
     );
   }
+  if (parsed.threadGroupIcons && typeof parsed.threadGroupIcons === "object") {
+    const valid = Schema.is(ProjectIconOverride);
+    preferences.threadGroupIcons = Object.fromEntries(
+      Object.entries(parsed.threadGroupIcons).filter(([, icon]) => valid(icon)),
+    );
+  }
+  if (typeof parsed.sidebarThreadGroupTint === "boolean") {
+    preferences.sidebarThreadGroupTint = parsed.sidebarThreadGroupTint;
+  }
   if (typeof parsed.workingShelfEnabled === "boolean") {
     preferences.workingShelfEnabled = parsed.workingShelfEnabled;
   }
@@ -529,6 +555,11 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   const secureStorage = yield* MobileSecureStorage.MobileSecureStorage;
   const lock = yield* Semaphore.make(1);
   const lastUpdatedAt = yield* Ref.make(0);
+  // Avoid redundant Android Keystore IPC on every preference read/write once confirmed absent.
+  const fallbackState = yield* Ref.make<"unknown" | "present" | "absent">("unknown");
+
+  // Cache only confirmed SQLite values or a fresh install; fallback reads must retry recovery.
+  let clean: Preferences | null = null;
 
   const parsePayload = (raw: string | null): Preferences | null => {
     if (raw === null || !raw.trim()) return null;
@@ -602,20 +633,23 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       );
       const fallback = yield* encode(PREFERENCES_FALLBACK_KEY, { payload, updatedAt: timestamp });
       yield* secureStorage.setItem(PREFERENCES_FALLBACK_KEY, fallback);
-      return;
+      yield* Ref.set(fallbackState, "present");
+      return false;
     }
-    yield* secureStorage
-      .removeItem(PREFERENCES_FALLBACK_KEY)
-      .pipe(
+    if ((yield* Ref.get(fallbackState)) !== "absent") {
+      yield* secureStorage.removeItem(PREFERENCES_FALLBACK_KEY).pipe(
+        Effect.tap(() => Ref.set(fallbackState, "absent")),
         Effect.catch((error) =>
           Effect.logWarning("Could not remove the mobile preferences fallback.").pipe(
             Effect.annotateLogs({ error }),
           ),
         ),
       );
+    }
+    return true;
   });
 
-  const loadUnlocked = Effect.gen(function* () {
+  const readUnlocked = Effect.gen(function* () {
     const databaseResult = yield* Effect.result(database.loadPreferencesJson);
     const databaseAvailable = databaseResult._tag === "Success";
     const storedJson = databaseAvailable
@@ -627,18 +661,23 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       );
     }
 
-    const fallbackResult = yield* Effect.result(secureStorage.getItem(PREFERENCES_FALLBACK_KEY));
+    const currentFallbackState = yield* Ref.get(fallbackState);
     let fallbackJson: string | null = null;
-    if (fallbackResult._tag === "Success") {
-      fallbackJson = fallbackResult.success;
-    } else if (Option.isNone(storedJson)) {
-      return yield* fallbackResult.failure;
-    } else {
-      yield* Effect.logWarning("Could not inspect the mobile preferences fallback.").pipe(
-        Effect.annotateLogs({ error: fallbackResult.failure }),
-      );
+    if (!databaseAvailable || Option.isNone(storedJson) || currentFallbackState !== "absent") {
+      const fallbackResult = yield* Effect.result(secureStorage.getItem(PREFERENCES_FALLBACK_KEY));
+      if (fallbackResult._tag === "Success") {
+        fallbackJson = fallbackResult.success;
+        yield* Ref.set(fallbackState, fallbackJson === null ? "absent" : "present");
+      } else if (Option.isNone(storedJson)) {
+        return yield* fallbackResult.failure;
+      } else {
+        yield* Effect.logWarning("Could not inspect the mobile preferences fallback.").pipe(
+          Effect.annotateLogs({ error: fallbackResult.failure }),
+        );
+      }
     }
 
+    const fallbackAbsent = (yield* Ref.get(fallbackState)) === "absent";
     const fallback = parseFallback(fallbackJson);
     const storedPreferences = Option.isSome(storedJson)
       ? parsePayload(storedJson.value.payload)
@@ -657,20 +696,23 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       parsed = storedPreferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, storedJson.value.updatedAt));
       if (fallbackJson !== null) {
-        yield* secureStorage
-          .removeItem(PREFERENCES_FALLBACK_KEY)
-          .pipe(
-            Effect.catch((error) =>
-              Effect.logWarning("Could not remove a stale mobile preferences fallback.").pipe(
-                Effect.annotateLogs({ error }),
-              ),
+        const removedFallback = yield* secureStorage.removeItem(PREFERENCES_FALLBACK_KEY).pipe(
+          Effect.as(true),
+          Effect.catch((error) =>
+            Effect.logWarning("Could not remove a stale mobile preferences fallback.").pipe(
+              Effect.annotateLogs({ error }),
+              Effect.as(false),
             ),
-          );
+          ),
+        );
+        if (removedFallback) yield* Ref.set(fallbackState, "absent");
       }
     }
 
+    let legacyAbsent = false;
     if (parsed === null) {
       const legacyJson = yield* secureStorage.getItem(PREFERENCES_KEY);
+      legacyAbsent = legacyJson === null;
       const legacyPreferences = parsePayload(legacyJson);
       parsed = legacyPreferences;
       if (legacyJson !== null && legacyPreferences !== null && databaseAvailable) {
@@ -687,8 +729,17 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       }
     }
 
-    return parsed === null ? {} : sanitizePreferences(parsed);
+    const preferences = parsed === null ? {} : sanitizePreferences(parsed);
+    const freshInstall = databaseAvailable && Option.isNone(storedJson) && legacyAbsent;
+    if (fallbackAbsent && (freshInstall || (parsed !== null && parsed === storedPreferences))) {
+      clean = preferences;
+    }
+    return preferences;
   });
+
+  const loadUnlocked = Effect.suspend(() =>
+    clean === null ? readUnlocked : Effect.succeed(clean),
+  );
 
   const load = lock
     .withPermits(1)(loadUnlocked)
@@ -700,13 +751,19 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
         .withPermits(1)(
           Effect.gen(function* () {
             const current = yield* loadUnlocked;
+            const wasClean = clean !== null;
             const patch = yield* Effect.try({
               try: () => transform(current),
               catch: (cause) => new MobilePreferencesSaveError({ cause }),
             });
             const next: Preferences = { ...current, ...patch };
             const payload = yield* encode(PREFERENCES_KEY, next);
-            yield* saveJson(payload);
+            clean = null;
+            const savedToDatabase = yield* saveJson(payload);
+            if (wasClean && savedToDatabase) {
+              const stored = parsePayload(payload);
+              clean = stored === null ? null : sanitizePreferences(stored);
+            }
             return next;
           }),
         )

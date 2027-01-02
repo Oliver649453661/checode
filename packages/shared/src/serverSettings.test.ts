@@ -58,8 +58,8 @@ describe("fallbackTextGenerationModelSelection", () => {
       ),
     ).toEqual({ instanceId: "opencode", model: "opencode/big-pickle" });
   });
-  it.each(["claude_work"])("uses the configured driver's text model for %s", (id) => {
-    const configured = ProviderInstanceId.make(id);
+  it("uses the configured driver's text model", () => {
+    const configured = ProviderInstanceId.make("claude_work");
     const providerInstances = {
       [configured]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
     };

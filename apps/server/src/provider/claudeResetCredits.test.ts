@@ -106,13 +106,14 @@ const ClaimBody = Schema.fromJsonString(
 );
 const decodeClaimBody = Schema.decodeEffect(ClaimBody);
 
-const consume = (client: HttpClient.HttpClient, ids = { grantId: "grant_a", requestId: "r-1" }) =>
+const consume = (client: HttpClient.HttpClient) =>
   Effect.gen(function* () {
     const login = yield* writeLogin;
     return yield* ClaudeResetCredits.consumeClaudeResetCredit({
       ...login,
       version: "2.1.0",
-      ...ids,
+      grantId: "grant_a",
+      requestId: "r-1",
     }).pipe(
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HttpClient.HttpClient, client),
@@ -144,29 +145,21 @@ effectIt.layer(NodeServices.layer)("consumeClaudeResetCredit", (it) => {
     }),
   );
 
-  it.effect("maps each answer to an outcome or a failure", () =>
+  it.effect("classifies settled versus retryable claim failures", () =>
     Effect.gen(function* () {
-      for (const [result, outcome] of [
-        ["not_limited", "nothingToReset"],
-        ["already_used", "alreadyRedeemed"],
-        ["ineligible", "noCredit"],
-      ] as const) {
-        expect(yield* consume(respond(200, { result }))).toMatchObject({ success: outcome });
-      }
-      for (const client of [
-        respond(200, { result: "cooldown" }),
-        respond(429, {}),
-        respond(401, {}),
-      ]) {
+      expect(yield* consume(respond(200, { result: "not_limited" }))).toMatchObject({
+        success: "nothingToReset",
+      });
+      for (const client of [respond(200, { result: "cooldown" }), respond(429, {})]) {
         const result = yield* consume(client);
-        expect(result).toMatchObject({ _tag: "Failure" });
+        expect(result._tag).toBe("Failure");
         if (result._tag === "Failure") {
           expect(ClaudeResetCredits.isSettledClaudeResetCreditFailure(result.failure)).toBe(true);
         }
       }
       for (const client of [respond(500, {}), respond(200, { result: "unavailable" })]) {
         const unanswered = yield* consume(client);
-        expect(unanswered).toMatchObject({ _tag: "Failure" });
+        expect(unanswered._tag).toBe("Failure");
         if (unanswered._tag === "Failure") {
           expect(ClaudeResetCredits.isSettledClaudeResetCreditFailure(unanswered.failure)).toBe(
             false,

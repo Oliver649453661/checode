@@ -7,6 +7,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { resolveWindowsServiceDir } from "@cheche/shared/DataHome";
+import { isProcessAlive } from "@cheche/shared/windowsProcessAlive";
 
 /** Per-user lease path serializing Windows Task Scheduler registration across CheCode homes. */
 export function windowsTaskRegistrationLockPath(
@@ -85,16 +86,7 @@ export async function acquireServiceSelectionLock(
         const ownerBoot = Number(bootText);
         const fromEarlierBoot =
           Number.isSafeInteger(ownerBoot) && Math.abs(ownerBoot - bootEpochSeconds()) > 60;
-        let dead = fromEarlierBoot;
-        if (!dead) {
-          try {
-            process.kill(pid, 0);
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (code !== "ESRCH" && code !== "EPERM") throw error;
-            dead = code === "ESRCH";
-          }
-        }
+        const dead = fromEarlierBoot || !isProcessAlive(pid);
         if (dead) {
           // Remove only this dead owner's unique file, never a replacement owner's.
           try {

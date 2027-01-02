@@ -1,23 +1,5 @@
-import { describe, expect, it, vi } from "vite-plus/test";
-
 import { type PreviewViewportSetting } from "@cheche/contracts";
-
-const mocks = vi.hoisted(() => ({
-  resize: Symbol("preview-resize"),
-  runAtomCommand: vi.fn(),
-  updatePreviewServerSnapshot: vi.fn(),
-}));
-
-vi.mock("@cheche/client-runtime/state/runtime", () => ({
-  runAtomCommand: mocks.runAtomCommand,
-  squashAtomCommandFailure: (result: { readonly error: unknown }) => result.error,
-}));
-vi.mock("~/rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
-vi.mock("~/state/preview", () => ({ previewEnvironment: { resize: mocks.resize } }));
-vi.mock("~/previewStateStore", () => ({
-  updatePreviewServerSnapshot: mocks.updatePreviewServerSnapshot,
-}));
-vi.mock("~/components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+import { describe, expect, it } from "vite-plus/test";
 
 import { queueBrowserViewportCommit } from "./browserViewportActions";
 

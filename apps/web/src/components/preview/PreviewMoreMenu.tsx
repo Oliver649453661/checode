@@ -1,4 +1,9 @@
-import type { DesktopPreviewColorScheme } from "@cheche/contracts";
+import {
+  DEFAULT_BROWSER_PROFILE_ID,
+  INCOGNITO_BROWSER_PROFILE_ID,
+  type BrowserProfile,
+  type DesktopPreviewColorScheme,
+} from "@cheche/contracts";
 import { msg, T, useGT, useMessages, Var, type Msg } from "gt-react";
 import { Minus, MoreVertical, Plus as PlusIcon, RotateCcw } from "lucide-react";
 
@@ -51,6 +56,14 @@ interface Props {
   onToggleDeviceToolbar: () => void;
   nativePictureInPicture: boolean;
   profileName: string | undefined;
+  httpStatus?: number | undefined;
+  hostProfiles?:
+    | {
+        readonly profiles: ReadonlyArray<BrowserProfile>;
+        readonly pending: boolean;
+        readonly select: (profileId: string | null) => void;
+      }
+    | undefined;
   findShortcutLabel?: string | null;
   move?: { readonly label: string; readonly onMove: () => void };
 }
@@ -86,6 +99,8 @@ export function PreviewMoreMenu({
   onToggleDeviceToolbar,
   nativePictureInPicture,
   profileName,
+  httpStatus,
+  hostProfiles,
   findShortcutLabel,
   move,
 }: Props) {
@@ -195,6 +210,38 @@ export function PreviewMoreMenu({
                 </T>
               </span>
             </MenuGroupLabel>
+          ) : null}
+          {httpStatus !== undefined ? (
+            <MenuGroupLabel>{gt`HTTP ${{ status: httpStatus }}`}</MenuGroupLabel>
+          ) : null}
+          {hostProfiles ? (
+            <MenuSub>
+              <MenuSubTrigger disabled={hostProfiles.pending}>
+                <T>Host default profile</T>
+              </MenuSubTrigger>
+              <MenuSubPopup>
+                <MenuGroup>
+                  <MenuGroupLabel>
+                    <T>New tabs on this host</T>
+                  </MenuGroupLabel>
+                  {hostProfiles.profiles.map((profile) => (
+                    <MenuItem key={profile.id} onClick={() => hostProfiles.select(profile.id)}>
+                      {profile.id === DEFAULT_BROWSER_PROFILE_ID ? (
+                        gt({ context: "browser profile" })`Default`
+                      ) : profile.id === INCOGNITO_BROWSER_PROFILE_ID ? (
+                        gt`Incognito`
+                      ) : (
+                        <span className="max-w-56 truncate">{profile.name}</span>
+                      )}
+                    </MenuItem>
+                  ))}
+                </MenuGroup>
+                <MenuSeparator />
+                <MenuItem onClick={() => hostProfiles.select(null)}>
+                  <T>Use client default</T>
+                </MenuItem>
+              </MenuSubPopup>
+            </MenuSub>
           ) : null}
           <MenuItem onClick={actions.clearCookies}>
             <T>Clear cookies</T>

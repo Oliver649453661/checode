@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
+import { atomCommandFailureMessage } from "@cheche/client-runtime/state/runtime";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
 import * as ThreadUndo from "@cheche/client-runtime/state/thread-undo";
@@ -71,7 +72,7 @@ const ACTION_FAILURES: Record<ThreadListAction, string> = {
 function actionFailureMessage(action: ThreadListAction, cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
   if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
+    return errorDisplayMessage(error, m) ?? error.message;
   }
   return m(ACTION_FAILURES[action]);
 }
@@ -936,7 +937,7 @@ export function useThreadListActions(): {
             input: { threadId: thread.id, ...(orderKey === undefined ? {} : { orderKey }) },
           });
           if (result._tag === "Failure") {
-            Dialog.alert(m(msg("Could not pin thread")), String(Cause.squash(result.cause)));
+            Dialog.alert(m(msg("Could not pin thread")), atomCommandFailureMessage(result, m));
             return false;
           }
         } else {

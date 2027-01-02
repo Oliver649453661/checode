@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { makeQueuedRunEditStore, makeQueuedRunsAtom } from "@cheche/client-runtime/queued-run-edit";
+import {
+  makeQueuedRunEditStore,
+  makeQueuedRunsAtom,
+  resolveQueuedEditExit,
+} from "@cheche/client-runtime/queued-run-edit";
 import { resumeThread } from "@cheche/client-runtime/state/resume-thread";
 import { runAtomCommand } from "@cheche/client-runtime/state/runtime";
 import { threadRuntimeIsActive } from "@cheche/client-runtime/state/shell";
@@ -7,27 +11,57 @@ import {
   canResumeThread,
   deriveResumableRunId,
   deriveThreadRuntime,
+  deriveThreadStructureRuntime,
   threadRuntimeHasInterruptibleRun,
 } from "@cheche/client-runtime/state/thread-execution";
-import { runStopRequested } from "@cheche/client-runtime/state/thread-workflows";
+import {
+  runStopRequested,
+  sendAllQueuedInput,
+  type ThreadQueueWorkflowState,
+} from "@cheche/client-runtime/state/thread-workflows";
 import {
   type ChatAttachment,
+  CommandId,
+  type ComposerContextRecord,
   type EnvironmentId,
   MessageId,
   type ModelSelection,
+  type OrchestrationMessageContext,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type RunId,
   type ThreadId,
 } from "@cheche/contracts";
-import { restoreAttachmentOnlyBootstrapPrompt } from "@cheche/shared/composerContextReferences";
+import {
+  replaceComposerContextReferences,
+  restoreAttachmentOnlyBootstrapPrompt,
+} from "@cheche/shared/composerContextReferences";
 import { trimMessageText } from "@cheche/shared/model";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
 
+import { armLiveActivityForLocalWork } from "../features/notifications/pushRegistration.ts";
+import { globalVoiceSession } from "../features/voice/voiceSession.ts";
 import { m as mNow } from "../i18n/messages.ts";
 import { randomUUID } from "../platform/native.ts";
+import {
+  clearDraftAttachments,
+  moveDraftAttachments,
+  readDraftAttachments,
+} from "./composerAttachments.ts";
+import {
+  clearComposerDraft,
+  moveComposerDraft,
+  queuedEditDraftKey,
+  readComposerDraft,
+  setComposerDraftText,
+} from "./composerDrafts.ts";
 import { appAtomRegistry } from "./registry.ts";
-import { environmentThreadDetails, threadEnvironment } from "./threads.ts";
+import {
+  environmentProjects,
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadEnvironment,
+} from "./threads.ts";
 
 type ThreadRef = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 
@@ -51,12 +85,12 @@ const IDLE: ThreadRunControls = {
 };
 
 export function useThreadRunControls(ref: ThreadRef): ThreadRunControls {
-  const thread = useAtomValue(environmentThreadDetails.threadAtom(ref));
+  const thread = useAtomValue(environmentThreadDetails.quietThreadAtom(ref));
   const workflow = useAtomValue(environmentThreadDetails.queueWorkflowAtom(ref));
   const queuedCount = useAtomValue(environmentThreadDetails.queuedCountAtom(ref));
   if (thread === null) return { ...IDLE, queuedCount };
   const { projection } = thread;
-  const runtime = deriveThreadRuntime(projection);
+  const runtime = deriveThreadStructureRuntime(projection);
   const busy = threadRuntimeIsActive(runtime);
   const activeRunId = busy ? (runtime?.activeRunId ?? null) : null;
   return {
@@ -74,6 +108,21 @@ export function useThreadRunControls(ref: ThreadRef): ThreadRunControls {
   };
 }
 
+/** Arms the iOS Live Activity for work just started on `ref`, titled from its shell and project. */
+export function armLiveActivityForThread(ref: ThreadRef, fallbackTitle = "") {
+  const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
+  const project = shell
+    ? appAtomRegistry
+        .get(environmentProjects.projectsAtom)
+        .find((entry) => entry.environmentId === ref.environmentId && entry.id === shell.projectId)
+    : undefined;
+  armLiveActivityForLocalWork({
+    environmentId: ref.environmentId,
+    threadTitle: shell?.title || fallbackTitle,
+    projectTitle: project?.title ?? "",
+  });
+}
+
 export function stopThread(ref: ThreadRef, runId: RunId) {
   return runAtomCommand(appAtomRegistry, threadEnvironment.interruptTurn, {
     environmentId: ref.environmentId,
@@ -82,9 +131,9 @@ export function stopThread(ref: ThreadRef, runId: RunId) {
 }
 
 /** apps/mobile's Resume: continues a stopped or usage-limited run, else releases the held queue. */
-export function resumeThreadRun(ref: ThreadRef, modelSelection: ModelSelection | null) {
+export async function resumeThreadRun(ref: ThreadRef, modelSelection: ModelSelection | null) {
   const thread = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref));
-  if (thread === null) return Promise.resolve(null);
+  if (thread === null) return null;
   const { projection } = thread;
   const runtime = deriveThreadRuntime(projection);
   const workflow = appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(ref));
@@ -92,7 +141,7 @@ export function resumeThreadRun(ref: ThreadRef, modelSelection: ModelSelection |
     <W, A, E>(atom: Parameters<typeof runAtomCommand<W, A, E>>[1]) =>
     (request: W) =>
       runAtomCommand(appAtomRegistry, atom, request);
-  return resumeThread({
+  const result = await resumeThread({
     thread: {
       environmentId: ref.environmentId,
       id: ref.threadId,
@@ -111,31 +160,58 @@ export function resumeThreadRun(ref: ThreadRef, modelSelection: ModelSelection |
     startTurn: command(threadEnvironment.startTurn),
     resumeQueue: command(threadEnvironment.resumeThreadQueue),
   });
+  if (result._tag === "Success") armLiveActivityForThread(ref);
+  return result;
 }
 
-export function resumeQueue(ref: ThreadRef) {
-  return runAtomCommand(appAtomRegistry, threadEnvironment.resumeThreadQueue, {
+export async function resumeQueue(ref: ThreadRef) {
+  const result = await runAtomCommand(appAtomRegistry, threadEnvironment.resumeThreadQueue, {
     environmentId: ref.environmentId,
     input: { threadId: ref.threadId },
   });
+  if (result._tag === "Success") armLiveActivityForThread(ref);
+  return result;
+}
+
+export async function sendAllQueued(ref: ThreadRef, shown: ThreadQueueWorkflowState) {
+  const workflow = appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(ref));
+  if (workflow !== shown || !isCurrentQueuedRunEdit(ref, null)) return null;
+  const input = sendAllQueuedInput(workflow, CommandId.make(randomUUID()));
+  if (!input) return null;
+  const result = await runAtomCommand(appAtomRegistry, threadEnvironment.sendAllQueued, {
+    environmentId: ref.environmentId,
+    input,
+  });
+  if (result._tag === "Success") armLiveActivityForThread(ref);
+  return result;
 }
 
 /** The queue sheet's Send now: starts the run when the thread is idle, else steers it in. */
-export function sendQueuedRunNow(ref: ThreadRef, runId: RunId) {
+export async function sendQueuedRunNow(ref: ThreadRef, runId: RunId) {
   const workflow = appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(ref));
   if (workflow?.canSendNow) {
-    return runAtomCommand(appAtomRegistry, threadEnvironment.resumeThreadQueue, {
+    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.resumeThreadQueue, {
       environmentId: ref.environmentId,
       input: { threadId: ref.threadId, runId },
     });
+    if (result._tag === "Success") armLiveActivityForThread(ref);
+    return result;
   }
-  if (workflow?.activeRun && workflow.canPromoteToSteer) {
-    return runAtomCommand(appAtomRegistry, threadEnvironment.promoteQueuedRun, {
+  const entry = workflow?.queuedRuns?.find(({ run }) => run.id === runId);
+  if (
+    workflow?.activeRun &&
+    workflow.canPromoteToSteer &&
+    entry?.stopBlocksPromotion !== true &&
+    (entry?.run.freshContext !== true || workflow.promoteSkipsCompaction === true)
+  ) {
+    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.promoteQueuedRun, {
       environmentId: ref.environmentId,
       input: { threadId: ref.threadId, queuedRunId: runId, targetRunId: workflow.activeRun.id },
     });
+    if (result._tag === "Success") armLiveActivityForThread(ref);
+    return result;
   }
-  return Promise.resolve(null);
+  return null;
 }
 
 export function removeQueuedRun(ref: ThreadRef, runId: RunId) {
@@ -157,6 +233,7 @@ export interface QueuedRunEdit {
   readonly messageId: MessageId;
   readonly originalText: string;
   readonly existingAttachments: ReadonlyArray<ChatAttachment>;
+  readonly context?: OrchestrationMessageContext | undefined;
   readonly modelSelection: ModelSelection;
   readonly followsThreadSelection: boolean;
 }
@@ -178,13 +255,88 @@ export function useQueuedRunEdit(ref: ThreadRef | null): QueuedRunEdit | null {
   return useAtomValue(ref === null ? NO_EDIT : editAtomFamily(threadKey(ref)));
 }
 
+export function isCurrentQueuedRunEdit(ref: ThreadRef, edit: QueuedRunEdit | null): boolean {
+  return queuedRunEdits.get(threadKey(ref)) === edit;
+}
+
 export function useQueuedRunEditSaving(ref: ThreadRef): boolean {
   return useAtomValue(savingAtomFamily(threadKey(ref)));
 }
 
-/** Opens a queued message in the composer; the edit ends by itself if the run starts. */
+/** The draft the thread's composer holds now: its open queued edit's own, else the thread's. */
+export function composerDraftKey(ref: ThreadRef): string {
+  const key = threadKey(ref);
+  const edit = queuedRunEdits.get(key);
+  return edit === null ? key : queuedEditDraftKey(key, edit.runId);
+}
+
+/** `text` without the chips of the queued message's attachments that `dropped` picks. */
+function withoutAttachmentChips(
+  text: string,
+  edit: QueuedRunEdit,
+  dropped: (attachmentId: string) => boolean = () => true,
+): string {
+  const chipIds = new Set(
+    edit.context?.records.flatMap((record) =>
+      "attachmentId" in record && dropped(record.attachmentId) ? [record.contextId] : [],
+    ),
+  );
+  return replaceComposerContextReferences(text, (reference) =>
+    chipIds.has(reference.contextId) ? "" : reference.source,
+  );
+}
+
+function discardEditDraft(ref: ThreadRef, runId: RunId) {
+  const editKey = queuedEditDraftKey(threadKey(ref), runId);
+  clearComposerDraft(editKey);
+  clearDraftAttachments(editKey, ref.environmentId);
+}
+
+/**
+ * The run started or was removed elsewhere. A changed edit moves into the thread's own draft when
+ * that is empty and is dropped otherwise; the message keeps its own attachments either way.
+ */
+function exitQueuedRunEdit(ref: ThreadRef, edit: QueuedRunEdit) {
+  const key = threadKey(ref);
+  // Dictation begun in the edit would otherwise land in the thread's draft, and send it if queued.
+  globalVoiceSession.cancel(key);
+  const editKey = queuedEditDraftKey(key, edit.runId);
+  const draft = readComposerDraft(editKey);
+  const attachments = readDraftAttachments(editKey);
+  const threadDraft = readComposerDraft(key);
+  // The started message keeps its own attachments, so their chips must not follow the edit back.
+  const recoveredText = withoutAttachmentChips(draft.text, edit);
+  const exit = resolveQueuedEditExit({
+    editChanged: draft.text !== edit.originalText || attachments.length > 0,
+    // A cleared edit has nothing to put back, so it can only be discarded.
+    threadDraftEmpty:
+      (recoveredText.trim() !== "" || attachments.length > 0) &&
+      threadDraft.text.trim() === "" &&
+      readDraftAttachments(key).length === 0,
+  });
+  if (exit !== "kept") {
+    discardEditDraft(ref, edit.runId);
+    return;
+  }
+  setComposerDraftText(editKey, recoveredText);
+  moveComposerDraft(editKey, key);
+  moveDraftAttachments(editKey, key, ref.environmentId);
+}
+
+/**
+ * Opens a queued message in the composer, in a draft of its own; the edit ends by itself if the
+ * run starts.
+ */
 export function beginQueuedRunEdit(ref: ThreadRef, edit: QueuedRunEdit) {
-  queuedRunEdits.begin(threadKey(ref), edit, {
+  const key = threadKey(ref);
+  const previous = queuedRunEdits.get(key);
+  // The queue's row for the open edit asks again; that edit keeps what was typed and attached.
+  if (previous?.runId === edit.runId) return;
+  globalVoiceSession.cancel(key);
+  if (previous !== null) discardEditDraft(ref, previous.runId);
+  discardEditDraft(ref, edit.runId);
+  setComposerDraftText(queuedEditDraftKey(key, edit.runId), edit.originalText);
+  queuedRunEdits.begin(key, edit, {
     runs: makeQueuedRunsAtom({
       threadId: ref.threadId,
       snapshot: threadEnvironment.snapshotAtom(ref.environmentId),
@@ -193,32 +345,47 @@ export function beginQueuedRunEdit(ref: ThreadRef, edit: QueuedRunEdit) {
         (get) => get(environmentThreadDetails.quietThreadAtom(ref))?.projection.runs ?? null,
       ),
     }),
-    onRunLeftQueue: () => {},
+    onRunLeftQueue: (_key, left) => exitQueuedRunEdit(ref, left),
   });
 }
 
+/** Cancels the edit: its draft goes, and the composer is back on the thread's own. */
 export function endQueuedRunEdit(ref: ThreadRef) {
+  const edit = queuedRunEdits.get(threadKey(ref));
+  if (edit === null) return;
+  discardEditDraft(ref, edit.runId);
   queuedRunEdits.end(threadKey(ref));
 }
 
 /** Drops one of the queued message's attachments from the edit; saving sends the rest. */
 export function removeQueuedRunEditAttachment(ref: ThreadRef, attachmentId: string) {
-  queuedRunEdits.update(threadKey(ref), (edit) => ({
-    ...edit,
-    existingAttachments: edit.existingAttachments.filter(
+  const edit = queuedRunEdits.get(threadKey(ref));
+  if (edit === null) return;
+  // Its chip goes too, or the saved message keeps a reference to an attachment it no longer has.
+  const editKey = queuedEditDraftKey(threadKey(ref), edit.runId);
+  const text = readComposerDraft(editKey).text;
+  setComposerDraftText(
+    editKey,
+    withoutAttachmentChips(text, edit, (id) => id === attachmentId),
+  );
+  queuedRunEdits.update(threadKey(ref), (current) => ({
+    ...current,
+    existingAttachments: current.existingAttachments.filter(
       (attachment) => attachment.id !== attachmentId,
     ),
   }));
 }
 
 /**
- * Saves the composer's text over the queued message, its kept attachments followed by `added`;
- * resolves an error to show, or null.
+ * Saves the composer's text over the queued message, its kept attachments followed by `added`,
+ * with the mentions the composer sent, then drops the edit's draft; resolves an error to show, or
+ * null.
  */
 export async function saveQueuedRunEdit(
   ref: ThreadRef,
   text: string,
-  added: ReadonlyArray<ChatAttachment> = [],
+  added: ReadonlyArray<ChatAttachment>,
+  addedRecords: ReadonlyArray<ComposerContextRecord>,
 ): Promise<string | null> {
   const key = threadKey(ref);
   const edit = queuedRunEdits.get(key);
@@ -232,6 +399,14 @@ export async function saveQueuedRunEdit(
       msg`Remove attachments until there are at most ${{ max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }}.`,
     );
   }
+  // The composer draft holds only the chips added while editing; the message keeps its own.
+  const originalRecords = edit.context?.records ?? [];
+  const keptRecords = originalRecords.filter(
+    (record) =>
+      !("attachmentId" in record) ||
+      attachments.some((attachment) => attachment.id === record.attachmentId),
+  );
+  const omitContext = addedRecords.length === 0 && keptRecords.length === originalRecords.length;
   const finish = queuedRunEdits.startSave(key);
   if (finish === null) return null;
   const result = await runAtomCommand(appAtomRegistry, threadEnvironment.editQueuedRun, {
@@ -241,11 +416,28 @@ export async function saveQueuedRunEdit(
       runId: edit.runId,
       text: restoreAttachmentOnlyBootstrapPrompt(trimMessageText(text), attachments.length > 0),
       ...(edit.followsThreadSelection ? {} : { modelSelection: edit.modelSelection }),
-      edit: { messageId: edit.messageId, attachments },
+      edit: {
+        messageId: edit.messageId,
+        attachments,
+        ...(omitContext
+          ? {}
+          : {
+              context: {
+                version: 1,
+                records: [
+                  ...new Map(
+                    [...keptRecords, ...addedRecords].map(
+                      (record) => [record.contextId, record] as const,
+                    ),
+                  ).values(),
+                ],
+              },
+            }),
+      },
     },
   });
   if (result._tag === "Success") {
-    finish(true);
+    if (finish(true)) discardEditDraft(ref, edit.runId);
     return null;
   }
   return finish(false)

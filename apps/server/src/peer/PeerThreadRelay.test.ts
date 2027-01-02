@@ -1,4 +1,6 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
   EventId,
@@ -8,6 +10,8 @@ import {
   type PeerLinkThreadReadError,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ThreadId,
   TurnItemId,
 } from "@cheche/contracts";
@@ -34,8 +38,17 @@ import { TestClock } from "effect/testing";
 import * as ServerHttp from "../http.ts";
 
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
-import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LinkThreadHttp from "./linkThreadHttp.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -63,6 +76,54 @@ const archived = (sequence: number): OrchestrationV2StoredEvent => ({
   },
 });
 
+const dummyAdapter = {
+  instanceId: ProviderInstanceId.make("codex"),
+  driver: ProviderDriverKind.make("codex"),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("No provider process needed for relay tests"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const makeRealBoxStores = () => {
+  const layerDatabase = Sqlite.layerMemory;
+  const layerStores = Layer.mergeAll(
+    layerDatabase,
+    EventStore.layer.pipe(Layer.provideMerge(layerDatabase)),
+    ProjectionStore.layer.pipe(Layer.provideMerge(layerDatabase)),
+    OrchestrationEventStore.layer.pipe(Layer.provideMerge(layerDatabase)),
+  );
+  const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+    { name: "peer-thread-relay-box" },
+    ProviderAdapterRegistry.layerFromAdapters([dummyAdapter]),
+    { databaseLayer: layerDatabase, runEffectWorker: false },
+  );
+  return ThreadManagement.layer.pipe(
+    Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+    Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
+    Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),
+    Layer.provideMerge(layerStores),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+};
+
+const withBoxThreads = (
+  overrides: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    | "getThreadShell"
+    | "ensureLegacyTranscript"
+    | "getThreadSnapshotWindow"
+    | "streamStoredEventsFrom"
+    | "getThreadHistoryPage"
+    | "getTurnItem"
+  >,
+) =>
+  Layer.effect(
+    ThreadManagement.ThreadManagementService,
+    Effect.map(ThreadManagement.ThreadManagementService, (threads) =>
+      ThreadManagement.ThreadManagementService.of({ ...threads, ...overrides }),
+    ),
+  ).pipe(Layer.provideMerge(makeRealBoxStores()));
+
 /**
  * B, serving one thread to its links: `live` feeds the thread's live events, and `closed`
  * completes when B's stream of them is torn down.
@@ -70,20 +131,24 @@ const archived = (sequence: number): OrchestrationV2StoredEvent => ({
 const serveBox = Effect.gen(function* () {
   const live = yield* Queue.unbounded<OrchestrationV2StoredEvent, Cause.Done>();
   const closed = yield* Deferred.make<void>();
-  const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
-    getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
-    ensureLegacyTranscript: () => Effect.void,
-    getThreadSnapshotWindow: () =>
-      Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
-    streamStoredEventsFrom: () =>
-      Stream.fromQueue(live).pipe(Stream.ensuring(Deferred.succeed(closed, undefined))),
-    getThreadHistoryPage: (_threadId, cursor) =>
-      Effect.succeed({ snapshotSequence: 7, items: [], hasMoreHistory: false, nextCursor: cursor }),
-    getTurnItem: () => Effect.succeed({ item: null }),
-  });
   const peer = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(
     Effect.provide(
-      Layer.merge(threads, Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
+      withBoxThreads({
+        getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
+        ensureLegacyTranscript: () => Effect.void,
+        getThreadSnapshotWindow: () =>
+          Effect.succeed({ snapshotSequence: 7, projection: boxProjection } as never),
+        streamStoredEventsFrom: () =>
+          Stream.fromQueue(live).pipe(Stream.ensuring(Deferred.succeed(closed, undefined))),
+        getThreadHistoryPage: (_threadId, cursor) =>
+          Effect.succeed({
+            snapshotSequence: 7,
+            items: [],
+            hasMoreHistory: false,
+            nextCursor: cursor,
+          }),
+        getTurnItem: () => Effect.succeed({ item: null }),
+      }),
     ),
   );
   return { ...peer, live, closed };
@@ -345,28 +410,28 @@ it.effect(
             ),
           { global: true },
         );
-        const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
-          getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
-          ensureLegacyTranscript: () => Effect.void,
-          getThreadSnapshotWindow: () =>
-            Effect.succeed({ snapshotSequence: 12, projection: richProjection } as never),
-          streamStoredEventsFrom: () => Stream.fromQueue(live),
-          getThreadHistoryPage: (_threadId, cursor) =>
-            Effect.succeed({
-              snapshotSequence: 12,
-              items: richProjection.visibleTurnItems,
-              hasMoreHistory: false,
-              nextCursor: cursor,
-            }),
-          getTurnItem: () => Effect.succeed({ item: turnItem }),
-        });
         const b = yield* servePeer(
           box,
           Layer.empty,
           Layer.mergeAll(LinkThreadHttp.layer, ServerHttp.layerHttpCompression, recordUrls),
         ).pipe(
           Effect.provide(
-            Layer.merge(threads, Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
+            withBoxThreads({
+              getThreadShell: (threadId) =>
+                Effect.succeed(threadId === boxThread ? boxShell : null),
+              ensureLegacyTranscript: () => Effect.void,
+              getThreadSnapshotWindow: () =>
+                Effect.succeed({ snapshotSequence: 12, projection: richProjection } as never),
+              streamStoredEventsFrom: () => Stream.fromQueue(live),
+              getThreadHistoryPage: (_threadId, cursor) =>
+                Effect.succeed({
+                  snapshotSequence: 12,
+                  items: richProjection.visibleTurnItems,
+                  hasMoreHistory: false,
+                  nextCursor: cursor,
+                }),
+              getTurnItem: () => Effect.succeed({ item: turnItem }),
+            }),
           ),
         );
         const a = yield* makeLaptop;

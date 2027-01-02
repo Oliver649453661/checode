@@ -269,15 +269,19 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
-      const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
-        Effect.mapError(
-          () =>
-            new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The calling thread was not found.",
-            }),
-        ),
-      );
+      const parent = yield* threads
+        .getThreadRecords(scope.thread.threadId, ["runs"], {
+          runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+        })
+        .pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "thread_not_found",
+                message: "The calling thread was not found.",
+              }),
+          ),
+        );
       const parentRun = parent.runs
         .filter(ThreadManagement.isActiveRun)
         .toSorted((left, right) => right.ordinal - left.ordinal)[0];
@@ -472,7 +476,10 @@ const make = Effect.gen(function* () {
         return sent;
       const parentThreadId = scope.thread.threadId;
       const parent = yield* threads
-        .getThreadRecords(parentThreadId, ["runs", "subagents"])
+        .getThreadRecords(parentThreadId, ["runs", "subagents"], {
+          runStatuses: ThreadManagement.ACTIVE_RUN_STATUSES,
+          includeLatestExecutedRun: true,
+        })
         .pipe(Effect.orElseSucceed(() => undefined));
       const isThere = (task: OrchestrationV2Subagent) =>
         task.remoteChild?.environmentId === environmentId &&
@@ -940,7 +947,8 @@ const make = Effect.gen(function* () {
     // A task recorded without its run waits on the thread's latest; a
     // thread there with none has nothing left to wait for.
     if (waited.runId === null) {
-      const reply = yield* lastReply(scope, remote, null);
+      const reply = yield* lastReply(scope, remote, null).pipe(Effect.raceFirst(endedHere));
+      if ("endedHere" in reply) return false;
       yield* complete(
         parentThreadId,
         taskId,
@@ -982,7 +990,8 @@ const make = Effect.gen(function* () {
       resultRun.runId,
       resultRun.status === "failed",
       resultRun.status === "completed",
-    );
+    ).pipe(Effect.raceFirst(endedHere));
+    if ("endedHere" in result) return false;
     yield* complete(
       parentThreadId,
       taskId,

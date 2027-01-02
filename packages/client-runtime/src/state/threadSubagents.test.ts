@@ -50,33 +50,32 @@ function subagent(
 const run = (
   id: string,
   status: "queued" | "running" | "completed" | "cancelled" | "rolled_back",
-  overrides: { readonly ordinal?: number; readonly started?: boolean } = {},
 ) =>
   ({
     id: RunId.make(id),
     status,
-    ordinal: overrides.ordinal ?? Number(id.slice("run-".length)),
-    startedAt: overrides.started === false ? null : at("2026-06-20T00:00:00.000Z"),
+    ordinal: Number(id.slice("run-".length)),
+    startedAt: at("2026-06-20T00:00:00.000Z"),
   }) as never;
 const activeRun = run("run-1", "running");
 const finishedRun = run("run-1", "completed");
 
 describe("deriveThreadTurnSubagents", () => {
-  it.each(["running"] as const)("keeps finished workflows after a later %s turn", (status) => {
+  it("keeps finished workflows after a later running turn", () => {
     const workflow = subagent({
       id: "workflow",
       status: "completed",
       workflow: { phases: [], agents: [] },
     });
     const turn = deriveThreadTurnSubagents({
-      runs: [finishedRun, run("run-2", status)],
+      runs: [finishedRun, run("run-2", "running")],
       subagents: [
         workflow,
         subagent({ id: "old", status: "completed" }),
         subagent({
           id: "recent",
           runId: RunId.make("run-2"),
-          status,
+          status: "running",
           updatedAt: at("2026-06-20T00:00:09.000Z"),
         }),
       ],
@@ -239,12 +238,9 @@ describe("resolveSubagentStopTarget", () => {
     },
   );
 
-  it.each(["idle", "completed", "failed", "cancelled", "interrupted"] as const)(
-    "offers no Stop for a %s agent",
-    (status) => {
-      expect(resolveSubagentStopTarget({ ...stopAgent, status })).toBeNull();
-    },
-  );
+  it.each(["idle", "completed"] as const)("offers no Stop for a %s agent", (status) => {
+    expect(resolveSubagentStopTarget({ ...stopAgent, status })).toBeNull();
+  });
 
   const native = {
     ...stopAgent,

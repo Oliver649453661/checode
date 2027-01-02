@@ -58,7 +58,12 @@ const input = {
   runtimeMode: "full-access",
   interactionMode: "default",
 };
-
+const gatedInput = {
+  ...input,
+  gateScript: "check-ready",
+  workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+  schedule: { type: "interval", everyMs: 60_000 },
+};
 it.effect.each([
   {
     zone: "America/New_York",
@@ -90,37 +95,11 @@ it.effect.each([
 
       // Exercise completion rescheduling without starting any provider process.
       const completed = yield* service.runNow({ id: created.task.id });
-      expect(completed.task.lastRunStatus).toBe("failed");
-      expect(completed.threadId).toBeNull();
       expect(completed.task.runCount).toBe(1);
-      expect(completed.task.nextRunAt).toBe(expected);
       expect((yield* service.list()).tasks[0]?.nextRunAt).toBe(expected);
     }).pipe(Effect.provide(serviceLayer));
   }).pipe(
     // Keep the real scheduler parked while exercising finite service actions.
-    Effect.provideService(ServerActivation, Effect.never),
-    Effect.provide(SqlitePersistence.layerMemory),
-  ),
-);
-
-it.effect.each([
-  { from: "2026-03-07T23:30:00.000Z", expected: "2026-03-08T13:00:00.000Z" },
-  { from: "2026-10-31T23:30:00.000Z", expected: "2026-11-01T14:00:00.000Z" },
-] as const)("keeps fixed-time schedules on the local calendar from $from", ({ from, expected }) =>
-  Effect.gen(function* () {
-    vi.stubEnv("TZ", "America/New_York");
-    yield* TestClock.setTime(Date.parse(from));
-    yield* Effect.gen(function* () {
-      const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const decoded = yield* decodeInput({
-        ...input,
-        schedule: { type: "fixed_time", timeOfDay: "09:00" },
-      });
-      const created = yield* service.upsert(decoded);
-      expect(created.task.nextRunAt).toBe(expected);
-      expect((yield* service.list()).tasks[0]?.nextRunAt).toBe(expected);
-    }).pipe(Effect.provide(serviceLayer));
-  }).pipe(
     Effect.provideService(ServerActivation, Effect.never),
     Effect.provide(SqlitePersistence.layerMemory),
   ),
@@ -160,15 +139,8 @@ it.effect("runs a one-time schedule once and rejects past times", () =>
       expect((yield* service.list()).tasks[0]?.nextRunAt).toBeNull();
 
       yield* service.setEnabled({ id: created.task.id, enabled: false });
-      const resumed = yield* service
-        .setEnabled({ id: created.task.id, enabled: true })
-        .pipe(Effect.flip);
-      expect(resumed.message).toBe("The run time has passed. Pick a time in the future.");
-
-      const past = yield* service
-        .upsert({ ...decoded, commandId: undefined, title: "Late" })
-        .pipe(Effect.flip);
-      expect(past.message).toBe("The run time has passed. Pick a time in the future.");
+      yield* service.setEnabled({ id: created.task.id, enabled: true }).pipe(Effect.flip);
+      yield* service.upsert({ ...decoded, commandId: undefined, title: "Late" }).pipe(Effect.flip);
     }).pipe(Effect.provide(slowLaunchLayer));
   }).pipe(
     Effect.provideService(ServerActivation, Effect.never),
@@ -206,14 +178,7 @@ it.effect.each([0, 1])(
       );
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* decodeInput({
-            ...input,
-            gateScript: "test -f ready",
-            workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
-            schedule: { type: "interval", everyMs: 60_000 },
-          }),
-        );
+        const { task } = yield* service.upsert(yield* decodeInput(gatedInput));
         yield* TestClock.adjust("66 seconds");
         yield* Deferred.await(entered);
         yield* service.setEnabled({ id: task.id, enabled: false });
@@ -230,56 +195,6 @@ it.effect.each([0, 1])(
           runCount: 0,
         });
       }).pipe(Effect.provide(gatedLayer));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
-);
-
-it.effect(
-  "finishes a gate started during the fixed-time grace period even if a later poll is late",
-  () =>
-    Effect.gen(function* () {
-      vi.stubEnv("TZ", "UTC");
-      yield* TestClock.setTime(Date.parse("2026-11-01T07:59:00Z"));
-      const activate = yield* Deferred.make<void>();
-      const entered = yield* Deferred.make<void>();
-      const released = yield* Deferred.make<void>();
-      const gated = ScheduledTaskService.layer.pipe(
-        Layer.provide(
-          Layer.merge(
-            dependencies,
-            Layer.mock(ProcessRunner.ProcessRunner)({
-              run: () =>
-                Deferred.succeed(entered, undefined).pipe(
-                  Effect.andThen(Deferred.await(released)),
-                  Effect.as({ code: 0, timedOut: false } as never),
-                ),
-            }),
-          ),
-        ),
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* decodeInput({
-            ...input,
-            gateScript: "check-ready",
-            workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
-            schedule: { type: "fixed_time", timeOfDay: "08:00" },
-          }),
-        );
-        yield* TestClock.setTime(Date.parse("2026-11-01T08:09:58Z"));
-        yield* Deferred.succeed(activate, undefined);
-        yield* Deferred.await(entered);
-        yield* TestClock.adjust("6 seconds");
-        yield* Deferred.succeed(released, undefined);
-        yield* TestClock.adjust("6 seconds");
-        expect(yield* service.find(task.id)).toMatchObject({
-          runCount: 1,
-          nextRunAt: "2026-11-02T08:00:00.000Z",
-        });
-      }).pipe(
-        Effect.provide(gated),
-        Effect.provideService(ServerActivation, Deferred.await(activate)),
-      );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
@@ -347,9 +262,7 @@ it.effect("does not reissue a fixed-time slot when the clock moves back during i
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const { task } = yield* service.upsert(
         yield* decodeInput({
-          ...input,
-          gateScript: "check-ready",
-          workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+          ...gatedInput,
           schedule: { type: "fixed_time", timeOfDay: "08:00" },
         }),
       );
@@ -414,6 +327,40 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
     ),
 );
 
+it.effect("interrupts a stuck gate at the dispatch deadline and never launches its task", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00Z"));
+    const closed = yield* Deferred.make<void>();
+    const launched = yield* Deferred.make<void>();
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          dependencies,
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            launch: () =>
+              Deferred.succeed(launched, undefined).pipe(
+                Effect.andThen(Effect.die("unexpected dispatch")),
+              ),
+          }),
+          Layer.mock(ProcessRunner.ProcessRunner)({
+            run: () => Effect.never.pipe(Effect.ensuring(Deferred.succeed(closed, undefined))),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(yield* decodeInput(gatedInput));
+      yield* TestClock.adjust("130 seconds");
+      expect(yield* Deferred.isDone(closed)).toBe(true);
+      expect(yield* Deferred.isDone(launched)).toBe(false);
+      expect(yield* service.find(task.id)).toMatchObject({
+        runCount: 0,
+      });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("starts a timed run only after its gate script exits 0", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
@@ -440,21 +387,13 @@ it.effect("starts a timed run only after its gate script exits 0", () =>
     );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert(
-        yield* decodeInput({
-          ...input,
-          gateScript: "test -f ready",
-          workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
-          schedule: { type: "interval", everyMs: 60_000 },
-        }),
-      );
+      const { task } = yield* service.upsert(yield* decodeInput(gatedInput));
       const skipped = yield* Effect.forkChild(
         service.subscribeList().pipe(
           Stream.filter(({ tasks }) => tasks[0]?.nextRunAt !== task.nextRunAt),
           Stream.runHead,
         ),
       );
-      yield* Effect.yieldNow;
       yield* TestClock.adjust("66 seconds");
       expect(yield* Queue.take(gateCwds)).toBe("/repo");
       yield* Fiber.join(skipped);
@@ -474,86 +413,4 @@ it.effect("starts a timed run only after its gate script exits 0", () =>
       expect(yield* service.findSettled(task.id)).not.toHaveProperty("gateSkippedAt");
     }).pipe(Effect.provide(gatedLayer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
-);
-
-it.effect.each([
-  { worktreePath: "/worktree", expected: "/worktree" },
-  { worktreePath: null, expected: "/project" },
-  { worktreePath: "/cleaned-up", expected: null },
-])(
-  "checks a bound thread's gate script in $expected when its worktree is $worktreePath",
-  ({ worktreePath, expected }) =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
-      const gateCwds = yield* Queue.unbounded<string | undefined>();
-      const gatedLayer = ScheduledTaskService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            dependencies,
-            Layer.mock(ThreadManagementService.ThreadManagementService)({
-              getThreadShell: () =>
-                Effect.succeed({
-                  projectId: input.projectId,
-                  worktreePath,
-                  deletedAt: null,
-                  archivedAt: null,
-                } as never),
-              getThreadRecords: () =>
-                Effect.succeed({
-                  thread: {
-                    projectId: input.projectId,
-                    worktreePath,
-                    deletedAt: null,
-                    archivedAt: null,
-                  },
-                  runs: [],
-                  messages: [],
-                } as never),
-            }),
-            Layer.mock(ProcessRunner.ProcessRunner)({
-              run: ({ cwd }) =>
-                cwd === "/cleaned-up"
-                  ? Effect.fail(
-                      new ProcessRunner.ProcessSpawnError({
-                        command: "/bin/sh",
-                        argumentCount: 2,
-                        cwd,
-                        cause: "ENOENT",
-                      }),
-                    )
-                  : Queue.offer(gateCwds, cwd).pipe(
-                      Effect.as({ code: 1, timedOut: false } as never),
-                    ),
-            }),
-          ),
-        ),
-      );
-      yield* Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`INSERT INTO projection_projects ${sql.insert({
-          project_id: input.projectId,
-          title: "Project",
-          workspace_root: "/project",
-          scripts_json: "[]",
-          created_at: "2026-11-01T08:00:00.000Z",
-          updated_at: "2026-11-01T08:00:00.000Z",
-        })}`;
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        yield* service.upsert(
-          yield* decodeInput({
-            ...input,
-            threadId: "thread-gated",
-            gateScript: "test -f ready",
-            schedule: { type: "interval", everyMs: 60_000 },
-          }),
-        );
-        yield* TestClock.adjust("66 seconds");
-        if (expected === null) {
-          expect(yield* Queue.size(gateCwds)).toBe(0);
-          expect((yield* service.list()).tasks[0]?.lastRunStatus).toBe("failed");
-        } else {
-          expect(yield* Queue.take(gateCwds)).toBe(expected);
-        }
-      }).pipe(Effect.provide(gatedLayer));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

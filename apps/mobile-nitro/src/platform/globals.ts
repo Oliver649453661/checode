@@ -31,6 +31,14 @@ globalThis.clearInterval = ((id?: Parameters<typeof clearInterval>[0]) => {
   if (id !== undefined && id !== null) nitroClearInterval(id);
 }) as typeof clearInterval;
 
+if (typeof globalThis.setImmediate !== "function") {
+  (globalThis as { setImmediate: unknown }).setImmediate = (
+    callback: (...args: unknown[]) => void,
+    ...args: unknown[]
+  ) => setTimeout(() => callback(...args), 0);
+  (globalThis as { clearImmediate: unknown }).clearImmediate = clearTimeout;
+}
+
 // Hermes here declares `crypto` as a non-configurable global holding undefined, so assign it.
 if (globalThis.crypto === undefined) {
   (globalThis as { crypto: unknown }).crypto = { getRandomValues, randomUUID };

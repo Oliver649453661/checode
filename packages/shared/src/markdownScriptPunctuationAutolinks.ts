@@ -173,7 +173,7 @@ function splitAtScriptPunctuation(node: RootContent, source: string) {
   }
 }
 
-export function remarkEndAutolinksAtScriptPunctuation(this: Processor): Transformer<Root> {
+function endAutolinksAtScriptPunctuation(this: Processor): Transformer<Root> {
   return (tree, file) => {
     const source = String(file);
     if (!SCRIPT_PUNCTUATION.test(source)) return;
@@ -189,3 +189,5 @@ export function remarkEndAutolinksAtScriptPunctuation(this: Processor): Transfor
     tree.children.forEach(visit);
   };
 }
+
+export const remarkEndAutolinksAtScriptPunctuation = endAutolinksAtScriptPunctuation;

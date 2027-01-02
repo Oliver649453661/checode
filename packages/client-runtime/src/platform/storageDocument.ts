@@ -1,5 +1,7 @@
 import { EnvironmentId } from "@cheche/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
@@ -9,6 +11,9 @@ import {
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
+import type { ConnectionTransientError } from "../connection/model.ts";
+import * as CredentialStore from "../connection/credentialStore.ts";
+import * as ProfileStore from "../connection/profileStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
 export const StoredConnectionCredential = Schema.Struct({
@@ -64,15 +69,66 @@ export function removeCatalogValue<A>(
   return values.filter((value) => key(value) !== removedKey);
 }
 
+const byConnection = (row: { connectionId: string }) => row.connectionId;
+const byEnvironment = (row: { environmentId: EnvironmentId }) => row.environmentId;
+
+/** Both mobile clients persist profiles, credentials and relay tokens in the same catalog. */
+export function catalogConnectionStores({
+  read,
+  update,
+}: {
+  read: Effect.Effect<ConnectionCatalogDocument, ConnectionTransientError>;
+  update: (
+    edit: (doc: ConnectionCatalogDocument) => ConnectionCatalogDocument,
+  ) => Effect.Effect<void, ConnectionTransientError>;
+}) {
+  const select = <A>(find: (doc: ConnectionCatalogDocument) => A | undefined) =>
+    Effect.map(read, (doc) => Option.fromUndefinedOr(find(doc)));
+  const profiles = ProfileStore.make({
+    get: (id) => select((doc) => doc.profiles.find((p) => p.connectionId === id)),
+    put: (profile) =>
+      update((doc) => ({
+        ...doc,
+        profiles: replaceCatalogValue(doc.profiles, byConnection, profile),
+      })),
+    remove: (id) =>
+      update((doc) => ({ ...doc, profiles: removeCatalogValue(doc.profiles, byConnection, id) })),
+  });
+  const credentials = CredentialStore.make({
+    get: (id) => select((doc) => doc.credentials.find((c) => c.connectionId === id)?.credential),
+    put: (connectionId, credential) =>
+      update((doc) => ({
+        ...doc,
+        credentials: replaceCatalogValue(doc.credentials, byConnection, {
+          connectionId,
+          credential,
+        }),
+      })),
+    remove: (id) =>
+      update((doc) => ({
+        ...doc,
+        credentials: removeCatalogValue(doc.credentials, byConnection, id),
+      })),
+  });
+  const tokens = TokenStore.make({
+    get: (id) => select((doc) => doc.remoteDpopTokens.find((t) => t.environmentId === id)),
+    put: (token) => update((doc) => putRemoteDpopTokenInCatalog(doc, token)),
+    remove: (id) =>
+      update((doc) => ({
+        ...doc,
+        remoteDpopTokens: doc.remoteDpopTokens.filter((t) => t.environmentId !== id),
+      })),
+  });
+  return Context.make(ProfileStore.ConnectionProfileStore, profiles).pipe(
+    Context.add(CredentialStore.ConnectionCredentialStore, credentials),
+    Context.add(TokenStore.RemoteDpopAccessTokenStore, tokens),
+  );
+}
+
 function connectionIdOf(target: ConnectionTarget): string | null {
-  switch (target._tag) {
-    case "PrimaryConnectionTarget":
-    case "RelayConnectionTarget":
-      return null;
-    case "BearerConnectionTarget":
-    case "SshConnectionTarget":
-      return target.connectionId;
-  }
+  return target._tag === "BearerConnectionTarget" || target._tag === "SshConnectionTarget"
+    ? target.connectionId
+    : null;
 }
 
 function routeKey(target: ConnectionTarget): string {
@@ -119,11 +175,7 @@ export function setRoutesInCatalog(
   );
   const firstIndex = document.targets.findIndex((target) => target.environmentId === environmentId);
   const others = document.targets.filter((target) => target.environmentId !== environmentId);
-  const insertAt =
-    firstIndex === -1
-      ? others.length
-      : document.targets.slice(0, firstIndex).filter((t) => t.environmentId !== environmentId)
-          .length;
+  const insertAt = firstIndex === -1 ? others.length : firstIndex;
   return {
     ...removeRouteMetadata(document, dropped),
     targets: [...others.slice(0, insertAt), ...routes, ...others.slice(insertAt)],
@@ -145,24 +197,16 @@ export function registerConnectionInCatalog(
         }
       : routed;
 
-  switch (registration._tag) {
-    case "RelayConnectionRegistration":
-      return next;
-    case "BearerConnectionRegistration":
-    case "SshConnectionRegistration":
-      return {
-        ...next,
-        profiles: replaceCatalogValue(
-          next.profiles,
-          (value) => value.connectionId,
-          registration.profile,
-        ),
-        credentials: replaceCatalogValue(next.credentials, (value) => value.connectionId, {
-          connectionId: registration.target.connectionId,
-          credential: registration.credential,
-        }),
-      };
-  }
+  if (registration._tag === "RelayConnectionRegistration") return next;
+  const { target, profile, credential } = registration;
+  return {
+    ...next,
+    profiles: replaceCatalogValue(next.profiles, byConnection, profile),
+    credentials: replaceCatalogValue(next.credentials, byConnection, {
+      connectionId: target.connectionId,
+      credential,
+    }),
+  };
 }
 
 /** Records the removal, so Cheche Connect discovery does not add the environment back. */
@@ -178,26 +222,18 @@ export function removeConnectionFromCatalog(
       ...(next.removedEnvironmentIds ?? []).filter((id) => id !== environmentId),
       environmentId,
     ],
-    remoteDpopTokens: removeCatalogValue(
-      next.remoteDpopTokens,
-      (value) => value.environmentId,
-      environmentId,
-    ),
-    disabledEnvironmentIds: removeCatalogValue(
-      next.disabledEnvironmentIds,
-      (value) => value,
-      environmentId,
-    ),
+    remoteDpopTokens: removeCatalogValue(next.remoteDpopTokens, byEnvironment, environmentId),
+    disabledEnvironmentIds: next.disabledEnvironmentIds.filter((id) => id !== environmentId),
     pinnedEnvironmentIds: options?.preservePin
       ? next.pinnedEnvironmentIds
-      : removeCatalogValue(next.pinnedEnvironmentIds, (value) => value, environmentId),
-    ...(next.githubRoutingPermissions === undefined
-      ? {}
-      : {
-          githubRoutingPermissions: next.githubRoutingPermissions.filter(
-            (permission) => permission.environmentId !== environmentId,
-          ),
-        }),
+      : next.pinnedEnvironmentIds.filter((id) => id !== environmentId),
+    ...(next.githubRoutingPermissions && {
+      githubRoutingPermissions: removeCatalogValue(
+        next.githubRoutingPermissions,
+        byEnvironment,
+        environmentId,
+      ),
+    }),
   };
 }
 
@@ -207,11 +243,7 @@ export function setConnectionEnabledInCatalog(
   enabled: boolean,
 ): ConnectionCatalogDocument {
   const registered = document.targets.some((target) => target.environmentId === environmentId);
-  const without = removeCatalogValue(
-    document.disabledEnvironmentIds,
-    (value) => value,
-    environmentId,
-  );
+  const without = document.disabledEnvironmentIds.filter((id) => id !== environmentId);
   return {
     ...document,
     disabledEnvironmentIds: registered && !enabled ? [...without, environmentId] : without,
@@ -230,18 +262,13 @@ export function setConnectionPinnedInCatalog(
   environmentId: EnvironmentId,
   pinned: boolean,
 ): ConnectionCatalogDocument {
-  const alreadyPinned = document.pinnedEnvironmentIds.includes(environmentId);
-  if (alreadyPinned === pinned) {
-    return document;
-  }
-  const without = removeCatalogValue(
-    document.pinnedEnvironmentIds,
-    (value) => value,
-    environmentId,
-  );
+  const ids = document.pinnedEnvironmentIds;
+  if (ids.includes(environmentId) === pinned) return document;
   return {
     ...document,
-    pinnedEnvironmentIds: pinned ? [...without, environmentId] : without,
+    pinnedEnvironmentIds: pinned
+      ? [...ids, environmentId]
+      : ids.filter((id) => id !== environmentId),
   };
 }
 
@@ -258,10 +285,6 @@ export function putRemoteDpopTokenInCatalog(
   }
   return {
     ...document,
-    remoteDpopTokens: replaceCatalogValue(
-      document.remoteDpopTokens,
-      (value) => value.environmentId,
-      token,
-    ),
+    remoteDpopTokens: replaceCatalogValue(document.remoteDpopTokens, byEnvironment, token),
   };
 }

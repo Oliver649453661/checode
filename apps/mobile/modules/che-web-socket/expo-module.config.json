@@ -1,4 +1,5 @@
 {
-  "platforms": ["apple"],
+  "platforms": ["apple", "android"],
+  "android": { "modules": ["expo.modules.chewebsocket.CheDirectSocketModule"] },
   "apple": { "modules": ["CheWebSocketModule"] }
 }

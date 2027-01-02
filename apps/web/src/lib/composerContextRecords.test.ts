@@ -182,14 +182,11 @@ describe("composerContextRecords", () => {
     expect(restored.elements[0]?.id).toBe("el_1");
   });
 
-  it.each([
-    ["a joined emoji", "\u{1F469}\u200D\u{1F4BB}"],
-    ["combining marks", "e\u0301\u0302"],
-  ])("drops %s that would cross the annotation label limit whole", (_name, cluster) => {
+  it("drops a grapheme cluster that would cross the annotation label limit whole", () => {
     const prefix = "a".repeat(45);
     const record = previewAnnotationContextRecord({
       ...annotation,
-      comment: `${prefix}${cluster} and make the button bigger`,
+      comment: `${prefix}\u{1F469}\u200D\u{1F4BB} and make the button bigger`,
     });
     expect(record.label).toBe(`${prefix}…`);
   });

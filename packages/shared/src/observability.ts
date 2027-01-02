@@ -543,7 +543,8 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
   yield* Effect.forkScoped(
     Effect.gen(function* () {
       // Sleep while empty unless a non-disk-error backlog warning is waiting to report recovery.
-      while (buffer.length === 0 && (!failureReported || writeFailing)) {
+      for (;;) {
+        if (buffer.length > 0 || (failureReported && !writeFailing)) break;
         yield* Queue.take(wakeRequests);
       }
       if (buffer.length < FLUSH_BUFFER_THRESHOLD) yield* waitForBatchWindow;

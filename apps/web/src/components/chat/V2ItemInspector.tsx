@@ -138,9 +138,9 @@ function useFetchedTurnItem(
   source: TurnItemSource | undefined,
   skip = false,
 ) {
-  const gt = useGT();
   const wireItem = projectedItem.item;
-  const fetches = !skip && turnItemNeedsDetailFetch(wireItem);
+  const expired = "outputExpired" in wireItem && wireItem.outputExpired === true;
+  const fetches = !skip && !expired && turnItemNeedsDetailFetch(wireItem);
   const detail = useTurnItemDetail(
     fetches
       ? {
@@ -160,13 +160,9 @@ function useFetchedTurnItem(
       output: turnItemOutputText(item),
       images: turnItemOutputImages(item),
       environmentId,
-      pending: item === wireItem && detail.isPending,
-      error:
-        item !== wireItem
-          ? null
-          : detail.data?.item === null
-            ? gt`Output is no longer available.`
-            : detail.error,
+      pending: fetches && item === wireItem && detail.isPending,
+      unavailable: item === wireItem && (expired || detail.data?.item === null),
+      error: item === wireItem ? detail.error : null,
       empty: fetches && item !== wireItem,
     },
   };
@@ -177,6 +173,7 @@ interface ToolOutputState {
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
+  readonly unavailable: boolean;
   readonly error: string | null;
   readonly empty: boolean;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
@@ -229,12 +226,15 @@ export function TurnItemDetailStatus(props: {
 }
 
 function ToolOutput(props: ToolOutputState) {
+  const gt = useGT();
   return props.output ? (
     <StructuredValue value={props.output} highlightJson />
   ) : props.pending ? (
     <div className="text-muted-foreground italic">
       <T>Loading output…</T>
     </div>
+  ) : props.unavailable ? (
+    <div className="text-muted-foreground italic">{gt`Output is no longer available.`}</div>
   ) : props.error ? (
     <div className="text-destructive">
       <T>
@@ -396,9 +396,11 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
     item.type === "file_change" && (item.additions !== undefined || item.deletions !== undefined);
   const fileSearchFailure = item.type === "file_search" ? fileSearchFailureText(item) : null;
   const outputState = fetched.output;
+  const showsOutputStatus =
+    outputState.pending || outputState.unavailable || outputState.error !== null;
   return (
     <div className="space-y-2 text-xs" data-v2-item-inspector={item.type}>
-      {item.type === "reasoning" && (item.text || outputState.pending || outputState.error) ? (
+      {item.type === "reasoning" && (item.text || showsOutputStatus) ? (
         <div className="space-y-1.5">
           {item.text ? (
             <div className="rounded-md border border-border/45 bg-muted/15 p-2 italic text-muted-foreground">
@@ -413,9 +415,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               />
             </div>
           ) : null}
-          {outputState.pending || outputState.error ? (
-            <ToolOutput {...outputState} output={null} empty={false} />
-          ) : null}
+          {showsOutputStatus ? <ToolOutput {...outputState} output={null} empty={false} /> : null}
         </div>
       ) : null}
 
@@ -574,7 +574,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               <span
                 aria-hidden
                 className={cn(
-                  "flex h-4 shrink-0 items-center [&>svg]:size-3.5",
+                  "flex h-4 shrink-0 items-center [&>svg]:size-4",
                   step.status === "completed"
                     ? "text-primary/75"
                     : step.status === "running"

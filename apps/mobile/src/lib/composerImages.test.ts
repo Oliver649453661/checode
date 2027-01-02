@@ -1,16 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ComposerAttachmentUploadState } from "./composerAttachmentUploadQueue";
 
-const files = new Map<
-  string,
-  { base64: string; deleted: boolean; text?: string; mimeType?: string }
->();
+const files = new Map<string, { base64: string; deleted: boolean; mimeType?: string }>();
 
 const manipulator = vi.hoisted(() => {
   const state = { sourceSize: { width: 0, height: 0 }, renderedBase64: "cmVuZGVyZWQ=" };
   const manipulate = vi.fn((source: string | { width: number; height: number }) => {
     let size = typeof source === "string" ? state.sourceSize : source;
     const context = {
+      release: vi.fn(),
       resize: vi.fn((next: { width: number; height: number }) => {
         size = next;
         return context;
@@ -82,21 +80,6 @@ vi.mock("expo-file-system", () => ({
       if (entry) {
         entry.deleted = true;
       }
-    }
-
-    create(): void {
-      files.set(this.uri, { base64: "", deleted: false });
-    }
-
-    write(text: string): void {
-      files.set(this.uri, { base64: "", deleted: false, text });
-    }
-
-    moveSync(destination: { readonly uri: string }): void {
-      const entry = files.get(this.uri);
-      if (!entry) throw new Error("missing staged file");
-      files.set(destination.uri, entry);
-      files.delete(this.uri);
     }
   },
   Directory: class {
@@ -239,6 +222,7 @@ describe("native pasted image cleanup", () => {
 
     expect(attachments).toHaveLength(1);
     expect(manipulator.manipulate).toHaveBeenCalledTimes(1);
+    expect(manipulator.manipulate).toHaveBeenCalledWith(uri, undefined);
     const context = manipulator.manipulate.mock.results[0]?.value as {
       resize: ReturnType<typeof vi.fn>;
     };

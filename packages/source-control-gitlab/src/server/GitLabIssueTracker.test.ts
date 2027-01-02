@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 
@@ -143,15 +144,26 @@ function answer(path: string): string {
 function tracker(
   onExecute: (
     args: ReadonlyArray<string>,
-    input: { readonly host?: string | undefined; readonly stdin?: string },
+    input: { readonly host?: string | undefined; readonly stdin?: string | undefined },
   ) => string,
 ) {
   return GitLabIssueTracker.make.pipe(
     Effect.provide(
-      Layer.mock(GitLabCli.GitLabCli)({
-        execute: (input) =>
-          Effect.succeed(TestSourceControlHost.processOutput(onExecute(input.args, input))),
-      }),
+      GitLabCli.layer.pipe(
+        Layer.provide(
+          TestSourceControlHost.layer({
+            process: {
+              run: (input) =>
+                Effect.succeed(
+                  TestSourceControlHost.processOutput(
+                    onExecute(input.args, { host: input.env?.GITLAB_HOST, stdin: input.stdin }),
+                  ),
+                ),
+            },
+          }),
+        ),
+        Layer.provide(FileSystem.layerNoop({})),
+      ),
     ),
   );
 }

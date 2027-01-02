@@ -11,6 +11,8 @@ import {
 } from "./diffPanelStore";
 
 describe("diffPanelStore", () => {
+  const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+  const store = () => useDiffPanelStore.getState();
   const previousTurnId = RunId.make("previous");
   const latestTurnId = RunId.make("latest");
 
@@ -27,34 +29,30 @@ describe("diffPanelStore", () => {
   });
 
   it("keeps a tool call selection independent of checkpoints and allows returning to Git changes", () => {
-    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
     const target = {
       threadId: ThreadId.make("child"),
       itemId: TurnItemId.make("edit"),
       revision: "1",
     };
-    const store = useDiffPanelStore.getState();
-    store.selectToolCall(ref, target);
-    store.reconcileTurnSelection(ref, []);
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+    store().selectToolCall(ref, target);
+    store().reconcileTurnSelection(ref, []);
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toEqual({
       kind: "tool-call",
       ...target,
     });
-    store.selectGitScope(ref, "branch");
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+    store().selectGitScope(ref, "branch");
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toEqual({
       kind: "branch",
       baseRef: null,
     });
   });
 
   it("keeps an older checkpoint selected outside the loaded timeline, including its repository", () => {
-    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
     const run = RunId.make("first");
-    const store = useDiffPanelStore.getState();
-    store.selectTurn(ref, run, "src/old.ts", 1);
-    store.reconcileTurnSelection(ref, [RunId.make("latest")]);
-    store.selectTurnRepository(ref, run, "/lib");
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toMatchObject({
+    store().selectTurn(ref, run, "src/old.ts", 1);
+    store().reconcileTurnSelection(ref, [RunId.make("latest")]);
+    store().selectTurnRepository(ref, run, "/lib");
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toMatchObject({
       kind: "turn",
       turnId: run,
       checkpointTurnCount: 1,
@@ -63,32 +61,28 @@ describe("diffPanelStore", () => {
   });
 
   it("keeps Unicode whitespace at the edges of a picked base branch", () => {
-    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
-    const store = useDiffPanelStore.getState();
-    store.selectBranchBaseRef(ref, "feat\u00a0");
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+    store().selectBranchBaseRef(ref, "feat\u00a0");
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toEqual({
       kind: "branch",
       baseRef: "feat\u00a0",
     });
-    store.selectBranchBaseRef(ref, " \t");
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toEqual({
+    store().selectBranchBaseRef(ref, " \t");
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toEqual({
       kind: "branch",
       baseRef: null,
     });
   });
 
   it("persists only when reconciliation replaces a missing turn", () => {
-    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
-    const store = useDiffPanelStore.getState();
-    store.selectTurn(ref, previousTurnId, "src/app.ts");
+    store().selectTurn(ref, previousTurnId, "src/app.ts");
     const { storage } = useDiffPanelStore.persist.getOptions();
     using persistWrite = vi.spyOn(storage!, "setItem");
 
-    store.reconcileTurnSelection(ref, [latestTurnId, previousTurnId]);
+    store().reconcileTurnSelection(ref, [latestTurnId, previousTurnId]);
     expect(persistWrite).not.toHaveBeenCalled();
 
-    store.reconcileTurnSelection(ref, [latestTurnId]);
-    expect(useDiffPanelStore.getState().byThreadKey[scopedThreadKey(ref)]).toMatchObject({
+    store().reconcileTurnSelection(ref, [latestTurnId]);
+    expect(store().byThreadKey[scopedThreadKey(ref)]).toMatchObject({
       kind: "turn",
       turnId: latestTurnId,
       filePath: "src/app.ts",

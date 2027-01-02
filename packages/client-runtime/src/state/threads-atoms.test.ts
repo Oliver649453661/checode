@@ -2,13 +2,16 @@ import {
   EnvironmentId,
   EventId,
   ORCHESTRATION_V2_WS_METHODS,
+  ThreadId,
   TurnItemId,
+  type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadStreamItem,
+  type ServerConfig,
+  type VcsListRefsResult,
 } from "@cheche/contracts";
-import { afterEach, describe, expect, it, vi } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -25,7 +28,6 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
-  type NetworkStatus,
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -126,33 +128,83 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
     disconnect: Effect.void,
     retryNow: Effect.void,
   });
-  const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
-    entries: yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
-      new Map(),
-    ),
-    networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
-    start: Effect.void,
-    register: () => Effect.die("Unexpected environment registration"),
-    relayGeneration: Effect.succeed(0),
-    assertKnownAddress: () => Effect.die("Unexpected address check"),
-    reconcilePlatform: () => Effect.die("Unexpected environment reconciliation"),
-    remove: () => Effect.die("Unexpected environment removal"),
-    removeRoute: () => Effect.die("Unexpected route removal"),
-    reorderRoutes: () => Effect.die("Unexpected route reorder"),
-    followServerLabel: () => Effect.succeedNone,
-    removeRelayEnvironments: () => Effect.die("Unexpected environment removal"),
-    retryNow: () => Effect.void,
-    setEnabled: () => Effect.die("Unexpected environment toggle"),
-    setPinned: () => Effect.die("Unexpected environment pin"),
-    setCompatibility: () => Effect.die("Unexpected compatibility update"),
-    state: () => SubscriptionRef.get(supervisor.state),
-    stateChanges: () => SubscriptionRef.changes(supervisor.state),
+  const entries = yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+    new Map(),
+  );
+  const environmentRegistry = {
+    entries,
     run: (_environmentId, effect) =>
       Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     runStream: (_environmentId, stream) =>
       Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     followStream: (_environmentId, stream) =>
       Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+  } as EnvironmentRegistry.EnvironmentRegistry["Service"];
+  const shells = new Map<EnvironmentId, Persistence.CachedShellSnapshot>();
+  const threads = new Map<string, OrchestrationV2ThreadDetailSnapshot>();
+  const serverConfigs = new Map<EnvironmentId, ServerConfig>();
+  const vcsRefs = new Map<string, VcsListRefsResult>();
+  const threadCacheKey = (environmentId: EnvironmentId, threadId: ThreadId) =>
+    `${environmentId}:${threadId}`;
+  const vcsCacheKey = (environmentId: EnvironmentId, cwd: string) => `${environmentId}:${cwd}`;
+  const cacheStore = Persistence.EnvironmentCacheStore.of({
+    loadShell: (environmentId) =>
+      Effect.sync(() => Option.fromUndefinedOr(shells.get(environmentId))),
+    saveShell: (environmentId, snapshot, origin) =>
+      Effect.sync(() => {
+        shells.set(environmentId, {
+          ...snapshot,
+          ...(origin === undefined ? {} : { origin }),
+        });
+      }),
+    loadThread: (environmentId, threadId) =>
+      Effect.sync(() => {
+        diskLoads += 1;
+        return Option.fromUndefinedOr(threads.get(threadCacheKey(environmentId, threadId)));
+      }),
+    saveThread: (environmentId, thread) =>
+      Effect.sync(() => {
+        threads.set(threadCacheKey(environmentId, thread.projection.thread.id), thread);
+      }),
+    removeThread: (environmentId, threadId) =>
+      Effect.sync(() => {
+        threads.delete(threadCacheKey(environmentId, threadId));
+      }),
+    loadServerConfig: (environmentId) =>
+      Effect.sync(() => Option.fromUndefinedOr(serverConfigs.get(environmentId))),
+    saveServerConfig: (environmentId, config) =>
+      Effect.sync(() => {
+        serverConfigs.set(environmentId, config);
+      }),
+    loadVcsRefs: (environmentId, cwd) =>
+      Effect.sync(() => Option.fromUndefinedOr(vcsRefs.get(vcsCacheKey(environmentId, cwd)))),
+    saveVcsRefs: (environmentId, cwd, refs) =>
+      Effect.sync(() => {
+        vcsRefs.set(vcsCacheKey(environmentId, cwd), refs);
+      }),
+    removeVcsRefs: (environmentId, cwd) =>
+      Effect.sync(() => {
+        vcsRefs.delete(vcsCacheKey(environmentId, cwd));
+      }),
+    clearVcsRefs: (environmentId) =>
+      Effect.sync(() => {
+        const prefix = `${environmentId}:`;
+        for (const key of vcsRefs.keys()) {
+          if (key.startsWith(prefix)) vcsRefs.delete(key);
+        }
+      }),
+    clear: (environmentId) =>
+      Effect.sync(() => {
+        const prefix = `${environmentId}:`;
+        shells.delete(environmentId);
+        serverConfigs.delete(environmentId);
+        for (const key of threads.keys()) {
+          if (key.startsWith(prefix)) threads.delete(key);
+        }
+        for (const key of vcsRefs.keys()) {
+          if (key.startsWith(prefix)) vcsRefs.delete(key);
+        }
+      }),
   });
   const historyController = yield* Effect.service(
     ThreadHistoryController.ThreadHistoryController,
@@ -172,27 +224,7 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
       Layer.succeed(ThreadHistoryController.ThreadHistoryController, historyController),
       Layer.succeed(HttpClient.HttpClient, historyHttpClient),
       Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
-      Layer.succeed(
-        Persistence.EnvironmentCacheStore,
-        Persistence.EnvironmentCacheStore.of({
-          loadShell: () => Effect.succeedNone,
-          saveShell: () => Effect.void,
-          loadThread: () =>
-            Effect.sync(() => {
-              diskLoads += 1;
-              return Option.none();
-            }),
-          saveThread: () => Effect.void,
-          removeThread: () => Effect.void,
-          loadServerConfig: () => Effect.succeedNone,
-          saveServerConfig: () => Effect.void,
-          loadVcsRefs: () => Effect.succeedNone,
-          saveVcsRefs: () => Effect.void,
-          removeVcsRefs: () => Effect.void,
-          clearVcsRefs: () => Effect.void,
-          clear: () => Effect.void,
-        }),
-      ),
+      Layer.succeed(Persistence.EnvironmentCacheStore, cacheStore),
       Layer.succeed(
         ThreadSnapshotLoader.ThreadSnapshotLoader,
         ThreadSnapshotLoader.ThreadSnapshotLoader.of({
@@ -221,23 +253,19 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
   const details = createEnvironmentThreadDetailAtoms(raw.stateAtom);
   const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
   const stateAtom = details.stateAtom(ref);
-  const makeRegistry = Effect.acquireRelease(
+  const registry = yield* Effect.acquireRelease(
     Effect.sync(() => AtomRegistry.make({ defaultIdleTTL: 60_000, timeoutResolution: 1 })),
     (registry) => Effect.sync(() => registry.dispose()),
   );
-  const registry = yield* makeRegistry;
 
   return {
     registry,
-    makeRegistry,
     rawAtoms: raw,
     stateAtom,
     details,
-    ref,
     subscriptions,
     olderLoads,
-    replaceSession: SubscriptionRef.set(supervisor.session, Option.some({ ...session })),
-    entries: environmentRegistry.entries,
+    clearCache: () => cacheStore.clear(TARGET.environmentId),
     loadEarlier: () => historyController.loadEarlier(TARGET.environmentId, THREAD_ID),
     counts: () => ({ httpLoads, diskLoads, opened, active }),
   };
@@ -263,11 +291,6 @@ function currentThread(
 }
 
 describe("createEnvironmentThreadStateAtoms", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-  });
-
   it.effect("keeps warm data and resumes a completed cursor without loading another snapshot", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();
@@ -410,7 +433,71 @@ describe("createEnvironmentThreadStateAtoms", () => {
 
       unmount();
       yield* Deferred.await(subscription.closed);
+
+      // Expanded timelines are dropped from recentResumes on unmount so remounting reloads bounded tail data.
+      const remount = h.registry.mount(h.stateAtom);
+      const nextSubscription = yield* Queue.take(h.subscriptions);
+      expect(nextSubscription.afterSequence).toBeUndefined();
+      remount();
+      yield* Deferred.await(nextSubscription.closed);
     }),
+  );
+
+  it.effect(
+    "evicts overflow entries from recentResumes immediately when concurrently mounted threads unmount",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const threadIds = Array.from({ length: 10 }, (_, index) =>
+          ThreadId.make(`thread-overflow-${index}`),
+        );
+        const unmounts: Array<() => void> = [];
+        const subs = [];
+        for (const id of threadIds) {
+          const atom = h.rawAtoms.stateAtom(TARGET.environmentId, id);
+          unmounts.push(h.registry.mount(atom));
+          const sub = yield* Queue.take(h.subscriptions);
+          subs.push(sub);
+          yield* Queue.offerAll(sub.events, [
+            {
+              kind: "snapshot",
+              snapshotSequence: 30,
+              projection: { ...THREAD, thread: { ...THREAD.thread, id } },
+            },
+            { kind: "synchronized" },
+          ]);
+          yield* observeState(
+            h.registry,
+            h.details.stateAtom({ environmentId: TARGET.environmentId, threadId: id }),
+            (value) => value.status === "live",
+          );
+        }
+
+        // Unmount sequentially so 0 and 1 release ownership first and are evicted while 2..9 stay warm.
+        for (let index = 0; index < unmounts.length; index += 1) {
+          unmounts[index]!();
+          yield* Deferred.await(subs[index]!.closed);
+        }
+        yield* Effect.yieldNow;
+        // Clear persisted disk entries so remounts observe only in-memory recentResumes retention.
+        yield* h.clearCache();
+
+        const evictedRemount = h.registry.mount(
+          h.rawAtoms.stateAtom(TARGET.environmentId, threadIds[0]!),
+        );
+        const evictedSub = yield* Queue.take(h.subscriptions);
+        expect(evictedSub.afterSequence).toBeUndefined();
+        evictedRemount();
+        yield* Deferred.await(evictedSub.closed);
+
+        const retainedRemount = h.registry.mount(
+          h.rawAtoms.stateAtom(TARGET.environmentId, threadIds[9]!),
+        );
+        const retainedSub = yield* Queue.take(h.subscriptions);
+        expect(retainedSub.afterSequence).toBe(30);
+        retainedRemount();
+        yield* Deferred.await(retainedSub.closed);
+      }),
   );
 });
 

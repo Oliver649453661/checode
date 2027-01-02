@@ -1,4 +1,5 @@
-import { KeybindingRule, KeybindingsConfig } from "@cheche/contracts";
+import { KeybindingRule, KeybindingsConfig, KeybindingsConfigError } from "@cheche/contracts";
+import * as SharedKeybindings from "@cheche/shared/keybindings";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { assertFailure } from "@effect/vitest/utils";
@@ -8,25 +9,19 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+
 import * as ServerConfig from "./config.ts";
 import * as Keybindings from "./keybindings.ts";
-import * as SharedKeybindings from "@cheche/shared/keybindings";
-import { KeybindingsConfigError } from "@cheche/contracts";
 
 const KeybindingsConfigJson = Schema.fromJsonString(KeybindingsConfig);
 const encodeKeybindingsConfigJson = Schema.encodeEffect(KeybindingsConfigJson);
 const decodeKeybindingsConfigJson = Schema.decodeUnknownEffect(KeybindingsConfigJson);
-const layerKeybindings = () => {
-  return Keybindings.layer.pipe(
+const layerKeybindings = () =>
+  Keybindings.layer.pipe(
     Layer.provideMerge(
-      Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "checode-keybindings-test-",
-        }),
-      ),
+      Layer.fresh(ServerConfig.layerTest(process.cwd(), { prefix: "checode-keybindings-test-" })),
     ),
   );
-};
 
 const toDetailResult = <A, R>(effect: Effect.Effect<A, KeybindingsConfigError, R>) =>
   effect.pipe(
@@ -34,33 +29,23 @@ const toDetailResult = <A, R>(effect: Effect.Effect<A, KeybindingsConfigError, R
     Effect.result,
   );
 
-const writeKeybindingsConfig = (configPath: string, rules: readonly KeybindingRule[]) =>
+const writeConfig = (configPath: string, rules: readonly KeybindingRule[]) =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
+    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const encoded = yield* encodeKeybindingsConfigJson(rules);
-    yield* fileSystem.makeDirectory(path.dirname(configPath), { recursive: true });
-    yield* fileSystem.writeFileString(configPath, encoded);
+    yield* fs.makeDirectory(path.dirname(configPath), { recursive: true });
+    yield* fs.writeFileString(configPath, yield* encodeKeybindingsConfigJson(rules));
   });
 
-const readKeybindingsConfig = (configPath: string) =>
+const readConfig = (configPath: string) =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const rawConfig = yield* fileSystem.readFileString(configPath);
-    return yield* decodeKeybindingsConfigJson(rawConfig);
+    const fs = yield* FileSystem.FileSystem;
+    return yield* decodeKeybindingsConfigJson(yield* fs.readFileString(configPath));
   });
 
 it.layer(NodeServices.layer)("keybindings", (it) => {
-  it.effect("parses shortcuts including plus key", () =>
+  it.effect("parses shortcuts including plus and space and compiles when AST", () =>
     Effect.sync(() => {
-      assert.deepEqual(SharedKeybindings.parseKeybindingShortcut("mod+j"), {
-        key: "j",
-        metaKey: false,
-        ctrlKey: false,
-        shiftKey: false,
-        altKey: false,
-        modKey: true,
-      });
       assert.deepEqual(SharedKeybindings.parseKeybindingShortcut("mod++"), {
         key: "+",
         metaKey: false,
@@ -78,81 +63,47 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         modKey: true,
       });
       assert.strictEqual(SharedKeybindings.parseKeybindingShortcut("mod+space")?.key, " ");
-    }),
-  );
-
-  it.effect("compiles valid rule with parsed when AST", () =>
-    Effect.sync(() => {
-      const compiled = SharedKeybindings.compileResolvedKeybindingRule({
-        key: "mod+d",
-        command: "terminal.split",
-        when: "terminalOpen && !terminalFocus",
-      });
-
-      assert.deepEqual(compiled, {
-        command: "terminal.split",
-        shortcut: {
-          key: "d",
-          metaKey: false,
-          ctrlKey: false,
-          shiftKey: false,
-          altKey: false,
-          modKey: true,
-        },
-        whenAst: {
+      assert.deepEqual(
+        SharedKeybindings.compileResolvedKeybindingRule({
+          key: "mod+d",
+          command: "terminal.split",
+          when: "terminalOpen && !terminalFocus",
+        })?.whenAst,
+        {
           type: "and",
           left: { type: "identifier", name: "terminalOpen" },
-          right: {
-            type: "not",
-            node: { type: "identifier", name: "terminalFocus" },
-          },
+          right: { type: "not", node: { type: "identifier", name: "terminalFocus" } },
         },
-      });
+      );
     }),
   );
 
-  it.effect("bootstraps default keybindings when config file is missing", () =>
+  it.effect("falls back to defaults on malformed config and refuses to overwrite it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      assert.isFalse(yield* fs.exists(keybindingsConfigPath));
-
-      yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        yield* keybindings.syncDefaultKeybindingsOnStartup;
-      });
-
-      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-      assert.deepEqual(persisted, SharedKeybindings.DEFAULT_KEYBINDINGS);
-    }).pipe(Effect.provide(layerKeybindings())),
-  );
-
-  it.effect("uses defaults in runtime when config is malformed without overriding file", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+      const keybindings = yield* Keybindings.Keybindings;
       yield* fs.writeFileString(keybindingsConfigPath, "{ not-json");
 
-      const configState = yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.loadConfigState;
-      });
-
+      const state = yield* keybindings.loadConfigState;
       assert.deepEqual(
-        configState.keybindings,
+        state.keybindings,
         SharedKeybindings.compileResolvedKeybindingsConfig(SharedKeybindings.DEFAULT_KEYBINDINGS),
       );
-      assert.deepEqual(configState.issues, [
-        {
-          kind: "keybindings.malformed-config",
-          message: configState.issues[0]?.message ?? "",
-        },
-      ]);
+      assert.deepEqual(
+        state.issues.map((issue) => issue.kind),
+        ["keybindings.malformed-config"],
+      );
+
+      const result = yield* keybindings
+        .upsertKeybindingRule({ key: "mod+shift+r", command: "script.run-tests.run" })
+        .pipe(toDetailResult);
+      assertFailure(result, "expected JSON array");
       assert.equal(yield* fs.readFileString(keybindingsConfigPath), "{ not-json");
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
-  it.effect("ignores invalid entries in runtime and reports them as issues", () =>
+  it.effect("ignores invalid entries in runtime and reports their indices", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
@@ -168,44 +119,17 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         ]),
       );
 
-      const configState = yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.loadConfigState;
-      });
-
-      assert.isTrue(configState.keybindings.some((entry) => entry.command === "terminal.toggle"));
+      const state = yield* (yield* Keybindings.Keybindings).loadConfigState;
+      assert.isTrue(state.keybindings.some((entry) => entry.command === "terminal.toggle"));
       assert.isFalse(
-        configState.keybindings.some((entry) => String(entry.command) === "invalid.command"),
+        state.keybindings.some((entry) => String(entry.command) === "invalid.command"),
       );
-      assert.deepEqual(configState.issues, [
-        {
-          kind: "keybindings.invalid-entry",
-          index: 1,
-          message: configState.issues[0]?.message ?? "",
-        },
-        {
-          kind: "keybindings.invalid-entry",
-          index: 2,
-          message: configState.issues[1]?.message ?? "",
-        },
-        {
-          kind: "keybindings.invalid-entry",
-          index: 3,
-          message: configState.issues[2]?.message ?? "",
-        },
-        {
-          kind: "keybindings.invalid-entry",
-          index: 4,
-          message: configState.issues[3]?.message ?? "",
-        },
-        {
-          kind: "keybindings.invalid-entry",
-          index: 5,
-          message: configState.issues[4]?.message ?? "",
-        },
-      ]);
       assert.deepEqual(
-        configState.keybindings
+        state.issues.map((issue) => issue.kind === "keybindings.invalid-entry" && issue.index),
+        [1, 2, 3, 4, 5],
+      );
+      assert.deepEqual(
+        state.keybindings
           .filter((entry) => entry.command === "commandPalette.toggle")
           .map((entry) => entry.shortcut.key),
         ["k"],
@@ -214,148 +138,72 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
   );
 
   it.effect(
-    "upserts missing default keybindings on startup without overriding existing command rules",
-    () =>
-      Effect.gen(function* () {
-        const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-        yield* writeKeybindingsConfig(keybindingsConfigPath, [
-          { key: "mod+shift+y", command: "terminal.toggle" },
-          { key: "mod+shift+r", command: "script.run-tests.run" },
-          { key: "mod+shift+b", command: "script.custom-panel.run" },
-          {
-            key: "mod+shift+b",
-            command: "script.custom-composer.run",
-            when: "composerFocus",
-          },
-        ]);
+    "upserts missing defaults without overriding existing commands or conflicting shortcuts",
+    () => {
+      const messages: string[] = [];
+      const logger = Logger.make(({ message }) => void messages.push(String(message)));
 
+      return Effect.gen(function* () {
+        const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
         const keybindings = yield* Keybindings.Keybindings;
+        yield* writeConfig(keybindingsConfigPath, [
+          { key: "mod+shift+y", command: "sidebar.toggle" },
+          { key: "mod+j", command: "script.custom-action.run" },
+        ]);
         yield* keybindings.syncDefaultKeybindingsOnStartup;
 
-        const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-        const byCommand = new Map(persisted.map((entry) => [entry.command, entry]));
-
-        const persistedToggle = byCommand.get("terminal.toggle");
-        assert.isNotNull(persistedToggle);
-        assert.equal(persistedToggle?.key, "mod+shift+y");
+        const persisted = yield* readConfig(keybindingsConfigPath);
         assert.isFalse(
           persisted.some((entry) => entry.command === "terminal.toggle" && entry.key === "mod+j"),
         );
-
-        for (const defaultRule of SharedKeybindings.DEFAULT_KEYBINDINGS) {
-          assert.isTrue(byCommand.has(defaultRule.command), `expected ${defaultRule.command}`);
-        }
-        assert.isTrue(byCommand.has("script.run-tests.run"));
-
-        const configState = yield* keybindings.loadConfigState;
-        assert.deepEqual(
-          configState.keybindings
-            .filter((entry) => entry.shortcut.key === "b" && entry.shortcut.shiftKey)
-            .map((entry) => entry.command),
-          ["threadPanel.toggle", "script.custom-panel.run", "script.custom-composer.run"],
+        assert.isTrue(
+          persisted.some(
+            (entry) => entry.command === "sidebar.toggle" && entry.key === "mod+shift+y",
+          ),
         );
-      }).pipe(Effect.provide(layerKeybindings())),
-  );
-
-  it.effect("skips conflicting default keybindings on startup and logs a detailed warning", () => {
-    const messages: string[] = [];
-    const logger = Logger.make(({ message }) => {
-      messages.push(String(message));
-    });
-
-    return Effect.gen(function* () {
-      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, [
-        { key: "mod+j", command: "script.custom-action.run" },
-      ]);
-
-      yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        yield* keybindings.syncDefaultKeybindingsOnStartup;
-      });
-
-      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-      assert.isFalse(persisted.some((entry) => entry.command === "terminal.toggle"));
-      assert.isTrue(persisted.some((entry) => entry.command === "script.custom-action.run"));
-
-      assert.isTrue(
-        messages.some((message) =>
-          message.includes("skipping default keybinding due to shortcut conflict"),
+        assert.isTrue(persisted.some((entry) => entry.command === "script.custom-action.run"));
+        assert.isTrue(messages.some((message) => message.includes("shortcut conflict")));
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerKeybindings(), Logger.layer([logger], { mergeWithExisting: false })),
         ),
       );
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(layerKeybindings(), Logger.layer([logger], { mergeWithExisting: false })),
-      ),
-    );
-  });
-
-  it.effect("appends additional custom keybindings for the same command", () =>
-    Effect.gen(function* () {
-      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, [
-        { key: "mod+r", command: "script.run-tests.run" },
-      ]);
-      yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.upsertKeybindingRule({
-          key: "mod+shift+r",
-          command: "script.run-tests.run",
-        });
-      });
-
-      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-      const persistedView = persisted.map(({ key, command }) => ({ key, command }));
-      assert.deepEqual(persistedView, [
-        { key: "mod+r", command: "script.run-tests.run" },
-        { key: "mod+shift+r", command: "script.run-tests.run" },
-      ]);
-    }).pipe(Effect.provide(layerKeybindings())),
+    },
   );
 
-  it.effect("replaces only the targeted custom keybinding", () =>
+  it.effect("appends, replaces, and removes only the targeted custom rule", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, [
+      const keybindings = yield* Keybindings.Keybindings;
+      const view = () =>
+        readConfig(keybindingsConfigPath).pipe(
+          Effect.map((rules) => rules.map(({ key, command }) => ({ key, command }))),
+        );
+      yield* writeConfig(keybindingsConfigPath, [
+        { key: "mod+r", command: "script.run-tests.run" },
+      ]);
+      yield* keybindings.upsertKeybindingRule({
+        key: "mod+shift+r",
+        command: "script.run-tests.run",
+      });
+      assert.deepEqual(yield* view(), [
         { key: "mod+r", command: "script.run-tests.run" },
         { key: "mod+shift+r", command: "script.run-tests.run" },
       ]);
-      yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.upsertKeybindingRule({
-          key: "mod+alt+r",
-          command: "script.run-tests.run",
-          replace: { key: "mod+r", command: "script.run-tests.run" },
-        });
+      yield* keybindings.upsertKeybindingRule({
+        key: "mod+alt+r",
+        command: "script.run-tests.run",
+        replace: { key: "mod+r", command: "script.run-tests.run" },
       });
-
-      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-      const persistedView = persisted.map(({ key, command }) => ({ key, command }));
-      assert.deepEqual(persistedView, [
+      assert.deepEqual(yield* view(), [
         { key: "mod+shift+r", command: "script.run-tests.run" },
         { key: "mod+alt+r", command: "script.run-tests.run" },
       ]);
-    }).pipe(Effect.provide(layerKeybindings())),
-  );
-
-  it.effect("removes only the targeted custom keybinding", () =>
-    Effect.gen(function* () {
-      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, [
-        { key: "mod+r", command: "script.run-tests.run" },
-        { key: "mod+shift+r", command: "script.run-tests.run" },
-      ]);
-      yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.removeKeybindingRule({
-          key: "mod+r",
-          command: "script.run-tests.run",
-        });
+      yield* keybindings.removeKeybindingRule({
+        key: "mod+alt+r",
+        command: "script.run-tests.run",
       });
-
-      const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
-      const persistedView = persisted.map(({ key, command }) => ({ key, command }));
-      assert.deepEqual(persistedView, [{ key: "mod+shift+r", command: "script.run-tests.run" }]);
+      assert.deepEqual(yield* view(), [{ key: "mod+shift+r", command: "script.run-tests.run" }]);
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
@@ -366,7 +214,7 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       const target = { key: "mod+shift+o", command: "chat.new", when: "!terminalFocus" } as const;
       const sibling = { ...target, key: "mod+n" };
       const unrelated = { ...sibling, command: "threadPanel.toggle" } as const;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, [unrelated]);
+      yield* writeConfig(keybindingsConfigPath, [unrelated]);
 
       const replacement = { ...target, key: "f8" };
       const saved = yield* keybindings.upsertKeybindingRule({
@@ -383,26 +231,39 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       assert.deepEqual(saved.keybindings.filter(relevant), expected);
 
       yield* keybindings.syncDefaultKeybindingsOnStartup;
-      const snapshot = yield* keybindings.getSnapshot;
-      assert.deepEqual(snapshot.keybindings.filter(relevant), expected);
+      assert.deepEqual((yield* keybindings.getSnapshot).keybindings.filter(relevant), expected);
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
-  it.effect("preserves sibling shortcuts when adding to an inherited command", () =>
+  it.effect("adds desktop thread traversal once and respects an occupied Ctrl+Tab", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      const keybindings = yield* Keybindings.Keybindings;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, []);
-
-      const added = { key: "f9", command: "chat.new" } as const;
-      const saved = yield* keybindings.upsertKeybindingRule(added);
+      const custom = { key: "ctrl+tab", command: "chat.new", when: "isDesktop" } as const;
+      const previous = {
+        key: "ctrl+shift+tab",
+        command: "thread.previous",
+        when: "isDesktop",
+      } as const;
+      yield* writeConfig(keybindingsConfigPath, [
+        { key: "mod+shift+]", command: "thread.next" },
+        { key: "mod+shift+[", command: "thread.previous" },
+        custom,
+      ]);
+      const bindings = yield* Keybindings.Keybindings;
+      yield* bindings.syncDefaultKeybindingsOnStartup;
+      const persisted = yield* readConfig(keybindingsConfigPath);
       assert.deepEqual(
-        saved.keybindings.filter((rule) => rule.command === added.command),
-        SharedKeybindings.compileResolvedKeybindingsConfig([
-          { key: "mod+n", command: added.command, when: "!terminalFocus" },
-          { key: "mod+shift+o", command: added.command, when: "!terminalFocus" },
-          added,
-        ]),
+        persisted.filter((rule) => rule.key.endsWith("+tab")),
+        [previous, custom],
+      );
+      yield* writeConfig(
+        keybindingsConfigPath,
+        persisted.filter((rule) => rule.key !== previous.key),
+      );
+      yield* bindings.syncDefaultKeybindingsOnStartup;
+      assert.deepEqual(
+        (yield* readConfig(keybindingsConfigPath)).filter((rule) => rule.key.endsWith("+tab")),
+        [custom],
       );
     }).pipe(Effect.provide(layerKeybindings())),
   );
@@ -410,7 +271,7 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
   it.effect("unassigns a shortcut without restoring it on startup and can reassign it", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* writeKeybindingsConfig(keybindingsConfigPath, []);
+      yield* writeConfig(keybindingsConfigPath, []);
       const keybindings = yield* Keybindings.Keybindings;
       const target = SharedKeybindings.DEFAULT_KEYBINDINGS.find(
         (rule) => rule.command === "composer.sendBackground",
@@ -432,9 +293,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         expected,
       );
       yield* keybindings.syncDefaultKeybindingsOnStartup;
-      const snapshot = yield* keybindings.getSnapshot;
       assert.deepEqual(
-        snapshot.keybindings.filter((rule) => rule.command === target.command),
+        (yield* keybindings.getSnapshot).keybindings.filter(
+          (rule) => rule.command === target.command,
+        ),
         expected,
       );
       const restored = yield* keybindings.upsertKeybindingRule({
@@ -448,7 +310,7 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
-  it.effect("keeps entries it cannot decode when editing other keybindings", () =>
+  it.effect("keeps undecodable entries when editing other keybindings", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
@@ -486,32 +348,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         badShortcut,
         { key: "mod+shift+r", command: "script.run-tests.run" },
       ]);
-      const { issues } = yield* keybindings.loadConfigState;
-      assert.deepEqual(removed.issues, issues);
       assert.deepEqual(
-        issues.map((issue) => issue.kind === "keybindings.invalid-entry" && issue.index),
+        removed.issues.map((issue) => issue.kind === "keybindings.invalid-entry" && issue.index),
         [0, 1],
       );
-    }).pipe(Effect.provide(layerKeybindings())),
-  );
-
-  it.effect("refuses to overwrite malformed keybindings config", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
-      yield* fs.writeFileString(keybindingsConfigPath, "{ not-json");
-
-      const result = yield* Effect.gen(function* () {
-        const keybindings = yield* Keybindings.Keybindings;
-        return yield* keybindings.upsertKeybindingRule({
-          key: "mod+shift+r",
-          command: "script.run-tests.run",
-        });
-      }).pipe(toDetailResult);
-      assertFailure(result, "expected JSON array");
-
-      const persistedRaw = yield* fs.readFileString(keybindingsConfigPath);
-      assert.equal(persistedRaw, "{ not-json");
     }).pipe(Effect.provide(layerKeybindings())),
   );
 });

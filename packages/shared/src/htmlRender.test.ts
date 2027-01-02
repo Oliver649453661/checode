@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   htmlRenderFrameHeight,
+  htmlRenderFitHeight,
   injectHtmlRenderBootstrap,
   readHtmlRenderImageRequest,
   readHtmlRenderLinkRequest,
@@ -21,6 +22,32 @@ describe("htmlRenderFrameHeight", () => {
       [1144, 250],
     ],
   } as const;
+
+  it("preserves tall measurements through tool output while keeping scrolling frames capped", () => {
+    const render = htmlRenderFromToolItem({
+      toolName: "html_render",
+      output: {
+        htmlRender: {
+          ...reference,
+          height: 2000,
+          heights: [
+            [430, 7212],
+            [520, 6156],
+            [640, 5100],
+            [728, 4572],
+          ],
+        },
+      },
+    })!;
+    expect(htmlRenderFitHeight(render, 488)).toBe(6156);
+    expect(htmlRenderFitHeight(render, 644)).toBe(5100);
+    expect(htmlRenderFitHeight(render, 644, 5320)).toBe(5320);
+    expect(htmlRenderFrameHeight(render, 488)).toBe(2000);
+    // Widths narrower or wider than the sampled range clamp to the nearest edge sample, not 2000px.
+    expect(htmlRenderFitHeight(render, 360)).toBe(7212);
+    expect(htmlRenderFitHeight(render, 1200)).toBe(4572);
+    expect(htmlRenderFitHeight(reference, 360)).toBe(420);
+  });
 
   it("uses the last measured height at and above the widest sampled width", () => {
     expect(

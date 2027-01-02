@@ -13,6 +13,7 @@ async function openWorker(input: Omit<Extract<TextPreviewRequest, { type: "open"
   let rejectPage = (_cause: Error) => {};
   let pageIndex = 0;
   let complete = false;
+  let columns = 0;
   const loaded = Promise.withResolvers<void>();
   vi.stubGlobal(
     "self",
@@ -22,7 +23,10 @@ async function openWorker(input: Omit<Extract<TextPreviewRequest, { type: "open"
           loaded.reject(new Error(result.code ?? result.message));
           rejectPage(new Error(result.code ?? result.message));
         }
-        if (result.type === "meta") complete = result.complete;
+        if (result.type === "meta") {
+          complete = result.complete;
+          columns = result.columns;
+        }
         if (result.type === "page") {
           if (complete) loaded.resolve();
           if (result.index === pageIndex) resolvePage(result.rows);
@@ -34,28 +38,40 @@ async function openWorker(input: Omit<Extract<TextPreviewRequest, { type: "open"
   await import("./largeText.worker");
   worker.dispatchEvent(new MessageEvent("message", { data: { type: "open", ...input } }));
   await loaded.promise;
-  return (index: number) =>
-    new Promise<string[][]>((resolve, reject) => {
-      pageIndex = index;
-      resolvePage = resolve;
-      rejectPage = reject;
-      worker.dispatchEvent(new MessageEvent("message", { data: { type: "page", index } }));
-    });
+  return Object.assign(
+    (index: number) =>
+      new Promise<string[][]>((resolve, reject) => {
+        pageIndex = index;
+        resolvePage = resolve;
+        rejectPage = reject;
+        worker.dispatchEvent(new MessageEvent("message", { data: { type: "page", index } }));
+      }),
+    { columns },
+  );
 }
 
-it.each([["without a file BOM", `${"a\tb\n".repeat(PREVIEW_PAGE_ROWS)}\uFEFF"kept"\tlast\n`]])(
-  "pages a TSV %s the same way as parsing it whole",
-  async (_name, text) => {
-    try {
-      const expected = parseDelimitedPreview(text, "\t").rows;
-      const page = await openWorker({ text, delimiter: "\t" });
-      expect(await page(0)).toEqual(expected.slice(0, PREVIEW_PAGE_ROWS));
-      expect(await page(1)).toEqual([['\uFEFF"kept"', "last"]]);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  },
-);
+const encoder = new TextEncoder();
+
+function byteStream(parts: ReadonlyArray<Uint8Array>) {
+  return new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(part);
+      controller.close();
+    },
+  });
+}
+
+it("pages a TSV without a file BOM the same way as parsing it whole", async () => {
+  const text = `${"a\tb\n".repeat(PREVIEW_PAGE_ROWS)}\uFEFF"kept"\tlast\n`;
+  try {
+    const expected = parseDelimitedPreview(text, "\t").rows;
+    const page = await openWorker({ text, delimiter: "\t" });
+    expect(await page(0)).toEqual(expected.slice(0, PREVIEW_PAGE_ROWS));
+    expect(await page(1)).toEqual([['\uFEFF"kept"', "last"]]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it("detects a semicolon CSV streamed with quotes and line breaks across chunks", async () => {
   const parts = [
@@ -65,13 +81,7 @@ it("detects a semicolon CSV streamed with quotes and line breaks across chunks",
     '\nDoe, Jane;Engineer\r\n\r\nPri"nce;"Writer\r\nand "',
     '"artist"""\r\n""',
   ];
-  const encoder = new TextEncoder();
-  const body = new ReadableStream({
-    start(controller) {
-      for (const part of parts) controller.enqueue(encoder.encode(part));
-      controller.close();
-    },
-  });
+  const body = byteStream(parts.map((part) => encoder.encode(part)));
   vi.stubGlobal("fetch", async () => new Response(body));
   try {
     const page = await openWorker({ src: "/people.csv", delimiter: "," });
@@ -101,6 +111,88 @@ it("shows a CP949 CSV as Korean instead of GB18030 Chinese", async () => {
       ["배정번호", "건조 1존 OP"],
       ["102410", "75.6648"],
     ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("indexes quoted CSV transitions across split chunks and keeps NUL vs length precedence", async () => {
+  try {
+    const parts = [
+      `"${"h".repeat(512)}"\n`,
+      '"a"',
+      '"b","c"',
+      ',"d""',
+      '""","e,f"\n',
+      '"line',
+      '\n2",',
+      '"end"\n',
+    ];
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(byteStream(parts.map((part) => encoder.encode(part)))),
+    );
+    const page = await openWorker({ src: "/q.csv", delimiter: "," });
+    expect(page.columns).toBe(4);
+    expect(await page(0)).toEqual([
+      ["h".repeat(512)],
+      ['a"b', "c", 'd""', "e,f"],
+      ["line\n2", "end"],
+    ]);
+    for (const [offset, code] of [
+      [10, "text-line-too-long"],
+      [1, "text-binary"],
+    ] as const) {
+      const body = encoder.encode(`"${"x".repeat(1024 * 1024 + offset - 1)}\0"\n`);
+      vi.stubGlobal("fetch", async () => new Response(byteStream([body])));
+      await expect(openWorker({ src: "/l.csv", delimiter: "," })).rejects.toThrow(code);
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("indexes unquoted delimited separator runs across chunks and keeps NUL vs length precedence", async () => {
+  try {
+    const csvParts = ["\uFEFF\n\na,b,c", ",d\r\n", 'e"f,g', ',"h,i",', "j\n,,\n"];
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(byteStream(csvParts.map((part) => encoder.encode(part)))),
+    );
+    const csv = await openWorker({ src: "/u.csv", delimiter: "," });
+    expect(csv.columns).toBe(4);
+    expect(await csv(0)).toEqual([
+      ["a", "b", "c", "d"],
+      ['e"f', "g", "h,i", "j"],
+      ["", "", ""],
+    ]);
+
+    const tsvParts = ["\uFEFFa\tb", "\t\tc\n", "\t\t", 'd\t"e\tf"\n', 'x"y\tz\n'];
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(byteStream(tsvParts.map((part) => encoder.encode(part)))),
+    );
+    const tsv = await openWorker({ src: "/u.tsv", delimiter: "\t" });
+    expect(tsv.columns).toBe(4);
+    expect(await tsv(0)).toEqual([
+      ["a", "b", "", "c"],
+      ["", "", "d", "e\tf"],
+      ['x"y', "z"],
+    ]);
+
+    for (const [delimiter, sep] of [
+      [",", ","],
+      ["\t", "\t"],
+    ] as const) {
+      for (const [offset, code] of [
+        [2, "text-line-too-long"],
+        [1, "text-binary"],
+      ] as const) {
+        const body = encoder.encode(`${"x".repeat(1024 * 1024 + offset - 1)}${sep}\0\n`);
+        vi.stubGlobal("fetch", async () => new Response(byteStream([body])));
+        await expect(openWorker({ src: "/u-limit", delimiter })).rejects.toThrow(code);
+      }
+    }
   } finally {
     vi.unstubAllGlobals();
   }

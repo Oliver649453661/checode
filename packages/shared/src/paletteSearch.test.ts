@@ -11,9 +11,26 @@ import {
   messageMatcher,
   scoreSearchTerms,
   scoreThreadSearch,
+  splitSearchText,
   SEARCH_RECENCY_HALF_LIFE_MS,
   type ThreadSearchSubject,
 } from "./paletteSearch.ts";
+
+it("keeps highlighted graphemes whole across multiple UTF-16 ranges", () => {
+  const pair = "\u{1F1E8}\u{1F1F3}";
+  expect(
+    splitSearchText(`e\u0301 ${pair}!`, [
+      { start: 0, end: 1 },
+      { start: 1, end: 2 },
+      { start: 4, end: 5 },
+    ]),
+  ).toEqual([
+    { text: "e\u0301", start: 0, highlighted: true },
+    { text: " ", start: 2, highlighted: false },
+    { text: pair, start: 3, highlighted: true },
+    { text: "!", start: 7, highlighted: false },
+  ]);
+});
 
 const NOW = Date.UTC(2026, 9, 23);
 const scoreMessageMatch = (text: string, query: string) => messageMatcher(query)(text);
@@ -390,6 +407,21 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
   it("treats each Chinese or Japanese character as a word start", () => {
     expect(scoreThreadSearch("搜索", thread("实现全文搜索"), NOW)).not.toBeNull();
     expect(scoreThreadSearch("検索", thread("新しい検索機能"), NOW)).not.toBeNull();
+    // Decomposed kana voicing marks match composed queries and typos cleanly.
+    const kana = thread("ト\u3099キュメント更新");
+    expect(scoreThreadSearch(foldSearchQuery("ド"), kana, NOW)?.ranges).toEqual([
+      { start: 0, end: 2 },
+    ]);
+    expect(scoreThreadSearch(foldSearchQuery("ドキュメト"), kana, NOW, { typos: true })).not.toBe(
+      null,
+    );
+    expect(findSearchTokenRanges("ト\u3099キュメント更新", "ドキュ")).toEqual([
+      { start: 0, end: 4 },
+    ]);
+    expect(scoreMessageMatch("ト\u3099キュメント更新", "ドキュ")?.offset).toBe(0);
+    // Markdown headings end their block, so a phrase does not cross into the next line.
+    expect(scoreMessageMatch("# Heading\nnext", "heading next")?.quality).toBe(1.1);
+    expect(scoreMessageMatch("```\n# Heading\nnext\n```", "heading next")?.quality).toBe(1.25);
   });
 
   it("matches NFD decomposed titles and project names the same as NFC", () => {

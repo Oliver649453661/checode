@@ -10,6 +10,7 @@ import {
   type DesktopUpdateChannel,
   type EnvironmentId,
   type ProviderInstanceId,
+  type ProviderInstanceConfig,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -134,7 +135,7 @@ function alignedDiagnosticsBucketStart(ms: number, bucketMs: number): number {
   return Math.floor(ms / bucketMs) * bucketMs;
 }
 
-export function mergeIncrementalDiagnosticsBuckets<
+function mergeIncrementalDiagnosticsBuckets<
   Bucket extends { readonly startedAt: DateTime.Utc; readonly endedAt: DateTime.Utc },
 >(
   previous: Option.Option<{
@@ -1006,13 +1007,13 @@ function applyServerLifecycleEvent(
   }
 }
 
-export function resolveServerWelcomeState(
+function resolveServerWelcomeState(
   state: EnvironmentServerWelcomeState,
 ): ServerLifecycleWelcomePayload | null {
   return state.currentSession === state.welcomeSession ? state.welcome : null;
 }
 
-export const makeEnvironmentServerWelcomeState = Effect.fn("EnvironmentServerLifecycleState.make")(
+const makeEnvironmentServerWelcomeState = Effect.fn("EnvironmentServerLifecycleState.make")(
   function* () {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const initialSession = Option.getOrNull(yield* SubscriptionRef.get(supervisor.session));
@@ -1249,6 +1250,30 @@ const usageSummaryPersistence: QueryPersistence<UsageSummary> = {
       ? Effect.void
       : baseUsageSummaryPersistence.save(environmentId, key, value),
 };
+
+const isProviderConfig = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+
+/** Null restores the machine default. Preserve the instance envelope, including redacted credentials. */
+export function providerBackgroundCompactionUpdate(
+  instanceId: ProviderInstanceId,
+  instance: ProviderInstanceConfig,
+  enabled: boolean | null,
+): EnvironmentRpcInput<typeof WS_METHODS.serverUpdateSettings> | null {
+  const config = instance.config ?? {};
+  if (!isProviderConfig(config)) return null;
+  const { backgroundCompactionEnabled: _previous, ...rest } = config;
+  return {
+    patch: {},
+    providerInstanceMutation: {
+      operation: "upsert",
+      instanceId,
+      instance: {
+        ...instance,
+        config: enabled === null ? rest : { ...rest, backgroundCompactionEnabled: enabled },
+      },
+    },
+  };
+}
 
 export function createServerEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<
@@ -1742,7 +1767,7 @@ export function createServerEnvironmentAtoms<R, E>(
   // Settings snapshots rebuild the filter object; only a changed filter should touch the Usage tab.
   const usageModelFilterAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => get(settingsValueAtom(environmentId))?.usageModelFilter).pipe(
-      Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)),
+      Atom.withEquality(sameData),
       Atom.withLabel(`environment-data:server:usage-model-filter:${environmentId}`),
     ),
   );
@@ -2629,6 +2654,10 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
+    }),
+    storePastedSecret: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:secrets:store-pasted",
+      tag: WS_METHODS.secretsStorePasted,
     }),
     answerFeedbackRequest: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-feedback:answer-request",

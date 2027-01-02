@@ -214,6 +214,17 @@ export function useThreadFindHighlights(input: {
         dirty = false;
       });
     };
+    // The painted zone reaches a screen past the viewport, so it need not follow every frame.
+    let scrollTimer: number | null = null;
+    const onScroll = (event: Event) => {
+      if (scrollTimer !== null) return;
+      // Code blocks and command output scroll inside their row, which stays where it is.
+      if ((event.target as Element).closest("[data-timeline-row-id]")) return;
+      scrollTimer = view.setTimeout(() => {
+        scrollTimer = null;
+        schedule();
+      }, 100);
+    };
     const observer = new MutationObserver((mutations) => {
       // Ignore timer and status mutations outside searchable text and folds.
       const relevant = mutations.filter(affectsSearchableText);
@@ -246,14 +257,16 @@ export function useThreadFindHighlights(input: {
         "data-thread-find-ignore",
       ],
     });
-    container.addEventListener("scroll", schedule, { passive: true });
+    // The list inside the container scrolls, and scroll events do not bubble.
+    container.addEventListener("scroll", onScroll, { capture: true, passive: true });
     const stopResize = observeResize(container, schedule);
     // Revealing the first match can synchronously mount or recycle list rows.
     repaint();
     return () => {
       observer.disconnect();
       stopResize();
-      container.removeEventListener("scroll", schedule);
+      container.removeEventListener("scroll", onScroll, { capture: true });
+      if (scrollTimer !== null) view.clearTimeout(scrollTimer);
       if (frame !== null) cancelAnimationFrame(frame);
       cache.clear();
       paintRef.current = null;
@@ -427,10 +440,20 @@ function makeThreadFindHighlightPainter(container: HTMLElement) {
     }
   };
   const select = (selection: ThreadFindSelection) => {
-    const next =
+    let next =
       selection.activeRowId === null
         ? null
         : (rangesByRow.get(selection.activeRowId)?.[selection.activeOccurrence] ?? null);
+    // Without a range, Find never marks the visual as revealed and scrolls back on every timeline update.
+    if (!next && selection.activeRowId !== null) {
+      const visual = container.querySelector(
+        `[data-timeline-row-id="${CSS.escape(selection.activeRowId)}"] [data-thread-find-visual]`,
+      );
+      if (visual) {
+        next = container.ownerDocument.createRange();
+        next.selectNode(visual);
+      }
+    }
     if (selected && selected !== next && zoned.has(selected)) {
       if (foldsHiding(selected, container).length === 0) inactive.add(selected);
     }

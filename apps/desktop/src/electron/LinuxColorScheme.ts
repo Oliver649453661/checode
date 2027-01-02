@@ -1,4 +1,4 @@
-import { Message, MessageType, Variant, sessionBus, type MessageBus } from "dbus-next";
+import type { Message, MessageBus } from "dbus-next";
 
 const PORTAL = "org.freedesktop.portal.Desktop";
 const PATH = "/org/freedesktop/portal/desktop";
@@ -9,56 +9,64 @@ const KEY = "color-scheme";
 
 export type LinuxColorScheme = "dark" | "light" | null;
 
-// The portal reports 1 for prefer-dark, 2 for prefer-light and 0 for no preference. GNOME's
-// light mode is 0, and the spec asks apps to use their default then, so only 1 is dark.
-// The deprecated Read method nests the value in a second variant.
-function decodeColorScheme(value: unknown): LinuxColorScheme {
-  let scheme = value;
-  while (scheme instanceof Variant) scheme = scheme.value;
-  return scheme === 1 ? "dark" : scheme === 0 || scheme === 2 ? "light" : null;
-}
-
-const settingsCall = (member: "ReadOne" | "Read") =>
-  new Message({
-    destination: PORTAL,
-    path: PATH,
-    interface: SETTINGS,
-    member,
-    signature: "ss",
-    body: [NAMESPACE, KEY],
-  });
-
 /**
  * Follows the desktop color scheme through the XDG settings portal. Without a session bus or
  * portal it reports nothing, so Chromium's own resolution stays in charge.
  */
 export function watchLinuxColorScheme(
   onChange: (scheme: LinuxColorScheme) => void,
-  bus: MessageBus = sessionBus(),
+  providedBus?: MessageBus,
 ) {
   let closed = false;
   let changed = false;
-  const report = (value: unknown) => {
-    if (!closed) onChange(decodeColorScheme(value));
-  };
-  const onMessage = (message: Message) => {
-    if (
-      message.type !== MessageType.SIGNAL ||
-      message.path !== PATH ||
-      message.interface !== SETTINGS ||
-      message.member !== "SettingChanged"
-    )
-      return;
-    const [namespace, key, value] = message.body;
-    if (namespace !== NAMESPACE || key !== KEY) return;
-    changed = true;
-    report(value);
-  };
+  let activeBus: MessageBus | undefined = providedBus;
+  let onMessage: ((message: Message) => void) | undefined;
   const ignore = () => undefined;
 
-  bus.on("error", ignore);
-  bus.on("message", onMessage);
   const ready = (async () => {
+    const { Message, MessageType, Variant, sessionBus } = await import("dbus-next");
+    if (closed) return;
+    const bus = activeBus ?? sessionBus();
+    activeBus = bus;
+    if (closed) {
+      bus.disconnect();
+      return;
+    }
+    // The portal reports 1 for prefer-dark, 2 for prefer-light and 0 for no preference. GNOME's
+    // light mode is 0, and the spec asks apps to use their default then, so only 1 is dark.
+    // The deprecated Read method nests the value in a second variant.
+    const decodeColorScheme = (value: unknown): LinuxColorScheme => {
+      let scheme = value;
+      while (scheme instanceof Variant) scheme = scheme.value;
+      return scheme === 1 ? "dark" : scheme === 0 || scheme === 2 ? "light" : null;
+    };
+    const settingsCall = (member: "ReadOne" | "Read") =>
+      new Message({
+        destination: PORTAL,
+        path: PATH,
+        interface: SETTINGS,
+        member,
+        signature: "ss",
+        body: [NAMESPACE, KEY],
+      });
+    const report = (value: unknown) => {
+      if (!closed) onChange(decodeColorScheme(value));
+    };
+    onMessage = (message: Message) => {
+      if (
+        message.type !== MessageType.SIGNAL ||
+        message.path !== PATH ||
+        message.interface !== SETTINGS ||
+        message.member !== "SettingChanged"
+      )
+        return;
+      const [namespace, key, value] = message.body;
+      if (namespace !== NAMESPACE || key !== KEY) return;
+      changed = true;
+      report(value);
+    };
+    bus.on("error", ignore);
+    bus.on("message", onMessage);
     await bus.call(
       new Message({
         destination: DBUS,
@@ -84,8 +92,13 @@ export function watchLinuxColorScheme(
     ready,
     stop: () => {
       closed = true;
-      bus.removeListener("message", onMessage);
-      bus.disconnect();
+      if (activeBus) {
+        activeBus.removeListener("error", ignore);
+        if (onMessage) {
+          activeBus.removeListener("message", onMessage);
+        }
+      }
+      activeBus?.disconnect();
     },
   };
 }

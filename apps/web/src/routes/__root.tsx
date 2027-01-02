@@ -1,3 +1,4 @@
+import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { type ServerLifecycleWelcomePayload } from "@cheche/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@cheche/client-runtime/environment";
 import {
@@ -12,37 +13,42 @@ import {
 } from "@tanstack/react-router";
 import { msg, T, useGT, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
 import { CommandPaletteHost } from "../components/CommandPaletteHost";
 import {
+  AddProjectToMachineDialogHost,
+  ChatGptWelcomeCoordinator,
+  ConnectDeviceApprovalCoordinator,
   ConnectOnboardingDialogHost,
   CustomSnoozeDialogHost,
+  GuestShareDialogHost,
+  RelayClientInstallDialog,
+  SnapShotCoordinatorHost,
+  SshPasswordPromptDialog,
+  ThemeEditorHost,
+  ThreadHandoffDialogHost,
+  ThreadPopoutHost,
+  ThreadWorkspaceDialogHost,
   UseInAnotherAppDialogHost,
+  WorktreeLayoutApprovalDialogHost,
 } from "../components/LazyRootDialogs";
-import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
-import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
 import { ThreadGroupDialogHost } from "../components/ThreadGroupDialog";
-import { ThreadPopoutHost } from "../components/ThreadPopoutHost";
-import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
-import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDialog";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
-import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
-import { DevReplayHost } from "../components/DevReplayHost";
 import { FirstRunGate } from "../components/onboarding/FirstRunGate";
-import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
-import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
-import { SnapShotCoordinator } from "../components/desktop/SnapShotCoordinator";
+
+const LazyDevReplayHost = import.meta.env.DEV
+  ? lazy(() =>
+      import("../components/DevReplayHost").then((module) => ({ default: module.DevReplayHost })),
+    )
+  : null;
 import { DesktopAppActivationCoordinator } from "../components/desktop/DesktopAppActivationCoordinator";
 import { DesktopWebLinkCoordinator } from "../components/desktop/DesktopWebLinkCoordinator";
 import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepAlive";
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
-import { ConnectDeviceApprovalCoordinator } from "../components/ConnectDeviceApprovalCoordinator";
-import { ChatGptWelcomeCoordinator } from "../components/settings/ChatGptWelcomeCoordinator";
-import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
@@ -145,6 +151,7 @@ function RootRouteNotFoundView() {
 }
 
 function RootRouteView() {
+  useBroadcastMode(window);
   // Above every branch: app services raise toasts for the whole page, so the surface they write to
   // must not unmount when the root switches branches (for example /welcome to the app shell).
   return (
@@ -208,7 +215,7 @@ function RootRouteBranch() {
       <RelayClientInstallDialog />
       <ConnectOnboardingDialogHost />
       <SshPasswordPromptDialog />
-      <SnapShotCoordinator />
+      <SnapShotCoordinatorHost />
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
       <ConfirmDialogHost />
@@ -222,7 +229,11 @@ function RootRouteBranch() {
       <ConnectDeviceApprovalCoordinator />
       <AddProjectToMachineDialogHost />
       <UseInAnotherAppDialogHost />
-      {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
+      {LazyDevReplayHost !== null && primaryEnvironmentAuthenticated ? (
+        <Suspense fallback={null}>
+          <LazyDevReplayHost />
+        </Suspense>
+      ) : null}
     </>
   );
   const appShell = (
@@ -263,6 +274,7 @@ function RootRouteBranch() {
 }
 
 function RootRouteErrorView({ error }: ErrorComponentProps) {
+  useBroadcastMode(window);
   const router = useRouter();
   const gt = useGT();
   const message = errorMessage(error) ?? gt`An unexpected router error occurred.`;

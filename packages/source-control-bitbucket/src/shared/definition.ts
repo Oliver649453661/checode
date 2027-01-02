@@ -26,6 +26,9 @@ const repositoryName = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const CHANGE_REQUEST_PATH = /^\/([^/]+\/[^/]+)\/pull-requests\/(\d+)(?:\/|$)/u;
 const COMMIT_PATH = /^\/([^/]+\/[^/]+)\/commits\/([0-9a-f]+)\/?$/iu;
 const REPOSITORY_PAGE_PATH = /^\/([^/]+\/[^/]+)\/src\/[^/]/u;
+// Cloud has no context path, so a repository is two segments; a workspace lists its own pull requests.
+const CLOUD_PAGE_PATH =
+  /^\/(?![^/]+\/workspace\/pull-requests\/?$)([^/]+\/[^/]+)\/(?:src|pull-requests|commits|branch|branches|pipelines)(?:\/|$)/u;
 
 const KIND = SourceControlProviderKind.make("bitbucket");
 
@@ -75,7 +78,7 @@ export const settings = makeProviderSettingsSchema(
     accessToken: secret({
       title: "Access token",
       description:
-        "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
+        "Scoped to one repository, project, or workspace. Give it Pipelines read access for logs and write access for re-runs.",
     }),
     email: text({
       title: "Atlassian account email",
@@ -85,7 +88,7 @@ export const settings = makeProviderSettingsSchema(
     apiToken: secret({
       title: "API token",
       description:
-        "Reaches every repository your Atlassian account can. Give it read and write access to repositories and pull requests, plus read:user:bitbucket and read:workspace:bitbucket.",
+        "Reaches every repository your Atlassian account can. Give it read and write access to repositories and pull requests, plus read:user:bitbucket and read:workspace:bitbucket. Logs require read:pipeline:bitbucket and re-runs require write:pipeline:bitbucket.",
     }),
   },
   { order: ["accessToken", "email", "apiToken"] },
@@ -119,8 +122,10 @@ export const definition = defineSourceControl({
   commitUrl: (input) => buildCommitUrl(input, "commits"),
   parseCommitUrl: (url) =>
     isBitbucketHost(url.hostname) ? parseCommitPath(url, COMMIT_PATH) : null,
-  repositoryUrlFromPage: (url) =>
-    isBitbucketHost(url.hostname) ? repositoryUrlFromPagePath(url, REPOSITORY_PAGE_PATH) : null,
+  repositoryUrlFromPage: (url) => {
+    const route = url.hostname === "bitbucket.org" ? CLOUD_PAGE_PATH : REPOSITORY_PAGE_PATH;
+    return isBitbucketHost(url.hostname) ? repositoryUrlFromPagePath(url, route) : null;
+  },
   changeRequestUrlFromReferenceAutolink: () => null,
   // No endpoint reopens a declined pull request, and nothing documented moves one in or out of
   // draft, so neither is offered rather than failing when pressed.

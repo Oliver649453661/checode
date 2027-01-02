@@ -1,5 +1,8 @@
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
@@ -534,6 +537,38 @@ export const textOption = (option: string, value: string) =>
 export const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
   const invocation = yield* azureCliInvocation();
+  const primaryRemoteCache = yield* Cache.makeWith(
+    (cwd: string) =>
+      process
+        .run({
+          operation: "AzureDevOpsCli.resolveScope",
+          command: "git",
+          args: ["remote", "-v"],
+          cwd,
+          env: {
+            GIT_DIR: undefined,
+            GIT_WORK_TREE: undefined,
+            GIT_COMMON_DIR: undefined,
+            GIT_INDEX_FILE: undefined,
+            GIT_OBJECT_DIRECTORY: undefined,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+          },
+          timeoutMs: AZ_TIMEOUT_MS,
+          maxOutputBytes: 64 * 1024,
+          allowNonZeroExit: true,
+        })
+        .pipe(
+          Effect.map((remotes) =>
+            remotes.exitCode === 0 && !remotes.stdoutTruncated && !remotes.stdoutInvalidUtf8
+              ? primaryRemoteUrl(remotes.stdout)
+              : null,
+          ),
+        ),
+    {
+      capacity: 64,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.seconds(30) : Duration.zero),
+    },
+  );
 
   const execute: AzureDevOpsCli["Service"]["execute"] = Effect.fn("AzureDevOpsCli.execute")(
     function* (input) {
@@ -542,32 +577,7 @@ export const make = Effect.gen(function* () {
         // Windows az running in WSL cannot inspect the server's Linux checkout.
         const remoteUrl =
           input.remoteUrl ??
-          (yield* process
-            .run({
-              operation: "AzureDevOpsCli.resolveScope",
-              command: "git",
-              args: ["remote", "-v"],
-              cwd: input.cwd,
-              env: {
-                GIT_DIR: undefined,
-                GIT_WORK_TREE: undefined,
-                GIT_COMMON_DIR: undefined,
-                GIT_INDEX_FILE: undefined,
-                GIT_OBJECT_DIRECTORY: undefined,
-                GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
-              },
-              timeoutMs: input.timeoutMs ?? AZ_TIMEOUT_MS,
-              maxOutputBytes: 64 * 1024,
-              allowNonZeroExit: true,
-            })
-            .pipe(
-              Effect.map((remotes) =>
-                remotes.exitCode === 0 && !remotes.stdoutTruncated && !remotes.stdoutInvalidUtf8
-                  ? primaryRemoteUrl(remotes.stdout)
-                  : null,
-              ),
-              Effect.orElseSucceed(() => null),
-            ));
+          (yield* Cache.get(primaryRemoteCache, input.cwd).pipe(Effect.orElseSucceed(() => null)));
         if (remoteUrl !== null) args = scopeAzureCliArgs(args, remoteUrl);
       }
       return yield* process

@@ -42,10 +42,7 @@ const AURORA_PALETTES = {
 const MAX_INLINE_CAPSULE_CHOICES = 7;
 const THUMB_INSET_PX = 13;
 
-export function effortStepColor(
-  stops: readonly [string, string, string, string],
-  ratio: number,
-): string {
+function effortStepColor(stops: readonly [string, string, string, string], ratio: number): string {
   const position = Math.max(0, Math.min(ratio, 1)) * (stops.length - 1);
   const left = Math.floor(position);
   const first = stops[left]!;
@@ -54,16 +51,12 @@ export function effortStepColor(
   return `color-mix(in srgb, ${first}, ${second} ${(position - left) * 100}%)`;
 }
 
-export function computeCapsuleDragRatio(
-  clientX: number,
-  rectLeft: number,
-  rectWidth: number,
-): number {
+function computeCapsuleDragRatio(clientX: number, rectLeft: number, rectWidth: number): number {
   const travel = Math.max(1, rectWidth - 2 * THUMB_INSET_PX);
   return Math.max(0, Math.min(1, (clientX - rectLeft - THUMB_INSET_PX) / travel));
 }
 
-export function snapCapsuleRatioToIndex(ratio: number, choiceCount: number): number {
+function snapCapsuleRatioToIndex(ratio: number, choiceCount: number): number {
   if (choiceCount <= 1) return 0;
   const clamped = Math.max(0, Math.min(1, ratio));
   return Math.max(0, Math.min(choiceCount - 1, Math.round(clamped * (choiceCount - 1))));

@@ -47,12 +47,38 @@ describe("embeddedScripts", () => {
     [`sqlite3 app.db "select * from users"`, "sql", "select * from users"],
     [`env FOO=1 sudo -u bob python3 -c 'print(1)'`, "python", "print(1)"],
     [`timeout 30 python3 -c 'print(1)'`, "python", "print(1)"],
-    [`pwsh -NoP -exec bypass -c "Get-Date"`, "powershell", "Get-Date"],
+    [`arch -d DEBUG -e FOO=1 -arm64 ruby -e 'puts 1'`, "ruby", "puts 1"],
+    [`bundle exec ruby -e 'puts 1'`, "ruby", "puts 1"],
     [`pwsh -SettingsFile s.json -c "Get-Date"`, "powershell", "Get-Date"],
-    [`bun --cwd dir -e 'console.log(1)'`, "typescript", "console.log(1)"],
+    [`powershell.exe -NoProfile -Comm "Get-Date"`, "powershell", "Get-Date"],
     [`bun -d FOO:3 -l .js:jsx -e 'console.log(FOO)'`, "typescript", "console.log(FOO)"],
+    [`zsh +bc 'echo hi'`, "shellscript", "echo hi"],
+    [`echo $(( $(python3 -c 'print(1)') + 1 ))`, "python", "print(1)"],
   ])("finds the inline script in %s", (command, language, script) => {
     expect(scriptsOf(command)).toEqual([[language, script, expect.any(String)]]);
+  });
+
+  it("extracts nested scripts from env -S and script -c command strings", () => {
+    expect(scriptsOf(`env -S "python3 -c 'print(1)'"`)).toEqual([
+      ["shellscript", `python3 -c 'print(1)'`, `python3 -c 'print(1)'`],
+      ["python", "print(1)", "print(1)"],
+    ]);
+    expect(scriptsOf(`env --split-string="FOO=1 node -e 'console.log(1)'"`)).toEqual([
+      ["shellscript", `FOO=1 node -e 'console.log(1)'`, `FOO=1 node -e 'console.log(1)'`],
+      ["javascript", "console.log(1)", "console.log(1)"],
+    ]);
+    expect(scriptsOf(`script -q -c "python3 -c 'print(1)'" /dev/null`)).toEqual([
+      ["shellscript", `python3 -c 'print(1)'`, `python3 -c 'print(1)'`],
+      ["python", "print(1)", "print(1)"],
+    ]);
+    expect(scriptsOf(`script --command="node -e 'console.log(1)'" /dev/null`)).toEqual([
+      ["shellscript", `node -e 'console.log(1)'`, `node -e 'console.log(1)'`],
+      ["javascript", "console.log(1)", "console.log(1)"],
+    ]);
+    expect(scriptsOf(`script -qc"python3 -c 'print(1)'" /dev/null`)).toEqual([
+      ["shellscript", `python3 -c 'print(1)'`, `python3 -c 'print(1)'`],
+      ["python", "print(1)", "print(1)"],
+    ]);
   });
 
   it.each([
@@ -67,6 +93,9 @@ describe("embeddedScripts", () => {
     ["plain commands", `rg -n "foo" src && git status`],
     ["arguments after a bun script", `bun run dev -p 3000`],
     ["arguments after a PowerShell script file", `pwsh ./build.ps1 -c Release`],
+    ["abbreviated PowerShell -File flag", `pwsh -fi script.ps1 -c "Get-Date"`],
+    ["abbreviated PowerShell -EncodedCommand flag", `pwsh -ec AAAA -c "Get-Date"`],
+    ["a zsh script file after `-b` ends options", `zsh -b -c 'echo hi'`],
   ])("finds nothing for %s", (_case, command) => {
     expect(scriptsOf(command)).toEqual([]);
   });
@@ -110,5 +139,22 @@ describe("withEmbeddedScripts", () => {
     const characterColors = (scripts: ReturnType<typeof embeddedScripts>) =>
       colorsOf(code, scripts).flatMap(([content, color]) => [...content!].map(() => color));
     expect(characterColors([{ ...script!, language: "unknown" }])).toEqual(characterColors([]));
+  });
+
+  it("ignores out-of-bounds or empty-range tokens without clobbering surrounding styles", () => {
+    const code = `python3 -c 'print(1)'`;
+    const scripts = embeddedScripts(code);
+    const lines = withEmbeddedScripts(code, tokenize(code, "shellscript"), scripts, (text) => [
+      [
+        { content: "print", offset: 0, color: "python" },
+        { content: "overflow", offset: text.length + 5, color: "bad-color" },
+        { content: "x".repeat(text.length + 3), offset: 0, color: "bad-color-2" },
+      ],
+    ]);
+    expect(lines.flat().map((token) => [token.content, token.color])).toEqual([
+      [`python3 -c '`, "shellscript"],
+      ["print", "python"],
+      [`(1)'`, "shellscript"],
+    ]);
   });
 });

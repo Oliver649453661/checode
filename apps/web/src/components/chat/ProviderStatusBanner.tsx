@@ -1,3 +1,4 @@
+import { isProviderCheckPending } from "~/onboarding/providerReadiness.logic";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -32,7 +33,7 @@ function getIncompatibleVersion(status: ServerProvider) {
     : null;
 }
 
-export function getProviderStatusBannerKey(status: ServerProvider | null): string | null {
+function getProviderStatusBannerKey(status: ServerProvider | null): string | null {
   if (!status || status.status === "disabled") return null;
   const incompatible = getIncompatibleVersion(status);
   if (incompatible) {
@@ -84,7 +85,7 @@ export function dismissProviderStatusBannerForSession(bannerKey: string | null):
   for (const listener of dismissalListeners) listener();
 }
 
-export function isProviderStatusBannerDismissedForSession(bannerKey: string | null): boolean {
+function isProviderStatusBannerDismissedForSession(bannerKey: string | null): boolean {
   return bannerKey !== null && sessionDismissedProviderStatusBannerKeys.has(bannerKey);
 }
 
@@ -111,7 +112,8 @@ export function hasProviderSetup(status: ServerProvider): boolean {
  * What the Welcome page can do for a provider the server can set up: install a CLI that was never
  * installed, or sign in a signed-out one. Null for every other state, which keeps its usual banner.
  */
-export function welcomeSetupFor(status: ServerProvider): "install" | "signIn" | null {
+function welcomeSetupFor(status: ServerProvider): "install" | "signIn" | null {
+  if (isProviderCheckPending(status)) return null;
   if (!status.installed) return status.setup?.canInstall === true ? "install" : null;
   return status.auth.status === "unauthenticated" && status.setup?.canAuthenticate === true
     ? "signIn"

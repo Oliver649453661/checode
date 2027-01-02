@@ -81,21 +81,18 @@ describe("sortSettledThreads", () => {
 });
 
 describe("sortThreads", () => {
-  it.each(["updated_at"] as const)(
-    "preserves references, input order and descending id ties for %s",
-    (sortOrder) => {
-      const threads = Object.freeze([
-        makeThread({ id: "a" }),
-        makeThread({ id: "z" }),
-        makeThread({ id: "invalid-a", createdAt: "invalid", updatedAt: "invalid" }),
-        makeThread({ id: "invalid-z", createdAt: "invalid", updatedAt: "invalid" }),
-      ]);
-      const sorted = sortThreads(threads, sortOrder);
-      expect(sorted).toEqual([threads[1], threads[0], threads[3], threads[2]]);
-      expect(sorted[0]).toBe(threads[1]);
-      expect(threads[0]?.id).toBe("a");
-    },
-  );
+  it("preserves references, input order and descending id ties for updated_at", () => {
+    const threads = Object.freeze([
+      makeThread({ id: "a" }),
+      makeThread({ id: "z" }),
+      makeThread({ id: "invalid-a", createdAt: "invalid", updatedAt: "invalid" }),
+      makeThread({ id: "invalid-z", createdAt: "invalid", updatedAt: "invalid" }),
+    ]);
+    const sorted = sortThreads(threads, "updated_at");
+    expect(sorted).toEqual([threads[1], threads[0], threads[3], threads[2]]);
+    expect(sorted[0]).toBe(threads[1]);
+    expect(threads[0]?.id).toBe("a");
+  });
 
   it("orders last user message by what the user wrote, not agent messages in the user role", () => {
     const sorted = sortThreads(

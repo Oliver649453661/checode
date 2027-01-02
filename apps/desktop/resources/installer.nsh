@@ -59,8 +59,10 @@
       ${GetFileName} "$3" $1
       ${GetParent} "$3" $2
 
-      # Remember the parent of the highest protected segment encountered while walking up
+      # Remember the parent of the highest protected segment encountered while walking up,
+      # only when that parent itself carries a CheCode root marker.
       ${If} $1 == "userdata"
+      ${OrIf} $1 == "tools"
       ${OrIf} $1 == "providers"
       ${OrIf} $1 == "accounts"
       ${OrIf} $1 == "worktrees"
@@ -69,7 +71,13 @@
       ${OrIf} $1 == "tmp"
       ${OrIf} $1 == "logs"
         ${If} $2 != ""
-          StrCpy $4 "$2"
+          ${GetFileName} "$2" $0
+          ${If} $0 == "Checode"
+          ${OrIf} ${FileExists} "$2\.checode-layout"
+          ${OrIf} ${FileExists} "$2\location.json"
+          ${OrIf} ${FileExists} "$2\app\.checode-app-install"
+            StrCpy $4 "$2"
+          ${EndIf}
         ${EndIf}
       ${EndIf}
 
@@ -79,6 +87,8 @@
         ${OrIf} ${FileExists} "$3\userdata\*.*"
         ${OrIf} ${FileExists} "$3\accounts\*.*"
         ${OrIf} ${FileExists} "$3\worktrees\*.*"
+        ${OrIf} ${FileExists} "$3\providers\*.*"
+        ${OrIf} ${FileExists} "$3\tools\*.*"
           StrCpy $5 "$3"
         ${EndIf}
       ${EndIf}
@@ -225,6 +235,7 @@
     ${OrIf} ${FileExists} "$INSTDIR\accounts\*.*"
     ${OrIf} ${FileExists} "$INSTDIR\worktrees\*.*"
     ${OrIf} ${FileExists} "$INSTDIR\providers\*.*"
+    ${OrIf} ${FileExists} "$INSTDIR\tools\*.*"
       DetailPrint "Preserving CheCode data at $INSTDIR."
       ${If} ${FileExists} "$INSTDIR\app\.checode-app-install"
       ${OrIf} ${FileExists} "$INSTDIR\app\${APP_FILENAME}.exe"

@@ -32,7 +32,7 @@ type ShortcutInput = {
   speech: SpeechActions;
   disabled: boolean;
   terminalOpen: boolean;
-  modelPickerOpen: boolean;
+  isModelPickerOpen?: () => boolean;
   /** Resolve the chord as if the preview had focus; the keys arrive relayed from its guest. */
   previewFocus?: boolean;
   /** When set, the chord targets this editor only while it has focus. */
@@ -151,14 +151,14 @@ export function useDictationShortcut(input: ShortcutInput) {
         speech.cancel();
         return;
       }
-      const { keybindings, terminalOpen, modelPickerOpen, disabled } = current.current;
+      const { keybindings, terminalOpen, isModelPickerOpen, disabled } = current.current;
       const previewFocus = current.current.previewFocus ?? false;
       const command = resolveShortcutCommand(event, keybindings, {
         matchCommand: (candidate) => candidate === "composer.dictation",
         readContext: () => ({
           terminalFocus: getTerminalFocusOwner() !== null,
           terminalOpen,
-          modelPickerOpen,
+          modelPickerOpen: isModelPickerOpen?.() ?? false,
           previewFocus,
           previewOpen: previewFocus,
           ...(previewFocus ? { editableFocus: true } : {}),

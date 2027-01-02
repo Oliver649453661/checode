@@ -508,6 +508,7 @@ export function SharedTooltipTrigger({
   render,
   children,
   label,
+  contentKey,
   side = "top",
   align,
   sideOffset,
@@ -518,7 +519,8 @@ export function SharedTooltipTrigger({
 }: {
   render: ReactElement;
   children?: ReactNode;
-  label: ReactNode;
+  label: ReactNode | (() => ReactNode);
+  contentKey?: unknown;
   side?: SharedTooltipContent["side"];
   align?: SharedTooltipContent["align"];
   sideOffset?: SharedTooltipContent["sideOffset"];
@@ -528,10 +530,11 @@ export function SharedTooltipTrigger({
   disabled?: boolean | undefined;
 }) {
   const inactive = disabled === true || renderedDisabled(render);
+  const renderLabel = typeof label === "function" ? label : () => label;
   const tooltip = useSharedTooltip(
     {
-      render: () => label,
-      contentKey: label,
+      render: renderLabel,
+      contentKey: contentKey ?? label,
       side,
       holdPositionOnExit,
       ...(align ? { align } : {}),
@@ -552,7 +555,7 @@ export function SharedTooltipTrigger({
         {...(variant ? { variant } : {})}
         {...(className ? { className } : {})}
       >
-        {label}
+        {renderLabel()}
       </TooltipPopup>
     </Tooltip>
   );

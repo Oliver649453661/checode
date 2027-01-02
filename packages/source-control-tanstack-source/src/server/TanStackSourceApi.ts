@@ -6,9 +6,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 
 import * as Credentials from "./TanStackSourceCredentials.ts";
 import * as Hosts from "./tanStackSourceHosts.ts";
@@ -16,6 +18,7 @@ import * as Hosts from "./tanStackSourceHosts.ts";
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 const MAX_REDIRECTS = 3;
 const TIMEOUT = Duration.seconds(30);
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export const TanStackSourceApiFailure = Schema.Literals([
   "missing-tool",
@@ -132,10 +135,28 @@ const redirectTarget = (
     : null;
 };
 
-const retryAtFrom = (headers: Readonly<Record<string, string>>, now: number) => {
-  const seconds = Number(headers["retry-after"]);
-  return Number.isFinite(seconds) && seconds >= 0 ? now + seconds * 1_000 : undefined;
-};
+const collectBoundedText = <E>(stream: Stream.Stream<Uint8Array, E>, maxBytes: number) =>
+  stream.pipe(
+    Stream.runFold(
+      () => ({ chunks: [] as Array<Uint8Array>, bytes: 0, truncated: false }),
+      (state, chunk) => {
+        if (state.truncated) return state;
+        const remaining = maxBytes - state.bytes;
+        if (remaining <= 0) return { ...state, truncated: true };
+        const next = chunk.byteLength > remaining ? chunk.slice(0, remaining) : chunk;
+        state.chunks.push(next);
+        return {
+          chunks: state.chunks,
+          bytes: state.bytes + next.byteLength,
+          truncated: chunk.byteLength > remaining,
+        };
+      },
+    ),
+    Effect.map(({ chunks, bytes, truncated }) => ({
+      text: Buffer.concat(chunks, bytes).toString("utf8"),
+      truncated,
+    })),
+  );
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -203,7 +224,18 @@ export const make = Effect.gen(function* () {
             // fetch would carry the bearer token to any redirect target.
             Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
           );
-        return { status: reply.status, headers: reply.headers, text: yield* reply.text };
+        const collected = yield* collectBoundedText(reply.stream, MAX_RESPONSE_BYTES).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "EmptyBodyError",
+            () => Effect.succeed({ text: "", truncated: false }),
+          ),
+        );
+        return {
+          status: reply.status,
+          headers: reply.headers,
+          text: collected.text,
+          truncated: collected.truncated,
+        };
       }).pipe(
         Effect.timeout(TIMEOUT),
         Effect.mapError((cause) =>
@@ -228,7 +260,16 @@ export const make = Effect.gen(function* () {
       reply = yield* send(url);
     }
     yield* Effect.annotateCurrentSpan({ "http.response.status_code": reply.status });
-    if (reply.status >= 200 && reply.status < 300) return reply;
+    if (reply.status >= 200 && reply.status < 300) {
+      if (reply.truncated) {
+        return yield* fail({
+          status: reply.status,
+          reason: "failed",
+          detail: "TanStack Source sent a response too large to read.",
+        });
+      }
+      return { status: reply.status, headers: reply.headers, text: reply.text };
+    }
     // The source may hold a newer token than the one that was refused.
     if (reply.status === 401) yield* credentials.invalidate(host);
     const problem = Option.getOrUndefined(decodeProblem(reply.text));
@@ -240,7 +281,10 @@ export const make = Effect.gen(function* () {
         `TanStack Source answered HTTP ${reply.status}.`,
       retryAt:
         reply.status === 429
-          ? retryAtFrom(reply.headers, yield* Clock.currentTimeMillis)
+          ? SourceControlRateLimit.retryAtFromHeader(
+              reply.headers["retry-after"],
+              yield* Clock.currentTimeMillis,
+            )
           : undefined,
     });
   });

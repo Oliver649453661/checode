@@ -7,6 +7,7 @@ import * as HostProcess from "./HostProcess.ts";
 import { afterAll, describe, expect, it } from "@effect/vitest";
 import {
   DataHomeError,
+  applyDataHomeTempEnvironment,
   assertValidDataRoot,
   deriveExeDataRoot,
   expandCheHomePath,
@@ -18,6 +19,7 @@ import {
   resolveDefaultCheBaseDir,
   resolveManagedProviderExecutable,
   resolveWindowsServiceDir,
+  withInAppProviderEnvironment,
 } from "./DataHome.ts";
 import { parseCmdShimJsEntry, resolveCliLaunch } from "./SpawnCli.ts";
 import { windowsSystem32Path } from "./windowsSystem.ts";
@@ -440,6 +442,50 @@ describe("DataHome & Zero-C-Drive routing", () => {
     ).toThrow(/offline or disconnected/i);
   });
 
+  it("refuses offline cached sticky drive via shared process cache instead of falling back", () => {
+    const cacheSymbol = Symbol.for("checode.dataHomeCache");
+    const holder = globalThis as Record<PropertyKey, unknown>;
+    const previousCache = holder[cacheSymbol];
+    const homeDirectory = "C:\\Users\\__checode_offline_sticky_test__";
+    const exeDir = "C:\\Program Files\\CheCode";
+    holder[cacheSymbol] = {
+      fixedDriveLetters: ["Z", "Y"],
+      windowsAutoBaseDir: {
+        key: `${homeDirectory}|${exeDir}`,
+        selection: { root: "Z:\\Checode", resolvedBy: "sticky" },
+      },
+    };
+    try {
+      expect(
+        resolveDefaultCheBaseDir({
+          homeDirectory,
+          exeDir,
+          platform: "win32",
+          env: {},
+          isDriveMounted: (letter) => letter === "Z",
+          persistMarker: false,
+        }),
+      ).toBe("Z:\\Checode");
+
+      expect(() =>
+        resolveDefaultCheBaseDir({
+          homeDirectory,
+          exeDir,
+          platform: "win32",
+          env: {},
+          isDriveMounted: (letter) => letter !== "Z",
+          persistMarker: false,
+        }),
+      ).toThrow(/offline or disconnected/i);
+    } finally {
+      if (previousCache === undefined) {
+        delete holder[cacheSymbol];
+      } else {
+        holder[cacheSymbol] = previousCache;
+      }
+    }
+  });
+
   it("resolves bare .cmd/.exe on Windows PATH and parses forward-slash pnpm shims", () => {
     const binDir = NodePath.join(sandboxRoot, "win-bin");
     const pkgDir = NodePath.join(sandboxRoot, "node_modules", "@anthropic-ai", "claude-code");
@@ -518,5 +564,53 @@ describe("pruneCompileCacheDirectory & resolveWindowsServiceDir", () => {
         localAppData: "C:\\Users\\dev\\AppData\\Local",
       }),
     ).toBe("C:\\Users\\dev\\AppData\\Local\\checode");
+  });
+
+  it("deduplicates Windows Temp/Tmp/npm_config_cache and preserves unusual PATH casings", () => {
+    const tempBase = NodePath.join(sandboxRoot, "win-temp-test");
+    const winRoot = isNonSystemWindowsDrivePath(tempBase) ? tempBase : "D:\\Checode";
+    const tempEnv = applyDataHomeTempEnvironment(winRoot, {
+      Temp: "C:\\Users\\dev\\AppData\\Local\\Temp",
+      Tmp: "C:\\Users\\dev\\AppData\\Local\\Temp",
+      TmpDir: "C:\\Users\\dev\\AppData\\Local\\Temp",
+      npm_config_cache: "C:\\Users\\dev\\AppData\\Local\\npm-cache",
+      SystemDrive: "C:",
+    });
+    expect(tempEnv.Temp).toBeUndefined();
+    expect(tempEnv.Tmp).toBeUndefined();
+    expect(tempEnv.TmpDir).toBeUndefined();
+    expect(tempEnv.npm_config_cache).toBeUndefined();
+    expect(tempEnv.TEMP).toBe(NodePath.win32.join(winRoot, "tmp"));
+    expect(tempEnv.TMP).toBe(NodePath.win32.join(winRoot, "tmp"));
+    expect(tempEnv.NPM_CONFIG_CACHE).toBe(NodePath.win32.join(winRoot, "cache", "npm"));
+    expect(tempEnv.SystemDrive).toBe("C:");
+
+    const winInApp = withInAppProviderEnvironment(winRoot, {
+      PAth: "C:\\Windows\\System32",
+      SystemDrive: "C:",
+    });
+    expect(winInApp.PAth).toBeUndefined();
+    expect(winInApp.PATH).toBe(
+      `${NodePath.win32.join(winRoot, "providers", "shims")};C:\\Windows\\System32`,
+    );
+
+    const preserved = applyDataHomeTempEnvironment(winRoot, {
+      Temp: "C:\\Users\\dev\\AppData\\Local\\Temp",
+      TmpDir: "D:\\R\\temp",
+      npm_config_cache: "E:\\Dev\\cache\\npm",
+    });
+    expect(preserved.TEMP).toBe(NodePath.win32.join(winRoot, "tmp"));
+    expect(preserved.TMP).toBe(NodePath.win32.join(winRoot, "tmp"));
+    expect(preserved.TMPDIR).toBe("D:\\R\\temp");
+    expect(preserved.NPM_CONFIG_CACHE).toBe("E:\\Dev\\cache\\npm");
+    expect(preserved.TmpDir).toBeUndefined();
+    expect(preserved.npm_config_cache).toBeUndefined();
+
+    const posixInApp = withInAppProviderEnvironment("/opt/checode", {
+      path: "unrelated-lowercase",
+      PATH: "/usr/bin",
+    });
+    expect(posixInApp.path).toBe("unrelated-lowercase");
+    expect(posixInApp.PATH).toBe("/opt/checode/providers/shims:/usr/bin");
   });
 });

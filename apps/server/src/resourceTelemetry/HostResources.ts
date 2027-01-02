@@ -29,6 +29,10 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as Config from "../config.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
+import {
+  readWindowsFixedDrivesNative,
+  type WindowsFixedDrive,
+} from "../process/windowsFixedDrives.ts";
 
 export class HostResources extends Context.Service<
   HostResources,
@@ -574,9 +578,8 @@ export function parseDarwinMounts(
 
 const windowsDriveLetter = (path: string) => /^([A-Za-z]):/.exec(path.trim())?.[1]?.toUpperCase();
 
-/** Local fixed drives from PowerShell `[System.IO.DriveInfo]::GetDrives()` TSV output. */
-function parseWindowsDrives(
-  output: string,
+function buildWindowsMounts(
+  drives: ReadonlyArray<WindowsFixedDrive>,
   cheDirs: ReadonlyArray<string>,
 ): ReadonlyArray<DiscoveredMount> {
   const cheLetters = new Set<string>();
@@ -585,11 +588,9 @@ function parseWindowsDrives(
     if (letter) cheLetters.add(letter);
   }
   const kept = new Map<string, DiscoveredMount>();
-  for (const rawLine of output.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const tab = rawLine.indexOf("\t");
-    const rawMount = (tab === -1 ? rawLine : rawLine.slice(0, tab)).trim();
-    const rawLabel = tab === -1 ? "" : rawLine.slice(tab + 1).trim();
+  for (const drive of drives) {
+    const rawMount = drive.mount.trim();
+    const rawLabel = drive.label.trim();
     if (!/^[A-Za-z]:\\?$/.test(rawMount)) continue;
     const letter = rawMount[0]!.toUpperCase();
     if (kept.has(letter)) continue;
@@ -600,6 +601,22 @@ function parseWindowsDrives(
     });
   }
   return [...kept.values()];
+}
+
+/** Local fixed drives from PowerShell `[System.IO.DriveInfo]::GetDrives()` TSV output. */
+function parseWindowsDrives(
+  output: string,
+  cheDirs: ReadonlyArray<string>,
+): ReadonlyArray<DiscoveredMount> {
+  const drives: Array<WindowsFixedDrive> = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine.trim()) continue;
+    const tab = rawLine.indexOf("\t");
+    const mount = (tab === -1 ? rawLine : rawLine.slice(0, tab)).trim();
+    const label = tab === -1 ? "" : rawLine.slice(tab + 1).trim();
+    drives.push({ mount, label });
+  }
+  return buildWindowsMounts(drives, cheDirs);
 }
 
 function cgroupNumber(text: string, pattern: RegExp): number | null {
@@ -620,6 +637,7 @@ const make = Effect.fn("makeHostResources")(function* () {
   const lastSampledAt = yield* Ref.make<number | null>(null);
   const unreadSamples = yield* Ref.make({ memory: 0, cpu: 0, io: 0, disk: 0 });
   const lastHostCpu = yield* Ref.make<CpuReading | null>(null);
+  const lastSampleCpu = yield* Ref.make<CpuReading | null>(null);
   const lastAgentCpu = yield* Ref.make<{
     readonly at: number;
     readonly usage: ReadonlyMap<string, number>;
@@ -829,6 +847,10 @@ const make = Effect.fn("makeHostResources")(function* () {
       return parseDarwinMounts(output, resolvedDirs);
     }
     if (platform === "win32") {
+      const nativeDrives = yield* readWindowsFixedDrivesNative();
+      if (nativeDrives !== null) {
+        return buildWindowsMounts(nativeDrives, resolvedDirs);
+      }
       const output = yield* spawner
         .string(
           ChildProcess.make(
@@ -929,15 +951,43 @@ const make = Effect.fn("makeHostResources")(function* () {
     return { disk, disks };
   });
 
+  // File scans can fill memory.high with reclaimable cache. Only discount mild stalls
+  // when both the host and the agents' working set have room.
+  const agentsHaveMemoryHeadroom = Effect.fn("HostResources.agentsHaveMemoryHeadroom")(function* (
+    path: string,
+  ) {
+    const high = yield* readFile(`${path}/memory.high`);
+    const max = yield* readFile(`${path}/memory.max`);
+    const limit = Math.min(
+      high.trim() === "max" ? Infinity : Number(high),
+      max.trim() === "max" ? Infinity : Number(max),
+    );
+    if (!(limit > 0 && Number.isFinite(limit))) return false;
+    const current = cgroupNumber(yield* readFile(`${path}/memory.current`), /^(\d+)$/m);
+    const inactive = cgroupNumber(yield* readFile(`${path}/memory.stat`), /^inactive_file (\d+)$/m);
+    return (
+      current !== null && inactive !== null && (current - inactive) / limit < 1 - SHORT_MEMORY_SHARE
+    );
+  });
+
   // Untraced: it runs every few seconds while a client listens.
   const samplePressure = Effect.fnUntraced(function* () {
     const linux = platform === "linux";
     const agents = linux ? yield* agentScope.controlGroups : undefined;
-    const memoryPsi = linux ? yield* readFile("/proc/pressure/memory") : "";
+    const serverCgroupPath = linux && agents === undefined ? yield* serverCgroup : null;
+    const serverMemoryPsi =
+      serverCgroupPath === null ? "" : yield* readFile(`${serverCgroupPath}/memory.pressure`);
+    const memoryPsi = linux ? serverMemoryPsi || (yield* readFile("/proc/pressure/memory")) : "";
     const cpuPsi = linux ? yield* readFile("/proc/pressure/cpu") : "";
-    const ioPsi = linux ? yield* readFile("/proc/pressure/io") : "";
+    // Host I/O PSI counts threads idling on io_uring (e.g. Ghostty) as stalled with the disk idle.
+    const ioCgroup = agents === undefined ? serverCgroupPath : `${CGROUP_ROOT}${agents.slice}`;
+    const ioPsi = linux
+      ? (ioCgroup === null ? "" : yield* readFile(`${ioCgroup}/io.pressure`)) ||
+        (yield* readFile(`${CGROUP_ROOT}/io.pressure`)) ||
+        (yield* readFile("/proc/pressure/io"))
+      : "";
     const agentsPsi =
-      agents === undefined ? "" : yield* readFile(`/sys/fs/cgroup${agents.slice}/memory.pressure`);
+      agents === undefined ? "" : yield* readFile(`${CGROUP_ROOT}${agents.slice}/memory.pressure`);
     const meminfo = agents === undefined ? "" : yield* readFile("/proc/meminfo");
     const memoryAvailable = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
     const memoryTotal = /^MemTotal:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1];
@@ -1012,9 +1062,17 @@ const make = Effect.fn("makeHostResources")(function* () {
       disk: disk === null ? counts.disk + 1 : 0,
     }));
     const graded = nextPressureLevels(previous, sample);
+    const cachePressure =
+      graded.memory === "elevated" &&
+      agents !== undefined &&
+      sample.agentsMemoryFull !== null &&
+      sample.memoryAvailableShare !== null &&
+      sample.memoryAvailableShare >= SHORT_MEMORY_SHARE &&
+      (yield* agentsHaveMemoryHeadroom(`${CGROUP_ROOT}${agents.slice}`));
     // A dead sidecar or a vanished mount must not leave a warning up long after it ended.
     const next = {
-      memory: unread.memory >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.memory,
+      memory:
+        cachePressure || unread.memory >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.memory,
       cpu: unread.cpu >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.cpu,
       io: unread.io >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.io,
       disk: unread.disk >= MAX_UNREAD_PRESSURE_SAMPLES ? "none" : graded.disk,
@@ -1094,11 +1152,32 @@ const make = Effect.fn("makeHostResources")(function* () {
     } satisfies HostPressure;
   });
 
+  const canReuseSampleCpu = (
+    previousCpu: CpuReading | null,
+    cpu: CpuReading,
+  ): previousCpu is CpuReading =>
+    previousCpu !== null &&
+    cpu.at - previousCpu.at >= 200 &&
+    cpu.at - previousCpu.at <= CPU_SAMPLE_MAX_AGE_MS &&
+    previousCpu.count === cpu.count &&
+    cpu.total > previousCpu.total &&
+    cpu.idle >= previousCpu.idle &&
+    (cpu.quota === null ||
+      (previousCpu.usage !== null && cpu.usage !== null && cpu.usage >= previousCpu.usage));
+
   const sample = Effect.fn("HostResources.sample")(function* () {
     const cgroup = yield* serverCgroup;
-    const previousCpu = yield* readServerCpu(cgroup);
-    yield* Effect.sleep("200 millis");
-    const cpu = yield* readServerCpu(cgroup);
+    let cpu = yield* readServerCpu(cgroup);
+    const cachedCpu = yield* Ref.get(lastSampleCpu);
+    let previousCpu: CpuReading;
+    if (canReuseSampleCpu(cachedCpu, cpu)) {
+      previousCpu = cachedCpu;
+    } else {
+      previousCpu = cpu;
+      yield* Effect.sleep("200 millis");
+      cpu = yield* readServerCpu(cgroup);
+    }
+    yield* Ref.set(lastSampleCpu, cpu);
     const elapsedMicros = (cpu.at - previousCpu.at) * 1000;
     const totalDelta = cpu.total - previousCpu.total;
     const idleDelta = cpu.idle - previousCpu.idle;

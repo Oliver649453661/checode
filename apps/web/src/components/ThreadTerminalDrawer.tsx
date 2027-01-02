@@ -1,3 +1,4 @@
+import { isPressMove } from "../lib/pressPointer";
 import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
@@ -56,7 +57,7 @@ import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { readTextFromClipboard, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { cn } from "~/lib/utils";
-import { type TerminalContextSelection } from "~/lib/terminalContext";
+import { normalizeTerminalContextText, type TerminalContextSelection } from "~/lib/terminalContext";
 import {
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
@@ -502,6 +503,42 @@ export function shouldHandleTerminalExit(
   );
 }
 
+function sameStringList(
+  left: ReadonlyArray<string> | null,
+  right: ReadonlyArray<string> | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function resolveHoveredMetadataQueries(
+  hoveredLink: ReadonlyArray<string> | null,
+  canOpenHostEditor: boolean,
+  canReadFilesystem: boolean,
+  environmentId: ScopedThreadRef["environmentId"],
+  cwd: string,
+  hostname: string | undefined,
+  metadataThreadRef: ScopedThreadRef | null,
+) {
+  if (hoveredLink === null) return null;
+  return hoveredLink.map((text) => ({
+    text,
+    query:
+      canOpenHostEditor && canReadFilesystem
+        ? getFileMetadataQueryAtom(
+            environmentId,
+            resolveTerminalLinkTarget(text, cwd, hostname),
+            cwd,
+            metadataThreadRef,
+          )
+        : null,
+  }));
+}
+
 interface TerminalViewportProps {
   advancedTypography: boolean;
   threadRef: ScopedThreadRef;
@@ -565,7 +602,7 @@ function TerminalSessionViewport({
   );
   const canOpenHostEditor = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canReadFilesystem = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
-  const [hoveredLink, setHoveredLink] = useState<{ text: string; fallback?: string } | null>(null);
+  const [hoveredLink, setHoveredLink] = useState<ReadonlyArray<string> | null>(null);
   const gt = useGT();
   const [find, setFind] = useState<{
     readonly open: boolean;
@@ -580,32 +617,33 @@ function TerminalSessionViewport({
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const hostname = serverConfig?.hostname;
   const readHostname = useEffectEvent(() => hostname);
-  const hoveredMetadataQuery = (text: string | undefined) =>
-    text !== undefined && canOpenHostEditor && canReadFilesystem
-      ? getFileMetadataQueryAtom(
-          environmentId,
-          resolveTerminalLinkTarget(text, cwd, hostname),
-          cwd,
-          metadataThreadRef,
-        )
-      : null;
-  const linkMetadataQuery = hoveredMetadataQuery(hoveredLink?.text);
-  const fallbackMetadataQuery = hoveredMetadataQuery(hoveredLink?.fallback);
+  const hoveredMetadataQueries = resolveHoveredMetadataQueries(
+    hoveredLink,
+    canOpenHostEditor,
+    canReadFilesystem,
+    environmentId,
+    cwd,
+    hostname,
+    metadataThreadRef,
+  );
   const canActivateTerminalLink = useEffectEvent((text: string) => {
     if (isTerminalUrl(text)) return true;
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
-    const exists = (query: typeof linkMetadataQuery) => {
+    if (!hoveredMetadataQueries) return false;
+    const exists = (query: NonNullable<typeof hoveredMetadataQueries>[number]["query"]) => {
       const metadata = query ? AsyncResult.getOrElse(appAtomRegistry.get(query), () => null) : null;
       return metadata?.kind === "file" || metadata?.kind === "directory";
     };
-    if (text === hoveredLink?.text) return exists(linkMetadataQuery);
-    // The shorter reading stands in only once the whole candidate is known to be no file.
-    return (
-      text === hoveredLink?.fallback &&
-      (!linkMetadataQuery || AsyncResult.isSuccess(appAtomRegistry.get(linkMetadataQuery))) &&
-      !exists(linkMetadataQuery) &&
-      exists(fallbackMetadataQuery)
-    );
+    const index = hoveredMetadataQueries.findIndex((entry) => entry.text === text);
+    if (index === -1) return false;
+    // A fallback stands in only once every earlier candidate is known to be no file.
+    for (let i = 0; i < index; i += 1) {
+      const earlier = hoveredMetadataQueries[i]!.query;
+      if ((earlier && !AsyncResult.isSuccess(appAtomRegistry.get(earlier))) || exists(earlier)) {
+        return false;
+      }
+    }
+    return exists(hoveredMetadataQueries[index]!.query);
   });
   const validateTerminalLink = useEffectEvent(async (text: string) => {
     if (isTerminalUrl(text)) return true;
@@ -708,11 +746,16 @@ function TerminalSessionViewport({
   const outputCursorRef = useRef<TerminalOutputCursor>(INITIAL_TERMINAL_OUTPUT_CURSOR);
   // Null until a surface sees its first session, so one already closed while loading still closes.
   const synchronizedStatusRef = useRef<TerminalSessionState["status"] | null>(null);
+  const exitTimerRef = useRef<number | null>(null);
   const synchronizeTerminalStatus = useEffectEvent(
     (terminal: GhosttyTerminalSurface, status: TerminalSessionState["status"], version: number) => {
       const synchronized = synchronizedStatusRef.current;
       if (version > 0 && status === "running") {
         hasHandledExitRef.current = false;
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+          exitTimerRef.current = null;
+        }
       } else if (
         shouldHandleTerminalExit(status, synchronized, hasHandledExitRef.current, version)
       ) {
@@ -721,7 +764,11 @@ function TerminalSessionViewport({
           terminal,
           status === "closed" ? m(msg("Terminal closed")) : m(msg("Process exited")),
         );
-        window.setTimeout(() => {
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+        }
+        exitTimerRef.current = window.setTimeout(() => {
+          exitTimerRef.current = null;
           if (hasHandledExitRef.current) {
             handleSessionExited();
           }
@@ -746,15 +793,32 @@ function TerminalSessionViewport({
 
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- refreshes the imperative terminal's hovered link after filesystem metadata or editor permissions change
   useEffect(() => {
+    const queries = resolveHoveredMetadataQueries(
+      hoveredLink,
+      canOpenHostEditor,
+      canReadFilesystem,
+      environmentId,
+      cwd,
+      hostname,
+      metadataThreadRef,
+    );
     const refresh = () => terminalRef.current?.refreshLinkActivation();
-    const unsubscribes = [linkMetadataQuery, fallbackMetadataQuery].flatMap((query) =>
+    const unsubscribes = (queries ?? []).flatMap(({ query }) =>
       query ? [appAtomRegistry.subscribe(query, refresh, { immediate: true })] : [],
     );
     if (unsubscribes.length === 0) refresh();
     return () => {
       for (const unsubscribe of unsubscribes) unsubscribe();
     };
-  }, [linkMetadataQuery, fallbackMetadataQuery]);
+  }, [
+    canOpenHostEditor,
+    canReadFilesystem,
+    cwd,
+    environmentId,
+    hostname,
+    hoveredLink,
+    metadataThreadRef,
+  ]);
 
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- pushes visibility into the terminal surface before paint and consumes focus requests made while hidden
   useLayoutEffect(() => {
@@ -797,12 +861,17 @@ function TerminalSessionViewport({
         onLinkActivate: (text, event) => handleLinkActivate(text, event),
         canActivateLink: (text) => canActivateTerminalLink(text),
         validateLink: (text) => validateTerminalLink(text),
-        onLinkHover: (text, fallback) =>
-          setHoveredLink(
-            text !== null && !isTerminalUrl(text)
-              ? { text, ...(fallback === undefined ? {} : { fallback }) }
-              : null,
-          ),
+        onLinkHover: (text, fallbacks) => {
+          if (text === null) {
+            setHoveredLink((current) => (current === null ? current : null));
+            return;
+          }
+          const fallbackList =
+            fallbacks === undefined ? [] : typeof fallbacks === "string" ? [fallbacks] : fallbacks;
+          const candidates = [text, ...fallbackList].filter((item) => !isTerminalUrl(item));
+          const next = candidates.length > 0 ? candidates : null;
+          setHoveredLink((current) => (sameStringList(current, next) ? current : next));
+        },
         // Surface listeners start before WASM loading finishes and the terminal handler exists.
         onContextMenu: (event) => {
           if (terminalRef.current) void showTerminalContextMenu(event);
@@ -883,46 +952,6 @@ function TerminalSessionViewport({
       };
       setupCleanups.push(clearSelectionAction);
 
-      const readSelectionAction = (): {
-        clipboardText: string;
-        selection: TerminalContextSelection;
-      } | null => {
-        const activeTerminal = terminalRef.current;
-        if (!activeTerminal || !activeTerminal.hasSelection()) {
-          return null;
-        }
-        const selectionText = activeTerminal.getSelection();
-        const selectionPosition = activeTerminal.getSelectionPosition();
-        const normalizedText = selectionText.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
-        if (!selectionPosition || normalizedText.length === 0) {
-          return null;
-        }
-        const { lineStart, lineEnd } = terminalSelectionLineRange(
-          selectionPosition.start.y,
-          activeTerminal.getSelectionRows(),
-        );
-        return {
-          clipboardText: selectionText,
-          selection: {
-            terminalId,
-            terminalLabel: readTerminalLabel(),
-            lineStart,
-            lineEnd,
-            text: normalizedText,
-          },
-        };
-      };
-
-      const addSelectionToChat = (clipboardText: string) => {
-        // Output keeps moving the selected rows while a menu is open, so take
-        // the line numbers now, and only if the same text is still selected.
-        const current = readSelectionAction();
-        if (current?.clipboardText !== clipboardText) return;
-        handleAddTerminalContext(current.selection);
-        terminalRef.current?.clearSelection();
-        terminalRef.current?.focus();
-      };
-
       const reportIfCurrent = (requestId: number, error: unknown, fallback: string) => {
         if (requestId !== selectionActionRequestIdRef.current) return;
         const activeTerminal = terminalRef.current;
@@ -981,13 +1010,16 @@ function TerminalSessionViewport({
         // Prevent default before awaits; native menus offer a permanently disabled Paste over the canvas.
         event.preventDefault();
         clearSelectionAction();
-        const selectionAction = readSelectionAction();
+        const clipboardText = terminalRef.current.getSelection();
+        const text = normalizeTerminalContextText(clipboardText);
+        const hasSelection =
+          text.length > 0 && terminalRef.current.getSelectionPosition(clipboardText) !== null;
         const requestId = selectionActionRequestIdRef.current;
         let clicked: TerminalContextMenuAction | null;
         try {
           clicked = await localApi.contextMenu.show(
             terminalContextMenuItems({
-              hasSelection: selectionAction !== null,
+              hasSelection,
               canAddToChat: canAddSelectionToChat(),
               readOnly: !hasTerminalWriteAccess(),
             }),
@@ -1003,13 +1035,30 @@ function TerminalSessionViewport({
           return;
         }
         switch (clicked) {
-          case "add-to-chat":
-            if (selectionAction && canAddSelectionToChat()) {
-              addSelectionToChat(selectionAction.clipboardText);
-            }
+          case "add-to-chat": {
+            if (!hasSelection || !canAddSelectionToChat()) return;
+            // Output keeps moving the selected rows while a menu is open, so take
+            // the line numbers now, and only if the same text is still selected.
+            const activeTerminal = terminalRef.current;
+            if (!activeTerminal || activeTerminal.getSelection() !== clipboardText) return;
+            const position = activeTerminal.getSelectionPosition(clipboardText);
+            if (!position) return;
+            const lines = terminalSelectionLineRange(
+              position.start.y,
+              activeTerminal.getSelectionRows(),
+            );
+            handleAddTerminalContext({
+              terminalId,
+              terminalLabel: readTerminalLabel(),
+              ...lines,
+              text,
+            });
+            terminalRef.current?.clearSelection();
+            terminalRef.current?.focus();
             return;
+          }
           case "copy":
-            if (selectionAction) await copySelection(selectionAction.clipboardText, requestId);
+            if (hasSelection) await copySelection(clipboardText, requestId);
             return;
           case "paste":
             await pasteFromClipboard(requestId);
@@ -1321,6 +1370,13 @@ function TerminalSessionViewport({
 
     return () => {
       cancelled = true;
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+        if (hasHandledExitRef.current) {
+          handleSessionExited();
+        }
+      }
       const hadFocus = mount.contains(mount.ownerDocument.activeElement);
       teardown?.();
       if (hasTerminalWriteAccess() && hadFocus && mount.isConnected) {
@@ -1711,6 +1767,7 @@ export default function ThreadTerminalDrawer({
   // pointerup. The custom property outranks the rendered height while it is set.
   const resizeStateRef = useRef<{
     pointerId: number;
+    pointerType: string;
     startY: number;
     startHeight: number;
     height: number;
@@ -1889,11 +1946,12 @@ export default function ThreadTerminalDrawer({
   };
 
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || resizeStateRef.current) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     resizeStateRef.current = {
       pointerId: event.pointerId,
+      pointerType: event.pointerType,
       startY: event.clientY,
       startHeight: drawerHeight,
       height: drawerHeight,
@@ -1903,7 +1961,7 @@ export default function ThreadTerminalDrawer({
 
   const handleResizePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const resizeState = resizeStateRef.current;
-    if (!resizeState || resizeState.pointerId !== event.pointerId) return;
+    if (!resizeState || !isPressMove(resizeState, event)) return;
     event.preventDefault();
     const clampedHeight = clampDrawerHeight(
       resizeState.startHeight + (resizeState.startY - event.clientY),

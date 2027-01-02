@@ -6,7 +6,9 @@ import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 
+import { makeKeyedLease } from "../workspace/workspaceLease.ts";
 import type * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -18,8 +20,54 @@ import * as VcsProcess from "./VcsProcess.ts";
 const DIRECTORY = "che-checkpoint-indexes";
 // Archived threads stop capturing; their indexes age out instead of waiting for a delete.
 const IDLE_MS = 14 * 24 * 60 * 60 * 1000;
-const MAX_INDEXES = 32;
+const MAX_IDLE_INDEXES = 64;
 const LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+const normalizeIndexPath = (path: Path.Path, target: string) =>
+  path.sep === "\\" ? path.normalize(target).toLowerCase() : path.normalize(target);
+
+// Active in-use index directories are refcounted so LRU pruning never evicts an active capture.
+const activeIndexRefCounts = new Map<string, number>();
+
+const isActiveIndexPath = (path: Path.Path, directory: string) =>
+  (activeIndexRefCounts.get(normalizeIndexPath(path, directory)) ?? 0) > 0;
+
+const acquireActiveIndex = (key: string) => {
+  activeIndexRefCounts.set(key, (activeIndexRefCounts.get(key) ?? 0) + 1);
+};
+
+const releaseActiveIndex = (key: string) => {
+  const remaining = (activeIndexRefCounts.get(key) ?? 1) - 1;
+  if (remaining <= 0) {
+    activeIndexRefCounts.delete(key);
+  } else {
+    activeIndexRefCounts.set(key, remaining);
+  }
+};
+
+const withActiveIndex = <A, E, R>(
+  path: Path.Path,
+  directory: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const key = normalizeIndexPath(path, directory);
+      acquireActiveIndex(key);
+      return key;
+    }),
+    () => effect,
+    (key) => Effect.sync(() => releaseActiveIndex(key)),
+  );
+
+// Serialize LRU pruning per gitCommonDir store root so concurrent captures never race cleanup.
+const withPruneLease = makeKeyedLease();
+
+const withPruneLock = <A, E, R>(
+  path: Path.Path,
+  root: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> => withPruneLease(normalizeIndexPath(path, root), effect);
 
 const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
 let tempMetaSaveCounter = 0;
@@ -62,11 +110,22 @@ export const removeForScopes = Effect.fn("GitVcsDriver.checkpoints.removeCapture
   ) {
     const root = storeRoot(path, gitCommonDir);
     const prefixes = [...scopeRefPrefixes].map(scopeDirectoryPrefix);
-    const entries = yield* fileSystem.readDirectory(root);
-    yield* Effect.forEach(
-      entries.filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix))),
-      (entry) => fileSystem.remove(path.join(root, entry), { recursive: true, force: true }),
-      { discard: true },
+    yield* withPruneLock(
+      path,
+      root,
+      Effect.gen(function* () {
+        const entries = yield* fileSystem.readDirectory(root);
+        yield* Effect.forEach(
+          entries.filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix))),
+          (entry) => {
+            const entryPath = path.join(root, entry);
+            return isActiveIndexPath(path, entryPath)
+              ? Effect.void
+              : fileSystem.remove(entryPath, { recursive: true, force: true });
+          },
+          { discard: true },
+        );
+      }),
     );
   },
   (effect) => Effect.ignore(effect),
@@ -273,6 +332,21 @@ export const make = (
       readonly env: NodeJS.ProcessEnv;
       readonly indexConfig: ReadonlyArray<string>;
     }) {
+      // Pin the directory for the caller's capture scope so concurrent saves never evict it.
+      const activeKey = normalizeIndexPath(path, input.location.directory);
+      const scope = yield* Effect.serviceOption(Scope.Scope);
+      if (Option.isSome(scope)) {
+        yield* Effect.uninterruptible(
+          Effect.sync(() => acquireActiveIndex(activeKey)).pipe(
+            Effect.andThen(
+              Scope.addFinalizer(
+                scope.value,
+                Effect.sync(() => releaseActiveIndex(activeKey)),
+              ),
+            ),
+          ),
+        );
+      }
       const metaFile = path.join(input.location.directory, "meta.json");
       const raw = yield* fileSystem.readFileString(metaFile);
       // Claimed before use: a capture that fails from here on leaves nothing to trust.
@@ -384,7 +458,10 @@ export const make = (
       }
       return meta.tree;
     },
-    Effect.orElseSucceed(() => undefined),
+    (effect, input) =>
+      withActiveIndex(path, input.location.directory, effect).pipe(
+        Effect.orElseSucceed(() => undefined),
+      ),
   );
 
   /**
@@ -500,7 +577,10 @@ export const make = (
       if (added.length === 0) return true;
       return (yield* noLongerStaged(input.topLevel, added))?.size === 0;
     },
-    Effect.orElseSucceed(() => false),
+    (effect, input) =>
+      withActiveIndex(path, input.location.directory, effect).pipe(
+        Effect.orElseSucceed(() => false),
+      ),
   );
 
   /** Throws a capture's index away when `git add` may have trusted stale conversion rules. */
@@ -540,54 +620,76 @@ export const make = (
     }) {
       const { directory } = input.location;
       const root = path.dirname(directory);
-      yield* fileSystem.makeDirectory(directory, { recursive: true });
-      // Named by its tree, so a racing save can never pair one capture's index with another's meta.
-      const indexName = `index.${input.tree}`;
-      yield* fileSystem.rename(input.indexFile, path.join(directory, indexName));
-      const metaFile = path.join(directory, "meta.json");
-      const tempMetaFile = `${metaFile}.${process.pid}.${++tempMetaSaveCounter}.tmp`;
-      const encodedMeta = yield* encodeMeta({
-        scope: input.location.scope,
-        cwd: input.location.cwd,
-        tree: input.tree,
-        fingerprint: input.fingerprint,
-      });
-      yield* fileSystem.writeFileString(tempMetaFile, encodedMeta).pipe(
-        Effect.andThen(fileSystem.rename(tempMetaFile, metaFile)),
-        Effect.onError(() => fileSystem.remove(tempMetaFile, { force: true }).pipe(Effect.ignore)),
-      );
-      yield* Effect.forEach(
-        (yield* fileSystem.readDirectory(directory)).filter(
-          (entry) => entry.startsWith("index.") && entry !== indexName,
-        ),
-        (entry) => fileSystem.remove(path.join(directory, entry), { force: true }),
-        { discard: true },
-      );
+      yield* withActiveIndex(
+        path,
+        directory,
+        Effect.gen(function* () {
+          yield* fileSystem.makeDirectory(directory, { recursive: true });
+          // Named by its tree, so a racing save can never pair one capture's index with another's meta.
+          const indexName = `index.${input.tree}`;
+          yield* fileSystem.rename(input.indexFile, path.join(directory, indexName));
+          const metaFile = path.join(directory, "meta.json");
+          const tempMetaFile = `${metaFile}.${process.pid}.${++tempMetaSaveCounter}.tmp`;
+          const encodedMeta = yield* encodeMeta({
+            scope: input.location.scope,
+            cwd: input.location.cwd,
+            tree: input.tree,
+            fingerprint: input.fingerprint,
+          });
+          yield* fileSystem.writeFileString(tempMetaFile, encodedMeta).pipe(
+            Effect.andThen(fileSystem.rename(tempMetaFile, metaFile)),
+            Effect.onError(() =>
+              fileSystem.remove(tempMetaFile, { force: true }).pipe(Effect.ignore),
+            ),
+          );
+          yield* Effect.forEach(
+            (yield* fileSystem.readDirectory(directory)).filter(
+              (entry) => entry.startsWith("index.") && entry !== indexName,
+            ),
+            (entry) =>
+              fileSystem.remove(path.join(directory, entry), { force: true }).pipe(Effect.ignore),
+            { discard: true },
+          );
 
-      const now = yield* Clock.currentTimeMillis;
-      const others = yield* Effect.forEach(
-        (yield* fileSystem.readDirectory(root)).filter(
-          (entry) => path.join(root, entry) !== directory,
-        ),
-        (entry) =>
-          fileSystem.stat(path.join(root, entry)).pipe(
-            Effect.map((info) => ({
-              entry,
-              at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
-            })),
-            Effect.orElseSucceed(() => ({ entry, at: 0 })),
-          ),
-      );
-      const stale = others
-        .toSorted((left, right) => right.at - left.at)
-        .filter((other, index) => index >= MAX_INDEXES - 1 || now - other.at > IDLE_MS);
-      yield* Effect.forEach(
-        stale,
-        ({ entry }) =>
-          fileSystem
-            .remove(path.join(root, entry), { recursive: true, force: true })
-            .pipe(Effect.ignore),
-        { discard: true },
+          yield* withPruneLock(
+            path,
+            root,
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              const idleEntries = (yield* fileSystem.readDirectory(root)).filter((entry) => {
+                const entryPath = path.join(root, entry);
+                return entryPath !== directory && !isActiveIndexPath(path, entryPath);
+              });
+              const others = yield* Effect.forEach(idleEntries, (entry) =>
+                fileSystem.stat(path.join(root, entry)).pipe(
+                  Effect.map((info) => ({
+                    entry,
+                    at: Option.match(info.mtime, { onNone: () => 0, onSome: (at) => at.getTime() }),
+                  })),
+                  Effect.orElseSucceed(() => ({ entry, at: 0 })),
+                ),
+              );
+              const stale = others
+                .toSorted((left, right) => right.at - left.at)
+                .filter(
+                  (other, index) => index >= MAX_IDLE_INDEXES - 1 || now - other.at > IDLE_MS,
+                );
+              yield* Effect.forEach(
+                stale,
+                ({ entry }) => {
+                  const entryPath = path.join(root, entry);
+                  // Re-check before removing in case another capture acquired this directory during stat.
+                  return isActiveIndexPath(path, entryPath)
+                    ? Effect.void
+                    : fileSystem
+                        .remove(entryPath, { recursive: true, force: true })
+                        .pipe(Effect.ignore);
+                },
+                { discard: true },
+              );
+            }),
+          );
+        }),
       );
     },
     (effect, input) =>

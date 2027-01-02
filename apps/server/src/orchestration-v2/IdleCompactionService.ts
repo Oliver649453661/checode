@@ -5,6 +5,7 @@ import {
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   scheduledTaskThreadMode,
+  type ScheduledTask,
   type RunId,
   type ThreadId,
 } from "@cheche/contracts";
@@ -13,22 +14,38 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
 import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { idleCompactionWindow } from "./IdleCompaction.ts";
+import {
+  BACKGROUND_COMPACT_PREFIX,
+  backgroundCompactionEnabled,
+  idleCompactionWindow,
+} from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
-/**
- * Sends `/compact` to an idle Claude thread shortly before its prompt cache expires, or right
- * away when its scheduled task fires again after expiry (Codex's cache never expires). Timers
- * live in memory, so a restart skips compactions still waiting.
- */
+/** When this task next continues the thread's conversation, or null. */
+function nextRunInThreadMs(task: ScheduledTask, threadId: ThreadId): number | null {
+  if (
+    !task.enabled ||
+    task.threadId !== threadId ||
+    scheduledTaskThreadMode(task) !== "continue" ||
+    task.nextRunAt === null
+  )
+    return null;
+  const nextRunMs = Date.parse(task.nextRunAt);
+  return Number.isFinite(nextRunMs) ? nextRunMs : null;
+}
+
+/** Per-thread timers run after completion, never on unrelated session or streaming events. */
 export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const sessions = yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2);
   const settings = yield* ServerSettings.ServerSettingsService;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
 
@@ -42,16 +59,7 @@ export const make = Effect.gen(function* () {
     );
     if (message?.scheduledTaskId === undefined) return null;
     const task = yield* scheduledTasks.findSettled(message.scheduledTaskId);
-    if (
-      task === null ||
-      !task.enabled ||
-      task.threadId !== threadId ||
-      scheduledTaskThreadMode(task) !== "continue" ||
-      task.nextRunAt === null
-    )
-      return null;
-    const nextRunMs = Date.parse(task.nextRunAt);
-    return Number.isFinite(nextRunMs) ? nextRunMs : null;
+    return task === null ? null : nextRunInThreadMs(task, threadId);
   });
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
@@ -64,13 +72,14 @@ export const make = Effect.gen(function* () {
       while (true) {
         const current = yield* settings.getSettings;
         const thread = yield* projections.getThread(threadId);
-        const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
-          ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
-          : thread.providerInstanceId === "claudeAgent";
+        const driver =
+          current.providerInstances[thread.providerInstanceId]?.driver ?? thread.providerInstanceId;
+        const background =
+          backgroundCompactionEnabled(current, thread.providerInstanceId) &&
+          (driver === "codex" || driver === "pi");
         const mode = resolveIdleCompaction(current, thread.providerInstanceId);
         if (
-          !claudeInstance ||
-          mode === "off" ||
+          (!background && (driver !== "claudeAgent" || mode === "off")) ||
           !resolveProjectProviderInstanceEnabled(
             current,
             thread.projectId,
@@ -78,8 +87,10 @@ export const make = Effect.gen(function* () {
           )
         )
           return;
-        const nextRunMs = yield* nextScheduledRunMs(threadId, run.userMessageId);
-        if (mode !== "beforeCacheExpires" && nextRunMs === null) return;
+        const nextRunMs = background
+          ? null
+          : yield* nextScheduledRunMs(threadId, run.userMessageId);
+        if (!background && mode !== "beforeCacheExpires" && nextRunMs === null) return;
         const activeProviderThreadIds =
           thread.activeProviderThreadId === null ? [] : [thread.activeProviderThreadId];
         const records = yield* projections.getThreadRecords(
@@ -110,8 +121,10 @@ export const make = Effect.gen(function* () {
         );
         const recordsMode = resolveIdleCompaction(current, records.thread.providerInstanceId);
         if (
-          recordsMode === "off" ||
-          (recordsMode !== "beforeCacheExpires" && nextRunMs === null) ||
+          records.thread.providerInstanceId !== thread.providerInstanceId ||
+          (!background &&
+            (recordsMode === "off" ||
+              (recordsMode !== "beforeCacheExpires" && nextRunMs === null))) ||
           !resolveProjectProviderInstanceEnabled(
             current,
             records.thread.projectId,
@@ -131,27 +144,47 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const window = idleCompactionWindow(records, nowMs);
+        const window = idleCompactionWindow(records, nowMs, background);
         if (window?.runId !== run.id) return;
+        if (background && Option.isSome(sessions)) {
+          const sessionId = records.providerThreads.find(
+            (providerThread) => providerThread.id === records.thread.activeProviderThreadId,
+          )?.providerSessionId;
+          if (sessionId != null) {
+            const live = yield* sessions.value
+              .get(sessionId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            if (Option.isSome(live) && live.value.managesBackgroundCompaction?.()) return;
+          }
+        }
         // The next scheduled run would miss the cache, so compact while it is warm.
-        const compactNow = nextRunMs !== null && nextRunMs > window.endMs;
+        let compactNow = background || (nextRunMs !== null && nextRunMs > window.endMs);
+        if (!background && compactNow) {
+          // Another task may still reuse the warm cache.
+          const { tasks } = yield* scheduledTasks.list();
+          compactNow = tasks.every((task) => {
+            const taskRunMs = nextRunInThreadMs(task, threadId);
+            return taskRunMs === null || taskRunMs > window.endMs;
+          });
+        }
         if (!compactNow && recordsMode !== "beforeCacheExpires") return;
-        // Dispatch treats the run as busy until its turn-end capture commits, and that commit
-        // reports the run again, with its checkpoint, before the capture effect settles.
-        if (
-          compactNow &&
-          !latestRun?.checkpointId &&
-          (yield* orchestrator.hasUnsettledCheckpointCapture(threadId))
-        )
-          return;
         if (!compactNow && nowMs < window.startMs) {
           yield* Effect.sleep(Duration.millis(window.startMs - nowMs));
           continue;
         }
+        // Dispatch treats the run as busy until its turn-end capture commits, and that commit
+        // reports the run again, with its checkpoint, before the capture effect settles.
+        if (
+          !latestRun?.checkpointId &&
+          (yield* orchestrator.hasUnsettledCheckpointCapture(threadId))
+        )
+          return;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           // One compaction per completed run, even across duplicate events.
-          commandId: CommandId.make(`server:idle-compact:${threadId}:${run.id}`),
+          commandId: CommandId.make(
+            `${background ? BACKGROUND_COMPACT_PREFIX : "server:idle-compact:"}${threadId}:${run.id}`,
+          ),
           messageId: MessageId.make(`idle-compact:${threadId}:${run.id}`),
           threadId,
           text: IDLE_COMPACTION_TEXT,

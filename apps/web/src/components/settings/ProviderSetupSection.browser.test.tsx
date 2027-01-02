@@ -6,9 +6,10 @@ import {
   type ProviderInstallState,
   type ServerProvider,
 } from "@cheche/contracts";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import "~/index.css";
 import { act, render } from "../../../test/render";
 
 const setup = vi.hoisted(() => ({
@@ -25,9 +26,13 @@ const setup = vi.hoisted(() => ({
   startInstall: vi.fn(),
   cancelInstall: vi.fn(),
   removeInstall: vi.fn(),
-  confirm: vi.fn(),
+  copy: vi.fn(),
 }));
 
+vi.mock(import("../../hooks/useCopyToClipboard"), async (original) => ({
+  ...(await original()),
+  writeTextToClipboard: setup.copy,
+}));
 vi.mock(import("../../state/server"), async (original) => {
   const actual = await original();
   return {
@@ -74,11 +79,6 @@ const publish = () =>
   act(async () => {
     for (const listener of queryListeners) listener();
   });
-vi.mock(import("../../localApi"), async (original) => ({
-  ...(await original()),
-  ensureLocalApi: () => ({ dialogs: { confirm: setup.confirm } }) as never,
-}));
-
 import { ProviderSetupSection } from "./ProviderSetupSection";
 
 const environmentId = EnvironmentId.make("remote-google");
@@ -181,8 +181,90 @@ function resetSetup() {
   ]) {
     command.mockReset().mockResolvedValue({ _tag: "Success", value: undefined });
   }
-  setup.confirm.mockReset().mockResolvedValue(false);
+  setup.copy.mockReset().mockResolvedValue(true);
+  setup.respondAuth.mockReset().mockResolvedValue({ _tag: "Success" });
 }
+
+describe("Provider sign-in", () => {
+  it("starts a fresh Claude code flow if localhost is unavailable and submits only that flow's code", async () => {
+    resetSetup();
+    const url = "https://claude.ai/oauth/authorize?state=test-only";
+    const browser = { type: "browser", id: "browser", url, requiresConsent: false } as const;
+    setup.auth = authState({
+      authorizationUrl: url,
+      interaction: { ...browser, acceptsCallback: false },
+    });
+    await using screen = await renderSetup({
+      provider: { ...provider, driver: ProviderDriverKind.make("claudeAgent") },
+    });
+    expect(screen.callbackInput()).toBeNull();
+    await screen.click("Sign-in options");
+    await page.getByRole("menuitem", { name: "Restart sign-in with a code" }).click();
+    expect(setup.cancelAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, flowId: "flow-1" },
+    });
+    expect(setup.startAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, callbackMode: "client" },
+    });
+    setup.auth = authState({
+      authorizationUrl: url,
+      flowId: "code-flow",
+      interaction: { ...browser, acceptsCallback: true },
+    });
+    await publish();
+    const input = screen.callbackInput();
+    expect(input.type).toBe("password");
+    await userEvent.fill(input, "  test-code#test-state  ");
+    await screen.click("Continue");
+    expect(setup.completeAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId, flowId: "code-flow", callbackUrl: "test-code#test-state" },
+    });
+    expect(input.value).toBe("");
+  });
+
+  it("copies the active link and records requested browser consent only after a successful copy", async () => {
+    resetSetup();
+    const url = "https://accounts.google.com/test";
+    setup.auth = authState({
+      interaction: { type: "browser", id: "browser", url, requiresConsent: true },
+    });
+    setup.copy.mockRejectedValueOnce(new Error("clipboard unavailable"));
+    await using screen = await renderSetup();
+    await screen.click("Sign-in options");
+    await page.getByRole("menuitem", { name: "Copy sign-in link" }).click();
+    expect(setup.copy).toHaveBeenCalledWith(url, expect.anything());
+    expect(setup.respondAuth).not.toHaveBeenCalled();
+    await screen.click("Sign-in options");
+    await page.getByRole("menuitem", { name: "Copy sign-in link" }).click();
+    expect(setup.respondAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: {
+        instanceId,
+        flowId: "flow-1",
+        interactionId: "browser",
+        response: { type: "browser", action: "accept" },
+      },
+    });
+  });
+
+  it("offers only a trusted Google challenge and never exposes a redirect in a verification error", async () => {
+    resetSetup();
+    const challenge = "https://accounts.google.com/v3/signin/continue?plt=fixture";
+    const failure = (url: string) =>
+      authState({ phase: "failed", authorizationUrl: null, message: `VALIDATION_REQUIRED ${url}` });
+    setup.auth = failure(challenge);
+    await using screen = await renderSetup();
+    const verify = screen.getByRole("link", { name: "Verify Google account" });
+    await expect.element(verify).toHaveAttribute("href", challenge);
+    setup.auth = failure(`${challenge}&continue=https://example.org`);
+    await publish();
+    await expect.element(verify).not.toBeInTheDocument();
+    expect(screen.container.textContent).not.toContain("plt=fixture");
+  });
+});
 
 describe("Antigravity setup", () => {
   it("waits for verified auth after submitting a callback to the selected environment", async () => {

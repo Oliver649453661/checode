@@ -7,7 +7,6 @@ import {
 } from "./desktopAppActivation";
 
 const environmentId = EnvironmentId.make("primary");
-const existingProjectId = ProjectId.make("project-existing");
 const createdProjectId = ProjectId.make("project-created");
 const threadId = ThreadId.make("thread-1");
 const request = {
@@ -18,27 +17,11 @@ const request = {
   platform: "linux",
 } as const;
 
-function dependencies(
-  overrides: Partial<DesktopAppActivationDependencies> = {},
-): DesktopAppActivationDependencies {
-  return {
-    getTarget: () => ({ environmentId, platform: "linux" }),
-    findProject: () => ({
-      id: existingProjectId,
-      environmentId,
-      workspaceRoot: request.workspaceRoot,
-    }),
-    createProject: vi.fn(async () => createdProjectId),
-    waitForProject: vi.fn(async () => undefined),
-    openThread: vi.fn(async () => ({ threadId })),
-    ...overrides,
-  };
-}
-
 describe("desktop app activation", () => {
   it("waits for a created project before it opens the thread", async () => {
     const order: string[] = [];
-    const deps = dependencies({
+    const deps: DesktopAppActivationDependencies = {
+      getTarget: () => ({ environmentId, platform: "linux" }),
       findProject: () => null,
       createProject: vi.fn(async () => {
         order.push("create");
@@ -51,7 +34,7 @@ describe("desktop app activation", () => {
         order.push("open-thread");
         return { threadId };
       }),
-    });
+    };
 
     const response = await handleDesktopAppActivationRequest(request, deps);
 

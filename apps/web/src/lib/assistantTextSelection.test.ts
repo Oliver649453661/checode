@@ -198,43 +198,32 @@ function capture(viewport: SelectionNode, selection: Selection) {
 }
 
 describe("captureAssistantTextSelection", () => {
-  it.each([
-    { boundary: "next text", backwards: false },
-    { boundary: "parent", backwards: false },
-  ])(
-    "captures a paragraph ending at $boundary, backwards=$backwards",
-    ({ boundary, backwards }) => {
-      const quote = textNode("A paragraph 😀 cafe\u0301.");
-      const source = assistantSource(new SelectionNode("P").append(quote));
-      const nextText = textNode("Another response.");
-      const nextBlock = assistantSource(new SelectionNode("P").append(nextText));
-      const viewport = new SelectionNode("MAIN").append(source, nextBlock);
-      const end: [SelectionNode, number] =
-        boundary === "next text"
-          ? [nextText, 0]
-          : boundary === "next block"
-            ? [nextBlock, 0]
-            : [viewport, 1];
-      const selection = nativeSelection([quote, 0], end, backwards);
-      const captured = capture(viewport, selection);
+  it.each(["next text", "parent"] as const)("captures a paragraph ending at %s", (boundary) => {
+    const quote = textNode("A paragraph 😀 cafe\u0301.");
+    const source = assistantSource(new SelectionNode("P").append(quote));
+    const nextText = textNode("Another response.");
+    const nextBlock = assistantSource(new SelectionNode("P").append(nextText));
+    const viewport = new SelectionNode("MAIN").append(source, nextBlock);
+    const end: [SelectionNode, number] = boundary === "next text" ? [nextText, 0] : [viewport, 1];
+    const selection = nativeSelection([quote, 0], end);
+    const captured = capture(viewport, selection);
 
-      expect(captured?.source).toBe(source);
-      expect(captured?.selector).toEqual(selector(quote.data));
-      expect(captured?.range.endContainer).toBe(quote);
-      expect(captured?.range.endOffset).toBe(quote.length);
-      expect(selection.getRangeAt(0).endContainer).toBe(end[0]);
-      expect(selection.getRangeAt(0).endOffset).toBe(end[1]);
-    },
-  );
+    expect(captured?.source).toBe(source);
+    expect(captured?.selector).toEqual(selector(quote.data));
+    expect(captured?.range.endContainer).toBe(quote);
+    expect(captured?.range.endOffset).toBe(quote.length);
+    expect(selection.getRangeAt(0).endContainer).toBe(end[0]);
+    expect(selection.getRangeAt(0).endOffset).toBe(end[1]);
+  });
 
-  it.each([false])("rejects actual overlap with another response, backwards=%s", (backwards) => {
+  it("rejects actual overlap with another response", () => {
     const first = textNode("Repeated quote.");
     const second = textNode(first.data);
     const viewport = new SelectionNode("MAIN").append(
       assistantSource(first),
       assistantSource(second),
     );
-    expect(capture(viewport, nativeSelection([first, 0], [second, 1], backwards))).toBeNull();
+    expect(capture(viewport, nativeSelection([first, 0], [second, 1]))).toBeNull();
   });
 
   it("accepts a control endpoint only when none of its text is selected", () => {

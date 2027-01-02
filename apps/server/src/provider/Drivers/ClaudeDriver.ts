@@ -1,4 +1,9 @@
-import { ClaudeSettings, ProviderDriverKind, type ServerProvider } from "@cheche/contracts";
+import {
+  ClaudeSettings,
+  ProviderDriverKind,
+  resolveBackgroundCompactionEnabled,
+  type ServerProvider,
+} from "@cheche/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -39,7 +44,10 @@ import {
   probeClaudeWorkspaceSnapshot,
   type ClaudeCapabilitiesProbe,
 } from "../ClaudeProvider.ts";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import * as ModelCatalog from "@cheche/provider-core/server/ModelCatalog";
 import {
   resolveClaudeModelCatalog,
@@ -59,10 +67,7 @@ import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeManualOnlyProviderMaintenanceCapabilities,
 } from "@cheche/provider-core/server/maintenanceResolver";
-import {
-  resolveManagedProviderExecutable,
-  withInAppProviderEnvironment,
-} from "@cheche/shared/DataHome";
+import { resolveManagedProviderExecutable } from "@cheche/shared/DataHome";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -77,6 +82,8 @@ import {
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
+import { claudeProfile, claudeProfileEnvironment } from "./ClaudeProfile.ts";
+import { CLAUDE_FOLDER_MISMATCH } from "./ClaudeReauth.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
@@ -138,12 +145,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       .pipe(Effect.map(resolveClaudeModelCatalog));
     const hostEnvironment = yield* HostProcess.Environment;
     const platform = yield* HostProcess.Platform;
-    const processEnv = withInAppProviderEnvironment(
-      host.paths.baseDir,
-      yield* mergeClaudeProcessEnvironment({ ...config, enabled }, environment, hostEnvironment, {
+    const processEnv = yield* mergeClaudeProcessEnvironment(
+      { ...config, enabled },
+      environment,
+      hostEnvironment,
+      {
         instanceId,
         stateDir,
-      }),
+        baseDir: host.paths.baseDir,
+      },
     );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -196,6 +206,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       effectiveConfig.homePath.trim() || processEnv.CLAUDE_CONFIG_DIR?.trim()
         ? configDir
         : undefined,
+    ).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, (yield* claudeProfile(processEnv)).home),
     );
     const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
@@ -215,7 +227,26 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // The SDK's user source is the host's home, not a custom one; same rule as the adapter.
     const customHome =
       effectiveConfig.homePath.trim().length > 0 ||
-      processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
+      processEnv.CLAUDE_CONFIG_DIR !==
+        claudeProfileEnvironment(hostEnvironment, platform).CLAUDE_CONFIG_DIR;
+    const configuredFolder = environment.some(
+      ({ name }) => (platform === "win32" ? name.toUpperCase() : name) === "CLAUDE_CONFIG_DIR",
+    );
+    const pinnedLogin =
+      (customHome || (configuredFolder && !!processEnv.CLAUDE_CONFIG_DIR?.trim())) &&
+      !processEnv.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+    const savedEmail = yield* Ref.make<string | undefined>(undefined);
+    const matchesSavedLogin = (email: string | undefined) =>
+      !pinnedLogin || !email
+        ? Effect.succeed(true)
+        : Ref.modify(
+            savedEmail,
+            (saved) =>
+              [
+                saved === undefined || saved.toLowerCase() === email.toLowerCase(),
+                saved ?? email,
+              ] as const,
+          );
     // Only a successful probe records routes, so a failed one never sends turns back to slugs
     // the backend rejects.
     const modelRoutes = yield* makeClaudeCodeModelRoutes(
@@ -243,6 +274,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       },
       {
         scopedLimitNames,
+        backgroundCompaction: host.settings.get.pipe(
+          Effect.map((settings) => resolveBackgroundCompactionEnabled(settings, instanceId)),
+          Effect.orElseSucceed(() => false),
+        ),
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
@@ -364,6 +399,28 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 ),
             ),
           ),
+          Effect.flatMap((provider) =>
+            Effect.gen(function* () {
+              if (
+                provider.auth.status !== "authenticated" ||
+                provider.auth.endpoint ||
+                (yield* matchesSavedLogin(provider.auth.email))
+              )
+                return provider;
+              yield* Ref.set(lastGoodCapabilities, undefined);
+              return {
+                ...provider,
+                status: "error",
+                auth: {
+                  status: "unauthenticated",
+                  email: yield* Ref.get(savedEmail),
+                  canLogout: false,
+                },
+                message: CLAUDE_FOLDER_MISMATCH,
+                usageLimits: undefined,
+              } as const;
+            }),
+          ),
           Effect.tap((provider) =>
             provider.auth.status === "unauthenticated"
               ? Cache.invalidateAll(capabilitiesProbeCache)
@@ -399,6 +456,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         Boolean(capabilities.subscriptionType) &&
         !capabilities.apiKeySource &&
         !processEnv.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+      if (usesSavedOAuth && !(yield* matchesSavedLogin(capabilities.email))) {
+        yield* Ref.set(lastGoodCapabilities, undefined);
+        yield* Cache.invalidateAll(capabilitiesProbeCache);
+        return makeUnavailableUsageLimits({
+          checkedAt,
+          reason: "probeFailed",
+          message: CLAUDE_FOLDER_MISMATCH,
+        });
+      }
       const workspaceId = usesSavedOAuth ? yield* readOrganizationId : undefined;
       const auth =
         capabilities.email || workspaceId
@@ -457,8 +523,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ),
       checkProvider,
       checkUsageLimits,
+      refreshOnInterval: shouldRefreshProviderOnInterval,
+      recoverUsageOnInterval: true,
+      refreshUsageOnInterval: checkUsageLimits,
       invalidateUsageCache: Cache.invalidateAll(capabilitiesProbeCache),
       awaitEnrichmentOnRefresh: true,
+      // Counted from creation, the first check would land before the startup usage reading expires.
+      delayFirstInterval: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
@@ -495,7 +566,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       credentialKey: continuationGroupKey,
       binaryPath: effectiveConfig.binaryPath,
       environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
+      ...(pinnedLogin
+        ? {
+            savedAccount: {
+              directory: configDir,
+              email: Ref.get(savedEmail),
+              clear: Ref.set(savedEmail, undefined),
+            },
+          }
+        : {}),
       onChanged: Cache.invalidateAll(capabilitiesProbeCache).pipe(
+        Effect.andThen(Ref.set(lastGoodCapabilities, undefined)),
         Effect.andThen(snapshot.refresh),
         Effect.ignore,
       ),

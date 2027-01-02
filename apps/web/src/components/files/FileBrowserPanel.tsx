@@ -13,8 +13,10 @@ import { settlePromise } from "@cheche/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@cheche/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
+import * as Schema from "effect/Schema";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { T, useGT, useMessages } from "gt-react";
-import { ChevronsDownUpIcon, ChevronsUpDownIcon } from "lucide-react";
+import { ChevronsDownUpIcon, ChevronsUpDownIcon, FolderTreeIcon } from "lucide-react";
 import { type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -51,11 +53,12 @@ import {
 import { buildFileTreePathUpdates, shouldRebuildFileTree } from "./fileTreePathReconciliation";
 import { loadFileAncestors } from "./loadFileAncestors";
 import { useDirectoryEntries } from "./useDirectoryEntries";
+import { useFileCopy } from "./useFileCopy";
 import { useFileDownload } from "./useFileDownload";
 import { useProjectPathSearch } from "~/state/queries";
 import type { FileTabMode } from "~/rightPanelStore";
 import { isMacPlatform } from "~/lib/utils";
-import { useOwnerWindow } from "~/lib/ownerWindow";
+import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { type PreviewAction, subscribePreviewAction } from "../preview/previewActionBus";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
@@ -189,7 +192,51 @@ function buildTreeEntries(
 // A symlink to its own parent lists itself as an only child without end.
 const MAX_FOLDERS_OPENED_WITH_PARENT = 16;
 
-export default function FileBrowserPanel({
+// Pierre renders in a shadow root. Cap the guide lane so deep files still have room for their name.
+const EXPLORER_TREE_CSS = `${PIERRE_TREE_UNSAFE_CSS}
+  [data-item-section="spacing"] {
+    max-width: min(32%, 7rem);
+    justify-content: flex-end;
+    overflow: hidden;
+  }
+  [data-item-flattened-subitems] { max-width: 100%; }
+  [data-item-flattened-subitem] { min-width: 0; }
+  [data-item-flattened-subitem]:last-child { flex-shrink: 0.35; }
+`;
+
+export default function FileBrowserPanel(props: FileBrowserPanelProps) {
+  const [compact, setCompact] = useLocalStorage(
+    "checode.fileTreeCompactFolders",
+    true,
+    Schema.Boolean,
+  );
+  const [query, setQuery] = useState("");
+  const [expandAll, setExpandAll] = useState(false);
+  const directory = useDirectoryEntries(props.environmentId, props.cwd);
+  // Pierre fixes flattening at construction. Rebuild just its view, keeping loaded folders and search.
+  return (
+    <FileBrowserTree
+      key={compact ? "compact" : "expanded"}
+      {...props}
+      directory={directory}
+      compact={compact}
+      onToggleCompact={() => setCompact(!compact)}
+      query={query}
+      setQuery={setQuery}
+      expandAll={expandAll}
+      setExpandAll={setExpandAll}
+    />
+  );
+}
+
+function FileBrowserTree({
+  directory,
+  compact,
+  onToggleCompact,
+  query,
+  setQuery,
+  expandAll,
+  setExpandAll,
   environmentId,
   cwd,
   projectName,
@@ -201,7 +248,15 @@ export default function FileBrowserPanel({
   workspaceMutationId,
   hostFolder = false,
   answersPanelFind = false,
-}: FileBrowserPanelProps) {
+}: FileBrowserPanelProps & {
+  directory: ReturnType<typeof useDirectoryEntries>;
+  compact: boolean;
+  onToggleCompact: () => void;
+  query: string;
+  setQuery: (query: string) => void;
+  expandAll: boolean;
+  setExpandAll: (expand: boolean) => void;
+}) {
   const panelPath = (relativePath: string) =>
     hostFolder ? joinHostPath(cwd, relativePath) : relativePath;
   const gt = useGT();
@@ -210,6 +265,7 @@ export default function FileBrowserPanel({
   const composerRef = useComposerHandleContext();
   const fileContextMenu = useFileContextMenu(environmentId);
   const downloadFile = useFileDownload(environmentId);
+  const copyFile = useFileCopy(environmentId);
   const {
     entries: directoryEntries,
     load,
@@ -219,9 +275,7 @@ export default function FileBrowserPanel({
     error,
     isPending,
     loadingDirectories,
-  } = useDirectoryEntries(environmentId, cwd);
-  const [query, setQuery] = useState("");
-  const [expandAll, setExpandAll] = useState(false);
+  } = directory;
   const pathSearch = useProjectPathSearch(
     { environmentId, cwd: hostFolder ? null : cwd, query: query.slice(0, 256) },
     200,
@@ -235,6 +289,9 @@ export default function FileBrowserPanel({
   const syncingSelectionRef = useRef(false);
   const treeSelectionPathRef = useRef<string | null>(null);
   const handledRevealRef = useRef<{ path: string; revealId: number } | null>(null);
+  const searchSelectionRef = useRef(
+    query.trim() && selectedPath ? { path: selectedPath, revealId: selectedPathRevealId } : null,
+  );
   // Tree path of the revealed row. Folders restored or loaded later insert rows above it, so each
   // path update scrolls to it again until the user takes over the scroll position.
   const followedRevealRef = useRef<string | null>(null);
@@ -245,6 +302,7 @@ export default function FileBrowserPanel({
     y: number;
     at: number;
     source: ContextMenuSource;
+    segment: string | null;
   } | null>(null);
 
   const showEntryContextMenu = useStableCallback(
@@ -254,10 +312,13 @@ export default function FileBrowserPanel({
         context.close();
         return;
       }
-      const relativePath = item.path.replace(/\/$/, "");
-      const mention = serializeComposerFileLink(panelPath(relativePath));
       const pointer = contextMenuPointerRef.current;
       const pointerIsFresh = pointer !== null && performance.now() - pointer.at < 1000;
+      const segment = pointerIsFresh ? pointer.segment : null;
+      const path =
+        segment && item.kind === "directory" && item.path.startsWith(segment) ? segment : item.path;
+      const relativePath = path.replace(/\/$/, "");
+      const mention = serializeComposerFileLink(panelPath(relativePath));
       const anchorRect = context.anchorElement.getBoundingClientRect();
       const position = pointerIsFresh
         ? { x: pointer.x, y: pointer.y }
@@ -283,6 +344,9 @@ export default function FileBrowserPanel({
             ...(downloadFile && item.kind !== "directory"
               ? [{ id: "download", label: gt({ context: "verb, saves a file" })`Download` }]
               : []),
+            ...(copyFile && item.kind !== "directory"
+              ? [{ id: "copy-file", label: gt`Copy file` }]
+              : []),
             { id: "copy-path", label: gt`Copy path` },
             { id: "copy-mention", label: gt`Copy mention` },
             { id: "add-to-chat", label: gt`Add to chat` },
@@ -304,6 +368,10 @@ export default function FileBrowserPanel({
         }
         if (clicked === "download") {
           downloadFile?.(cwd, relativePath);
+          return;
+        }
+        if (clicked === "copy-file") {
+          copyFile?.(cwd, relativePath);
           return;
         }
         if (clicked === "copy-path" || clicked === "copy-mention") {
@@ -361,7 +429,7 @@ export default function FileBrowserPanel({
     dragAndDrop: { canDrop: () => false },
     density: "compact",
     fileTreeSearchMode: "hide-non-matches",
-    flattenEmptyDirectories: true,
+    flattenEmptyDirectories: compact,
     initialExpansion: "closed",
     icons: Che_PIERRE_ICONS,
     onSelectionChange: (selectedPaths) => {
@@ -388,8 +456,11 @@ export default function FileBrowserPanel({
         : null;
     },
     search: false,
-    onSearchChange: (value) => setQuery(value ?? ""),
-    unsafeCSS: PIERRE_TREE_UNSAFE_CSS,
+    // The model lowercases queries. Keep what the user typed and listen for keyboard dismissals.
+    onSearchChange: (value) => {
+      if (value === null) setQuery("");
+    },
+    unsafeCSS: EXPLORER_TREE_CSS,
   });
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- makes the Pierre tree model re-render row decorations when loading directories change
   useEffect(() => {
@@ -483,7 +554,7 @@ export default function FileBrowserPanel({
           if (!expandedPathsRef.current.has(path)) {
             expandedPathsRef.current.add(path);
             changed = true;
-            if (!restored && !openingPathsRef.current.has(path)) {
+            if (compact && !restored && !openingPathsRef.current.has(path)) {
               openingPathsRef.current.set(path, MAX_FOLDERS_OPENED_WITH_PARENT);
             }
             void load(path.replace(/\/$/, ""));
@@ -504,7 +575,16 @@ export default function FileBrowserPanel({
     });
     loadExpanded();
     return model.subscribe(loadExpanded);
-  }, [directoryEntries, directoryPaths, expansionRoot, load, model, pendingExpandedPaths]);
+  }, [
+    compact,
+    directoryEntries,
+    directoryPaths,
+    expansionRoot,
+    load,
+    model,
+    pendingExpandedPaths,
+    setExpandAll,
+  ]);
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- pushes ignored-file status into the imperative Pierre tree model
   useEffect(() => {
     model.setGitStatus(
@@ -564,6 +644,7 @@ export default function FileBrowserPanel({
     previousTreePathsRef.current = treePaths;
     if (previousTreePaths === null) {
       model.resetPaths(treePaths);
+      if (query.trim()) model.setSearch(query);
       return;
     }
     const updates = buildFileTreePathUpdates(previousTreePaths, treePaths);
@@ -572,7 +653,10 @@ export default function FileBrowserPanel({
       const activeSearch = model.isSearchOpen() ? model.getSearchValue() : null;
       if (activeSearch !== null) model.closeSearch();
       model.resetPaths(treePaths, { initialExpandedPaths: [...expandedPathsRef.current] });
-      if (activeSearch !== null) model.setSearch(activeSearch);
+      if (activeSearch !== null) {
+        model.setSearch(activeSearch);
+        setQuery(query);
+      }
     } else if (updates.length > 0) {
       model.batch(updates);
     } else {
@@ -581,7 +665,7 @@ export default function FileBrowserPanel({
     if (followedRevealRef.current !== null) {
       model.scrollToPath(followedRevealRef.current, { focus: false, offset: "center" });
     }
-  }, [ready, entryKinds, model, treePaths]);
+  }, [ready, entryKinds, model, treePaths, query, setQuery]);
 
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- expands every directory in the Pierre tree model while expand-all is on and no search is active
   useEffect(() => {
@@ -594,6 +678,7 @@ export default function FileBrowserPanel({
     if (!selectedPath) {
       handledRevealRef.current = null;
       followedRevealRef.current = null;
+      searchSelectionRef.current = null;
       return;
     }
     const selectedKind = entryKinds.get(selectedPath);
@@ -628,6 +713,15 @@ export default function FileBrowserPanel({
     handledRevealRef.current = revealRequest;
 
     syncingSelectionRef.current = true;
+    queueMicrotask(() => {
+      syncingSelectionRef.current = false;
+    });
+    const restore = searchSelectionRef.current;
+    searchSelectionRef.current = null;
+    if (restore?.path === selectedPath && restore.revealId === selectedPathRevealId) {
+      selectedItem.select();
+      return;
+    }
     setQuery("");
     model.closeSearch();
     for (const path of model.getSelectedPaths()) {
@@ -650,10 +744,7 @@ export default function FileBrowserPanel({
       offset: "center",
     });
     followedRevealRef.current = selectedTreePath;
-    queueMicrotask(() => {
-      syncingSelectionRef.current = false;
-    });
-  }, [entryKinds, model, selectedPath, selectedPathRevealId]);
+  }, [entryKinds, model, selectedPath, selectedPathRevealId, setQuery]);
 
   return (
     <div
@@ -662,7 +753,14 @@ export default function FileBrowserPanel({
       data-panel-find-responder={answersPanelFind ? "" : undefined}
       // Capture runs before the tree's shadow-internal row handler opens the menu.
       onContextMenuCapture={(event) => {
+        const segment = event.nativeEvent
+          .composedPath()
+          .find(
+            (node): node is Element =>
+              isElementOfAnyWindow(node) && node.hasAttribute("data-item-flattened-subitem"),
+          );
         contextMenuPointerRef.current = {
+          segment: segment?.getAttribute("data-item-flattened-subitem") ?? null,
           x: event.clientX,
           y: event.clientY,
           at: event.timeStamp,
@@ -693,10 +791,25 @@ export default function FileBrowserPanel({
           ref={searchInputRef}
           name="project-files-search"
           ariaLabel={gt`Search ${{ projectName }} files`}
-          value={search.value}
+          value={query}
           onValueChange={handleSearchValueChange}
           onClose={closeSearch}
         />
+        <SharedTooltipTrigger
+          label={gt`Compact single-child folders`}
+          render={
+            <Button
+              type="button"
+              size="icon-xs"
+              variant={compact ? "secondary" : "ghost"}
+              aria-label={gt`Compact single-child folders`}
+              aria-pressed={compact}
+              onClick={onToggleCompact}
+            />
+          }
+        >
+          <FolderTreeIcon className="size-3.5" />
+        </SharedTooltipTrigger>
         {directoryPaths.length > 0 && !hostFolder ? (
           <SharedTooltipTrigger
             render={

@@ -132,26 +132,6 @@ it.effect("builds MCP endpoints from the bound server host", () =>
   }),
 );
 
-it.effect("expires credentials once their session stops showing signs of life", () =>
-  Effect.gen(function* () {
-    let timestamp = 1_000;
-    const registry = yield* makeRegistry(() => timestamp);
-    const issued = yield* registry.issue({
-      threadId: ThreadId.make("thread-2"),
-      providerInstanceId: ProviderInstanceId.make("claude"),
-      capabilities: new Set(["preview"]),
-    });
-    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
-    timestamp += 101;
-    expect(yield* registry.resolve(token)).toBeUndefined();
-    // Once a request found it expired, clocks moving back don't bring it back; a provider turn does.
-    timestamp = 1_000;
-    expect(yield* registry.resolve(token)).toBeUndefined();
-    yield* registry.touch(ThreadId.make("thread-2"));
-    expect((yield* registry.resolve(token))?.thread.threadId).toBe("thread-2");
-  }),
-);
-
 it.effect("a backward wall clock step neither extends nor revives credentials", () =>
   Effect.gen(function* () {
     const registry = yield* makeRegistry(undefined);

@@ -13,18 +13,13 @@ import {
   type SidebarRowLayout,
 } from "./threadRowLayout.ts";
 
-const ids = (tokens: ReadonlyArray<{ id: string }> | null) => tokens?.map((token) => token.id);
+const ids = (tokens: ReadonlyArray<{ id: string }>) => tokens.map((token) => token.id);
 const LINES = ["top", "middle", "bottom", "hidden"] as const;
 const VISIBLE_LINES = ["top", "middle", "bottom"] as const;
 
 describe("stored thread row layouts", () => {
-  it.each([
-    {
-      name: "unknown ids, junk, and bad forms",
-      stored: { top: ["", ":", "bogus", "branch:bogus"] },
-    },
-  ])("tolerates $name and fills in what it never mentions", ({ stored }) => {
-    const layout = resolveSidebarRowLayout(stored);
+  it("tolerates unknown ids, junk, and bad forms and fills in what it never mentions", () => {
+    const layout = resolveSidebarRowLayout({ top: ["", ":", "bogus", "branch:bogus"] });
     const placed = LINES.flatMap((line) => layout[line]).filter((token) => token.id !== "spacer");
     expect(placed.map((token) => token.id).toSorted()).toEqual(
       SIDEBAR_ROW_ITEMS.map((item) => item.id)

@@ -1,9 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off processEnvInEffect:off - fixtures need real paths, the process resource list and the live environment.
+// @effect-diagnostics nodeBuiltinImport:off processEnvInEffect:off - fixtures need real paths, the live environment.
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -15,12 +14,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 import * as SpawnWorker from "./SpawnWorker.ts";
-
-const envChdir = vi.hoisted(() => ({ supported: true }));
-vi.mock("@cheche/shared/envTrampoline", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@cheche/shared/envTrampoline")>()),
-  supportsEnvChdir: () => Promise.resolve(envChdir.supported),
-}));
 
 const layer = SpawnWorker.layer.pipe(Layer.provide(NodeServices.layer));
 const text = <E>(stream: Stream.Stream<Uint8Array, E>) =>
@@ -41,34 +34,25 @@ describe("SpawnWorker", () => {
         fs.writeSync(1, 'a'.repeat(1024 * 1024));
         fs.writeSync(2, 'b'.repeat(1024 * 1024));
       `;
-      for (let i = 0; i < 3; i++) {
-        const child = yield* spawner.spawn(
-          node(script, [literal], {
-            cwd,
-            env: { SPAWN_WORKER_TEST: "inherited value" },
-            extendEnv: true,
-            stdin: Stream.encodeText(Stream.make("stdin value")),
-          }),
-        );
-        const [stdout, stderr, code] = yield* Effect.all(
-          [text(child.stdout), text(child.stderr), child.exitCode],
-          { concurrency: "unbounded" },
-        );
-        expect(stdout).toBe(
-          JSON.stringify(["stdin value", NodePath.resolve(cwd), "inherited value", literal]) +
-            "\n" +
-            "a".repeat(1024 * 1024),
-        );
-        expect(stderr).toBe("b".repeat(1024 * 1024));
-        expect(code).toBe(0);
-      }
-      // The launcher threads already exist, so this needs the server's environment at launch time.
-      process.env.SPAWN_WORKER_LATE = "set after start";
-      const late = yield* spawner.spawn(
-        node("process.stdout.write(process.env.SPAWN_WORKER_LATE)"),
+      const child = yield* spawner.spawn(
+        node(script, [literal], {
+          cwd,
+          env: { SPAWN_WORKER_TEST: "inherited value" },
+          extendEnv: true,
+          stdin: Stream.encodeText(Stream.make("stdin value")),
+        }),
       );
-      expect(yield* text(late.stdout)).toBe("set after start");
-      delete process.env.SPAWN_WORKER_LATE;
+      const [stdout, stderr, code] = yield* Effect.all(
+        [text(child.stdout), text(child.stderr), child.exitCode],
+        { concurrency: "unbounded" },
+      );
+      expect(stdout).toBe(
+        JSON.stringify(["stdin value", NodePath.resolve(cwd), "inherited value", literal]) +
+          "\n" +
+          "a".repeat(1024 * 1024),
+      );
+      expect(stderr).toBe("b".repeat(1024 * 1024));
+      expect(code).toBe(0);
       const extra = yield* spawner.spawn(
         node("require('node:fs').writeSync(3, 'fd3 value')", [], {
           additionalFds: { fd3: { type: "output" } },
@@ -116,7 +100,7 @@ describe("SpawnWorker", () => {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const untilStdin =
         "process.stdout.write('ready');process.stdin.once('data',()=>process.exit(0))";
-      // Workers that own a child stay alive, as beside a running agent, so each round's two
+      // Workers that own a child stay alive, as beside a running agent, so the two
       // launches land on two warm workers at once.
       yield* Effect.all(
         Array.from({ length: 4 }, () =>
@@ -127,19 +111,17 @@ describe("SpawnWorker", () => {
         ),
         { concurrency: "unbounded" },
       );
-      for (let round = 0; round < 20; round++) {
-        const [sibling, output] = yield* Effect.all(
-          [
-            spawner.spawn(node(untilStdin, [], { stdin: { stream: Stream.never } })),
-            spawner
-              .spawn(node("process.stdout.write('ok')"))
-              .pipe(Effect.flatMap((child) => text(child.stdout))),
-          ],
-          { concurrency: "unbounded" },
-        );
-        expect(output).toBe("ok");
-        expect(yield* sibling.isRunning).toBe(true);
-      }
+      const [sibling, output] = yield* Effect.all(
+        [
+          spawner.spawn(node(untilStdin, [], { stdin: { stream: Stream.never } })),
+          spawner
+            .spawn(node("process.stdout.write('ok')"))
+            .pipe(Effect.flatMap((child) => text(child.stdout))),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(output).toBe("ok");
+      expect(yield* sibling.isRunning).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 

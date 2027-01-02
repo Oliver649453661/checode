@@ -1,3 +1,4 @@
+import { pastedSecretReferenceFiles } from "@cheche/client-runtime/secret-request";
 import type { ComposerContextId, ComposerContextKind } from "@cheche/contracts";
 import {
   collectComposerContextReferences,
@@ -27,10 +28,71 @@ export function formatInlineContextReference(reference: ComposerContextReference
   });
 }
 
+const PROMPT_MEMO_LIMIT = 8;
+const EMPTY_INLINE_CONTEXT_IDS: ReadonlyArray<string> = Object.freeze([]);
+const EMPTY_INLINE_CONTEXT_ID_SET: ReadonlySet<string> = new Set<string>();
+const inlineContextIdsMemo = new Map<
+  string,
+  { readonly ids: ReadonlyArray<string>; readonly set: ReadonlySet<string> }
+>();
+
+function readInlineContextIdsEntry(prompt: string) {
+  if (!prompt.includes("che-context://")) {
+    return { ids: EMPTY_INLINE_CONTEXT_IDS, set: EMPTY_INLINE_CONTEXT_ID_SET };
+  }
+  const cached = inlineContextIdsMemo.get(prompt);
+  if (cached !== undefined) {
+    inlineContextIdsMemo.delete(prompt);
+    inlineContextIdsMemo.set(prompt, cached);
+    return cached;
+  }
+  const set = new Set<string>();
+  for (const occurrence of collectComposerContextReferences(prompt)) {
+    set.add(occurrence.contextId);
+  }
+  const entry = {
+    ids: set.size === 0 ? EMPTY_INLINE_CONTEXT_IDS : Array.from(set),
+    set: set.size === 0 ? EMPTY_INLINE_CONTEXT_ID_SET : set,
+  };
+  inlineContextIdsMemo.set(prompt, entry);
+  if (inlineContextIdsMemo.size > PROMPT_MEMO_LIMIT) {
+    const oldest = inlineContextIdsMemo.keys().next().value;
+    if (oldest !== undefined) inlineContextIdsMemo.delete(oldest);
+  }
+  return entry;
+}
+
 export function collectInlineContextIds(prompt: string): string[] {
-  return Array.from(
-    new Set(collectComposerContextReferences(prompt).map((occurrence) => occurrence.contextId)),
-  );
+  const { ids } = readInlineContextIdsEntry(prompt);
+  return ids.length === 0 ? [] : ids.slice();
+}
+
+export function collectInlineContextIdSet(prompt: string): ReadonlySet<string> {
+  return readInlineContextIdsEntry(prompt).set;
+}
+
+type PastedSecretReferenceFile = ReturnType<typeof pastedSecretReferenceFiles>[number];
+const EMPTY_PASTED_SECRET_REFERENCES: ReadonlyArray<PastedSecretReferenceFile> = Object.freeze([]);
+const pastedSecretReferencesMemo = new Map<string, ReadonlyArray<PastedSecretReferenceFile>>();
+
+export function readPastedSecretReferenceFiles(
+  prompt: string,
+): ReadonlyArray<PastedSecretReferenceFile> {
+  if (!prompt.includes("never print it)")) return EMPTY_PASTED_SECRET_REFERENCES;
+  const cached = pastedSecretReferencesMemo.get(prompt);
+  if (cached !== undefined) {
+    pastedSecretReferencesMemo.delete(prompt);
+    pastedSecretReferencesMemo.set(prompt, cached);
+    return cached;
+  }
+  const parsed = pastedSecretReferenceFiles(prompt);
+  const result = parsed.length === 0 ? EMPTY_PASTED_SECRET_REFERENCES : parsed;
+  pastedSecretReferencesMemo.set(prompt, result);
+  if (pastedSecretReferencesMemo.size > PROMPT_MEMO_LIMIT) {
+    const oldest = pastedSecretReferencesMemo.keys().next().value;
+    if (oldest !== undefined) pastedSecretReferencesMemo.delete(oldest);
+  }
+  return result;
 }
 
 export function stripInlineContextReferences(prompt: string): string {
@@ -105,7 +167,7 @@ export function ensureInlineContextReferences(
   prompt: string,
   references: ReadonlyArray<ComposerContextReference>,
 ): string {
-  const referenced = new Set(collectInlineContextIds(prompt));
+  const referenced = new Set(collectInlineContextIdSet(prompt));
   let result = prompt;
   for (const reference of references) {
     if (referenced.has(reference.contextId)) continue;

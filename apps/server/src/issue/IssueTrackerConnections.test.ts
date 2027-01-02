@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as FileSystem from "effect/FileSystem";
+import * as ServerConfig from "../config.ts";
+import { issueTrackerSecretName } from "./IssueTrackerHostLive.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import { IssueTrackerKind, type ProjectId } from "@cheche/contracts";
 import {
@@ -22,10 +26,8 @@ const LINEAR = IssueTrackerKind.make("linear");
 
 describe("IssueTrackerConnections", () => {
   it.effect("keeps each account's key and bindings apart, and no key past its account", () => {
-    const secrets = new Map<string, string>();
     const probing = Deferred.makeUnsafe<void>();
     const released = Deferred.makeUnsafe<void>();
-    let random = 0;
     const tracker = {
       kind: LINEAR,
       standalone: {
@@ -59,38 +61,28 @@ describe("IssueTrackerConnections", () => {
             IssueTrackerRegistry.IssueTrackerRegistry,
             IssueTrackerRegistry.fromTrackers([tracker]),
           ),
-          Layer.mock(ServerSecretStore.ServerSecretStore)({
-            get: (name) =>
-              Effect.succeed(
-                Option.map(Option.fromNullishOr(secrets.get(name)), (value) =>
-                  new TextEncoder().encode(value),
-                ),
-              ),
-            set: (name, value) =>
-              Effect.sync(() => void secrets.set(name, new TextDecoder().decode(value))),
-            remove: (name) => Effect.sync(() => void secrets.delete(name)),
-          }),
-          Layer.succeed(
-            SecureRandom.SecureRandom,
-            SecureRandom.make((size) => new Uint8Array(size).fill(++random)),
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-issue-keys-" })),
           ),
         ),
       ),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     return Effect.gen(function* () {
       const connections = yield* IssueTrackerConnections.IssueTrackerConnections;
       yield* connections.connect({ tracker: LINEAR, token: "work" });
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      const fs = yield* FileSystem.FileSystem;
+      const workKey = issueTrackerSecretName(LINEAR);
+      const firstAccountFiles = yield* fs.readDirectory(secrets.directory!);
       const { accountId } = yield* connections.connect({
         tracker: LINEAR,
         token: "home",
         addAccount: true,
       });
 
-      // The first account keeps the name it was saved under before accounts existed.
-      expect(Object.fromEntries(secrets)).toEqual({
-        "issue-tracker-bGluZWFy-token": "work",
-        [`issue-tracker-bGluZWFy-account-${accountId}-token`]: "home",
-      });
+      const homeKey = issueTrackerSecretName(LINEAR, accountId);
+      expect(yield* secrets.get(homeKey)).toEqual(Option.some(new TextEncoder().encode("home")));
       yield* connections.bindProject({
         projectId: "work" as ProjectId,
         binding: { tracker: LINEAR, scope: "ENG" },
@@ -114,7 +106,7 @@ describe("IssueTrackerConnections", () => {
           connections.connect({ tracker: LINEAR, token: "home", addAccount: true }),
         ),
       ).toMatchObject({ detail: "This credential is already connected as another account." });
-      expect(secrets.size).toBe(2);
+      expect((yield* connections.list).accounts).toHaveLength(1);
 
       // A removal does not wait on a replacement key's probe, and the replacement then finds its
       // account gone instead of storing a key for it.
@@ -127,7 +119,8 @@ describe("IssueTrackerConnections", () => {
       expect(yield* Effect.flip(Fiber.join(replacing))).toMatchObject({
         detail: "This account is not saved on the server.",
       });
-      expect([...secrets.keys()]).toEqual(["issue-tracker-bGluZWFy-token"]);
+      expect(yield* secrets.get(homeKey)).toEqual(Option.none());
+      expect(yield* secrets.get(workKey)).toEqual(Option.some(new TextEncoder().encode("work")));
       const after = yield* connections.list;
       expect([after.accounts, after.accountBindings]).toEqual([[], {}]);
       expect(
@@ -142,7 +135,7 @@ describe("IssueTrackerConnections", () => {
       // An account that cannot be saved takes its new key with it.
       yield* (yield* SqlClient.SqlClient)`DROP TABLE issue_tracker_accounts`;
       yield* Effect.flip(connections.connect({ tracker: LINEAR, token: "home", addAccount: true }));
-      expect(secrets.size).toBe(1);
+      expect(yield* fs.readDirectory(secrets.directory!)).toEqual(firstAccountFiles);
     }).pipe(Effect.provide(layer));
   });
 });

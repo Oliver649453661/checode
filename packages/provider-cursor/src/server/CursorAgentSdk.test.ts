@@ -12,8 +12,9 @@ import { vi } from "vite-plus/test";
 import * as ProviderEventLoggers from "@cheche/provider-core/server/ProviderEventLoggers";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorSdk from "./CursorSdk.ts";
+import { loadCursorSdk, loadCursorSqlite } from "./sdk.ts";
 
-const cursorSdkMock = vi.hoisted(() => {
+const makeCursorSdkState = () => {
   const closeExecutionOrder: Array<string> = [];
   const runOperations: Array<string> = [];
   let agentCloseFailure: unknown;
@@ -111,23 +112,29 @@ const cursorSdkMock = vi.hoisted(() => {
       storedRuns = runs;
     },
   };
-});
+};
 
-vi.mock("./sdk.ts", () => ({
-  loadCursorSdk: () => ({
-    Agent: {
-      create: cursorSdkMock.create,
-      resume: cursorSdkMock.resume,
-      listRuns: cursorSdkMock.listRuns,
-      cancelRun: cursorSdkMock.cancelRun,
-      messages: {
-        list: vi.fn(async () => []),
+const cursorSdkMock = makeCursorSdkState();
+
+const fakeCursorSdkLayer = Layer.succeed(CursorSdk.CursorSdk, {
+  load: () =>
+    ({
+      Agent: {
+        create: cursorSdkMock.create,
+        resume: cursorSdkMock.resume,
+        listRuns: cursorSdkMock.listRuns,
+        cancelRun: cursorSdkMock.cancelRun,
+        messages: {
+          list: vi.fn(async () => []),
+        },
       },
-    },
-    createAgentPlatform: vi.fn(),
-  }),
-  loadCursorSqlite: () => ({ SqliteLocalAgentStore: { open: cursorSdkMock.sqliteOpen } }),
-}));
+      createAgentPlatform: vi.fn(),
+    }) as unknown as ReturnType<typeof loadCursorSdk>,
+  loadSqlite: () =>
+    ({ SqliteLocalAgentStore: { open: cursorSdkMock.sqliteOpen } }) as unknown as ReturnType<
+      typeof loadCursorSqlite
+    >,
+});
 
 const layerTest = CursorAgentSdk.layer.pipe(
   Layer.provide(
@@ -149,7 +156,7 @@ const layerTest = CursorAgentSdk.layer.pipe(
       canonical: undefined,
     }),
   ),
-  Layer.provide(CursorSdk.layer),
+  Layer.provide(fakeCursorSdkLayer),
   Layer.provide(NodeServices.layer),
 );
 
@@ -158,10 +165,7 @@ describe("CursorAgentSdkRunner", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-resume-" });
-      const loaders = yield* Effect.promise(() =>
-        vi.importActual<typeof import("./sdk.ts")>("./sdk.ts"),
-      );
-      const sdk = loaders.loadCursorSdk();
+      const sdk = loadCursorSdk();
       const store = new sdk.JsonlLocalAgentStore(workspace);
       const storeCwd = `${workspace}/checkout`;
       const cwd = `${workspace}/worktree`;
@@ -173,8 +177,8 @@ describe("CursorAgentSdkRunner", () => {
       );
       const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
         Effect.provideService(CursorSdk.CursorSdk, {
-          load: loaders.loadCursorSdk,
-          loadSqlite: loaders.loadCursorSqlite,
+          load: loadCursorSdk,
+          loadSqlite: loadCursorSqlite,
         }),
       );
       const session = yield* runner.open({
@@ -219,10 +223,7 @@ describe("CursorAgentSdkRunner", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-rewind-" });
-      const loaders = yield* Effect.promise(() =>
-        vi.importActual<typeof import("./sdk.ts")>("./sdk.ts"),
-      );
-      const sdk = loaders.loadCursorSdk();
+      const sdk = loadCursorSdk();
       const store = new sdk.JsonlLocalAgentStore(workspace);
       const platform = yield* Effect.promise(() =>
         sdk.createAgentPlatform({ localStore: store, workspaceRef: workspace }),
@@ -252,8 +253,8 @@ describe("CursorAgentSdkRunner", () => {
 
       const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
         Effect.provideService(CursorSdk.CursorSdk, {
-          load: loaders.loadCursorSdk,
-          loadSqlite: loaders.loadCursorSqlite,
+          load: loadCursorSdk,
+          loadSqlite: loadCursorSqlite,
         }),
       );
       const session = yield* runner.open({

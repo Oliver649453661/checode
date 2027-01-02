@@ -1,10 +1,10 @@
 import { type PullRequestRef, PullRequestReviewCommentDraft } from "@cheche/contracts";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { subscribeLocalStorageKey } from "../../hooks/useLocalStorage";
-import { resolveStorage } from "../../lib/storage";
+import { createDeferredStorage } from "../../lib/storage";
 import { randomUUID } from "../../lib/utils";
 
 export type PendingReviewComment = PullRequestReviewCommentDraft & { readonly id: string };
@@ -66,6 +66,28 @@ function restoreReviewDrafts(persisted: unknown): PersistedReviewDrafts {
   return { drafts, summaries, commentBodies };
 }
 
+const REVIEW_PERSIST_DEBOUNCE_MS = 300;
+
+const reviewDeferredStorage = createDeferredStorage<StorageValue<PersistedReviewDrafts>>(
+  typeof localStorage !== "undefined" ? localStorage : undefined,
+  (value) => JSON.stringify(value),
+  REVIEW_PERSIST_DEBOUNCE_MS,
+);
+
+const reviewPersistStorage: PersistStorage<PersistedReviewDrafts> = {
+  getItem: (name) => {
+    const raw = reviewDeferredStorage.getItem(name);
+    if (typeof raw !== "string") return null;
+    try {
+      return JSON.parse(raw) as StorageValue<PersistedReviewDrafts>;
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name, value) => reviewDeferredStorage.setItem(name, value),
+  removeItem: (name) => reviewDeferredStorage.removeItem(name),
+};
+
 export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
   persist(
     (set) => ({
@@ -122,9 +144,7 @@ export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
     }),
     {
       name: "checode:pull-request-review-drafts:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof localStorage !== "undefined" ? localStorage : undefined),
-      ),
+      storage: reviewPersistStorage,
       partialize: ({ drafts, summaries, commentBodies }) => ({ drafts, summaries, commentBodies }),
       merge: (persisted, current) => ({ ...current, ...restoreReviewDrafts(persisted) }),
     },
@@ -136,7 +156,14 @@ if (typeof window !== "undefined" && storageKey) {
   const unsubscribe = subscribeLocalStorageKey(storageKey, () => {
     void usePullRequestReviewStore.persist?.rehydrate();
   });
-  import.meta.hot?.dispose(unsubscribe);
+  const flushOnUnload = () => {
+    reviewDeferredStorage.flush();
+  };
+  window.addEventListener("beforeunload", flushOnUnload);
+  import.meta.hot?.dispose(() => {
+    unsubscribe();
+    window.removeEventListener("beforeunload", flushOnUnload);
+  });
 }
 
 export function usePendingReviewComments(

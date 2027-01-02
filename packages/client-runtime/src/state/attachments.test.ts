@@ -39,15 +39,6 @@ function makeCreateUploadUrl(attachmentId: string): CreateUploadUrlCommand {
   };
 }
 
-const removeCalls: string[] = [];
-const remove: RemoveCommand = {
-  label: "test:remove",
-  run: (_registry, input) =>
-    Effect.sync(() => {
-      removeCalls.push(input.input.attachmentId);
-    }),
-};
-
 const uploadInput: AttachmentCreateUploadUrlInput = {
   type: "file",
   name: "report.pdf",
@@ -55,10 +46,22 @@ const uploadInput: AttachmentCreateUploadUrlInput = {
   sizeBytes: 3,
 };
 
+function makeHarness() {
+  const removeCalls: string[] = [];
+  const remove: RemoveCommand = {
+    label: "test:remove",
+    run: (_registry, input) =>
+      Effect.sync(() => {
+        removeCalls.push(input.input.attachmentId);
+      }),
+  };
+  return { removeCalls, remove };
+}
+
 describe("runAttachmentUploadCycle", () => {
   it.effect("aborts the transfer and deletes the fresh mint when interrupted", () =>
     Effect.gen(function* () {
-      removeCalls.length = 0;
+      const { removeCalls, remove } = makeHarness();
       const transferStarted = Promise.withResolvers<void>();
       let aborted = false;
       const cycle = yield* Effect.forkChild(
@@ -88,7 +91,7 @@ describe("runAttachmentUploadCycle", () => {
 
   it.effect("keeps the minted id on transfer failure so the caller can retry or release", () =>
     Effect.gen(function* () {
-      removeCalls.length = 0;
+      const { removeCalls, remove } = makeHarness();
       const result = yield* runAttachmentUploadCycle({
         registry,
         createUploadUrl: makeCreateUploadUrl("pending-failed"),

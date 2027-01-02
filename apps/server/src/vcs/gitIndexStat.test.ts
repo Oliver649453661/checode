@@ -8,6 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { symlinksSupported } from "@cheche/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 
+import { checkoutCopy } from "./checkoutCopy.testkit.ts";
 import { indexEntryStat, parseIndex, restatIndex } from "./gitIndexStat.ts";
 
 const git = (cwd: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
@@ -25,6 +26,7 @@ const makeCopiedCheckout = Effect.acquireRelease(
     const repo = NodePath.join(root, "repo");
     NodeFS.mkdirSync(repo);
     git(repo, ["init", "-q"]);
+    const copyTree = checkoutCopy((args) => git(repo, args));
     git(repo, ["config", "filter.probe.clean", "echo read >> ../clean-runs; cat"]);
     NodeFS.writeFileSync(NodePath.join(repo, ".gitattributes"), "*.txt filter=probe\n");
     NodeFS.mkdirSync(NodePath.join(repo, "nested"));
@@ -54,7 +56,7 @@ const makeCopiedCheckout = Effect.acquireRelease(
       env,
     );
     const copy = NodePath.join(root, "copy");
-    NodeChildProcess.execFileSync("cp", ["-a", source, copy]);
+    copyTree(source, copy);
     // Setup ran the filter itself; only reads after this point count.
     NodeFS.rmSync(NodePath.join(root, "clean-runs"), { force: true });
     return { root, repo, source, sourceIndex, copy };

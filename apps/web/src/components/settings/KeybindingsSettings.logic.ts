@@ -62,7 +62,6 @@ export interface KeybindingRow {
   readonly defaultKey: string | null;
   readonly defaultWhen: string;
   readonly binding: ResolvedKeybindingRule;
-  readonly conflicts: ReadonlyArray<string>;
   readonly previewLabels: ReadonlyArray<string>;
 }
 
@@ -319,7 +318,7 @@ export function buildKeybindingRows(
   keybindings: ResolvedKeybindingsConfig,
   platform = navigator.platform,
   sendShortcut: ClientSettings["sendShortcut"] = "enter",
-  resolve: MessageResolver = m,
+  _resolve: MessageResolver = m,
 ): ReadonlyArray<KeybindingRow> {
   // Multiline sending can use either shortcut; settings have no active composer prompt.
   const modifierModes =
@@ -360,35 +359,18 @@ export function buildKeybindingRows(
       defaultKey: defaultBinding ? shortcutToKeybindingInput(defaultBinding.shortcut) : null,
       defaultWhen: whenAstToExpression(defaultBinding?.whenAst),
       binding,
-      conflicts: [],
       previewLabels: [...previewLabels[index]!],
     });
   }
   const rows = [...rowsById.values()];
 
-  const rowsWithConflicts = rows.map((row) => {
-    const conflicts = keybindingConflictLabels(
-      rows,
-      {
-        rowId: row.id,
-        key: row.key,
-        when: row.when,
-      },
-      platform,
-      resolve,
-    );
-    return conflicts.length > 0
-      ? Object.assign({}, row, { conflicts: [...new Set(conflicts)].toSorted() })
-      : row;
-  });
-
-  rowsWithConflicts.sort((left, right) => {
+  rows.sort((left, right) => {
     const commandCompare = compareCommands(left.command, right.command, (command) => command);
     if (commandCompare !== 0) return commandCompare;
     return left.key.localeCompare(right.key);
   });
 
-  return rowsWithConflicts;
+  return rows;
 }
 
 // Labels and queries can arrive decomposed (macOS input, pasted text), so "é" must match "e\u0301".

@@ -2,7 +2,9 @@ import { describe, expect, it } from "@effect/vitest";
 import type { UsageSpeed } from "@cheche/provider-core/server/usage";
 import {
   cacheSavingsUsd,
+  compactLiteLlmRateDocument,
   createOverrideRateTable,
+  isUnlistedModel,
   lookupRate,
   parseRateTable,
   priceUsage,
@@ -51,6 +53,21 @@ describe("usage pricing", () => {
       });
     }
     expect(cacheSavingsUsd(table, record("example-model"), overrides)).toBe(1.5);
+  });
+
+  it("falls back to estimates for negative costs but respects a reported zero", () => {
+    const table = parseRateTable({ "example-model": rate(1e-6) });
+    expect(priceUsage(table, record("example-model", -1))).toEqual(
+      priceUsage(table, record("example-model")),
+    );
+    expect(priceUsage(table, record("unknown-model", -1))).toMatchObject({
+      costUsd: 0,
+      costSource: "unpriced",
+    });
+    expect(priceUsage(table, record("example-model", 0))).toMatchObject({
+      costUsd: 0,
+      costSource: "providerReported",
+    });
   });
 
   it("splits cost by category and prices the speed premium", () => {
@@ -197,6 +214,65 @@ describe("usage pricing", () => {
     );
   });
 
+  it("keeps chained aliases through disk compaction and ignores missing or cyclic targets", () => {
+    const source = {
+      "model-v2": { alias_of: "MODEL-V1", notes: "ignored" },
+      "model-v1": { alias_of: "maker/model" },
+      "maker/model": rate(1.5e-6, 1.5e-7),
+      "bad-a": { alias_of: "bad-b" },
+      "bad-b": { alias_of: "bad-a" },
+      missing: { alias_of: "absent" },
+    };
+    const compact = compactLiteLlmRateDocument(source);
+    expect(compact["model-v2"]).toEqual({ alias_of: "MODEL-V1" });
+    const table = parseRateTable(compact);
+    expect(table).toEqual(parseRateTable(source));
+    expect(table.get("model-v2")).toBe(table.get("maker/model"));
+    for (const key of ["bad-a", "bad-b", "missing"]) expect(table.has(key)).toBe(false);
+  });
+
+  it("prices a name LiteLLM lists only as alias_of at its target's rate", () => {
+    const table = parseRateTable({
+      "gemini/gemini-4-helium": { alias_of: "gemini/gemini-helium" },
+      "gemini/gemini-helium": rate(1.5e-6, 1.5e-7),
+    });
+
+    const target = lookupRate(table, "gemini/gemini-helium");
+    expect(target).not.toBeNull();
+    expect(lookupRate(table, "gemini/gemini-4-helium")).toEqual(target);
+    expect(lookupRate(table, "gemini-4-helium")).toEqual(target);
+  });
+
+  it("leaves a bare name unpriced when an alias points at one of its conflicting entries", () => {
+    const table = parseRateTable({
+      "provider-a/example-model": rate(1),
+      "provider-b/example-model": rate(2),
+      "provider-c/example-model": { alias_of: "provider-a/example-model" },
+    });
+
+    expect(lookupRate(table, "provider-c/example-model")).toEqual(
+      lookupRate(table, "provider-a/example-model"),
+    );
+    expect(lookupRate(table, "example-model")).toBeNull();
+  });
+
+  it("keeps a priced entry's bare name when aliases of it point at other prices", () => {
+    const table = parseRateTable({
+      "fireworks_ai/routers/kimi-latest": rate(2e-6),
+      "azure_ai/kimi-latest": { alias_of: "azure_ai/kimi-k3" },
+      "azure_ai/kimi-k3": rate(3e-6),
+      "together_ai/kimi-latest": { alias_of: "together_ai/kimi-k3" },
+      "together_ai/kimi-k3": rate(4e-6),
+    });
+
+    expect(lookupRate(table, "kimi-latest")).toEqual(
+      lookupRate(table, "fireworks_ai/routers/kimi-latest"),
+    );
+    expect(lookupRate(table, "azure_ai/kimi-latest")).toEqual(
+      lookupRate(table, "azure_ai/kimi-k3"),
+    );
+  });
+
   it("prices a bare name at the model maker's rate when a reseller marks it up", () => {
     const reseller = { "kyma/gemini-4-argon": rate(5.4e-6) };
     const makers = {
@@ -213,5 +289,27 @@ describe("usage pricing", () => {
         lookupRate(table, "gemini/gemini-4-argon"),
       );
     }
+  });
+
+  it("treats synthetic, internal summary, and Antigravity fallback models as unpriceable", () => {
+    const table = parseRateTable({ "claude-fable-5": rate(1e-6) });
+
+    for (const model of [
+      "antigravity-unknown",
+      "ANTIGRAVITY-UNKNOWN",
+      "antigravity-model-1234",
+      "Antigravity-Model-0",
+      "tools/summaries",
+      "Tools/Summaries",
+      "<synthetic>",
+      "sonnet",
+    ]) {
+      expect(isUnlistedModel(table, model)).toBe(false);
+      expect(lookupRate(table, model)).toBeNull();
+    }
+
+    expect(isUnlistedModel(table, "claude-fable-5")).toBe(false);
+    expect(isUnlistedModel(table, "gemini-9-future")).toBe(true);
+    expect(isUnlistedModel(table, "antigravity-model-custom")).toBe(true);
   });
 });

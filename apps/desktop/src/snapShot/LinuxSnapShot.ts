@@ -2,18 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Read the portal file through one bounded file descriptor at the native adapter boundary.
 
 import * as NodeCrypto from "node:crypto";
-import {
-  DBusError,
-  Message,
-  MessageFlag,
-  MessageType,
-  NameFlag,
-  RequestNameReply,
-  Variant,
-  sessionBus,
-  type MessageBus,
-  type MessageLike,
-} from "dbus-next";
+import type { Message, MessageBus, MessageLike } from "dbus-next";
 import * as Schema from "effect/Schema";
 import { isKdeCaptureSession, type KdeCapturePaths } from "./KdeSnapShot.ts";
 import { isGnomeCaptureSession, readPortalPng, resizeLinuxCapture } from "./linuxCaptureSession.ts";
@@ -87,7 +76,9 @@ export type LinuxCaptureFeedback = {
 };
 type FeedbackOptions = { readonly flash: boolean; readonly animate: boolean };
 
-function unavailable(error: unknown): boolean {
+type DbusNextModule = typeof import("dbus-next");
+
+function unavailable(error: unknown, DBusError: DbusNextModule["DBusError"]): boolean {
   return (
     error instanceof DBusError &&
     ["ServiceUnknown", "NameHasNoOwner", "UnknownObject", "UnknownInterface", "UnknownMethod"].some(
@@ -98,6 +89,7 @@ function unavailable(error: unknown): boolean {
 
 /** One connection per operation: portal registration and request ownership stay together. */
 class LinuxCaptureConnection {
+  private readonly dbus: DbusNextModule;
   private readonly bus: MessageBus;
   private readonly disconnected: Promise<never>;
   private uniqueName = "";
@@ -109,7 +101,8 @@ class LinuxCaptureConnection {
     return this.extensionVersion === 2;
   }
 
-  constructor(bus = sessionBus()) {
+  constructor(dbus: DbusNextModule, bus = dbus.sessionBus()) {
+    this.dbus = dbus;
     this.bus = bus;
     this.disconnected = new Promise((_, reject) => {
       bus.on("error", reject);
@@ -141,7 +134,7 @@ class LinuxCaptureConnection {
   }
 
   private async call(message: MessageLike) {
-    const reply = await this.wait(this.bus.call(new Message(message)));
+    const reply = await this.wait(this.bus.call(new this.dbus.Message(message)));
     if (!reply) throw new Error("Missing D-Bus reply.");
     this.uniqueName = reply.destination;
     return reply;
@@ -166,7 +159,7 @@ class LinuxCaptureConnection {
         "/org/kde/KWin/ScreenShot2",
         "org.kde.KWin.ScreenShot2",
       ).catch((error: unknown) => {
-        if (!unavailable(error)) throw error;
+        if (!unavailable(error, this.dbus.DBusError)) throw error;
         return undefined;
       });
       if (kde !== undefined && decodeKde(kde).Version.value >= 2) return "kde";
@@ -180,12 +173,12 @@ class LinuxCaptureConnection {
         signature: "sa{sv}",
         body: [appId, {}],
       }).catch((error: unknown) => {
-        if (!unavailable(error)) throw error;
+        if (!unavailable(error, this.dbus.DBusError)) throw error;
       });
     }
     const properties = await this.properties(PORTAL, PORTAL_PATH, SCREENSHOT).catch(
       (error: unknown) => {
-        if (!unavailable(error)) throw error;
+        if (!unavailable(error, this.dbus.DBusError)) throw error;
         return undefined;
       },
     );
@@ -198,7 +191,7 @@ class LinuxCaptureConnection {
     if (!isGnomeCaptureSession(process.env)) return "picker";
     const extension = await this.properties(EXTENSION, EXTENSION_PATH, EXTENSION).catch(
       (error: unknown) => {
-        if (!unavailable(error)) throw error;
+        if (!unavailable(error, this.dbus.DBusError)) throw error;
         return undefined;
       },
     );
@@ -211,6 +204,7 @@ class LinuxCaptureConnection {
   }
 
   async capturePortal(): Promise<LinuxWindowSnapshot> {
+    const { Message, MessageFlag, MessageType, Variant } = this.dbus;
     const owner = await this.call({
       destination: DBUS,
       path: DBUS_PATH,
@@ -299,6 +293,7 @@ class LinuxCaptureConnection {
   }
 
   async captureExtension(appId: string, options?: FeedbackOptions): Promise<LinuxWindowSnapshot> {
+    const { NameFlag, RequestNameReply } = this.dbus;
     const result = await this.wait(
       this.bus.requestName(`${appId}.SnapShot`, NameFlag.DO_NOT_QUEUE),
     );
@@ -370,7 +365,7 @@ export async function getLinuxCaptureSupport(appId: string) {
     await checkNiriCaptureSupport(niri);
     return { linuxBackend: "niri" as const, linuxFeedbackAvailable: false };
   }
-  const connection = new LinuxCaptureConnection();
+  const connection = new LinuxCaptureConnection(await import("dbus-next"));
   try {
     const linuxBackend = await connection.backend(appId);
     return { linuxBackend, linuxFeedbackAvailable: connection.feedbackAvailable };
@@ -394,7 +389,7 @@ export async function captureLinuxWindow(
   const { niriSocketPath, captureNiriWindow } = await import("./NiriSnapShot.ts");
   const niri = niriSocketPath();
   if (niri) return captureNiriWindow(niri);
-  const connection = new LinuxCaptureConnection();
+  const connection = new LinuxCaptureConnection(await import("dbus-next"));
   let retained = false;
   try {
     switch (await connection.backend(appId)) {

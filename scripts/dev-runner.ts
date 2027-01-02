@@ -393,10 +393,6 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
     delete output.CHECODE_HOST;
   }
 
-  if (!isDesktopMode) {
-    output.CHECODE_NO_BROWSER = browser === true ? "0" : "1";
-  }
-
   if (autoBootstrapProjectFromCwd !== undefined) {
     output.CHECODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD = autoBootstrapProjectFromCwd ? "1" : "0";
   } else {
@@ -409,19 +405,12 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
     delete output.CHECODE_LOG_WS_EVENTS;
   }
 
-  if (mode === "dev") {
-    output.CHECODE_MODE = "web";
-    delete output.CHECODE_DESKTOP_WS_URL;
-  }
-
-  if (mode === "dev:server" || mode === "dev:web") {
-    output.CHECODE_MODE = "web";
-    delete output.CHECODE_DESKTOP_WS_URL;
-  }
-
+  delete output.CHECODE_DESKTOP_WS_URL;
   if (isDesktopMode) {
     output.HOST = DESKTOP_DEV_LOOPBACK_HOST;
-    delete output.CHECODE_DESKTOP_WS_URL;
+  } else {
+    output.CHECODE_MODE = "web";
+    output.CHECODE_NO_BROWSER = browser === true ? "0" : "1";
   }
 
   return output;
@@ -696,7 +685,10 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
           yield* runRepoScript(
             "apps/server/scripts/migrate-dev-db.ts",
             ["--base-dir", input.worktreeHome, "--source", source],
-            input.env,
+            withCheDataHomeEnv(
+              input.env,
+              resolveConfiguredCheDataHomeEnv(yield* HostProcess.Environment),
+            ),
           );
         }
       }

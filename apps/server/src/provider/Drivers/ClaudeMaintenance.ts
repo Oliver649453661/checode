@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@cheche/contracts";
+import { readEnvironmentValue } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
   makePackageManagedProviderMaintenanceResolver,
@@ -53,7 +54,11 @@ const readUpdateChannel = Effect.fn("ClaudeMaintenance.readUpdateChannel")(funct
     platform === "darwin"
       ? "/Library/Application Support/ClaudeCode"
       : platform === "win32"
-        ? path.join(environment.PROGRAMFILES || "C:\\Program Files", "ClaudeCode")
+        ? path.join(
+            readEnvironmentValue(environment, "ProgramFiles", platform)?.trim() ||
+              "C:\\Program Files",
+            "ClaudeCode",
+          )
         : "/etc/claude-code";
   const dropInDirectory = path.join(managedDirectory, "managed-settings.d");
   const dropIns = yield* fs.readDirectory(dropInDirectory).pipe(Effect.orElseSucceed(() => []));

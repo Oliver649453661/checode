@@ -88,23 +88,10 @@ it.effect("sends the environment token only to glab's default host while probing
   ),
 );
 
-it.effect.each([
-  {
-    name: "without relying on host naming",
-    remoteUrl: "https://self-hosted.example.test/group/project.git",
-    host: "self-hosted.example.test",
-    stdout: `gitlab.com
-  x gitlab.com: API call failed: 401 Unauthorized
-  ! No token found
-self-hosted.example.test
-  ✓ Logged in to self-hosted.example.test as gitlab-user
-  ✓ Token found: ******
-`,
-    exitCode: 1,
-  },
-] as const)("claims a self-hosted remote glab is signed in to $name", (scenario) =>
+it.effect("claims a self-hosted remote glab is signed in to without relying on host naming", () =>
   Effect.gen(function* () {
-    const remote = parseGitRemoteHost(scenario.remoteUrl);
+    const remoteUrl = "https://self-hosted.example.test/group/project.git";
+    const remote = parseGitRemoteHost(remoteUrl);
     assert.ok(remote);
     const asked: Array<ReadonlyArray<string>> = [];
     const verdict = yield* refineUnknownRemoteProvider({
@@ -113,20 +100,29 @@ self-hosted.example.test
       context: {
         provider: unknownRemoteProvider(remote),
         remoteName: "origin",
-        remoteUrl: scenario.remoteUrl,
+        remoteUrl,
       },
       process: {
         run: ({ command, args }) => {
           asked.push([command, ...args]);
           return Effect.succeed(
-            processOutput(scenario.stdout, {
-              exitCode: ChildProcessSpawner.ExitCode(scenario.exitCode),
-            }),
+            processOutput(
+              `gitlab.com
+  x gitlab.com: API call failed: 401 Unauthorized
+  ! No token found
+self-hosted.example.test
+  ✓ Logged in to self-hosted.example.test as gitlab-user
+  ✓ Token found: ******
+`,
+              { exitCode: ChildProcessSpawner.ExitCode(1) },
+            ),
           );
         },
       },
     });
-    assert.deepStrictEqual(asked, [["glab", "auth", "status", "--hostname", scenario.host]]);
+    assert.deepStrictEqual(asked, [
+      ["glab", "auth", "status", "--hostname", "self-hosted.example.test"],
+    ]);
     assert.strictEqual(verdict.provider?.kind, "gitlab");
     assert.strictEqual(verdict.settled, true);
   }),

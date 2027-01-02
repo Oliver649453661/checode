@@ -348,4 +348,18 @@ describe("hosted thread links", () => {
       threadLinkRefs("https://app.checode.dev/threads/local/task.foo?prompt=go", local),
     ).toEqual([]);
   });
+
+  it("preserves outer scan state when replace re-enters replaceThreadLinks", () => {
+    const rewritten = replaceThreadLinks(
+      "<che-thread://v1/first> and <che-thread://v1/second>",
+      (link) => {
+        const nested = replaceThreadLinks(
+          "nested <che-thread://v1/inner>",
+          (inner) => `[${inner.threadId}]`,
+        );
+        return `(${link.threadId}:${nested})`;
+      },
+    );
+    expect(rewritten).toBe("(first:nested [inner]) and (second:nested [inner])");
+  });
 });

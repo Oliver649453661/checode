@@ -1,35 +1,20 @@
-import { EnvironmentId, ThreadId, ScheduledTaskId, type ScheduledTask } from "@cheche/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  ScheduledTaskId,
+  ThreadId,
+  type AuthSessionState,
+  type ScheduledTask,
+} from "@cheche/contracts";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ allowed: true, toggle: vi.fn(), run: vi.fn() }));
-vi.mock(import("../../state/session"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useEnvironmentScope: () => state.allowed,
-  readEnvironmentScope: () => state.allowed,
-}));
-vi.mock(import("@effect/atom-react"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useAtomValue: (() => state.allowed) as never,
-}));
-vi.mock(import("@tanstack/react-router"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useNavigate: () => vi.fn(),
-}));
-vi.mock(import("../../state/use-atom-command"), async (importOriginal) => {
-  const { serverEnvironment } = await import("../../state/server");
-  return {
-    ...(await importOriginal()),
-    useAtomCommand: ((command: unknown) =>
-      command === serverEnvironment.setScheduledTaskEnabled ? state.toggle : state.run) as never,
-  };
-});
-vi.mock(import("../../state/query"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useEnvironmentQuery: (() => ({ data: { tasks: [task] }, error: null })) as never,
-}));
-
 import { act, render as renderUi } from "../../../test/render";
+import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
+
 const environmentId = EnvironmentId.make("remote");
 const threadId = ThreadId.make("thread");
 const task = {
@@ -41,34 +26,42 @@ const task = {
   lastRunStatus: "never",
 } as ScheduledTask;
 
-async function setup() {
-  state.allowed = true;
-  state.toggle.mockReset().mockResolvedValue({ _tag: "Success" });
-  state.run.mockReset().mockResolvedValue({ _tag: "Success" });
+const sessionState = (allowed: boolean): AuthSessionState => ({
+  authenticated: true,
+  scopes: allowed ? [AuthOrchestrationOperateScope] : [],
+  auth: {
+    policy: "loopback-browser",
+    bootstrapMethods: ["one-time-token"],
+    sessionMethods: ["browser-session-cookie"],
+    sessionCookieName: "che_session",
+  },
+});
 
-  await using stack = new AsyncDisposableStack();
-  const screen = stack.use(await renderUi(null));
-  const container = screen.container;
-  async function renderPanel() {
-    await act(
-      async () =>
-        await screen.rerender(
-          <ThreadAutomationsPanel environmentId={environmentId} threadId={threadId} />,
-        ),
-    );
-  }
-
-  const byLabel = (label: string) =>
-    container.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
-
-  const environment = stack.move();
-  return { renderPanel, byLabel, [Symbol.asyncDispose]: () => environment.disposeAsync() };
-}
 it.each([true, false])("runs scheduled work only with task permission (%s)", async (allowed) => {
-  await using fixture = await setup();
-  const { renderPanel, byLabel } = fixture;
-  state.allowed = allowed;
-  await renderPanel();
-  await act(async () => byLabel("Run Daily review now").click());
-  expect(state.run).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  const sessionAtom = Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(
+    AsyncResult.success(sessionState(allowed)),
+  );
+  const tasksAtom = Atom.make(AsyncResult.success({ tasks: [task], timeZone: "UTC" }));
+  using _session = vi.spyOn(environmentSession, "sessionStateAtom").mockReturnValue(sessionAtom);
+  using _permission = vi
+    .spyOn(serverEnvironment.runScheduledTaskNow, "permissionAtom")
+    .mockReturnValue(Atom.make(allowed));
+  using _tasks = vi
+    .spyOn(serverEnvironment, "scheduledTasksLive")
+    .mockReturnValue(tasksAtom as never);
+  using _toggle = vi
+    .spyOn(serverEnvironment.setScheduledTaskEnabled, "run")
+    .mockReturnValue(Effect.void as never);
+  using run = vi
+    .spyOn(serverEnvironment.runScheduledTaskNow, "run")
+    .mockReturnValue(Effect.void as never);
+
+  await using screen = await renderUi(
+    <ThreadAutomationsPanel environmentId={environmentId} threadId={threadId} />,
+  );
+  const button = screen.container.querySelector<HTMLElement>(
+    '[aria-label="Run Daily review now"]',
+  )!;
+  await act(async () => button.click());
+  expect(run).toHaveBeenCalledTimes(allowed ? 1 : 0);
 });

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import { useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
+import { environmentThreadDetails } from "../../state/threads";
 import type { ScopedThreadRef, ServerProvider } from "@cheche/contracts";
 import { squashAtomCommandFailure } from "@cheche/client-runtime/state/runtime";
 import { CircleAlertIcon, FolderIcon, TerminalIcon } from "lucide-react";
@@ -124,6 +125,10 @@ function ForkDetails({
   const gt = useGT();
   const [error, setError] = useState("");
   const fork = useAtomCommand(terminalEnvironment.forkCodexTerminal);
+  const queued = useAtomValue(
+    environmentThreadDetails.queueWorkflowAtom(source),
+    (workflow) => workflow?.queuedRuns.length ?? null,
+  );
   const info = useAtomValue(
     terminalEnvironment.inspectCodexFork({
       environmentId: source.environmentId,
@@ -186,6 +191,25 @@ function ForkDetails({
                 <AlertDescription>{formatForkReason(info.value.reason, gt)}</AlertDescription>
               </Alert>
             )}
+            {queued !== 0 ? (
+              <Alert variant="warning">
+                <CircleAlertIcon />
+                <AlertTitle>
+                  <T>Queued messages stay in this chat</T>
+                </AlertTitle>
+                <AlertDescription>
+                  {queued === null
+                    ? gt`The queue could not be checked. Any queued messages may still run here and will not appear in the terminal copy.`
+                    : gt`${plural(
+                        { count: queued },
+                        {
+                          one: part`${{ count: queued }} queued message may still run here. It will not appear in the terminal copy.`,
+                          other: part`${{ count: queued }} queued messages may still run here. They will not appear in the terminal copy.`,
+                        },
+                      )}`}
+                </AlertDescription>
+              </Alert>
+            ) : null}
             {hasMetadata && (
               <dl className="space-y-2.5 rounded-xl border border-border/70 bg-muted/35 p-3.5 text-sm">
                 {accountLabel && (
@@ -224,7 +248,7 @@ function ForkDetails({
         </DialogClose>
         <DialogAction disabled={busy || !available} onClick={() => void handleOpenTerminal()}>
           {busy ? <Spinner /> : <TerminalIcon aria-hidden />}
-          {gt`Open terminal copy`}
+          {queued === 0 ? gt`Open terminal copy` : gt`Open without queued messages`}
         </DialogAction>
       </DialogFooter>
     </>

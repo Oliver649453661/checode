@@ -102,6 +102,7 @@ export class SecretRequests extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* ServerSecretStore.ServerSecretStore;
+  const privateFiles = yield* ServerSecretStore.privateFiles;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -318,17 +319,14 @@ const make = Effect.gen(function* () {
 
   const writeSecretFile = (dir: string, file: string, value: string) => {
     const partial = `${file}.partial`;
-    return fileSystem.makeDirectory(dir, { recursive: true, mode: 0o700 }).pipe(
-      Effect.andThen(fileSystem.chmod(dir, 0o700)),
+    return privateFiles.directory(dir).pipe(
       Effect.andThen(fileSystem.remove(partial, { force: true })),
-      // `wx` never follows or replaces an existing path.
       Effect.andThen(
-        fileSystem.writeFile(partial, new TextEncoder().encode(value), {
-          flag: "wx",
-          mode: 0o600,
-        }),
+        privateFiles.write(partial, new TextEncoder().encode(value)).pipe(
+          Effect.andThen(fileSystem.rename(partial, file)),
+          Effect.onError(() => fileSystem.remove(partial, { force: true }).pipe(Effect.ignore)),
+        ),
       ),
-      Effect.andThen(fileSystem.rename(partial, file)),
       Effect.mapError((cause) => new SecretRequestError({ reason: "store_failed", cause })),
     );
   };

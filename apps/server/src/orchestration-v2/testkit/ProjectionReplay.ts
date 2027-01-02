@@ -3,12 +3,14 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 
 export interface ProjectionReplayVerification {
   readonly valid: boolean;
@@ -52,6 +54,9 @@ export const layer: Layer.Layer<
     const sql = yield* SqlClient.SqlClient;
     const eventStore = yield* EventStore.EventStoreV2;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const turnItemPositions = Option.getOrUndefined(
+      yield* Effect.serviceOption(TurnItemPositionStore.TurnItemPositionStoreV2),
+    );
 
     const verify = Effect.gen(function* () {
       const expectedThreadRows = yield* sql<{ readonly thread_id: string }>`
@@ -121,6 +126,7 @@ export const layer: Layer.Layer<
           yield* sql`DELETE FROM orchestration_v2_projection_runs`;
           yield* sql`DELETE FROM orchestration_v2_projection_threads`;
           yield* sql`DELETE FROM orchestration_v2_turn_item_positions`;
+          yield* turnItemPositions?.invalidateAll?.() ?? Effect.void;
 
           const pageSize = 500;
           let lastSequence = 0;

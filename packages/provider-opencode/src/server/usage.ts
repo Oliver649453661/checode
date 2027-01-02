@@ -1,3 +1,4 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Uses nanosecond stat timestamps (mtimeNs/ctimeNs) for reliable snapshot caching.
 import * as NodeFSP from "node:fs/promises";
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
@@ -21,7 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import type { OpenCodeSettings } from "../settings.ts";
-import { openCodeHome } from "./home.ts";
+import { openCodeEnvironment, openCodeHome } from "./home.ts";
 
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -40,6 +41,22 @@ function text(value: unknown): string {
 // OpenCode provider IDs whose bare model IDs LiteLLM prices under its own prefix.
 const LITELLM_PREFIXES = new Map([["opencode-go", "opencode_go"]]);
 const OPENCODE_GATEWAYS = new Set(["opencode", "opencode-go"]);
+// Free gateway models whose IDs lack the usual `-free` suffix.
+const FREE_GATEWAY_MODELS = new Set(["opencode/big-pickle", "opencode-go/beam-contributor"]);
+// LiteLLM lists NVIDIA's vendor-namespaced IDs (z-ai/glm-5.3-flash) unpriced, so they take the
+// model maker's own rate; bare names are ambiguous across resellers.
+const NVIDIA_MAKER_PREFIXES = new Map([
+  ["minimaxai", "minimax"],
+  ["moonshotai", "moonshot"],
+  ["z-ai", "zai"],
+]);
+
+function nvidiaRateModel(model: string): string | undefined {
+  const slash = model.indexOf("/");
+  const maker = NVIDIA_MAKER_PREFIXES.get(model.slice(0, slash));
+  return slash === -1 || maker === undefined ? undefined : `${maker}${model.slice(slash)}`;
+}
+
 const OPENCODE_VARIANT_SUFFIX = /-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/;
 
 /** Effort-suffixed OpenCode usage rows bill at the underlying base model rate. */
@@ -93,13 +110,14 @@ function parseOpenCodeMessage(
   const id = fallback.id || text(message.id);
   const cost = message.cost;
   const prefix = LITELLM_PREFIXES.get(providerId);
-  const free = OPENCODE_GATEWAYS.has(providerId) && baseModel.endsWith("-free");
+  const free =
+    OPENCODE_GATEWAYS.has(providerId) &&
+    (baseModel.endsWith("-free") || FREE_GATEWAY_MODELS.has(`${providerId}/${baseModel}`));
   const rateModel =
     prefix !== undefined && !baseModel.includes("/")
       ? `${prefix}/${baseModel}`
-      : model !== baseModel
-        ? baseModel
-        : undefined;
+      : ((providerId === "nvidia" ? nvidiaRateModel(baseModel) : undefined) ??
+        (model === baseModel ? undefined : baseModel));
   return {
     provider: "opencode",
     timestampMs,
@@ -148,7 +166,7 @@ interface CachedRootScan {
 }
 
 const OPENCODE_CACHE_FILE_NAME = "usage-opencode-cache-v1.json";
-const OPENCODE_CACHE_VERSION = 2 as const;
+const OPENCODE_CACHE_VERSION = 3 as const;
 const OPENCODE_DB_NAME_PATTERN = /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/;
 const PERSIST_DEBOUNCE_MS = 2_000;
 
@@ -197,40 +215,44 @@ interface SerializedOpenCodeSnapshot {
   readonly r: readonly SerializedOpenCodeRecord[];
 }
 
-function encodeOpenCodeCache(snapshots: ReadonlyMap<string, CachedDatabaseSnapshot>): string {
-  const strings: string[] = [];
-  const indexes = new Map<string, number>();
-  const intern = (value: string) => {
-    let index = indexes.get(value);
-    if (index === undefined) {
-      index = strings.length;
-      strings.push(value);
-      indexes.set(value, index);
-    }
-    return index;
-  };
-  const databases: Record<string, SerializedOpenCodeSnapshot> = {};
-  for (const [dbPath, snapshot] of snapshots) {
-    databases[dbPath] = {
-      s: snapshot.fullStamp,
-      c: snapshot.coveredSinceMs,
-      ...(snapshot.missingTables ? { mt: true as const } : {}),
-      r: snapshot.records.map((record) => [
-        record.timestampMs,
-        intern(record.model),
-        record.rateModel === undefined ? null : intern(record.rateModel),
-        intern(record.sessionId),
-        record.totals.uncachedInputTokens,
-        record.totals.cachedInputTokens,
-        record.totals.cacheCreationTokens,
-        record.totals.outputTokens,
-        record.totals.reasoningTokens,
-        record.reportedCostUsd,
-        record.dedupeKey,
-      ]),
+function encodeOpenCodeCacheChunks(
+  snapshots: ReadonlyMap<string, CachedDatabaseSnapshot>,
+): Iterable<string> {
+  // Snapshot synchronously so concurrent scans cannot mutate dbSnapshotCache mid-write.
+  const entries = [...snapshots];
+  return (function* () {
+    const strings: string[] = [];
+    const indexes = new Map<string, number>();
+    const intern = (value: string) => {
+      let index = indexes.get(value);
+      if (index === undefined) indexes.set(value, (index = strings.push(value) - 1));
+      return index;
     };
-  }
-  return JSON.stringify({ version: OPENCODE_CACHE_VERSION, strings, databases });
+    yield '{"databases":{';
+    for (let i = 0; i < entries.length; i++) {
+      const [dbPath, snapshot] = entries[i]!;
+      const serialized: SerializedOpenCodeSnapshot = {
+        s: snapshot.fullStamp,
+        c: snapshot.coveredSinceMs,
+        ...(snapshot.missingTables ? { mt: true as const } : {}),
+        r: snapshot.records.map((record) => [
+          record.timestampMs,
+          intern(record.model),
+          record.rateModel === undefined ? null : intern(record.rateModel),
+          intern(record.sessionId),
+          record.totals.uncachedInputTokens,
+          record.totals.cachedInputTokens,
+          record.totals.cacheCreationTokens,
+          record.totals.outputTokens,
+          record.totals.reasoningTokens,
+          record.reportedCostUsd,
+          record.dedupeKey,
+        ]),
+      };
+      yield `${i === 0 ? "" : ","}${JSON.stringify(dbPath)}:${JSON.stringify(serialized)}`;
+    }
+    yield `},"version":${OPENCODE_CACHE_VERSION},"strings":${JSON.stringify(strings)}}`;
+  })();
 }
 
 const isFiniteNumber = (value: unknown): value is number =>
@@ -368,7 +390,7 @@ const schedulePersistForStateDir = Effect.fnUntraced(function* (stateDir: string
   const write = Effect.gen(function* () {
     if (!persistState.dirty) return;
     persistState.dirty = false;
-    yield* Effect.sync(() => encodeOpenCodeCache(dbSnapshotCache)).pipe(
+    yield* Effect.sync(() => encodeOpenCodeCacheChunks(dbSnapshotCache)).pipe(
       Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -805,13 +827,21 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
   if (!error) {
     const liveDbPaths = new Set(databases.map((name) => path.join(root, name)));
     const prefix = `${root}${path.sep}`;
-    for (const dbPath of dbSnapshotCache.keys()) {
-      if (!dbPath.startsWith(prefix)) continue;
+    const isStaleDirectDb = (dbPath: string) => {
+      if (!dbPath.startsWith(prefix) || liveDbPaths.has(dbPath)) return false;
       const name = dbPath.slice(prefix.length);
-      if (name.includes(path.sep) || !OPENCODE_DB_NAME_PATTERN.test(name)) continue;
-      if (!liveDbPaths.has(dbPath)) {
+      return !name.includes(path.sep) && OPENCODE_DB_NAME_PATTERN.test(name);
+    };
+    for (const dbPath of dbSnapshotCache.keys()) {
+      if (isStaleDirectDb(dbPath)) {
         dbSnapshotCache.delete(dbPath);
         snapshotChanged = true;
+      }
+    }
+    for (const rowKey of rowCache.keys()) {
+      const separator = rowKey.indexOf("\0");
+      if (isStaleDirectDb(separator === -1 ? rowKey : rowKey.slice(0, separator))) {
+        rowCache.delete(rowKey);
       }
     }
   }
@@ -849,8 +879,9 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
 }, scanLock.withPermit);
 
 const resolveOpenCodeDataDirs = Effect.fn("resolveOpenCodeDataDirs")(function* (
-  environment: NodeJS.ProcessEnv,
+  rawEnvironment: NodeJS.ProcessEnv,
 ) {
+  const environment = openCodeEnvironment(rawEnvironment, yield* HostProcess.Platform);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const homeDirectory = yield* openCodeHome(environment);
@@ -904,6 +935,18 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
         path: file.path,
         records: file.records.filter((record) => record.timestampMs >= windowStartMs),
       }));
+    const toScan = (
+      dir: string,
+      files: readonly { readonly path: string; readonly records: readonly UsageRecord[] }[] | null,
+      partial: boolean,
+      refreshing?: true,
+    ) => ({
+      dir,
+      files,
+      status: partial ? ("partial" as const) : ("ok" as const),
+      ...(partial ? { message: "Some OpenCode history could not be read." } : {}),
+      ...(refreshing ? { refreshing } : {}),
+    });
     const nowMs = yield* Clock.currentTimeMillis;
     return yield* Effect.forEach(
       roots,
@@ -917,26 +960,20 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
             cachedRoot.coveredSinceMs <= windowStartMs &&
             nowMs - cachedRoot.scannedAtMs <= maxStaleMs
           ) {
-            return {
+            return toScan(
               dir,
-              files: cachedRoot.missing && !cachedRoot.error ? null : filterFiles(cachedRoot.files),
-              status: cachedRoot.error ? ("partial" as const) : ("ok" as const),
-              ...(cachedRoot.error ? { message: "Some OpenCode history could not be read." } : {}),
-            };
+              cachedRoot.missing && !cachedRoot.error ? null : filterFiles(cachedRoot.files),
+              cachedRoot.error,
+            );
           }
           if (fromMemory === true) {
             if (cachedRoot !== undefined && cachedRoot.coveredSinceMs <= windowStartMs) {
-              const filtered =
-                cachedRoot.missing && !cachedRoot.error ? null : filterFiles(cachedRoot.files);
-              return {
+              return toScan(
                 dir,
-                files: filtered,
-                status: cachedRoot.error ? ("partial" as const) : ("ok" as const),
-                ...(cachedRoot.error
-                  ? { message: "Some OpenCode history could not be read." }
-                  : {}),
-                refreshing: true as const,
-              };
+                cachedRoot.missing && !cachedRoot.error ? null : filterFiles(cachedRoot.files),
+                cachedRoot.error,
+                true,
+              );
             }
             const prefix = `${dir}${path.sep}`;
             const diskFiles: Array<{
@@ -979,18 +1016,12 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
                   return true;
                 }),
               }));
-              const hasMissingTables = diskFiles.some((file) => file.missingTables);
-              if (dedupedFiles.some((file) => file.records.length > 0)) {
-                return {
-                  dir,
-                  files: dedupedFiles,
-                  status: hasMissingTables ? ("partial" as const) : ("ok" as const),
-                  ...(hasMissingTables
-                    ? { message: "Some OpenCode history could not be read." }
-                    : {}),
-                  refreshing: true as const,
-                };
-              }
+              return toScan(
+                dir,
+                dedupedFiles,
+                diskFiles.some((file) => file.missingTables),
+                true,
+              );
             }
           }
           const result = yield* readOpenCodeUsage(
@@ -999,12 +1030,7 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
             retentionCutoffMs,
             stateDir === undefined ? undefined : { stateDir },
           );
-          return {
-            dir,
-            files: result.missing && !result.error ? null : result.files,
-            status: result.error ? ("partial" as const) : ("ok" as const),
-            ...(result.error ? { message: "Some OpenCode history could not be read." } : {}),
-          };
+          return toScan(dir, result.missing && !result.error ? null : result.files, result.error);
         }),
       { concurrency: "unbounded" },
     );

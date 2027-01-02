@@ -5,8 +5,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
-import "culori/css";
-import { converter, parse } from "culori/fn";
+import { modeHsl, modeOklab, modeOklch, modeRgb, parse, useMode } from "culori/fn";
 import {
   BUILT_IN_THEMES,
   EMBER_THEME,
@@ -358,7 +357,7 @@ function environmentThemeDefinition(theme: EnvironmentTheme): ThemeDefinition {
  * card while "Use" resolved the built-in, and a published `dark.json` would
  * capture everyone whose stored preference is the stock `"dark"`.
  */
-export function publishedThemeDefinitions(
+function publishedThemeDefinitions(
   themes: ReadonlyArray<EnvironmentTheme>,
 ): ReadonlyArray<ThemeDefinition> {
   return themes
@@ -524,7 +523,10 @@ const THEME_DARK_FOREGROUND: ThemeRgbColor = { r: 36, g: 21, b: 35 };
 const THEME_WHITE_FOREGROUND: ThemeRgbColor = { r: 255, g: 255, b: 255 };
 const THEME_BLACK_FOREGROUND: ThemeRgbColor = { r: 0, g: 0, b: 0 };
 
-const convertToOklch = converter("oklch");
+useMode(modeRgb);
+useMode(modeHsl);
+useMode(modeOklab);
+const convertToOklch = useMode(modeOklch);
 
 function parseThemeColor(value: unknown): ParsedThemeColor | null {
   if (typeof value !== "string") return null;
@@ -559,7 +561,7 @@ function formatOklchThemeColor(color: ThemeOklch, alpha = 1): string {
   return alpha < 1 ? `oklch(${body} / ${formatThemeColorNumber(alpha, 4)})` : `oklch(${body})`;
 }
 
-export function toCanonicalThemeColor(value: unknown): string | null {
+function toCanonicalThemeColor(value: unknown): string | null {
   const parsed = parseThemeColor(value);
   return parsed ? formatOklchThemeColor(parsed.color, parsed.alpha) : null;
 }

@@ -6,35 +6,23 @@ import {
 } from "@cheche/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  resolveUsageAccess,
-  unansweredUsageAccessRequests,
-  usageAccessReadsLabel,
-} from "./usageAccess.ts";
-
-it("includes the account quota in the Antigravity consent explanation", () => {
-  expect(usageAccessReadsLabel("antigravity")).toBe(
-    "Conversation history, sign-in and account quota",
-  );
-  expect(usageAccessReadsLabel("claudeAgent")).toBe("Session history and sign-in");
-});
+import { resolveUsageAccess, unansweredUsageAccessRequests } from "./usageAccess.ts";
 
 describe("resolveUsageAccess", () => {
-  it.each(["offline"] as const)(
-    "reports %s connections without a session instead of keeping totals pending",
-    (connectionPhase) => {
-      expect(
-        resolveUsageAccess({ connectionPhase, session: null, hasSessionError: false }),
-      ).toEqual({
-        canReadDiagnostics: false,
-        isPending: false,
-        error: "This environment is not connected.",
-      });
-    },
-  );
+  it("reports offline connections without a session instead of keeping totals pending", () => {
+    expect(
+      resolveUsageAccess({ connectionPhase: "offline", session: null, hasSessionError: false }),
+    ).toEqual({
+      canReadDiagnostics: false,
+      isPending: false,
+      error: "This environment is not connected.",
+    });
+  });
 
-  it.each(["connected"] as const)("waits for a session check while %s", (connectionPhase) => {
-    expect(resolveUsageAccess({ connectionPhase, session: null, hasSessionError: false })).toEqual({
+  it("waits for a session check while connected", () => {
+    expect(
+      resolveUsageAccess({ connectionPhase: "connected", session: null, hasSessionError: false }),
+    ).toEqual({
       canReadDiagnostics: false,
       isPending: true,
       error: null,
@@ -42,27 +30,24 @@ describe("resolveUsageAccess", () => {
   });
 
   it("distinguishes a failed check from a resolved grant without diagnostics access", () => {
-    const denied = resolveUsageAccess({
-      connectionPhase: "connected",
-      session: {
-        authenticated: true,
-        scopes: [AuthOrchestrationReadScope],
-        auth: { serverUpdateScope: "environment:maintain" },
-      },
-      hasSessionError: false,
-    });
-    const failed = resolveUsageAccess({
-      connectionPhase: "connected",
-      session: null,
-      hasSessionError: true,
-    });
-
-    expect(denied).toEqual({
+    expect(
+      resolveUsageAccess({
+        connectionPhase: "connected",
+        session: {
+          authenticated: true,
+          scopes: [AuthOrchestrationReadScope],
+          auth: { serverUpdateScope: "environment:maintain" },
+        },
+        hasSessionError: false,
+      }),
+    ).toEqual({
       canReadDiagnostics: false,
       isPending: false,
       error: "This connection does not have access to diagnostics and usage.",
     });
-    expect(failed).toEqual({
+    expect(
+      resolveUsageAccess({ connectionPhase: "connected", session: null, hasSessionError: true }),
+    ).toEqual({
       canReadDiagnostics: false,
       isPending: false,
       error: "Could not check this connection's access to diagnostics and usage.",
@@ -89,15 +74,12 @@ describe("unansweredUsageAccessRequests", () => {
     { instanceId: custom, enabled: true },
   ];
 
-  it("asks about live agents that have no saved answer", () => {
+  it("asks about live agents that have no saved answer and drops answered ones", () => {
     expect(
       unansweredUsageAccessRequests({ canAnswer: true, summary, config: config({}, live) }).map(
         (entry) => entry.instanceId,
       ),
     ).toEqual([codex, custom]);
-  });
-
-  it("drops an agent answered since the summary was scanned", () => {
     const answered = config({ codex: { driver: "codex", usageAccess: "denied" } }, live);
     expect(
       unansweredUsageAccessRequests({ canAnswer: true, summary, config: answered }).map(

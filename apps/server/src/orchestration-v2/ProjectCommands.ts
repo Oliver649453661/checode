@@ -10,6 +10,7 @@ import {
   SCRIPT_RUN_COMMAND_PATTERN,
   type ThreadEnvMode,
 } from "@cheche/contracts";
+import { graphemeSegmenter } from "@cheche/shared/graphemes";
 import { countProjectMonogramGraphemes } from "@cheche/shared/projectMonogram";
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
@@ -108,7 +109,6 @@ export interface ProjectCommandState {
   readonly workspaceOwner: ProjectRow | undefined;
 }
 
-const monogramSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const isScriptRunCommand = Schema.is(SCRIPT_RUN_COMMAND_PATTERN);
 
 /** Read state and commit the planned event under the project lock. */
@@ -198,7 +198,7 @@ export function planProjectCommand(input: {
       if (project === undefined) return missingProject();
       if (
         command.projectIcon?.kind === "monogram" &&
-        countProjectMonogramGraphemes(command.projectIcon.text, monogramSegmenter) > 2
+        countProjectMonogramGraphemes(command.projectIcon.text, graphemeSegmenter()) > 2
       ) {
         return invariant("Project monograms must contain at most two characters.");
       }

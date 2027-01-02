@@ -25,7 +25,6 @@ import { Linking, Platform } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { m as resolveMessage } from "../../i18n/messages";
 
-import { AppText as Text } from "../../components/ui/AppText";
 import {
   createEnvironmentCommand,
   isAtomCommandInterrupted,
@@ -49,6 +48,7 @@ import {
   getAgentAwarenessRegistrationStatus,
   refreshAgentAwarenessRegistration,
   subscribeAgentAwarenessRegistrationStatus,
+  updateAgentAwarenessRegistrationPreferences,
 } from "../agent-awareness/remoteRegistration";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import {
@@ -61,6 +61,7 @@ import { hasCloudPublicConfig, resolveRelayClerkTokenOptions } from "../cloud/pu
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import { runtime } from "../../lib/runtime";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
@@ -188,23 +189,112 @@ function useNotificationsReady(): boolean {
 }
 
 export function SettingsNotificationsRouteScreen() {
-  const gt = useGT();
   if (!hasCloudPublicConfig()) {
-    return (
-      <SettingsScreen title={gt`Notifications`}>
-        <ScrollView
-          contentInsetAdjustmentBehavior="automatic"
-          contentContainerClassName="px-5 pt-4"
-        >
-          <Text className="text-base text-foreground-muted">
-            {gt`Notifications require ${{ product: "Cheche Connect" }} in this app build.`}
-          </Text>
-        </ScrollView>
-      </SettingsScreen>
-    );
+    return <LocalSettingsNotificationsRouteScreen />;
   }
 
   return <ConfiguredSettingsNotificationsRouteScreen />;
+}
+
+function LocalSettingsNotificationsRouteScreen() {
+  const gt = useGT();
+  const insets = useSafeAreaInsets();
+  const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const notificationStatus = useAtomValue(notificationStatusAtom);
+  const setNotificationStatus = useAtomSet(notificationStatusAtom);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const [saving, setSaving] = useState(false);
+  const preferencesReady = AsyncResult.isSuccess(preferencesResult) && !preferencesResult.waiting;
+  const localNotificationsEnabled =
+    AsyncResult.isSuccess(preferencesResult) &&
+    preferencesResult.value.localNotificationsEnabled !== false;
+  const notificationsOnlyWhenNeeded =
+    AsyncResult.isSuccess(preferencesResult) &&
+    preferencesResult.value.notificationsOnlyWhenNeeded === true;
+
+  const handleLocalNotificationsChange = async (enabled: boolean) => {
+    setSaving(true);
+    if (enabled) {
+      const result = await settleAsyncResult(() =>
+        runtime.runPromiseExit(requestAgentNotificationPermission),
+      );
+      if (result._tag === "Failure") {
+        setSaving(false);
+        if (!isAtomCommandInterrupted(result)) {
+          const error = squashAtomCommandFailure(result);
+          Dialog.alert(
+            gt`Notifications unavailable`,
+            error instanceof Error
+              ? (errorDisplayMessage(error, resolveMessage) ?? error.message)
+              : gt`Could not request notification permission.`,
+          );
+        }
+        return;
+      }
+      if (result.value.type !== "granted") {
+        setSaving(false);
+        setNotificationStatus(result.value.type === "unsupported" ? "unsupported" : "disabled");
+        if (result.value.type === "denied" && !result.value.canAskAgain) {
+          Dialog.alert(
+            gt`Notifications disabled`,
+            gt`Notifications were denied for this app. Open Settings to enable them.`,
+            [
+              { text: gt`Cancel`, style: "cancel" },
+              { text: gt`Open Settings`, onPress: () => void Linking.openSettings() },
+            ],
+          );
+        }
+        return;
+      }
+      setNotificationStatus("enabled");
+    }
+    await savePreferences({ localNotificationsEnabled: enabled });
+    setSaving(false);
+  };
+
+  const handleOnlyWhenNeededChange = async (value: boolean) => {
+    setSaving(true);
+    await savePreferences({ notificationsOnlyWhenNeeded: value });
+    setSaving(false);
+  };
+
+  return (
+    <SettingsScreen title={gt`Notifications`}>
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        showsVerticalScrollIndicator={false}
+        className="flex-1"
+        contentContainerClassName="gap-6 px-5 pt-4"
+        contentContainerStyle={{
+          paddingBottom: Math.max(insets.bottom, 18) + 18,
+        }}
+      >
+        <SettingsSection title={gt`Agent activity`}>
+          <SettingsSwitchRow
+            icon="bell.badge"
+            label={gt`Device Notifications`}
+            subtitle={gt`Local alerts while connected to your machines over LAN or tailnet.`}
+            disabled={
+              !preferencesReady ||
+              saving ||
+              notificationStatus === "checking" ||
+              notificationStatus === "unsupported"
+            }
+            value={notificationStatus === "enabled" && localNotificationsEnabled}
+            onValueChange={(enabled) => void handleLocalNotificationsChange(enabled)}
+          />
+          <SettingsSwitchRow
+            icon="person.badge.clock"
+            label={gt`Only when a thread needs you`}
+            subtitle={gt`Approvals, questions and failures. Finished turns stay quiet.`}
+            disabled={!preferencesReady || saving}
+            value={notificationsOnlyWhenNeeded}
+            onValueChange={(value) => void handleOnlyWhenNeededChange(value)}
+          />
+        </SettingsSection>
+      </ScrollView>
+    </SettingsScreen>
+  );
 }
 
 function ConfiguredSettingsNotificationsRouteScreen() {
@@ -245,6 +335,12 @@ function ConfiguredSettingsNotificationsRouteScreen() {
   const liveActivitiesPreferenceEnabled = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.liveActivitiesEnabled !== false
     : true;
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const [savingOnlyWhenNeeded, setSavingOnlyWhenNeeded] = useState(false);
+  const preferencesReady = AsyncResult.isSuccess(preferencesResult) && !preferencesResult.waiting;
+  const notificationsOnlyWhenNeeded =
+    AsyncResult.isSuccess(preferencesResult) &&
+    preferencesResult.value.notificationsOnlyWhenNeeded === true;
   const canClearLiveActivitiesPreference =
     AsyncResult.isSuccess(preferencesResult) &&
     preferencesResult.value.liveActivitiesEnabled !== false;
@@ -305,6 +401,23 @@ function ConfiguredSettingsNotificationsRouteScreen() {
         { text: gt`Open Settings`, onPress: () => void Linking.openSettings() },
       ],
     );
+  };
+
+  const handleOnlyWhenNeededChange = async (value: boolean) => {
+    setSavingOnlyWhenNeeded(true);
+    const saved = await savePreferences({ notificationsOnlyWhenNeeded: value });
+    if (saved._tag === "Success") {
+      const registered = await runtime.runPromiseExit(
+        updateAgentAwarenessRegistrationPreferences({ notificationsOnlyWhenNeeded: value }),
+      );
+      if (Exit.isFailure(registered) && !Cause.hasInterruptsOnly(registered.cause)) {
+        Dialog.alert(
+          gt`Couldn't update notifications`,
+          gt`Your choice is saved, but this device could not reach ${{ product: "Cheche Connect" }}. It will apply the next time you open the app.`,
+        );
+      }
+    }
+    setSavingOnlyWhenNeeded(false);
   };
 
   const promptSignIn = () => {
@@ -561,6 +674,19 @@ function ConfiguredSettingsNotificationsRouteScreen() {
               agentAwarenessPushAvailable && notificationStatus === "enabled" && notificationsReady
             }
             onValueChange={handleDeviceNotificationsChange}
+          />
+          <SettingsSwitchRow
+            icon="person.badge.clock"
+            label={gt`Only when a thread needs you`}
+            subtitle={gt`Approvals, questions and failures. Finished turns stay quiet.`}
+            disabled={
+              !agentAwarenessPlatform.supported ||
+              !agentAwarenessPushAvailable ||
+              !preferencesReady ||
+              savingOnlyWhenNeeded
+            }
+            value={notificationsOnlyWhenNeeded}
+            onValueChange={(value) => void handleOnlyWhenNeededChange(value)}
           />
           <SettingsSwitchRow
             disabled={

@@ -1,11 +1,12 @@
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import { T, useGT, useLocale, Var } from "gt-react-native";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { useNavigation } from "@react-navigation/native";
+import { useIsFocused, useNavigation } from "@react-navigation/native";
 import {
   cancelEnvironmentSpeechModelDownload,
   installEnvironmentSpeechModel,
   selectEnvironmentSpeechModel,
+  unloadEnvironmentSpeechModel,
 } from "@cheche/client-runtime/voice-input";
 import {
   AuthSettingsWriteScope,
@@ -27,7 +28,9 @@ import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
 import { ListRow } from "../../components/ui/ListRow";
 import { Progress } from "../../components/ui/Progress";
 import { formatBytes } from "@cheche/shared/formatBytes";
+import { useAppActive } from "../../lib/appState";
 import { useEnvironmentScope } from "../../state/session";
+import { SettingsSection } from "./components/SettingsSection";
 import {
   runSpeech,
   voiceConnectionAtom,
@@ -43,7 +46,8 @@ export function useVoiceModels(environmentId: EnvironmentId, label: string) {
   const connection = useAtomValue(voiceConnectionAtom(environmentId));
   const statusAtom = voiceSpeechStatusAtom(environmentId);
   const modelsAtom = voiceSpeechModelsAtom(environmentId);
-  const status = AsyncResult.getOrElse(useAtomValue(statusAtom), () => null);
+  const statusResult = useAtomValue(statusAtom);
+  const status = AsyncResult.getOrElse(statusResult, () => null);
   const modelsResult = useAtomValue(modelsAtom);
   const refreshStatus = useAtomRefresh(statusAtom);
   const refreshModels = useAtomRefresh(modelsAtom);
@@ -53,13 +57,16 @@ export function useVoiceModels(environmentId: EnvironmentId, label: string) {
 
   const models = AsyncResult.getOrElse(modelsResult, () => null)?.models ?? [];
   const downloading = requested !== null || models.some(isDownloading);
+  const isFocused = useIsFocused();
+  const appActive = useAppActive();
 
-  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- polls the environment's download progress while one runs
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- polls the environment's download progress only while focused and foregrounded
   useEffect(() => {
-    if (!downloading) return;
+    if (!downloading || !isFocused || !appActive) return;
+    refreshModels();
     const timer = setInterval(refreshModels, 1_000);
     return () => clearInterval(timer);
-  }, [downloading, refreshModels]);
+  }, [downloading, isFocused, appActive, refreshModels]);
 
   const run = async (title: string, work: () => Promise<unknown>, downloadId?: string) => {
     if (downloadId) setRequested(downloadId);
@@ -112,6 +119,14 @@ export function useVoiceModels(environmentId: EnvironmentId, label: string) {
       if (!ready) return;
       void run(gt`Could not cancel the download`, () =>
         runSpeech(cancelEnvironmentSpeechModelDownload(connection, model.id)),
+      );
+    },
+    refreshStatus,
+    statusWaiting: statusResult.waiting,
+    unload: () => {
+      if (!ready) return;
+      void run(gt`Could not unload the model`, () =>
+        runSpeech(unloadEnvironmentSpeechModel(connection)),
       );
     },
   };
@@ -288,6 +303,47 @@ export function VoiceModelRow(props: {
 }
 
 /** The environment's local-model method: chosen by its mark, opens the model list. */
+/** Frees the environment's loaded model on demand; it stays installed and reloads on next use. */
+export function ModelMemorySection(props: {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}) {
+  const gt = useGT();
+  const voice = useVoiceModels(props.environmentId, props.label);
+  const focused = useIsFocused();
+  const appActive = useAppActive();
+  const { status, refreshStatus, statusWaiting } = voice;
+  const disabled = !voice.canManage || voice.busy || voice.downloading;
+  const loadState = status?.supported ? status.modelLoadState : undefined;
+  const tracked = status?.supported === true && status.modelLoadState !== undefined;
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- model memory changes on the environment while this screen is open and foregrounded
+  useEffect(() => {
+    if (!tracked || disabled || !focused || !appActive || statusWaiting) return;
+    // Wait for each request to finish: refreshing cancels a pending one.
+    const timer = setTimeout(refreshStatus, 1_000);
+    return () => clearTimeout(timer);
+  }, [tracked, disabled, focused, appActive, statusWaiting, refreshStatus]);
+  if (!voice.connection || !tracked) return null;
+  return (
+    <SettingsSection title={gt`Model memory`}>
+      <ListActionRow
+        icon="brain"
+        label={gt`Unload now`}
+        description={
+          loadState === "busy"
+            ? gt`The speech engine is busy.`
+            : loadState === "unloaded"
+              ? gt`No speech model is loaded.`
+              : gt`The model reloads the next time you transcribe.`
+        }
+        loading={voice.busy}
+        disabled={disabled || loadState !== "loaded"}
+        onPress={voice.unload}
+      />
+    </SettingsSection>
+  );
+}
+
 export function LocalModelChoice(props: {
   readonly environmentId: EnvironmentId;
   readonly label: string;

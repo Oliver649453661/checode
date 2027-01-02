@@ -144,21 +144,14 @@ describe("provider workspace snapshot refresh atom", () => {
     | null
     | Promise<ReadonlyArray<ServerProvider> | null>;
 
-  function setup(
-    initialProviders: ReadonlyArray<ServerProvider>,
-    initialResponses?: Response[],
-    // The client drops a reply whose provider changed while it was in flight.
-    options?: { readonly droppedReplies?: number },
-  ) {
-    let droppedReplies = options?.droppedReplies ?? 0;
+  function setup(initialProviders: ReadonlyArray<ServerProvider>, initialResponses?: Response[]) {
     const providersAtom = Atom.make<ReadonlyArray<ServerProvider> | null>(initialProviders);
     const responses: Response[] = [...(initialResponses ?? [])];
     const run = vi.fn(() =>
       Effect.promise(async () => (responses.shift() ?? (() => null))()).pipe(
         Effect.flatMap((providers) => {
           if (providers === null) return Effect.fail("offline");
-          if (droppedReplies > 0) droppedReplies -= 1;
-          else registry.set(providersAtom, providers);
+          registry.set(providersAtom, providers);
           return Effect.succeed({ providers });
         }),
       ),

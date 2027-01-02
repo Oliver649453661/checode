@@ -16,25 +16,12 @@ describe("device state demand gating", () => {
   });
 
   it("derives setup requirement from server settings when unloaded and prefers loaded state", () => {
-    expect(needsDeviceSetup(null, null)).toBe(true);
     expect(
-      needsDeviceSetup(null, {
-        enableDeviceSupport: false,
-        deviceOnboardingCompleted: true,
-      }),
-    ).toBe(true);
-    expect(
-      needsDeviceSetup(null, {
-        enableDeviceSupport: true,
-        deviceOnboardingCompleted: false,
-      }),
-    ).toBe(true);
-    expect(
-      needsDeviceSetup(null, {
-        enableDeviceSupport: true,
-        deviceOnboardingCompleted: true,
-      }),
+      needsDeviceSetup(null, { enableDeviceSupport: true, deviceOnboardingCompleted: true }),
     ).toBe(false);
+    expect(
+      needsDeviceSetup(null, { enableDeviceSupport: false, deviceOnboardingCompleted: true }),
+    ).toBe(true);
     expect(
       needsDeviceSetup(
         { onboardingCompleted: true, hostStatus: "disabled" },

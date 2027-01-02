@@ -228,7 +228,7 @@ const annotateRelayEdgeLocation = Effect.gen(function* () {
 });
 
 // The method-named server span is created below; this wrapper must not add another span.
-const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
+export const traceRelayHttpRequest = Effect.fnUntraced(function* <E, R>(
   httpEffect: Effect.Effect<
     HttpServerResponse.HttpServerResponse,
     E,
@@ -281,6 +281,10 @@ const layerWebhookHeaderRedaction = Layer.effect(
   ]),
 );
 
+export const layerRelayHttpRedaction = layerWebhookHeaderRedaction.pipe(
+  Layer.provide(HttpObservability.layer),
+);
+
 export const traceRelayHttpRequestWith = <E, R, LayerError, LayerRequirements>(
   httpEffect: Effect.Effect<
     HttpServerResponse.HttpServerResponse,
@@ -290,12 +294,7 @@ export const traceRelayHttpRequestWith = <E, R, LayerError, LayerRequirements>(
   tracerLayer: Layer.Layer<never, LayerError, LayerRequirements>,
 ) =>
   traceRelayHttpRequest(httpEffect).pipe(
-    Effect.provide(
-      Layer.merge(
-        tracerLayer,
-        layerWebhookHeaderRedaction.pipe(Layer.provide(HttpObservability.layer)),
-      ),
-    ),
+    Effect.provide(Layer.merge(tracerLayer, layerRelayHttpRedaction)),
   );
 
 export const withoutCapturedParentSpan = <A, E, R>(

@@ -29,20 +29,13 @@ const citation = {
 const promptBefore = `See ${serializeAssistantCitation(citation)} `;
 
 function Composer({
-  question,
   editorRef,
-  disabled = false,
-  send = "clears",
   initialPrompt = promptBefore,
 }: {
-  question: boolean;
   editorRef: React.RefObject<ComposerPromptEditorHandle | null>;
-  disabled?: boolean;
-  send?: "clears" | "blocked" | "refusedLater";
   initialPrompt?: string;
 }) {
   const [prompt, setPrompt] = useState(initialPrompt);
-  const [answer, setAnswer] = useState("");
   return (
     <>
       <div data-assistant-citation-viewport="">
@@ -54,22 +47,21 @@ function Composer({
           hello world
         </p>
       </div>
-      <output data-prompt={prompt} data-answer={answer} />
+      <output data-prompt={prompt} />
       <ComposerPromptEditor
         editorRef={editorRef}
-        value={question ? answer : prompt}
+        value={prompt}
         cursor={0}
         contextRecords={new Map()}
         skills={[]}
-        disabled={disabled}
+        disabled={false}
         placeholder=""
-        onChange={(next) => (question ? setAnswer(next) : setPrompt(next))}
+        onChange={(next) => setPrompt(next)}
         onCitationDraftSave={(replacedValue, savedValue) => {
           if (replacedValue === prompt) setPrompt(savedValue);
         }}
         onCitationSubmitAndSend={() => {
-          if (send === "blocked") return false;
-          if (send === "clears") setPrompt("");
+          setPrompt("");
           return true;
         }}
         onPaste={() => {}}
@@ -80,7 +72,7 @@ function Composer({
 
 it("clears the sent prompt when an empty citation comment sends it", async () => {
   const editorRef = createRef<ComposerPromptEditorHandle>();
-  await using screen = await render(<Composer question={false} editorRef={editorRef} />);
+  await using screen = await render(<Composer editorRef={editorRef} />);
 
   const sourceAnchor = findAssistantCitationSourceAnchor(document, citation);
   if (!sourceAnchor) throw new Error("Citation source did not resolve");
@@ -106,7 +98,7 @@ it("keeps the following word whole when typing after a citation saved mid-text",
   const editorRef = createRef<ComposerPromptEditorHandle>();
   const promptMidText = `See ${serializeAssistantCitation(citation)} world`;
   await using screen = await render(
-    <Composer question={false} editorRef={editorRef} initialPrompt={promptMidText} />,
+    <Composer editorRef={editorRef} initialPrompt={promptMidText} />,
   );
 
   const sourceAnchor = findAssistantCitationSourceAnchor(document, citation);

@@ -108,29 +108,141 @@ function makeHarness(options: Harness = {}) {
           new Response("ok", { status: 200, headers: { "content-type": "text/plain" } }),
         ),
       ));
+  const links = (options.links ?? [managedLink]).map((link) => ({ ...link }));
+  const allocations =
+    options.allocation === undefined
+      ? [readyAllocation]
+      : options.allocation === null
+        ? []
+        : [options.allocation];
   const layerForwarder = HookForwarder.layer.pipe(
     Layer.provideMerge(HeldHooks.layer),
     Layer.provide(CloudMintSigner.layer),
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(RelayConfiguration.RelayConfiguration, settings),
-        Layer.mock(EnvironmentLinks.EnvironmentLinks, {
-          findActiveManagedForEnvironment: (input) =>
-            Effect.succeed(
-              (options.links ?? [managedLink]).filter(
-                (link) =>
-                  link.environmentId === input.environmentId &&
-                  (input.userId === undefined || link.userId === input.userId),
+        Layer.succeed(
+          EnvironmentLinks.EnvironmentLinks,
+          EnvironmentLinks.EnvironmentLinks.of({
+            upsert: (input) =>
+              Effect.sync(() => {
+                links.push({
+                  userId: input.userId,
+                  environmentId: input.proof.environmentId as never,
+                  label: input.proof.descriptor.label,
+                  endpoint: input.endpoint as typeof managedLink.endpoint,
+                  environmentPublicKey: input.proof.environmentPublicKey,
+                  linkedAt: "2026-05-25T00:00:00.000Z",
+                  holdWebhooksWhileOffline: false,
+                });
+              }),
+            listDeliveryUsersForEnvironment: ({ environmentId: id, environmentPublicKey }) =>
+              Effect.succeed(
+                links
+                  .filter(
+                    (link) =>
+                      link.environmentId === id &&
+                      link.environmentPublicKey === environmentPublicKey,
+                  )
+                  .map((link) => ({
+                    userId: link.userId,
+                    notificationsEnabled: true,
+                    liveActivitiesEnabled: true,
+                  })),
               ),
-            ),
-        }),
-        Layer.mock(ManagedEndpointAllocations.ManagedEndpointAllocations, {
-          getByTunnelName: (tunnelName) => {
-            const allocation =
-              options.allocation === undefined ? readyAllocation : options.allocation;
-            return Effect.succeed(allocation?.tunnelName === tunnelName ? allocation : null);
-          },
-        }),
+            listForUser: ({ userId }) =>
+              Effect.succeed(links.filter((link) => link.userId === userId)),
+            getForUser: ({ userId, environmentId: id }) =>
+              Effect.succeed(
+                links.find((link) => link.userId === userId && link.environmentId === id) ?? null,
+              ),
+            findActiveManagedForEnvironment: (input) =>
+              Effect.succeed(
+                links.filter(
+                  (link) =>
+                    link.environmentId === input.environmentId &&
+                    (input.userId === undefined || link.userId === input.userId) &&
+                    (input.environmentPublicKey === undefined ||
+                      link.environmentPublicKey === input.environmentPublicKey),
+                ),
+              ),
+            setHoldWebhooksWhileOffline: (input) =>
+              Effect.sync(() => {
+                for (const link of links) {
+                  if (
+                    link.environmentId === input.environmentId &&
+                    link.environmentPublicKey === input.environmentPublicKey
+                  ) {
+                    link.holdWebhooksWhileOffline = input.holdWebhooksWhileOffline;
+                  }
+                }
+              }),
+            updateLiveActivityPreference: (input) =>
+              Effect.succeed(
+                links.some(
+                  (link) =>
+                    link.userId === input.userId &&
+                    link.environmentId === input.environmentId &&
+                    link.environmentPublicKey === input.environmentPublicKey,
+                ),
+              ),
+            revokeForUser: ({ userId, environmentId: id }) =>
+              Effect.sync(() => {
+                const index = links.findIndex(
+                  (link) => link.userId === userId && link.environmentId === id,
+                );
+                if (index === -1) return false;
+                links.splice(index, 1);
+                return true;
+              }),
+          }),
+        ),
+        Layer.succeed(
+          ManagedEndpointAllocations.ManagedEndpointAllocations,
+          ManagedEndpointAllocations.ManagedEndpointAllocations.of({
+            get: (input) =>
+              Effect.succeed(
+                allocations.find(
+                  (allocation) =>
+                    allocation.userId === input.userId &&
+                    allocation.environmentId === input.environmentId,
+                ) ?? null,
+              ),
+            getByTunnelName: (tunnelName) =>
+              Effect.succeed(
+                allocations.find((allocation) => allocation.tunnelName === tunnelName) ?? null,
+              ),
+            reserve: (input) =>
+              Effect.sync(() => {
+                const created: ManagedEndpointAllocations.ManagedEndpointAllocation = {
+                  ...input,
+                  tunnelId: null,
+                  dnsRecordId: null,
+                  readyAt: null,
+                  origin: null,
+                  updatedAt: "2026-05-25T00:00:00.000Z",
+                  generation: 0,
+                  tunnelReleasedAt: null,
+                };
+                allocations.push(created);
+                return created;
+              }),
+            recordTunnel: () => Effect.succeed(null),
+            recordDns: () => Effect.succeed(null),
+            markReady: () => Effect.succeed(false),
+            enableRecovery: () => Effect.succeed(false),
+            listByTunnelNames: (tunnelNames) =>
+              Effect.succeed(
+                allocations
+                  .filter((allocation) => tunnelNames.includes(allocation.tunnelName))
+                  .map((allocation) => ({ ...allocation, recoveryEnabled: false })),
+              ),
+            claimRelease: () => Effect.succeed(null),
+            withClaimedTunnel: () => Effect.succeedNone,
+            claimDeprovision: () => Effect.succeed(null),
+            removeClaimed: () => Effect.succeed(false),
+          }),
+        ),
         Layer.succeed(
           HttpClient.HttpClient,
           HttpClient.make((request) => {
@@ -138,14 +250,22 @@ function makeHarness(options: Harness = {}) {
             return execute(request);
           }),
         ),
-        Layer.mock(HookInbox.HookInbox, {
-          hold: ({ hook, baseUrl }) =>
-            Effect.sync(() => {
-              if (held.length >= (options.inboxCapacity ?? Infinity)) return false;
-              held.push({ ...hook, baseUrl });
-              return true;
-            }),
-        }),
+        Layer.succeed(
+          HookInbox.HookInbox,
+          HookInbox.HookInbox.of({
+            hold: ({ hook, baseUrl }) =>
+              Effect.sync(() => {
+                if (held.length >= (options.inboxCapacity ?? Infinity)) return false;
+                held.push({ ...hook, baseUrl });
+                return true;
+              }),
+            wake: () => Effect.sync(() => held.length > 0),
+            clear: () =>
+              Effect.sync(() => {
+                held.length = 0;
+              }),
+          }),
+        ),
         EffectNodeCrypto.layer,
         Layer.succeed(HookForwarder.HookRateLimiter, {
           allowHook: (key) =>

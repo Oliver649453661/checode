@@ -1,22 +1,19 @@
-import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@cheche/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+} from "@cheche/contracts";
 import type { AtomCommandResult } from "@cheche/client-runtime/state/runtime";
-import { AsyncResult } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-
-const state = vi.hoisted(() => ({
-  startedTurn: null as ReturnType<typeof deferred<unknown>> | null,
-}));
-
-vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useOrchestrationCommand: (() => async (value: { readonly input: unknown }) => {
-    state.startedTurn?.resolve(value.input);
-    return AsyncResult.success(undefined);
-  }) as never,
-}));
 
 import { render } from "../../../test/render";
 import type { ComposerHandleRef } from "../../composerHandleContext";
+import { environmentSession } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
 import { useComposerResume } from "./useComposerResume";
 
 function deferred<T>() {
@@ -27,15 +24,22 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function setup() {
-  const startedTurn = deferred<unknown>();
-  state.startedTurn = startedTurn;
-  return { startedTurn };
-}
-
 const threadA = ThreadId.make("thread:a");
 const threadAModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
 const threadBModel = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" };
+
+const allowedSession = Atom.make(
+  AsyncResult.success({
+    authenticated: true,
+    scopes: [AuthOrchestrationOperateScope],
+    auth: {
+      policy: "loopback-browser",
+      bootstrapMethods: ["one-time-token"],
+      sessionMethods: ["browser-session-cookie"],
+      sessionCookieName: "che_session",
+    },
+  }),
+);
 
 function composerShowing(selectedModelSelection: typeof threadAModel) {
   return { getSendContext: () => ({ selectedModelSelection }) } as never;
@@ -73,7 +77,16 @@ function ResumeButton(props: {
 }
 
 it("continues on the resumed thread's model after the composer moves to another thread", async () => {
-  const { startedTurn } = setup();
+  const startedTurn = deferred<unknown>();
+  using _session = vi
+    .spyOn(environmentSession, "sessionStateAtom")
+    .mockReturnValue(allowedSession as never);
+  using _start = vi
+    .spyOn(threadEnvironment.startTurn, "run")
+    .mockImplementation((_registry, value) => {
+      startedTurn.resolve(value.input);
+      return Effect.succeed({} as never);
+    });
   const settingsPersisted = deferred<AtomCommandResult<void, unknown>>();
   // ChatView keeps one composer across thread routes, so its ref follows navigation.
   const composerRef: ComposerHandleRef = { current: composerShowing(threadAModel) };

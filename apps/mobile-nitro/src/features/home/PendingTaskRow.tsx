@@ -19,6 +19,7 @@ import { SwipeActions } from "../../ui/SwipeActions.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { alert, confirmAlert, showAlert } from "../../ui/uikit.ts";
 import { ProjectFavicon } from "../../ui/ProjectFavicon.tsx";
+import { ThreadJumpHintBadge } from "../keyboard/ThreadJumpHintBadge.tsx";
 import { ENVIRONMENT_MACHINE_SYMBOLS, themeRowStyles } from "./ThreadListRow.tsx";
 
 const TITLE_LINE_HEIGHT = 23;
@@ -45,7 +46,7 @@ async function confirmDelete(task: PendingTask): Promise<boolean> {
   }
 }
 
-async function openTask(task: PendingTask, environmentLabel: string | null) {
+export async function openPendingTask(task: PendingTask, environmentLabel: string | null) {
   if (task.failure !== undefined) {
     const index = await showAlert(mNow(msg("Could not start thread")), task.failure, [
       { title: mNow(msg("Cancel")), style: "cancel" },
@@ -119,6 +120,8 @@ export function PendingTaskRow(props: {
   readonly projectIconFallbacks: ReadonlyArray<EnvironmentProject> | undefined;
   /** On the split view's drawer surface: an inset rounded card, like the thread rows. */
   readonly sidebarPane?: boolean;
+  /** The thread jump shortcut, while its modifier is held. */
+  readonly jumpHint?: string | undefined;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -148,7 +151,7 @@ export function PendingTaskRow(props: {
   const titleInset = project === null ? 0 : PROJECT_ICON_SIZE + 8;
   const row = (
     <Pressable
-      onPress={() => void openTask(task, props.environmentLabel)}
+      onPress={() => void openPendingTask(task, props.environmentLabel)}
       style={sidebarPane ? rowStyles.sidebarBg : rowStyles.screenBg}
     >
       <View
@@ -238,6 +241,7 @@ export function PendingTaskRow(props: {
           </View>
         ) : null}
       </View>
+      {props.jumpHint ? <ThreadJumpHintBadge label={props.jumpHint} /> : null}
     </Pressable>
   );
 

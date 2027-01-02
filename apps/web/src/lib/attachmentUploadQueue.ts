@@ -14,7 +14,6 @@ import {
   createAttachmentUploadRegistry,
 } from "@cheche/client-runtime/state/attachment-uploads";
 import {
-  deletePendingAttachmentUpload,
   runAttachmentUploadCycle,
   verifyPersistedAttachmentUpload,
   type PersistedAttachmentVerification,
@@ -39,6 +38,7 @@ import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
+import { deletePendingUpload, registerDraftAttachmentsReleaser } from "./draftAttachmentCleanup";
 import { m } from "../i18n/messages";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
@@ -131,16 +131,6 @@ function stampDraftFileUpload(job: DraftFileOwner, attachmentId: string): void {
   useComposerDraftStore
     .getState()
     .setFileUpload(draftTarget, job.image.id, job.environmentId, attachmentId);
-}
-
-function deletePendingUpload(environmentId: EnvironmentId, attachmentId: string): void {
-  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-  deletePendingAttachmentUpload({
-    registry: appAtomRegistry,
-    remove: attachmentEnvironment.remove,
-    environmentId,
-    attachmentId,
-  });
 }
 
 function uploadBytes(input: {
@@ -689,3 +679,5 @@ export function releaseDraftAttachments(
     releaseDraftAttachment(attachment);
   }
 }
+
+registerDraftAttachmentsReleaser(releaseDraftAttachments);

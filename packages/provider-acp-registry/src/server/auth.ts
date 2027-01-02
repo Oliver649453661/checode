@@ -4,13 +4,11 @@ import {
   type ProviderInstanceId,
 } from "@cheche/contracts";
 import type { AcpRegistrySettings } from "../settings.ts";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as NodeUtil from "node:util";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -21,6 +19,8 @@ import type * as AcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as PtyAdapter from "@cheche/shared/PtyAdapter";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import * as ProviderAuthFlow from "@cheche/provider-core/server/providerAuthFlow";
 import { normalizeAcpRegistryAuthMethods, normalizeAcpRegistryWebUrl } from "./probe.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
@@ -108,7 +108,6 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
 }) {
   const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const random = yield* SecureRandom.SecureRandom;
   const pty = yield* Effect.serviceOption(PtyAdapter.PtyAdapter);
   const coordinator = yield* Effect.serviceOption(
     AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
@@ -132,32 +131,19 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
   const makeRuntime =
     options.makeRuntime ??
     ((spawn) =>
-      Effect.gen(function* () {
-        const context = yield* Layer.build(
-          AcpSessionRuntime.layer({
-            spawn,
-            cwd: options.cwd,
-            authenticateOnAuthRequired: false,
-            clientCapabilities: {
-              auth: { terminal: Option.isSome(pty) },
-              elicitation: { url: {} },
-              fs: { readTextFile: false, writeTextFile: false },
-              terminal: false,
-            },
-            clientInfo: { name: "che-code-provider-auth", version: "0.0.0" },
-          }).pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                Layer.succeed(SecureRandom.SecureRandom, random),
-              ),
-            ),
-          ),
-        );
-        return yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
-          Effect.provide(context),
-        );
+      AcpSessionRuntime.make({
+        spawn,
+        cwd: options.cwd,
+        authenticateOnAuthRequired: false,
+        clientCapabilities: {
+          auth: { terminal: Option.isSome(pty) },
+          elicitation: { url: {} },
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: { name: "che-code-provider-auth", version: "0.0.0" },
       }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.mapError((cause) =>
           failure("start", "Could not start the selected ACP agent.", cause),
         ),
@@ -238,6 +224,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       );
     const exited = yield* Deferred.make<number>();
     const output = yield* Queue.sliding<string>(64);
+    const platform = yield* HostProcess.Platform;
     const process = yield* pty.value
       .spawn({
         shell: resolved.spawn.command,
@@ -245,7 +232,11 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
         cwd: options.cwd,
         cols: 80,
         rows: 24,
-        env: { ...options.environment, ...resolved.spawn.env, ...method.env },
+        env: mergeEnvironmentVariables(
+          mergeEnvironmentVariables(options.environment, resolved.spawn.env, platform),
+          method.env,
+          platform,
+        ),
       })
       .pipe(
         Effect.mapError((cause) =>

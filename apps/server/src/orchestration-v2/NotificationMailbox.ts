@@ -4,7 +4,54 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
+  withMessageSenderNote,
 } from "@cheche/contracts";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import type { ProviderAdapterV2SessionRuntime } from "@cheche/provider-core/server/ProviderAdapter";
+
+export function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
+  return taskIds.length === 1
+    ? `Delegated task finished. Read the result with task_status ${JSON.stringify({ taskId: taskIds[0] })}`
+    : `Delegated tasks finished. Call task_status once per taskId in ${JSON.stringify(taskIds)}`;
+}
+
+function threadMessageReference(message: OrchestrationV2ConversationMessage): string {
+  const read = {
+    threadId: message.threadId,
+    itemId: IdAllocator.derive.userTurnItem({ messageId: message.id }),
+    maxCharsPerItem: 20_000,
+  };
+  return `Read the message with che_thread_read ${JSON.stringify(read)}`;
+}
+
+/**
+ * Another thread's message, unless it opens this thread: that one is the thread's task. Commands
+ * and skill mentions get no sender note and must reach the provider as sent.
+ */
+function isThreadMessage(message: OrchestrationV2ConversationMessage, opensThread: boolean) {
+  return (
+    !opensThread &&
+    message.createdBy === "agent" &&
+    (message.senderThreadId !== undefined || message.linkedSender !== undefined) &&
+    withMessageSenderNote(message, message.text) !== message.text
+  );
+}
+
+export function withMessageReferences(
+  message: OrchestrationV2ConversationMessage,
+  session: ProviderAdapterV2SessionRuntime,
+  opensThread: boolean,
+): OrchestrationV2ConversationMessage {
+  if (session.prefersMessageReferences !== true) return message;
+  if (message.delegatedCompletion !== undefined) {
+    return { ...message, text: delegatedCompletionText(message.delegatedCompletion.taskIds) };
+  }
+  if (!isThreadMessage(message, opensThread)) return message;
+  const text = threadMessageReference(message);
+  if (text.length >= message.text.length) return message;
+  const { context: _context, ...rest } = message;
+  return { ...rest, text };
+}
 
 /** A rewind retains the old run for history but retires its right to wake this thread. */
 export function openDelegatedCompletion(run: OrchestrationV2Run | undefined) {

@@ -161,7 +161,8 @@ function stopWithFailure(detail: string, actual?: unknown): void {
   writeStatus(failure);
   process.stderr.write(`ACP replay mismatch: ${JSON.stringify(failure)}\n`);
   process.exitCode = 1;
-  process.stdin.pause();
+  // A paused Windows pipe keeps the failed replay alive while its parent waits for exit.
+  process.stdin.destroy();
 }
 
 function send(message: JsonRpcMessage): void {

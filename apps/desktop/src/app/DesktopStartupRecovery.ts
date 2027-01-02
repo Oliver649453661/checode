@@ -224,7 +224,9 @@ export const listen: Effect.Effect<
       logDir: environment.logDir,
     });
     if ((yield* Ref.getAndSet(renderedHtmlRef, html)) === html) return;
-    void window.value.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    void Promise.resolve(
+      window.value.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`),
+    ).catch(() => undefined);
   });
 
   const runAction = Effect.fn("desktop.startupRecovery.runAction")(function* (

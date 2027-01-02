@@ -18,6 +18,7 @@ import expo.modules.kotlin.views.ExpoView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -50,7 +51,10 @@ class CheReviewDiffView(context: Context, appContext: AppContext) : ExpoView(con
   @Volatile private var rowsDecodeGeneration = 0
 
   @Volatile private var tokensDecodeGeneration = 0
+
+  @Volatile private var destroyed = false
   private val payloadDecodeExecutor = Executors.newSingleThreadExecutor()
+  private val pendingPatches = mutableMapOf<Any, (Boolean) -> Unit>()
   private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
   private val minimumFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity
   private val verticalScroller = OverScroller(context)
@@ -179,20 +183,32 @@ class CheReviewDiffView(context: Context, appContext: AppContext) : ExpoView(con
     applyPendingInitialScroll()
   }
 
+  private fun submitDecode(task: Runnable): Boolean {
+    if (destroyed || payloadDecodeExecutor.isShutdown) return false
+    return try {
+      payloadDecodeExecutor.execute(task)
+      true
+    } catch (_: RejectedExecutionException) {
+      false
+    }
+  }
+
   fun setRowsJson(value: String) {
     rowsDecodeGeneration += 1
     canvasView.setViewportEventsPaused(true)
     val generation = rowsDecodeGeneration
-    val isCancelled = { generation != rowsDecodeGeneration || Thread.currentThread().isInterrupted }
+    val isCancelled = {
+      destroyed || generation != rowsDecodeGeneration || Thread.currentThread().isInterrupted
+    }
     val prepareLayout = canvasView.prepareRows(isCancelled)
-    payloadDecodeExecutor.execute {
-      if (isCancelled()) return@execute
+    submitDecode {
+      if (isCancelled()) return@submitDecode
       val decodedRows = parseRows(value, isCancelled)
-      if (isCancelled()) return@execute
+      if (isCancelled()) return@submitDecode
       val codeLayouts = prepareLayout(decodedRows)
-      if (isCancelled()) return@execute
+      if (isCancelled()) return@submitDecode
       post {
-        if (generation != rowsDecodeGeneration) return@post
+        if (destroyed || generation != rowsDecodeGeneration) return@post
         canvasView.useCodeLayouts(codeLayouts)
         rows = decodedRows
         lastVisibleFileId = null
@@ -211,49 +227,67 @@ class CheReviewDiffView(context: Context, appContext: AppContext) : ExpoView(con
   fun setTokensJson(value: String) {
     tokensDecodeGeneration += 1
     val generation = tokensDecodeGeneration
-    payloadDecodeExecutor.execute {
-      if (generation != tokensDecodeGeneration ||
+    submitDecode {
+      if (destroyed || generation != tokensDecodeGeneration ||
         Thread.currentThread().isInterrupted
       ) {
-        return@execute
+        return@submitDecode
       }
       val decodedTokens = parseTokensObject(value)
       post {
-        if (generation != tokensDecodeGeneration) return@post
+        if (destroyed || generation != tokensDecodeGeneration) return@post
         canvasView.tokensByRowId = decodedTokens
       }
     }
   }
 
+  private fun finishPatch(request: Any, accepted: Boolean) {
+    val callback = synchronized(pendingPatches) { pendingPatches.remove(request) }
+    callback?.invoke(accepted)
+  }
+
   fun setTokensPatchJson(value: String, completion: (Boolean) -> Unit) {
+    // A queued decode can be dropped on shutdown, and a detached view can retain a post.
+    val request = Any()
+    synchronized(pendingPatches) { pendingPatches[request] = completion }
     val contentKey = contentResetKey
-    payloadDecodeExecutor.execute {
+    val submitted = submitDecode {
       try {
         val payload = JSONObject(value)
         val resetKey = payload.optString("resetKey")
         val decodedTokens = parseTokensObject(
           payload.optJSONObject("tokensByRowId") ?: JSONObject(),
         )
-        post {
-          if (contentKey != contentResetKey ||
-            (resetKey.isNotEmpty() && resetKey != tokensResetKey)
-          ) {
-            completion(false)
-            return@post
-          }
-          if (decodedTokens.isNotEmpty()) {
+        val posted = post {
+          val current = resetKey.isEmpty() || resetKey == tokensResetKey
+          val accepted = !destroyed && contentKey == contentResetKey && current
+          if (accepted && decodedTokens.isNotEmpty()) {
             canvasView.tokensByRowId = canvasView.tokensByRowId + decodedTokens
           }
-          completion(true)
+          finishPatch(request, accepted)
         }
+        if (!posted) finishPatch(request, false)
       } catch (_: Exception) {
-        post { completion(false) }
+        if (!post { finishPatch(request, false) }) finishPatch(request, false)
       }
     }
+    if (!submitted) finishPatch(request, false)
   }
 
   fun cleanup() {
+    destroyed = true
     payloadDecodeExecutor.shutdownNow()
+    val remaining = synchronized(pendingPatches) {
+      pendingPatches.values.toList().also { pendingPatches.clear() }
+    }
+    // Invoke outside the lock so a bridge callback can safely re-enter the view.
+    for (callback in remaining) {
+      try {
+        callback(false)
+      } catch (_: Exception) {
+        android.util.Log.w("CheReviewDiff", "Could not finish a cancelled token patch")
+      }
+    }
   }
 
   fun scrollToFile(fileId: String, animated: Boolean) {

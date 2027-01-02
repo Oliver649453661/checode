@@ -84,23 +84,20 @@ describe("resolveFirstRunDecision", () => {
 });
 
 describe("transitionFirstRunGateState", () => {
-  it.each([{ previous: "app", workspaceFresh: true, decision: "wizard" }] as const)(
-    "updates $previous to $decision when authoritative workspace evidence changes",
-    ({ previous, workspaceFresh, decision }) => {
-      const evidence = resolveFirstRunDecision({ ...freshWorkspace, workspaceFresh });
-      expect(
-        transitionFirstRunGateState(
-          { decision: previous, stalled: false },
-          { type: "evidence", decision: evidence.decision },
-        ),
-      ).toEqual({ decision, stalled: false });
-    },
-  );
+  it("updates app to wizard when authoritative workspace evidence changes", () => {
+    const evidence = resolveFirstRunDecision({ ...freshWorkspace, workspaceFresh: true });
+    expect(
+      transitionFirstRunGateState(
+        { decision: "app", stalled: false },
+        { type: "evidence", decision: evidence.decision },
+      ),
+    ).toEqual({ decision: "wizard", stalled: false });
+  });
 
   // regression: #19680 unchanged gate evidence must not produce a new state
-  it.each(["app"] as const)("preserves state identity for unchanged %s evidence", (decision) => {
-    const state = { decision, stalled: false };
-    expect(transitionFirstRunGateState(state, { type: "evidence", decision })).toBe(state);
+  it("preserves state identity for unchanged app evidence", () => {
+    const state = { decision: "app", stalled: false } as const;
+    expect(transitionFirstRunGateState(state, { type: "evidence", decision: "app" })).toBe(state);
   });
 });
 

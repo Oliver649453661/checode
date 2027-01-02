@@ -1,5 +1,5 @@
-import { msg } from "gt-i18n";
-import { translatableMessage } from "../errors/translatable.ts";
+import { mFallback, msg, type M } from "gt-i18n";
+import { errorDisplayMessage, translatableMessage } from "../errors/translatable.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
@@ -415,6 +415,14 @@ export function squashAtomCommandFailure(result: {
   return typeof squashed === "string" ? new Error(squashed) : squashed;
 }
 
+export function atomCommandFailureMessage(
+  result: { readonly cause: Cause.Cause<unknown> },
+  resolve: M = mFallback,
+): string {
+  const error = squashAtomCommandFailure(result);
+  return errorDisplayMessage(error, resolve) ?? String(error);
+}
+
 export async function settleAsyncResult<A, E>(
   execute: () => Promise<Exit.Exit<A, E>>,
 ): Promise<SettledAsyncResult<A, E>> {
@@ -670,6 +678,10 @@ type EnvironmentConnection = readonly [
   SupervisorConnectionState,
   Option.Option<RpcSession.RpcSession>,
 ];
+
+/** Reading with no failure to show. A retry after a failure is `waiting` too, but keeps its error. */
+export const isAwaitingAnswer = <A, E>(result: AsyncResult.AsyncResult<A, E>): boolean =>
+  result.waiting && !AsyncResult.isFailure(result);
 
 const connectionAtomsByRuntime = new WeakMap<
   object,

@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import type { DesktopCliCommandState } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -14,9 +15,19 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { msg } from "gt-i18n";
 
 import { pathSetup, readUserLoginShell } from "@cheche/shared/shell";
+import { windowsPowerShellPath } from "@cheche/shared/windowsSystem";
 
+import { m } from "../i18n/messages.ts";
+import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
+import {
+  buildWslCliCommandScript,
+  parseWslCliCommandReport,
+  type WslCliCommandAction,
+} from "../wsl/wslCliCommand.ts";
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import { makeComponentLogger } from "./DesktopObservability.ts";
@@ -43,6 +54,184 @@ const pathEntries = (value: string | undefined, separator: string) =>
 const sameWindowsPath = (left: string, right: string) =>
   left.replace(/[\\/]+$/, "").toLowerCase() === right.replace(/[\\/]+$/, "").toLowerCase();
 
+const HKEY_CURRENT_USER = -0x7fffffff;
+const REG_SZ = 1;
+const REG_EXPAND_SZ = 2;
+const ERROR_FILE_NOT_FOUND = 2;
+const RRF_NOEXPAND = 0x10000000;
+const RRF_RT_PATH_STRING = 0x6; // REG_SZ | REG_EXPAND_SZ
+const KEY_QUERY_VALUE = 0x0001;
+const KEY_SET_VALUE = 0x0002;
+
+export interface WindowsUserPathStoreService {
+  readonly read: () => Promise<string>;
+  readonly write: (value: string) => Promise<void>;
+}
+
+const callAsync = (fn: { async: (...args: Array<unknown>) => void }, ...args: Array<unknown>) =>
+  new Promise<number>((resolve, reject) => {
+    fn.async(...args, (error: Error | null, status: number) =>
+      error ? reject(error) : resolve(status),
+    );
+  });
+
+// Same contract as WINDOWS_USER_PATH_SCRIPT: keep REG_SZ/REG_EXPAND_SZ, never expand %VAR%,
+// and notify Explorer. Any unexpected status throws so the caller falls back to PowerShell.
+export function makeWindowsUserPathStore(
+  loadKoffi: () => Promise<typeof import("koffi")>,
+  subKey = "Environment",
+): WindowsUserPathStoreService {
+  const bind = async () => {
+    const koffi = await loadKoffi();
+    const advapi32 = koffi.load("advapi32.dll");
+    const user32 = koffi.load("user32.dll");
+    return {
+      getValue: advapi32.func("__stdcall", "RegGetValueW", "int32", [
+        "intptr_t",
+        "str16",
+        "str16",
+        "uint32",
+        "void *",
+        "void *",
+        "void *",
+      ]),
+      createKey: advapi32.func("__stdcall", "RegCreateKeyExW", "int32", [
+        "intptr_t",
+        "str16",
+        "uint32",
+        "str16",
+        "uint32",
+        "uint32",
+        "void *",
+        koffi.out(koffi.pointer("void *")),
+        "void *",
+      ]),
+      queryValue: advapi32.func("__stdcall", "RegQueryValueExW", "int32", [
+        "void *",
+        "str16",
+        "void *",
+        "void *",
+        "void *",
+        "void *",
+      ]),
+      setValue: advapi32.func("__stdcall", "RegSetValueExW", "int32", [
+        "void *",
+        "str16",
+        "uint32",
+        "uint32",
+        "void *",
+        "uint32",
+      ]),
+      closeKey: advapi32.func("__stdcall", "RegCloseKey", "int32", ["void *"]),
+      sendMessageTimeout: user32.func("__stdcall", "SendMessageTimeoutW", "intptr_t", [
+        "intptr_t",
+        "uint32",
+        "uintptr_t",
+        "str16",
+        "uint32",
+        "uint32",
+        koffi.out(koffi.pointer("uintptr_t")),
+      ]),
+    };
+  };
+  let bindings: ReturnType<typeof bind> | undefined;
+  const getBindings = () =>
+    (bindings ??= bind().catch((error: unknown) => {
+      bindings = undefined;
+      throw error;
+    }));
+
+  return {
+    read: async () => {
+      const { getValue } = await getBindings();
+      const data = Buffer.alloc(128 * 1024);
+      const bytes = Buffer.alloc(4);
+      bytes.writeUInt32LE(data.length);
+      const status = await callAsync(
+        getValue,
+        HKEY_CURRENT_USER,
+        subKey,
+        "Path",
+        RRF_NOEXPAND | RRF_RT_PATH_STRING,
+        null,
+        data,
+        bytes,
+      );
+      if (status === ERROR_FILE_NOT_FOUND) return "";
+      if (status !== 0) throw new Error(`RegGetValueW failed with status ${status}`);
+      const length = bytes.readUInt32LE();
+      if (length % 2 !== 0 || length > data.length) throw new Error("Unexpected Windows PATH size");
+      const value = data.toString("utf16le", 0, length);
+      if (!value.endsWith("\0") || value.indexOf("\0") !== value.length - 1) {
+        throw new Error("Unexpected Windows PATH encoding");
+      }
+      return value.slice(0, -1);
+    },
+    write: async (value: string) => {
+      const { createKey, queryValue, setValue, closeKey, sendMessageTimeout } = await getBindings();
+      const handle: [unknown] = [null];
+      const createStatus = await callAsync(
+        createKey,
+        HKEY_CURRENT_USER,
+        subKey,
+        0,
+        null,
+        0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+        null,
+        handle,
+        null,
+      );
+      if (createStatus !== 0 || handle[0] == null) {
+        throw new Error(`RegCreateKeyExW failed with status ${createStatus}`);
+      }
+      try {
+        const type = Buffer.alloc(4);
+        const queryStatus = await callAsync(queryValue, handle[0], "Path", null, type, null, null);
+        let kind = REG_EXPAND_SZ;
+        if (queryStatus === 0) {
+          kind = type.readUInt32LE();
+          if (kind !== REG_SZ && kind !== REG_EXPAND_SZ) {
+            throw new Error(`Windows user PATH has unexpected registry type ${kind}`);
+          }
+        } else if (queryStatus !== ERROR_FILE_NOT_FOUND) {
+          throw new Error(`RegQueryValueExW failed with status ${queryStatus}`);
+        }
+        const encoded = Buffer.from(`${value}\0`, "utf16le");
+        const setStatus = await callAsync(
+          setValue,
+          handle[0],
+          "Path",
+          0,
+          kind,
+          encoded,
+          encoded.length,
+        );
+        if (setStatus !== 0) throw new Error(`RegSetValueExW failed with status ${setStatus}`);
+      } finally {
+        closeKey(handle[0]);
+      }
+      // HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, 5s: the PATH is already written.
+      await callAsync(
+        sendMessageTimeout,
+        0xffff,
+        0x001a,
+        0,
+        "Environment",
+        0x0002,
+        5000,
+        [0],
+      ).catch(() => undefined);
+    },
+  };
+}
+
+/** Native `HKCU\Environment\Path` access, provided by the Electron entry point. */
+export const WindowsUserPathStore = Context.Reference<WindowsUserPathStoreService | undefined>(
+  "@cheche/desktop/app/DesktopCliCommand/WindowsUserPathStore",
+  { defaultValue: () => undefined },
+);
+
 // Preserve REG_EXPAND_SZ and %VAR% expansion; notify Explorer with WM_SETTINGCHANGE.
 // Failed reads must exit nonzero to prevent replacing PATH wholesale.
 const WINDOWS_USER_PATH_SCRIPT = `
@@ -50,16 +239,19 @@ $ErrorActionPreference = 'Stop'
 if ($env:Che_SET -eq '1') {
   $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
   $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-  if ($key.GetValueNames() -contains 'Path' -and $key.GetValueKind('Path') -eq 'String') {
-    $kind = [Microsoft.Win32.RegistryValueKind]::String
+  if ($key.GetValueNames() -contains 'Path') {
+    $kind = $key.GetValueKind('Path')
+    if ($kind -notin 'String', 'ExpandString') { exit 1 }
   }
-  $key.SetValue('Path', $env:Che_PATH, $kind)
+  $key.SetValue('Path', [string]$env:Che_PATH, $kind)
   Add-Type -Namespace Che -Name Env -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);'
   $result = [System.UIntPtr]::Zero
   [void][Che.Env]::SendMessageTimeout([System.IntPtr]0xffff, 0x1A, [System.UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 } else {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  if ($key -and $key.GetValueNames() -contains 'Path' -and $key.GetValueKind('Path') -notin 'String', 'ExpandString') { exit 1 }
   $value = if ($key) { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+  if ($value.Contains([char]0)) { exit 1 }
   [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value)))
 }
 `;
@@ -72,6 +264,8 @@ export class DesktopCliCommand extends Context.Service<
     readonly uninstall: Effect.Effect<DesktopCliCommandState, DesktopCliCommandError>;
     /** Adds the installed command's folder to PATH in the user's shell startup file. */
     readonly addToPath: Effect.Effect<DesktopCliCommandState, DesktopCliCommandError>;
+    /** Snapshots whether prior launcher/settings exist before startup writes them. */
+    readonly prepareFirstLaunch: Effect.Effect<void>;
     /** Installs the command on a fresh install's first launch; removing it in Settings sticks. */
     readonly installOnFirstLaunch: Effect.Effect<void>;
   }
@@ -84,6 +278,9 @@ export const make = Effect.gen(function* () {
   // Read the live env: shell discovery patches PATH after startup, and Windows variable
   // names are case-insensitive only on process.env, not on Config's copy of it.
   const env = yield* HostProcess.Environment;
+  const settings = yield* DesktopAppSettings.DesktopAppSettings;
+  const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
+  const userPathStore = yield* WindowsUserPathStore;
   const path = environment.path;
   const windows = environment.platform === "win32";
   const launcher = DesktopCliShim.launcherPath(environment);
@@ -95,10 +292,17 @@ export const make = Effect.gen(function* () {
 
   const fail = (message: string) => new DesktopCliCommandError({ message });
   const exists = (target: string) => fs.exists(target).pipe(Effect.orElseSucceed(() => false));
-  // Read before this launch writes either one: an app that ran before left its launcher or
-  // settings. Its user may have removed che or chosen another, so only Settings installs there.
-  const freshInstall =
-    !(yield* exists(launcher)) && !(yield* exists(environment.desktopSettingsPath));
+  const writeStateMarker = (filePath: string, content: string) =>
+    fs
+      .makeDirectory(environment.stateDir, { recursive: true })
+      .pipe(Effect.andThen(fs.writeFileString(filePath, content)));
+  // Cached lazily so layer init does not block startup; callers snapshot before writing shims.
+  const checkFreshInstall = yield* Effect.cached(
+    Effect.all([exists(launcher), exists(environment.desktopSettingsPath)], {
+      concurrency: 2,
+    }).pipe(Effect.map(([hasLauncher, hasSettings]) => !hasLauncher && !hasSettings)),
+  );
+  const prepareFirstLaunch = Effect.asVoid(checkFreshInstall);
   const writableDirectory = (directory: string) =>
     fs.access(directory, { writable: true }).pipe(
       Effect.as(true),
@@ -133,12 +337,21 @@ export const make = Effect.gen(function* () {
   const powershell = (overrides: Record<string, string>) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const root = env.SystemRoot ?? env.WINDIR;
         const handle = yield* spawner.spawn(
           ChildProcess.make(
-            root ? `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : "powershell.exe",
+            windowsPowerShellPath(env),
             ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_USER_PATH_SCRIPT],
-            { stdin: "ignore", stderr: "ignore", env: overrides, extendEnv: true },
+            {
+              stdin: "ignore",
+              stderr: "ignore",
+              env: {
+                ...Object.fromEntries(
+                  Object.entries(env).filter(([name]) => !/^CHE_(SET|PATH)$/i.test(name)),
+                ),
+                ...overrides,
+              },
+              extendEnv: false,
+            },
           ),
         );
         const [stdout, exitCode] = yield* Effect.all(
@@ -149,18 +362,29 @@ export const make = Effect.gen(function* () {
         return stdout;
       }),
     );
+  const native = <A>(
+    call: (store: WindowsUserPathStoreService) => Promise<A>,
+  ): Effect.Effect<A, "NativeFailed"> =>
+    userPathStore === undefined
+      ? Effect.fail("NativeFailed")
+      : Effect.tryPromise({ try: () => call(userPathStore), catch: () => "NativeFailed" as const });
   // Explicit, so an inherited Che_SET=1 can never turn a read into a PATH write.
-  const readUserPath = powershell({ Che_SET: "0" }).pipe(
-    Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
+  const readUserPath = native((store) => store.read()).pipe(
+    Effect.catch(() =>
+      powershell({ Che_SET: "0" }).pipe(
+        Effect.map((encoded) => Buffer.from(encoded.trim(), "base64").toString("utf8")),
+      ),
+    ),
     Effect.mapError(() => fail("Could not read your PATH, so it was left unchanged.")),
   );
   const writeUserPath = (value: string) =>
-    powershell({ Che_SET: "1", Che_PATH: value }).pipe(
+    native((store) => store.write(value)).pipe(
+      Effect.catch(() => powershell({ Che_SET: "1", Che_PATH: value })),
       Effect.asVoid,
       Effect.mapError(() => fail("Could not update your PATH.")),
     );
 
-  const isExecutableFile = Effect.fn("DesktopCliCommand.isExecutableFile")(
+  const isExecutableFile = Effect.fnUntraced(
     function* (target: string) {
       if ((yield* fs.stat(target)).type !== "File") return false;
       yield* Effect.tryPromise({
@@ -236,11 +460,100 @@ export const make = Effect.gen(function* () {
       pathEntries(env.PATH, ":").some((entry) => entry.replace(/\/+$/, "") === path.dirname(link)),
     );
 
+  // The same check the backend makes: in WSL-only mode `che` must reach the server in the distro.
+  const wslDistro = Effect.gen(function* () {
+    if (!windows) return Option.none<string | null>();
+    const current = yield* settings.get;
+    if (!current.localEnvironmentEnabled || !current.wslOnly || !current.wslBackendEnabled) {
+      return Option.none<string | null>();
+    }
+    return Option.some(current.wslDistro);
+  });
+
+  const runInWsl = Effect.fn("DesktopCliCommand.runInWsl")(function* (
+    distro: string | null,
+    action: WslCliCommandAction,
+  ) {
+    const unreachable = fail(
+      distro === null
+        ? m(msg("Could not reach the default WSL distro."))
+        : m(msg`Could not reach WSL (${{ distro }}).`),
+    );
+    if (!(yield* wslEnvironment.recheckAvailability)) return yield* unreachable;
+    const [stdout, exitCode] = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(
+            "wsl.exe",
+            [...(distro === null ? [] : ["-d", distro]), "--exec", "sh", "-s"],
+            {
+              stdin: Stream.encodeText(Stream.make(buildWslCliCommandScript(action))),
+              stderr: "ignore",
+            },
+          ),
+        );
+        return yield* Effect.all(
+          [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+          { concurrency: "unbounded" },
+        );
+      }),
+    ).pipe(
+      // Up to two login-shell probes of 10 s each, plus starting the distro.
+      Effect.timeout(Duration.seconds(45)),
+      Effect.mapError(() => unreachable),
+    );
+    const report = parseWslCliCommandReport(stdout);
+    if (
+      report.distro === null ||
+      (distro !== null && report.distro.toLowerCase() !== distro.toLowerCase()) ||
+      (exitCode !== 0 && report.error === null)
+    )
+      return yield* unreachable;
+    if (report.error === "shadowed" && report.shadowedBy) {
+      return yield* fail(
+        m(
+          msg`Another che at ${{ path: report.shadowedBy }} runs first in a new terminal. Remove it, then install again.`,
+        ),
+      );
+    }
+    if (report.error === "occupied") {
+      return yield* fail(m(msg("Another che command is already in ~/.local/bin and ~/bin.")));
+    }
+    if (report.error !== null || (action === "install" && report.installedPath === null)) {
+      return yield* fail(
+        action === "uninstall"
+          ? m(msg("Could not remove the che command in WSL."))
+          : m(msg("Could not install the che command in WSL.")),
+      );
+    }
+    return {
+      supported: true,
+      installedPath: report.installedPath,
+      onPath: report.onPath,
+      // The Windows launcher still runs on the host, e.g. for the boot-error triage command.
+      launcherPath: (yield* exists(launcher)) ? launcher : null,
+      wslDistro: report.distro,
+      ...(report.shadowedBy === null ? {} : { shadowedBy: report.shadowedBy }),
+    } satisfies DesktopCliCommandState & { readonly wslDistro: string };
+  });
+
   const state: DesktopCliCommand["Service"]["state"] = Effect.gen(function* () {
     if (!environment.isPackaged) {
       return { supported: false, installedPath: null, onPath: false, launcherPath: null } as const;
     }
     const launcherPath = (yield* exists(launcher)) ? launcher : null;
+    const distro = yield* wslDistro;
+    if (Option.isSome(distro)) {
+      // Unreachable WSL still leaves the Windows launcher for the boot-error triage command.
+      return yield* runInWsl(distro.value, "state").pipe(
+        Effect.orElseSucceed(() => ({
+          supported: false,
+          installedPath: null,
+          onPath: false,
+          launcherPath,
+        })),
+      );
+    }
     const found = yield* installedAt;
     // Our link into another Che home is not this app's command; Install updates it in place.
     const installed =
@@ -251,7 +564,7 @@ export const make = Effect.gen(function* () {
       Option.filter((first) => first !== Option.getOrUndefined(found)),
     );
     const shadow = Option.isSome(shadowedBy) ? { shadowedBy: shadowedBy.value } : {};
-    const first = yield* firstOnPath;
+    const first = windows ? Option.none<string>() : yield* firstOnPath;
     const onPath = windows
       ? Option.isSome(installed)
       : Option.isSome(first) && (yield* runsOurLauncher(first.value));
@@ -296,6 +609,8 @@ export const make = Effect.gen(function* () {
 
   const install: DesktopCliCommand["Service"]["install"] = Effect.gen(function* () {
     if (!environment.isPackaged) return yield* fail("The che command needs an installed app.");
+    const distro = yield* wslDistro;
+    if (Option.isSome(distro)) return yield* runInWsl(distro.value, "install");
     yield* ensureLauncher;
     if (windows) {
       // PATH would split the folder at the `;`, leaving two wrong entries behind.
@@ -307,13 +622,11 @@ export const make = Effect.gen(function* () {
       const entries = pathEntries(yield* readUserPath, ";");
       const present = entries.some((entry) => sameWindowsPath(entry, binDirectory));
       if (!present) {
-        yield* fs
-          .writeFileString(pendingPathMarker, `${binDirectory}\n`)
-          .pipe(
-            Effect.mapError(() =>
-              fail("Could not record che on your PATH, so it was left unchanged."),
-            ),
-          );
+        yield* writeStateMarker(pendingPathMarker, `${binDirectory}\n`).pipe(
+          Effect.mapError(() =>
+            fail("Could not record che on your PATH, so it was left unchanged."),
+          ),
+        );
         // PowerShell can fail after setting PATH (e.g. on the change notification), so the pending
         // record is dropped only when the entry did not land.
         yield* writeUserPath([...entries, binDirectory].join(";")).pipe(
@@ -332,9 +645,9 @@ export const make = Effect.gen(function* () {
       }
       // An entry already present is ours only if an earlier install began adding it.
       if (!present || (!(yield* exists(ownedPathMarker)) && (yield* exists(pendingPathMarker)))) {
-        yield* fs
-          .writeFileString(ownedPathMarker, `${binDirectory}\n`)
-          .pipe(Effect.mapError(() => fail("Added che to your PATH but could not record it.")));
+        yield* writeStateMarker(ownedPathMarker, `${binDirectory}\n`).pipe(
+          Effect.mapError(() => fail("Added che to your PATH but could not record it.")),
+        );
         yield* fs.remove(pendingPathMarker).pipe(Effect.ignore);
       }
       return yield* state;
@@ -399,7 +712,9 @@ export const make = Effect.gen(function* () {
 
   const uninstall: DesktopCliCommand["Service"]["uninstall"] = Effect.gen(function* () {
     // A first launch put off for the shell PATH must not bring back what the user removed.
-    yield* fs.writeFileString(firstLaunchMarker, "").pipe(Effect.ignore);
+    yield* writeStateMarker(firstLaunchMarker, "").pipe(Effect.ignore);
+    const distro = yield* wslDistro;
+    if (Option.isSome(distro)) return yield* runInWsl(distro.value, "uninstall");
     if (windows) {
       if (yield* exists(ownedPathMarker)) {
         const entries = pathEntries(yield* readUserPath, ";");
@@ -422,6 +737,8 @@ export const make = Effect.gen(function* () {
   // One at a time, so Settings and onboarding cannot both append the line.
   const addToPathPermit = yield* Semaphore.make(1);
   const addToPath: DesktopCliCommand["Service"]["addToPath"] = Effect.gen(function* () {
+    const distro = yield* wslDistro;
+    if (Option.isSome(distro)) return yield* runInWsl(distro.value, "state");
     const installed = yield* installedAt;
     if (Option.isNone(installed) || !(yield* leadsHere(installed.value))) {
       return yield* fail("Install the che command first.");
@@ -448,11 +765,15 @@ export const make = Effect.gen(function* () {
   const installOnFirstLaunch: DesktopCliCommand["Service"]["installOnFirstLaunch"] = Effect.gen(
     function* () {
       if (!environment.isPackaged || (yield* exists(firstLaunchMarker))) return;
+      const freshInstall = yield* checkFreshInstall;
       // Mark first so a failed or removed install is never retried behind the user's back.
-      yield* fs.writeFileString(firstLaunchMarker, "");
+      yield* writeStateMarker(firstLaunchMarker, "");
       if (!freshInstall) {
         return yield* logInfo("left the che command to Settings on an existing install");
       }
+      const distro = yield* wslDistro;
+      if (Option.isSome(distro))
+        return yield* runInWsl(distro.value, "install").pipe(Effect.asVoid);
       // Another Che home's app owns the existing link; only Install in Settings may take it over.
       const existing = Option.getOrUndefined(yield* installedAt);
       if (existing !== undefined) {
@@ -491,7 +812,14 @@ export const make = Effect.gen(function* () {
     Effect.withSpan("desktop.cliCommand.installOnFirstLaunch"),
   );
 
-  return DesktopCliCommand.of({ state, install, uninstall, addToPath, installOnFirstLaunch });
+  return DesktopCliCommand.of({
+    state,
+    install,
+    uninstall,
+    addToPath,
+    prepareFirstLaunch,
+    installOnFirstLaunch,
+  });
 });
 
 export const layer = Layer.effect(DesktopCliCommand, make);

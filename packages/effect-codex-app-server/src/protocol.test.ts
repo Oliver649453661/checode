@@ -234,9 +234,9 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       }),
   );
 
-  it.effect.each(["unfinished"])(
-    "rejects an oversized %s message using UTF-8 bytes before logging or parsing",
-    (framing) =>
+  it.effect(
+    "rejects an oversized unfinished message using UTF-8 bytes before logging or parsing",
+    () =>
       Effect.gen(function* () {
         const { stdio, input, output } = yield* makeInMemoryStdio();
         const notifications: Array<CodexProtocol.CodexAppServerIncomingNotification> = [];
@@ -275,19 +275,13 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         // Two 16-byte lines must survive; the 17-byte line is only 15 UTF-16 code units.
         const firstLine = '{"method":"xé"}';
         const secondLine = '{"method":"x/a"}';
-        const bytes = encoder.encode(
-          `${firstLine}\n${secondLine}\n{"method":"éé"}${framing === "unfinished" ? "" : "\n"}`,
-        );
+        const bytes = encoder.encode(`${firstLine}\n${secondLine}\n{"method":"éé"}`);
         // Split a UTF-8 sequence on both sides of the byte limit.
         const firstSplit = bytes.indexOf(0xc3) + 1;
+        const lastSplit = bytes.lastIndexOf(0xc3) + 1;
         yield* Queue.offer(input, bytes.subarray(0, firstSplit));
-        if (framing === "unfinished") {
-          const lastSplit = bytes.lastIndexOf(0xc3) + 1;
-          yield* Queue.offer(input, bytes.subarray(firstSplit, lastSplit));
-          yield* Queue.offer(input, bytes.subarray(lastSplit));
-        } else {
-          yield* Queue.offer(input, bytes.subarray(firstSplit));
-        }
+        yield* Queue.offer(input, bytes.subarray(firstSplit, lastSplit));
+        yield* Queue.offer(input, bytes.subarray(lastSplit));
         yield* Queue.end(input);
 
         const error = yield* Deferred.await(termination);
@@ -348,49 +342,42 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
-  it.effect.each([
-    { outcome: "dies", method: "item/tool/requestUserInput", logged: "item/tool/requestUserInput" },
-  ] as const)(
-    "answers an incoming request whose handler $outcome, keeping its text out of logs",
-    ({ method, logged: loggedMethod }) =>
-      Effect.gen(function* () {
-        const secret = "codex-handler-secret-sentinel";
-        const defect = Object.assign(new Error(secret), { name: secret });
-        const { stdio, input, output } = yield* makeInMemoryStdio();
-        const logged: Array<string> = [];
-        yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
-          stdio,
-          onRequest: () => Effect.die(defect),
-        }).pipe(
-          Effect.provide(
-            Logger.layer([
-              Logger.make(({ logLevel, message, fiber }) => {
-                if (logLevel === "Error") {
-                  logged.push(
-                    String([message].flat()),
-                    JSON.stringify(fiber.getRef(References.CurrentLogAnnotations)),
-                  );
-                }
-              }),
-            ]),
-          ),
-        );
+  it.effect("answers an incoming request whose handler dies, keeping its text out of logs", () =>
+    Effect.gen(function* () {
+      const method = "item/tool/requestUserInput";
+      const secret = "codex-handler-secret-sentinel";
+      const defect = Object.assign(new Error(secret), { name: secret });
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const logged: Array<string> = [];
+      yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        onRequest: () => Effect.die(defect),
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ logLevel, message, fiber }) => {
+              if (logLevel === "Error") {
+                logged.push(
+                  String([message].flat()),
+                  JSON.stringify(fiber.getRef(References.CurrentLogAnnotations)),
+                );
+              }
+            }),
+          ]),
+        ),
+      );
 
-        const request = encodeUnknownJsonString({ id: 1, method, params: {} });
-        yield* Queue.offer(
-          input,
-          encoder.encode(`${request}
-`),
-        );
+      const request = encodeUnknownJsonString({ id: 1, method, params: {} });
+      yield* Queue.offer(input, encoder.encode(`${request}\n`));
 
-        assert.deepEqual(yield* decodeJson(yield* Queue.take(output)), {
-          id: 1,
-          error: { code: -32603, message: "Internal error" },
-        });
-        assert.lengthOf(logged, 2);
-        assert.notInclude(logged.join(), secret);
-        assert.include(logged.join(), loggedMethod);
-      }),
+      assert.deepEqual(yield* decodeJson(yield* Queue.take(output)), {
+        id: 1,
+        error: { code: -32603, message: "Internal error" },
+      });
+      assert.lengthOf(logged, 2);
+      assert.notInclude(logged.join(), secret);
+      assert.include(logged.join(), method);
+    }),
   );
 
   it.effect("releases a waiting request handler when Codex resolves its request", () =>

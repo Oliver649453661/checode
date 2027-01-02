@@ -1,7 +1,6 @@
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { pipe } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -9,7 +8,6 @@ import * as Semaphore from "effect/Semaphore";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 
 const AGENT_AWARENESS_DEVICE_ID_KEY = "checode.agent-awareness.device-id";
-const ANALYTICS_DEVICE_ID_KEY = "checode.analytics.device-id";
 const AGENT_AWARENESS_REGISTRATION_KEY = "checode.agent-awareness.registration";
 const RECENT_THREAD_SHORTCUTS_KEY = "checode.recent-thread-shortcuts";
 const encodeJson = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -104,10 +102,10 @@ export class MobileStorage extends Context.Service<
 
 export const make = Effect.fn("MobileStorage.make")(function* () {
   const secureStorage = yield* MobileSecureStorage.MobileSecureStorage;
-  const deviceIdLock = yield* Semaphore.make(1);
+  const withIdLock = (yield* Semaphore.make(1)).withPermits(1);
 
-  const parseJson = <A>(key: string, raw: string): A | null => {
-    if (!raw.trim()) return null;
+  const parseJson = <A>(key: string, raw: string | null): A | null => {
+    if (!raw?.trim()) return null;
     try {
       return JSON.parse(raw) as A;
     } catch (cause) {
@@ -120,8 +118,7 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
   };
 
   const readJson = Effect.fn("MobileStorage.readJson")(function* <A>(key: string) {
-    const raw = (yield* secureStorage.getItem(key)) ?? "";
-    return parseJson<A>(key, raw);
+    return parseJson<A>(key, yield* secureStorage.getItem(key));
   });
 
   const writeJson = Effect.fn("MobileStorage.writeJson")(function* (key: string, value: unknown) {
@@ -131,9 +128,7 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     yield* secureStorage.setItem(key, encoded);
   });
 
-  const loadOrCreateRandomId = Effect.fn("MobileStorage.loadOrCreateRandomId")(function* (
-    key: string,
-  ) {
+  const loadDeviceId = Effect.fn("MobileStorage.loadOrCreateRandomId")(function* (key: string) {
     const existing = yield* secureStorage.getItem(key);
     if (existing?.trim()) return existing;
     const created = yield* Effect.tryPromise({
@@ -142,12 +137,12 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     });
     yield* secureStorage.setItem(key, created);
     return created;
-  }, deviceIdLock.withPermits(1));
-  const loadOrCreateAgentAwarenessDeviceId = loadOrCreateRandomId(AGENT_AWARENESS_DEVICE_ID_KEY);
-
-  const loadAgentAwarenessDeviceId = secureStorage
-    .getItem(AGENT_AWARENESS_DEVICE_ID_KEY)
-    .pipe(Effect.map((existing) => (existing?.trim() ? existing : null)));
+  });
+  // Queue callers outside the cache so the next caller retries a failed read or write.
+  const analyticsId = yield* Effect.cachedWithTTL(
+    loadDeviceId(MobileSecureStorage.ANALYTICS_DEVICE_ID_KEY),
+    (exit) => (exit._tag === "Success" ? Infinity : 0),
+  );
 
   const loadAgentAwarenessRegistrationRecord = readJson<AgentAwarenessRegistrationRecord>(
     AGENT_AWARENESS_REGISTRATION_KEY,
@@ -175,24 +170,24 @@ export const make = Effect.fn("MobileStorage.make")(function* () {
     readonly threads?: ReadonlyArray<RecentThreadShortcut>;
   }>(RECENT_THREAD_SHORTCUTS_KEY).pipe(
     Effect.map((parsed) =>
-      pipe(
+      Arr.filter(
         parsed?.threads ?? [],
-        Arr.filter(
-          (thread) =>
-            typeof thread?.environmentId === "string" &&
-            thread.environmentId.length > 0 &&
-            typeof thread.threadId === "string" &&
-            thread.threadId.length > 0 &&
-            typeof thread.title === "string",
-        ),
+        (thread) =>
+          typeof thread?.environmentId === "string" &&
+          thread.environmentId.length > 0 &&
+          typeof thread.threadId === "string" &&
+          thread.threadId.length > 0 &&
+          typeof thread.title === "string",
       ),
     ),
   );
 
   return MobileStorage.of({
-    loadOrCreateAgentAwarenessDeviceId,
-    loadOrCreateAnalyticsDeviceId: loadOrCreateRandomId(ANALYTICS_DEVICE_ID_KEY),
-    loadAgentAwarenessDeviceId,
+    loadOrCreateAgentAwarenessDeviceId: withIdLock(loadDeviceId(AGENT_AWARENESS_DEVICE_ID_KEY)),
+    loadOrCreateAnalyticsDeviceId: withIdLock(analyticsId),
+    loadAgentAwarenessDeviceId: secureStorage
+      .getItem(AGENT_AWARENESS_DEVICE_ID_KEY)
+      .pipe(Effect.map((existing) => (existing?.trim() ? existing : null))),
     loadAgentAwarenessRegistrationRecord,
     saveAgentAwarenessRegistrationRecord: Effect.fn(
       "MobileStorage.saveAgentAwarenessRegistrationRecord",

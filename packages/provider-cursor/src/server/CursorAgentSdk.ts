@@ -66,6 +66,20 @@ export function isCursorUsageLimitError(cause: unknown): boolean {
   );
 }
 
+// Sandboxing fails without cursorsandbox or after a process-wide unsupported result.
+export function cursorSandboxUnsupported(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current = cause;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof Error && current.message.includes("sandboxing is not supported")) {
+      return true;
+    }
+    current = Reflect.get(current, "cause");
+  }
+  return false;
+}
+
 /**
  * Names of the inline MCP servers a Cursor team policy rejected. The SDK refuses the whole run
  * with an InlineMcpServersBlockedError, which it wraps in an UnknownAgentError.
@@ -108,6 +122,11 @@ function sdkErrorReason(cause: unknown): string | undefined {
 export const isCursorAgentSdkRunnerError = Schema.is(CursorAgentSdkRunnerError);
 
 export interface CursorAgentSdkOpenInput {
+  readonly environment?: NodeJS.ProcessEnv;
+  readonly checkout?: Pick<
+    import("@cheche/provider-core/server/ProviderAdapter").ProviderAdapterV2RuntimePolicy,
+    "environment"
+  >;
   readonly operation: "create" | "resume";
   readonly agentId?: string;
   readonly storeCwd?: string;

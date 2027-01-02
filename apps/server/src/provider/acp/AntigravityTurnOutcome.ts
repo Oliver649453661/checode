@@ -11,7 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
+import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
@@ -60,6 +60,9 @@ const QUOTA_EXHAUSTED = /\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b/;
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/;
+// The harness refuses a history whose inline media outgrew its request budget, before any model
+// call. The media sits in the native history, so every later prompt fails the same way.
+const INLINE_MEDIA_BUDGET_EXCEEDED = /\bmediaresolve: request inline media budget exceeded\b/;
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)/;
 const RESET_DELAY =
   /\bquotaResetDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])/;
@@ -94,6 +97,7 @@ interface LastStep {
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
   readonly plannerFinal: boolean;
+  readonly blankReply: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -154,6 +158,7 @@ const lastStepAfter =
     const status = typeof row.status === "number" ? row.status : null;
     // A DONE planner step with tool calls still expects tool execution, not turn completion.
     let plannerFinal = row.type === PLANNER_RESPONSE_STEP_TYPE && status === DONE_STEP_STATUS;
+    let blankReply = false;
     if (plannerFinal && hasFormat) {
       if (row.format !== 0 || typeof row.idx !== "number") {
         plannerFinal = false;
@@ -163,9 +168,12 @@ const lastStepAfter =
             "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
           )
           .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
-        plannerFinal =
-          full?.payload instanceof Uint8Array &&
-          antigravityPlannerStepHasToolCalls(full.payload) === false;
+        const reply =
+          full?.payload instanceof Uint8Array
+            ? antigravityPlannerStepReply(full.payload)
+            : undefined;
+        plannerFinal = reply?.hasToolCalls === false;
+        blankReply = plannerFinal && reply?.blank === true;
       }
     }
     const reachedModel =
@@ -178,6 +186,7 @@ const lastStepAfter =
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
       plannerFinal,
+      blankReply,
     };
   };
 
@@ -287,6 +296,18 @@ function turnFailure(
       threadDisposition: "broken",
     };
   }
+  if (INLINE_MEDIA_BUDGET_EXCEEDED.test(text)) {
+    return {
+      failure: makeProviderFailure({
+        class: "provider_error",
+        message:
+          "Antigravity's saved conversation holds more images, audio or video than it can send to the model. The next message starts a fresh Antigravity session with this thread's context.",
+        code: "INLINE_MEDIA_BUDGET_EXCEEDED",
+        retryable: true,
+      }),
+      threadDisposition: "broken",
+    };
+  }
   const verification = verificationErrorInfo(text);
   if (verification !== undefined) {
     return reusable(
@@ -337,12 +358,27 @@ function turnFailure(
     : reusable(failure);
 }
 
+// agy retries an empty answer itself, but takes one of only whitespace as final.
+const BLANK_REPLY = {
+  failure: makeProviderFailure({
+    class: "provider_error",
+    message: "Antigravity ended this turn without an answer. Retry this turn.",
+    code: "EMPTY_RESPONSE",
+    retryable: true,
+  }),
+  threadDisposition: "reusable",
+  blankReply: true,
+  // A bare "continue" can start new work instead of giving the missing answer.
+  resumeWith:
+    "Your last reply was blank. Reply with your answer now, or carry on if the work is not finished.",
+} as const;
+
 const conversationSegments = ["antigravity-acp", "conversations"];
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
+) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
 
 interface PromptBaseline {
   readonly root: string;
@@ -441,9 +477,10 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const retired = options?.retired === true;
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
+    if (failure !== undefined) return failure;
     // The reply finished but session/prompt never answered.
-    const finished = retired && failure === undefined && step?.plannerFinal === true;
-    return finished ? ("completed" as const) : failure;
+    if (retired) return step?.plannerFinal === true ? ("completed" as const) : undefined;
+    return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
   promptBaselines.set(check, {
     root: before.root,

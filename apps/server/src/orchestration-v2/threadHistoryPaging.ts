@@ -262,6 +262,14 @@ export const DEFERRED_WORK_ITEM_TYPES = [
   "dynamic_tool",
 ] as const;
 
+/** Items whose node, once finished, repeats what the item says. */
+export const STEP_NODE_ITEM_TYPES = [...DEFERRED_WORK_ITEM_TYPES, "assistant_message"] as const;
+
+const STEP_NODE_ITEM_TYPE_SET: ReadonlySet<string> = new Set(STEP_NODE_ITEM_TYPES);
+
+export const isStepNodeItem = (item: { readonly type: string }): boolean =>
+  STEP_NODE_ITEM_TYPE_SET.has(item.type);
+
 function isDeferrableWorkItem(item: HistoryRow["item"]): boolean {
   return (
     item.status === "completed" &&
@@ -764,14 +772,38 @@ export function selectDeferredWorkPage<Row extends HistoryRow>(input: {
   const anchorIndex = input.items.findIndex((row) => row.sourceItemId === input.throughEntryId);
   const anchor = anchorIndex >= 0 ? input.items[anchorIndex]! : input.anchor;
   const start = anchorIndex >= 0 ? anchorIndex : 0;
-  if (anchor === undefined || (anchorIndex >= 0 && anchorIndex >= end)) {
-    throw new InvalidThreadHistoryCursorError();
-  }
+  if (anchorIndex >= 0 && anchorIndex >= end) throw new InvalidThreadHistoryCursorError();
   let items: ReadonlyArray<Row>;
   // Honor the cursor's issued subagent deferral flag rather than the moving latest run,
   // so undoing a newer run cannot drop subagent rows omitted when this cursor was issued.
   const deferredSubagents = cursor.dt === true ? cursor.ds !== false : undefined;
-  if (cursor.dt === true) {
+  if (anchor === undefined) {
+    // Step retention deletes rows without an event, so a device can still show their fold from its
+    // cache. Give it the rest of the fold's run. The device drops rows from before the fold.
+    const left = input.items
+      .slice(0, end)
+      .filter((row) => String(row.sourceThreadId) === cursor.st);
+    const runId = left.at(-1)?.item.runId;
+    if (runId == null) {
+      let groupStart = left.length;
+      while (
+        groupStart > 0 &&
+        left[groupStart - 1]!.item.runId == null &&
+        isDeferrableWorkItem(left[groupStart - 1]!.item)
+      ) {
+        groupStart -= 1;
+      }
+      items = left.slice(groupStart);
+    } else {
+      items = left.filter(
+        (row) =>
+          row.item.runId === runId &&
+          (cursor.dt === true
+            ? deferredSubagents !== false || row.item.type !== "subagent"
+            : isDeferrableWorkItem(row.item)),
+      );
+    }
+  } else if (cursor.dt === true) {
     if (anchorIndex < 0) throw new InvalidThreadHistoryCursorError();
     const anchorRow = input.items[anchorIndex]!;
     const group = planDeferredWorkGroups(input.items, {

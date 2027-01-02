@@ -488,7 +488,14 @@ describe("createSteadyShellAtoms", () => {
     retryAt: phase === "backoff" ? retryAt : null,
   });
   /** A catches up while B retries. */
-  const setup = (connectionB: SupervisorConnectionState) => {
+  const setup = (
+    connectionB: SupervisorConnectionState,
+    options?: {
+      readonly connectionA?: SupervisorConnectionState;
+      readonly status?: EnvironmentShellState["status"];
+      readonly foregroundAtom?: Atom.Writable<number>;
+    },
+  ) => {
     const catalog = Atom.make<EnvironmentCatalogState>({
       isReady: true,
       entries: new Map([
@@ -504,13 +511,21 @@ describe("createSteadyShellAtoms", () => {
       Atom.make<OrchestrationV2ShellSnapshot | null>(cached.get(environmentId) ?? null),
     );
     const shellStates = Atom.family((_: EnvironmentId) =>
-      Atom.make<EnvironmentShellState>({ ...EMPTY_SHELL_STATE, status: "synchronizing" }),
+      Atom.make<EnvironmentShellState>({
+        ...EMPTY_SHELL_STATE,
+        status: options?.status ?? "synchronizing",
+      }),
     );
     const connections = Atom.family((environmentId: EnvironmentId) =>
       Atom.make(
         AsyncResult.success<SupervisorConnectionState>(
           environmentId === A
-            ? { ...AVAILABLE_CONNECTION_STATE, desired: true, phase: "connecting", attempt: 1 }
+            ? (options?.connectionA ?? {
+                ...AVAILABLE_CONNECTION_STATE,
+                desired: true,
+                phase: "connecting",
+                attempt: 1,
+              })
             : connectionB,
         ),
       ),
@@ -522,13 +537,16 @@ describe("createSteadyShellAtoms", () => {
       rowActionsAtom: Atom.family((_: EnvironmentId) => Atom.make(0)),
       connectionStateAtom: connections,
       serverConfigValueAtom: Atom.family((_: EnvironmentId) => Atom.make(null)),
+      ...(options?.foregroundAtom === undefined ? {} : { foregroundAtom: options.foregroundAtom }),
     });
     const registry = AtomRegistry.make();
     const release = registry.mount(steady.snapshotAtom(A));
     const liveA = snapshot(3);
-    registry.set(snapshots(A), liveA);
-    registry.set(shellStates(A), { ...EMPTY_SHELL_STATE, status: "live", generation: 1 });
-    registry.set(connections(A), connected);
+    if (options?.status === undefined) {
+      registry.set(snapshots(A), liveA);
+      registry.set(shellStates(A), { ...EMPTY_SHELL_STATE, status: "live", generation: 1 });
+      registry.set(connections(A), connected);
+    }
     return { registry, steady, cached, liveA, snapshots, shellStates, connections, release };
   };
 
@@ -554,48 +572,27 @@ describe("createSteadyShellAtoms", () => {
   });
 
   it("shows rows that missed the update when the trailing window ends", () => {
-    const catalog = Atom.make<EnvironmentCatalogState>({
-      isReady: true,
-      entries: new Map([
-        [A, entry(A)],
-        [B, entry(B)],
-      ]),
-    });
-    const [oldA, oldB, freshA, freshB] = [snapshot(1), snapshot(2), snapshot(3), snapshot(4)];
-    const snapshots = Atom.family((environmentId: EnvironmentId) =>
-      Atom.make<OrchestrationV2ShellSnapshot | null>(environmentId === A ? oldA : oldB),
-    );
-    const connections = Atom.family((_: EnvironmentId) => Atom.make(connected));
-    const confirmed = AsyncResult.success<SupervisorConnectionState>({
-      ...AVAILABLE_CONNECTION_STATE,
-      desired: true,
-      phase: "connected",
-      confirmedResumes: 1,
-    });
     const foreground = Atom.make(0);
-    const steady = createSteadyShellAtoms({
-      catalogValueAtom: catalog,
-      snapshotAtom: snapshots,
-      shellStateAtom: Atom.family((_: EnvironmentId) =>
-        Atom.make<EnvironmentShellState>({ ...EMPTY_SHELL_STATE, status: "live" }),
-      ),
-      rowActionsAtom: Atom.family((_: EnvironmentId) => Atom.make(0)),
-      connectionStateAtom: connections,
-      serverConfigValueAtom: Atom.family((_: EnvironmentId) => Atom.make(null)),
+    const liveState = { ...AVAILABLE_CONNECTION_STATE, desired: true, phase: "connected" as const };
+    const { registry, steady, cached, liveA, snapshots, connections, release } = setup(liveState, {
+      connectionA: liveState,
+      status: "live",
       foregroundAtom: foreground,
     });
-    const registry = AtomRegistry.make();
-    const release = registry.mount(steady.snapshotAtom(A));
+    const freshB = snapshot(4);
 
     // The app returns. A's socket answers with new rows; B's has not answered when the update
     // comes, and its rows arrive after it.
     registry.set(foreground, 1);
-    registry.set(snapshots(A), freshA);
-    registry.set(connections(A), confirmed);
+    registry.set(snapshots(A), liveA);
+    registry.set(
+      connections(A),
+      AsyncResult.success<SupervisorConnectionState>({ ...liveState, confirmedResumes: 1 }),
+    );
     vi.advanceTimersByTime(WINDOW);
-    expect(registry.get(steady.snapshotAtom(A))).toBe(freshA);
+    expect(registry.get(steady.snapshotAtom(A))).toBe(liveA);
     registry.set(snapshots(B), freshB);
-    expect(registry.get(steady.snapshotAtom(B))).toBe(oldB);
+    expect(registry.get(steady.snapshotAtom(B))).toBe(cached.get(B));
 
     vi.advanceTimersByTime(TRAILING);
     expect(registry.get(steady.snapshotAtom(B))).toBe(freshB);

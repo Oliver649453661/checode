@@ -1,7 +1,7 @@
 import { scopeThreadRef } from "@cheche/client-runtime/environment";
-import type { AtomCommandResult } from "@cheche/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
 import {
+  AuthOrchestrationOperateScope,
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -11,48 +11,34 @@ import {
 } from "@cheche/contracts";
 import { DEFAULT_UNIFIED_SETTINGS } from "@cheche/contracts/settings";
 import { createModelSelection } from "@cheche/shared/model";
-import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
-const mocks = vi.hoisted(() => ({
-  setModelSelection: null as ((value: unknown) => Promise<AtomCommandResult<void, unknown>>) | null,
-}));
-
-vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useOrchestrationCommand: (() => (value: unknown) => mocks.setModelSelection?.(value)) as never,
-}));
-
-vi.mock(import("../../state/threads"), async (original) => {
-  const actual = await original();
-  return {
-    ...actual,
-    environmentThreadShells: {
-      ...actual.environmentThreadShells,
-      threadShellAtom: ((ref: { threadId: string }) => shellAtom(ref.threadId)) as never,
-    },
-  };
-});
-
 import { render } from "../../../test/render";
 import { queuedRunEditDraftId, useComposerDraftStore } from "../../composerDraftStore";
-import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { environmentSession } from "../../state/session";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useComposerSelection } from "./useComposerSelection";
-
-// Kept alive so a shell set before the hook mounts is still there when it saves a pick.
-const shellAtom = Atom.family((_threadId: string) => Atom.make<unknown>(null).pipe(Atom.keepAlive));
-
-function setup() {
-  const setModelSelection = vi.fn<(value: unknown) => Promise<AtomCommandResult<void, unknown>>>();
-  mocks.setModelSelection = setModelSelection;
-  return { setModelSelection };
-}
 
 const environmentId = EnvironmentId.make("environment-local");
 const cursor = ProviderInstanceId.make("cursor");
 const stored = createModelSelection(cursor, "claude-opus-5-5", [{ id: "effort", value: "medium" }]);
+
+const allowedSession = Atom.make(
+  AsyncResult.success({
+    authenticated: true,
+    scopes: [AuthOrchestrationOperateScope],
+    auth: {
+      policy: "loopback-browser",
+      bootstrapMethods: ["one-time-token"],
+      sessionMethods: ["browser-session-cookie"],
+      sessionCookieName: "che_session",
+    },
+  }),
+);
 
 const providers: ReadonlyArray<ServerProvider> = [
   {
@@ -111,12 +97,19 @@ function Picker(props: {
 }
 
 it("saves a re-picked model again when its first save failed", async () => {
-  const { setModelSelection } = setup();
-  setModelSelection
-    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("offline"))))
-    .mockResolvedValue(AsyncResult.success(undefined));
   const thread = cursorThread("thread-cursor-retry");
-  appAtomRegistry.set(shellAtom(thread.id), thread);
+  const threadShell = Atom.make<EnvironmentThreadShell | null>(thread).pipe(Atom.keepAlive);
+  using _session = vi
+    .spyOn(environmentSession, "sessionStateAtom")
+    .mockReturnValue(allowedSession as never);
+  using _shell = vi
+    .spyOn(environmentThreadShells, "threadShellAtom")
+    .mockReturnValue(threadShell as never);
+  using setModelSelection = vi
+    .spyOn(threadEnvironment.setModelSelection, "run")
+    .mockReturnValueOnce(Effect.fail(new Error("offline") as never) as never)
+    .mockReturnValue(Effect.void as never);
+
   await using _screen = await render(
     <AppAtomRegistryProvider>
       <Picker thread={thread} runtime={null} model="auto-smart" />
@@ -133,11 +126,13 @@ it("saves a re-picked model again when its first save failed", async () => {
       modelSelection: expect.objectContaining({ instanceId: cursor, model: "auto-smart" }),
     },
   });
-  await vi.waitFor(() => expect(setModelSelection.mock.calls).toEqual([[autoSave], [autoSave]]));
+  await vi.waitFor(() =>
+    expect(setModelSelection.mock.calls.map(([, value]) => value)).toEqual([autoSave, autoSave]),
+  );
 });
 
 it("keeps a queued edit's model pick in its own draft", async () => {
-  const { setModelSelection } = setup();
+  using setModelSelection = vi.spyOn(threadEnvironment.setModelSelection, "run");
   const thread = cursorThread("thread-queued-edit");
   const threadRef = scopeThreadRef(environmentId, thread.id);
   const draftTarget = queuedRunEditDraftId(threadRef, RunId.make("queued-run"));

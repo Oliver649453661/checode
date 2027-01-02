@@ -142,13 +142,18 @@ describe("OpenCode2Server spawned server", () => {
         directory,
         environment: { ...(yield* HostProcess.Environment), OPENCODE_SERVER_PASSWORD: "ambient" },
       });
+      const passive = server.withRunningConnection((connection) => Effect.succeed(connection));
+      assert.isUndefined(yield* passive);
       const first = yield* server.withConnection((connection) => Effect.succeed(connection));
+      assert.strictEqual((yield* passive)?.client, first.client);
       const second = yield* server.withConnection((connection) => Effect.succeed(connection));
       assert.strictEqual(first.version, "2.0.18");
       assert.strictEqual(first.external, false);
       assert.strictEqual(second.client, first.client);
       if (first.processExit === undefined)
         return yield* Effect.die("Missing owned process lifetime");
+      yield* server.closeIdle;
+      assert.isUndefined(yield* passive);
       return first.processExit;
     }).pipe(
       Effect.scoped,
@@ -166,28 +171,50 @@ describe("OpenCode2Server spawned server", () => {
     ),
   );
 
-  it.effect("keeps reusing an active managed server after forget", () => {
-    let starts = 0;
-    const fakeRuntime = {
-      startOpenCodeServerProcess: ({
-        verify,
-      }: {
+  const managedInfoLayer = OpenCode2Client.layer.pipe(
+    Layer.provide(
+      layerServerReplying({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          version: "2.2.5",
+          pid: 1234,
+          urls: [],
+          paths: { tmp: "/tmp" },
+        }),
+      }),
+    ),
+  );
+
+  const makeFakeManagedRuntime = (
+    onStart?: (input: { readonly environment?: NodeJS.ProcessEnv }, index: number) => void,
+  ) =>
+    ({
+      startOpenCodeServerProcess: (input: {
+        readonly environment?: NodeJS.ProcessEnv;
         readonly verify?: (
           url: string,
         ) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
-      }) =>
-        Effect.gen(function* () {
-          starts += 1;
-          const url = `http://127.0.0.1:${4096 + starts}`;
-          const version = verify ? yield* verify(url) : "2.2.5";
-          return {
+      }) => {
+        const index = ++fakeStartCount;
+        onStart?.(input, index);
+        const url = `http://127.0.0.1:${4096 + index}`;
+        return (input.verify ? input.verify(url) : Effect.succeed("2.2.5")).pipe(
+          Effect.map((version) => ({
             url,
             version,
             isRunning: Effect.succeed(true),
             exitCode: Effect.never,
-          };
-        }),
-    } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+          })),
+        );
+      },
+    }) as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+
+  let fakeStartCount = 0;
+
+  it.effect("keeps reusing an active managed server after forget", () => {
+    fakeStartCount = 0;
+    const fakeRuntime = makeFakeManagedRuntime();
     return Effect.gen(function* () {
       const server = yield* OpenCode2Server.make({
         binaryPath: "opencode",
@@ -211,27 +238,59 @@ describe("OpenCode2Server spawned server", () => {
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(holder);
 
-      assert.strictEqual(starts, 1);
+      assert.strictEqual(fakeStartCount, 1);
       assert.strictEqual(second.url, first.url);
       assert.strictEqual(second.client, first.client);
     }).pipe(
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          OpenCode2Client.layer.pipe(
-            Layer.provide(
-              layerServerReplying({
-                status: 200,
-                contentType: "application/json",
-                body: JSON.stringify({
-                  version: "2.2.5",
-                  pid: 1234,
-                  urls: [],
-                  paths: { tmp: "/tmp" },
-                }),
-              }),
-            ),
-          ),
+          managedInfoLayer,
+          Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, fakeRuntime),
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    );
+  });
+
+  it.effect("strips conflicting password variable casings on win32", () => {
+    let launchedEnv: NodeJS.ProcessEnv | undefined;
+    const fakeRuntime = makeFakeManagedRuntime(({ environment }) => {
+      launchedEnv = environment;
+    });
+    return Effect.gen(function* () {
+      const server = yield* OpenCode2Server.make({
+        binaryPath: "opencode",
+        serverUrl: "",
+        serverPassword: "",
+        directory: "/project",
+        environment: {
+          opencode_server_password: "legacy-lowercase",
+          OpenCode_Password: "conflicting-case",
+          KEEP_ME: "yes",
+        },
+      });
+      let connectionEnv: Readonly<Record<string, string>> | undefined;
+      yield* server.withConnection((connection) =>
+        Effect.sync(() => {
+          connectionEnv = connection.environment;
+        }),
+      );
+      const passwordKeys = Object.keys(launchedEnv ?? {}).filter(
+        (key) =>
+          key.toLowerCase() === "opencode_password" ||
+          key.toLowerCase() === "opencode_server_password",
+      );
+      assert.deepStrictEqual(passwordKeys, ["OPENCODE_PASSWORD"]);
+      assert.notStrictEqual(launchedEnv?.OPENCODE_PASSWORD, "conflicting-case");
+      assert.strictEqual(launchedEnv?.KEEP_ME, "yes");
+      // The connection's shell base environment preserves host vars without leaking server secrets.
+      assert.deepStrictEqual(connectionEnv, { KEEP_ME: "yes" });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.succeed(HostProcess.Platform, "win32"),
+          managedInfoLayer,
           Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, fakeRuntime),
         ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
       ),

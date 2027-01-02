@@ -38,7 +38,7 @@ const RIGHT_PANEL_KINDS = [
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
-export type PullRequestDetailTab = "summary" | "guide" | "timeline" | "code";
+export type PullRequestDetailTab = "summary" | "guide" | "timeline" | "code" | "artifacts";
 
 export type FileTabMode = "preview" | "kept";
 
@@ -376,6 +376,11 @@ function normalizeWorkspaceFilePath(requestedPath: string): string {
     : requestedPath.replace(/\/+$/, "") || requestedPath;
 }
 
+function keptFileSurface(surface: FileSurface): FileSurface {
+  const { tabMode: _tabMode, ...kept } = surface;
+  return kept;
+}
+
 const fileSurface = (
   relativePath: string,
   revealLine: number | null,
@@ -595,6 +600,25 @@ const automaticUpdate = (
 
 // A side chat pane has no panel of its own, so its panel actions open in its parent's panel.
 const panelHosts = new Map<string, ScopedThreadRef>();
+
+// Recheck at placement time. Another view can have an unsaved edit before this tab sees it.
+const pendingFileChecks = new Map<string, Set<(path: string) => boolean>>();
+export function watchPanelFileEdits(ref: ScopedThreadRef, pending: (path: string) => boolean) {
+  const key = scopedThreadKey(ref);
+  const checks = pendingFileChecks.get(key) ?? new Set();
+  checks.add(pending);
+  pendingFileChecks.set(key, checks);
+  return () => {
+    checks.delete(pending);
+    if (checks.size === 0) pendingFileChecks.delete(key);
+  };
+}
+
+function panelFilePending(ref: ScopedThreadRef, path: string) {
+  const checks = pendingFileChecks.get(scopedThreadKey(rightPanelHostRef(ref)));
+  if (checks) for (const pending of checks) if (pending(path)) return true;
+  return false;
+}
 
 /** Routes `guest`'s panel actions to `host`'s panel until the returned cleanup runs. */
 export function hostRightPanel(guest: ScopedThreadRef, host: ScopedThreadRef): () => void {
@@ -1265,30 +1289,34 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               (surface): surface is FileSurface =>
                 surface.id === surfaceId && surface.kind === "file",
             );
-            const preview = tabMode === "preview" && (!existing || isPreviewFileSurface(existing));
+            const preview =
+              tabMode === "preview" &&
+              (!existing || isPreviewFileSurface(existing)) &&
+              !panelFilePending(ref, relativePath);
             const surface = fileSurface(
               relativePath,
               normalizeRevealLine(line),
               ++lastFileRevealRequestId,
               preview ? "preview" : "kept",
             );
-            const previewIndex = preview
-              ? withoutStandaloneExplorer.findIndex(isPreviewFileSurface)
-              : -1;
-            return {
-              ...current,
-              isOpen: true,
-              activeSurfaceId: surface.id,
-              surfaces: existing
-                ? withoutStandaloneExplorer.map((entry) =>
-                    entry.id === surface.id ? surface : entry,
-                  )
-                : previewIndex < 0
-                  ? [...withoutStandaloneExplorer, surface]
-                  : withoutStandaloneExplorer.map((entry, index) =>
-                      index === previewIndex ? surface : entry,
-                    ),
-            };
+            const previous =
+              preview && !existing
+                ? withoutStandaloneExplorer.find(isPreviewFileSurface)
+                : undefined;
+            let surfaces = withoutStandaloneExplorer;
+            if (existing) {
+              surfaces = surfaces.map((entry) => (entry.id === surface.id ? surface : entry));
+            } else if (previous && !panelFilePending(ref, previous.relativePath)) {
+              surfaces = surfaces.map((entry) => (entry === previous ? surface : entry));
+            } else {
+              if (previous) {
+                surfaces = surfaces.map((entry) =>
+                  entry === previous ? keptFileSurface(previous) : entry,
+                );
+              }
+              surfaces.push(surface);
+            }
+            return { ...current, isOpen: true, activeSurfaceId: surface.id, surfaces };
           }),
         ),
       keepFile: (ref, requestedPath) =>
@@ -1300,7 +1328,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               surface.id === surfaceId && isPreviewFileSurface(surface),
           );
           if (!existing) return state;
-          const { tabMode: _tabMode, ...kept } = existing;
+          const kept = keptFileSurface(existing);
           return automaticUpdate(state, threadKey, (current) => ({
             ...current,
             surfaces: current.surfaces.map((surface) =>

@@ -77,8 +77,10 @@ import {
   decodeScanCache,
   dedupeWithinFile,
   LEGACY_SCAN_CACHE_FILE_NAMES,
+  LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES,
   makeScanCacheWriter,
   SCAN_CACHE_FILE_NAME,
+  scanCacheBase,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -141,13 +143,12 @@ const RatesCacheFile = Schema.Struct({
 const decodeRatesCache = Schema.decodeUnknownEffect(Schema.fromJsonString(RatesCacheFile));
 const encodeRatesCache = Schema.encodeEffect(Schema.fromJsonString(RatesCacheFile));
 
+// Version 1 may contain negative reported costs and unpriced gateway or alias records.
+const SUMMARY_CACHE_VERSION = 2 as const;
 const PersistedSummaryCacheFile = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(SUMMARY_CACHE_VERSION),
   contractVersion: Schema.Number,
-  scanCacheSize: Schema.Number,
-  scanCacheMtimeMs: Schema.Number,
-  ratesCacheSize: Schema.Number,
-  ratesCacheMtimeMs: Schema.Number,
+  fingerprint: Schema.String,
   entries: Schema.Array(
     Schema.Struct({
       key: Schema.String,
@@ -164,6 +165,25 @@ const encodePersistedSummaryCache = Schema.encodeEffect(
 
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
+
+function decodeSnapshot(document: unknown) {
+  const files = decodeScanCache(document, transcriptFormats);
+  const saved = document as {
+    readonly baseId?: unknown;
+    readonly files?: unknown;
+    readonly order?: unknown;
+  } | null;
+  const paths =
+    typeof saved?.files === "object" && saved.files !== null ? Object.keys(saved.files) : undefined;
+  return {
+    files,
+    paths: paths ?? [],
+    order: saved?.order,
+    id: typeof saved?.baseId === "string" ? saved.baseId : undefined,
+    complete: paths?.length === files.size,
+  };
+}
+
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 const CachedSource = Schema.Struct({ dir: Schema.String, volumeId: Schema.String });
 
@@ -423,7 +443,7 @@ export const make = Effect.gen(function* () {
     string,
     Array<{ readonly scannedAtMs: number; readonly windowStartMs: number }>
   >();
-  let lastScanReaderFreshAtMs = 0;
+  const lastScanReaderFreshAtMs = new Map<UsageProviderKind, number>();
   const coverageKey = (source: TranscriptSource) => `${source.provider}\0${source.dir}`;
   let cacheDirty = false;
   const cover = (source: TranscriptSource, windowStartMs: number) => {
@@ -462,6 +482,7 @@ export const make = Effect.gen(function* () {
 
   const ratesCachePath = path.join(config.stateDir, "usage-model-rates.json");
   const scanCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
+  const changesPath = `${scanCachePath}.changes`;
   const summaryCachePath = path.join(config.stateDir, SUMMARY_DISK_CACHE_FILE_NAME);
   const statFingerprint = (filePath: string) =>
     fileSystem.stat(filePath).pipe(
@@ -563,7 +584,7 @@ export const make = Effect.gen(function* () {
     if (fetched === null) {
       ratesLastFailedAtMs = yield* Clock.currentTimeMillis;
       if (rates.size > 0) ratesStatus = "cached";
-      return;
+      return false;
     }
 
     rates = fetched.parsed;
@@ -586,84 +607,97 @@ export const make = Effect.gen(function* () {
       ),
       Effect.ignoreCause,
     );
+    return true;
   });
+
+  const checkedUnlistedModels = new Set<string>();
+  const pendingUnlistedModels = new Set<string>();
+  const ratesFreshAt = (now: number, maxAgeMs: number) =>
+    ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs;
+  const ratesInBackoffAt = (now: number) =>
+    ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS;
+
+  const refreshRatesLocked = (maxAgeMs: number) =>
+    ratesLock.withPermit(
+      Effect.gen(function* () {
+        const insideNow = yield* Clock.currentTimeMillis;
+        if (ratesFreshAt(insideNow, maxAgeMs)) {
+          return ratesFreshAt(insideNow, RATES_REFRESH_FLOOR_MS);
+        }
+        if (ratesInBackoffAt(insideNow)) return false;
+        return yield* fetchAndSaveRates();
+      }),
+    );
+
+  const startBackgroundRatesRefresh = (maxAgeMs: number) =>
+    Effect.uninterruptible(
+      Effect.suspend(() => {
+        if (backgroundRatesRefreshRunning) return Effect.void;
+        backgroundRatesRefreshRunning = true;
+        return refreshRatesLocked(maxAgeMs).pipe(
+          Effect.tap((fresh) =>
+            Effect.sync(() => {
+              if (fresh) {
+                for (const model of pendingUnlistedModels) checkedUnlistedModels.add(model);
+              }
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              backgroundRatesRefreshRunning = false;
+              pendingUnlistedModels.clear();
+            }),
+          ),
+          Effect.forkIn(serviceScope),
+          Effect.asVoid,
+        );
+      }),
+    );
 
   const ensureRates = Effect.fn("UsageService.ensureRates")(function* (force: boolean) {
     yield* loadSavedRates;
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
-    if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
-    if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) return;
+    if (ratesFreshAt(now, maxAgeMs) || ratesInBackoffAt(now)) return;
 
     // When cached rates are already available, refresh stale tables in the background so a slow
     // GitHub fetch never stalls Usage tab loads; forced refreshes and cold starts still await.
     if (!force && rates.size > 0) {
       ratesStatus = "cached";
-      yield* Effect.uninterruptible(
-        Effect.suspend(() => {
-          if (backgroundRatesRefreshRunning) return Effect.void;
-          backgroundRatesRefreshRunning = true;
-          return ratesLock
-            .withPermit(
-              Effect.gen(function* () {
-                const insideNow = yield* Clock.currentTimeMillis;
-                if (ratesFetchedAtMs !== null && insideNow - ratesFetchedAtMs < RATES_TTL_MS) {
-                  return;
-                }
-                if (
-                  ratesLastFailedAtMs !== null &&
-                  insideNow - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS
-                ) {
-                  return;
-                }
-                yield* fetchAndSaveRates();
-              }),
-            )
-            .pipe(
-              Effect.ensuring(
-                Effect.sync(() => {
-                  backgroundRatesRefreshRunning = false;
-                }),
-              ),
-              Effect.forkDetach,
-              Effect.asVoid,
-            );
-        }),
-      );
+      yield* startBackgroundRatesRefresh(RATES_TTL_MS);
       return;
     }
 
-    yield* ratesLock.withPermit(
-      Effect.gen(function* () {
-        const insideNow = yield* Clock.currentTimeMillis;
-        if (ratesFetchedAtMs !== null && insideNow - ratesFetchedAtMs < maxAgeMs) return;
-        if (
-          ratesLastFailedAtMs !== null &&
-          insideNow - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS
-        ) {
-          return;
-        }
-        yield* fetchAndSaveRates();
-      }),
-    );
+    yield* refreshRatesLocked(maxAgeMs);
   });
 
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
-  // that long. A scan that meets a model the table does not list refetches early: once per model against
-  // a fresh table, with loadRates keeping RATES_REFRESH_FLOOR_MS between attempts.
-  const checkedUnlistedModels = new Set<string>();
+  // that long. Refetch in the background when cached rates already exist so reads never block on GitHub.
   const refreshForUnlistedModels = Effect.fn("UsageService.refreshForUnlistedModels")(function* (
     models: ReadonlySet<string>,
   ) {
-    const unlisted = [...models].filter(
-      (model) => !checkedUnlistedModels.has(model) && isUnlistedModel(rates, model),
-    );
-    if (unlisted.length === 0) return;
-    yield* ensureRates(true);
+    let unlisted: string[] | undefined;
+    for (const model of models) {
+      if (!checkedUnlistedModels.has(model) && isUnlistedModel(rates, model)) {
+        (unlisted ??= []).push(model);
+      }
+    }
+    if (unlisted === undefined) return;
     const now = yield* Clock.currentTimeMillis;
+    if (ratesFreshAt(now, RATES_REFRESH_FLOOR_MS)) {
+      for (const model of unlisted) checkedUnlistedModels.add(model);
+      return;
+    }
+    if (ratesInBackoffAt(now)) return;
+    if (rates.size > 0) {
+      for (const model of unlisted) pendingUnlistedModels.add(model);
+      yield* startBackgroundRatesRefresh(RATES_REFRESH_FLOOR_MS);
+      return;
+    }
     // A failed fetch leaves the models unchecked, so a later scan tries again.
-    if (ratesFetchedAtMs === null || now - ratesFetchedAtMs >= RATES_REFRESH_FLOOR_MS) return;
-    for (const model of unlisted) checkedUnlistedModels.add(model);
+    if (yield* refreshRatesLocked(RATES_REFRESH_FLOOR_MS)) {
+      for (const model of unlisted) checkedUnlistedModels.add(model);
+    }
   });
 
   const refreshRates = ensureRates(true).pipe(
@@ -851,33 +885,89 @@ export const make = Effect.gen(function* () {
     return { dirs, pending };
   });
 
+  let base: ReturnType<typeof scanCacheBase> | undefined;
   let scanCacheLoaded = false;
+  const unmergedLegacyPaths = new Set<string>();
   // Share first loads so concurrent readers cannot scan against a still-empty cache.
   const ensureScanCacheLoaded = yield* Effect.cached(
     Effect.gen(function* () {
       const readDocument = (filePath: string) =>
         fileSystem.readFileString(filePath).pipe(
           Effect.flatMap((raw) => decodeScanCacheFile(raw)),
-          Effect.catchCause(() => Effect.succeed(null)),
+          Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)),
+          Effect.catchCause(() => Effect.succeed("unreadable" as const)),
         );
-      let document = yield* readDocument(scanCachePath);
+      const saved = yield* readDocument(scanCachePath);
+      let document = saved === "unreadable" ? null : saved;
       const current = document !== null;
+      const snapshot = decodeSnapshot(document);
+      let decoded = snapshot.files;
+      let complete = snapshot.complete;
+      if (snapshot.id !== undefined) {
+        const loaded = scanCacheBase(snapshot.id, decoded, snapshot.paths);
+        if (complete) base = loaded;
+        const changes = yield* readDocument(changesPath);
+        if (changes !== null && changes !== "unreadable") {
+          const patch = decodeSnapshot(changes);
+          if (patch.id === snapshot.id) {
+            for (const [path, entry] of patch.files) decoded.set(path, entry);
+            const restored = loaded.restoreOrder(decoded, patch);
+            complete = complete && patch.complete && restored !== undefined;
+            decoded = restored ?? decoded;
+            document = changes;
+          }
+        } else if (changes === "unreadable") {
+          complete = false;
+        }
+      }
+      // An older server sharing this directory may have saved usage this cache never held, and an
+      // older version's changes file holds usage its snapshot lacks, deleted transcripts included.
+      // One that could not be read stays on disk with its snapshot, and is merged on a later start,
+      // after this version's cache was saved without it.
       for (const fileName of LEGACY_SCAN_CACHE_FILE_NAMES) {
-        if (document !== null) break;
-        document = yield* readDocument(path.join(config.stateDir, fileName));
-        cacheDirty = document !== null;
+        const hasChanges = LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES.some(
+          (name) => name === fileName,
+        );
+        if (document !== null && !hasChanges) break;
+        const legacyPath = path.join(config.stateDir, fileName);
+        let legacyDocument = yield* readDocument(legacyPath);
+        if (legacyDocument === null) continue;
+        if (legacyDocument === "unreadable") {
+          unmergedLegacyPaths.add(legacyPath);
+          continue;
+        }
+        const legacy = decodeSnapshot(legacyDocument);
+        for (const [path, entry] of legacy.files) {
+          if (decoded.has(path)) continue;
+          decoded.set(path, entry);
+          cacheDirty = true;
+        }
+        const changes =
+          legacy.id === undefined ? null : yield* readDocument(`${legacyPath}.changes`);
+        if (changes === "unreadable") {
+          unmergedLegacyPaths.add(legacyPath);
+        } else if (changes !== null) {
+          const patch = decodeSnapshot(changes);
+          if (patch.id === legacy.id) {
+            for (const [path, entry] of patch.files) {
+              // An entry scanned again since the legacy snapshot is newer than the changes file.
+              const loaded = decoded.get(path);
+              if (loaded === undefined || loaded.mtimeMs === legacy.files.get(path)?.mtimeMs) {
+                decoded.set(path, entry);
+              }
+            }
+            legacyDocument = changes;
+            cacheDirty = true;
+          }
+        }
+        if (document === null) {
+          document = legacyDocument;
+          cacheDirty = true;
+        }
       }
-      if (document === null) {
-        scanCacheLoaded = true;
-        return;
-      }
-      const decoded = decodeScanCache(document, transcriptFormats);
       for (const [path, entry] of decoded) setFileCache(path, entry);
       if (current && !cacheDirty) persistedFileCacheVersion = fileCacheVersion;
       scanCacheLoaded = true;
-      const saved = (document as { readonly files?: unknown }).files;
-      const complete =
-        typeof saved === "object" && saved !== null && Object.keys(saved).length === decoded.size;
       const sources = decodeCachedSources(document);
       if (Option.isSome(sources)) {
         for (const [key, source] of Object.entries(sources.value.sources))
@@ -901,12 +991,20 @@ export const make = Effect.gen(function* () {
   const persistedSummaries = new Map<string, PersistedSummaryEntry>();
   let summaryCacheDirty = false;
   let scanCacheChangedSinceBoot = false;
-  let persistedSummaryMeta: {
-    readonly scanCacheSize: number;
-    readonly scanCacheMtimeMs: number;
-    readonly ratesCacheSize: number;
-    readonly ratesCacheMtimeMs: number;
-  } | null = null;
+  let persistedFingerprint: string | undefined;
+  const summaryFingerprint = Effect.gen(function* () {
+    const [scan, changes, rates] = yield* Effect.all(
+      [
+        statFingerprint(scanCachePath),
+        statFingerprint(changesPath),
+        statFingerprint(ratesCachePath),
+      ],
+      { concurrency: "unbounded" },
+    );
+    return scan.size > 0
+      ? [scan, changes, rates].map(({ size, mtimeMs }) => `${size}:${mtimeMs}`).join("/")
+      : undefined;
+  });
 
   const SAFE_USAGE_ENV_KEYS = new Set([
     "CLAUDE_CONFIG_DIR",
@@ -1019,26 +1117,8 @@ export const make = Effect.gen(function* () {
       const raw = yield* fileSystem.readFileString(summaryCachePath);
       const saved = yield* decodePersistedSummaryCache(raw);
       if (saved.contractVersion !== USAGE_CONTRACT_VERSION) return;
-      const [scanStat, ratesStat] = yield* Effect.all([
-        statFingerprint(scanCachePath),
-        statFingerprint(ratesCachePath),
-      ]);
-      // Drop stale disk snapshots on load so a later flush can never re-stamp them as valid.
-      if (
-        scanStat.size === 0 ||
-        scanStat.size !== saved.scanCacheSize ||
-        scanStat.mtimeMs !== saved.scanCacheMtimeMs ||
-        ratesStat.size !== saved.ratesCacheSize ||
-        ratesStat.mtimeMs !== saved.ratesCacheMtimeMs
-      ) {
-        return;
-      }
-      persistedSummaryMeta = {
-        scanCacheSize: saved.scanCacheSize,
-        scanCacheMtimeMs: saved.scanCacheMtimeMs,
-        ratesCacheSize: saved.ratesCacheSize,
-        ratesCacheMtimeMs: saved.ratesCacheMtimeMs,
-      };
+      if (saved.fingerprint !== (yield* summaryFingerprint)) return;
+      persistedFingerprint = saved.fingerprint;
       for (const entry of saved.entries) {
         if (!persistedSummaries.has(entry.key)) {
           persistedSummaries.set(entry.key, {
@@ -1052,7 +1132,6 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.ignoreCause),
   );
 
-  const writeScanCache = makeScanCacheWriter();
   // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
   const persistLock = yield* Semaphore.make(1);
 
@@ -1061,7 +1140,10 @@ export const make = Effect.gen(function* () {
   let supersededFilesRemoved = false;
   const removeSupersededCacheFiles = Effect.gen(function* () {
     for (const fileName of LEGACY_SCAN_CACHE_FILE_NAMES) {
-      yield* fileSystem.remove(path.join(config.stateDir, fileName)).pipe(Effect.ignore);
+      const legacyPath = path.join(config.stateDir, fileName);
+      if (unmergedLegacyPaths.has(legacyPath)) continue;
+      yield* fileSystem.remove(legacyPath).pipe(Effect.ignore);
+      yield* fileSystem.remove(`${legacyPath}.changes`).pipe(Effect.ignore);
     }
     const tempPrefixes = [SCAN_CACHE_FILE_NAME, ...LEGACY_SCAN_CACHE_FILE_NAMES].map(
       (fileName) => `${fileName}.`,
@@ -1087,18 +1169,21 @@ export const make = Effect.gen(function* () {
     if (cacheDirty) {
       cacheDirty = false;
       const snapshotFileCacheVersion = fileCacheVersion;
-      yield* Effect.sync(() =>
-        writeScanCache(fileCache, {
+      yield* Effect.gen(function* () {
+        const changes = base?.changes(fileCache);
+        const snapshot =
+          changes === undefined ? scanCacheBase(NodeCrypto.randomUUID(), fileCache) : base!;
+        const contents = makeScanCacheWriter()(changes?.files ?? fileCache, {
+          order: changes?.order,
+          baseId: snapshot.id,
           sources: Object.fromEntries(sourceCache),
           coveredSince: Object.fromEntries(coveredSince),
-        }),
-      ).pipe(
-        Effect.flatMap((contents) => writeCacheFile(scanCachePath, contents)),
-        Effect.tap(() =>
-          Effect.sync(() => {
-            persistedFileCacheVersion = snapshotFileCacheVersion;
-          }),
-        ),
+        });
+        yield* writeCacheFile(changes === undefined ? scanCachePath : changesPath, contents);
+        base = snapshot;
+        persistedFileCacheVersion = snapshotFileCacheVersion;
+        if (changes === undefined) yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
+      }).pipe(
         Effect.andThen(
           Effect.suspend(() => {
             if (supersededFilesRemoved) return Effect.void;
@@ -1120,17 +1205,14 @@ export const make = Effect.gen(function* () {
       persistedFileCacheVersion === fileCacheVersion &&
       persistedRatesVersion === ratesVersion
     ) {
-      const [scanStat, ratesStat] = yield* Effect.all([
-        statFingerprint(scanCachePath),
-        statFingerprint(ratesCachePath),
-      ]);
+      const fingerprint = yield* summaryFingerprint;
       // Keep summaryCacheDirty set if the scan cache snapshot is not on disk yet or drifted from
       // in-memory state, so the next flush writes both together.
       if (
         !cacheDirty &&
         persistedFileCacheVersion === fileCacheVersion &&
         persistedRatesVersion === ratesVersion &&
-        scanStat.size > 0
+        fingerprint !== undefined
       ) {
         summaryCacheDirty = false;
         const matchingEntries: Array<{ readonly key: string; readonly summary: UsageSummary }> = [];
@@ -1146,12 +1228,9 @@ export const make = Effect.gen(function* () {
         }
         if (matchingEntries.length > 0) {
           const payload = {
-            version: 1 as const,
+            version: SUMMARY_CACHE_VERSION,
             contractVersion: USAGE_CONTRACT_VERSION,
-            scanCacheSize: scanStat.size,
-            scanCacheMtimeMs: scanStat.mtimeMs,
-            ratesCacheSize: ratesStat.size,
-            ratesCacheMtimeMs: ratesStat.mtimeMs,
+            fingerprint,
             entries: matchingEntries,
           };
           yield* encodePersistedSummaryCache(payload).pipe(
@@ -1375,6 +1454,7 @@ export const make = Effect.gen(function* () {
     source: TranscriptSource,
     windowStartMs: number,
     fromMemory: boolean,
+    providerDirs: readonly string[] = [source.dir],
   ) {
     const { provider, format, dir, volumeId, physicalSourceId, fileName } = source;
     const identity = {
@@ -1439,6 +1519,37 @@ export const make = Effect.gen(function* () {
       // A successfully read archive replaces the original's saved records and diagnostics.
       if (!livePaths.has(originalPath) && deleteFileCache(originalPath)) cacheDirty = true;
     }
+    if (sharedSessionProviders.has(provider)) {
+      // Archiving moves a rollout to another folder under the same name. Its saved legacy records
+      // have no key and other timestamps than the keyed ones read now, so they cannot deduplicate.
+      const walkedPaths = new Set(walked);
+      const rolloutName = (filePath: string) => path.basename(filePath, ".zst");
+      let liveRecords: Map<string, readonly UsageRecord[]> | undefined;
+      for (const [filePath, entry] of fileCache) {
+        if (
+          entry.provider !== provider ||
+          walkedPaths.has(filePath) ||
+          getFileMeta(entry).allHaveDedupeKey
+        )
+          continue;
+        liveRecords ??= new Map(
+          read.flatMap((file) =>
+            file.failed ? [] : [[rolloutName(file.path), file.records] as const],
+          ),
+        );
+        const moved = liveRecords.get(rolloutName(filePath));
+        const saved = entry.records[0] ?? entry.tailRecords[0];
+        if (
+          moved !== undefined &&
+          moved[0]?.sessionId === saved?.sessionId &&
+          // A cut-off copy must not discard usage only the cache still has.
+          moved.length >= entry.records.length + entry.tailRecords.length &&
+          providerDirs.some((root) => isWithinDirectory(filePath, root)) &&
+          deleteFileCache(filePath)
+        )
+          cacheDirty = true;
+      }
+    }
     const unread = failedPaths + read.filter((file) => file.failed).length;
     if (unread === 0) {
       cover(source, windowStartMs);
@@ -1473,15 +1584,8 @@ export const make = Effect.gen(function* () {
     maxStaleMs: number | undefined,
   ) {
     let oldestReusedScanAtMs = startedAtMs;
-    const scanReadersCouldReuse =
-      !scansFromMemory &&
-      maxStaleMs !== undefined &&
-      maxStaleMs > 0 &&
-      lastScanReaderFreshAtMs > 0 &&
-      startedAtMs - lastScanReaderFreshAtMs <= maxStaleMs;
-    if (scanReadersCouldReuse && lastScanReaderFreshAtMs < oldestReusedScanAtMs) {
-      oldestReusedScanAtMs = lastScanReaderFreshAtMs;
-    }
+    const passScanMaxStaleMs =
+      !scansFromMemory && maxStaleMs !== undefined && maxStaleMs > 0 ? maxStaleMs : undefined;
 
     const scans = Effect.forEach(
       scanReaders,
@@ -1495,7 +1599,7 @@ export const make = Effect.gen(function* () {
               retentionCutoffMs,
               awaitRefresh,
               fromMemory: scansFromMemory,
-              ...(scanReadersCouldReuse && maxStaleMs !== undefined ? { maxStaleMs } : {}),
+              ...(passScanMaxStaleMs === undefined ? {} : { maxStaleMs: passScanMaxStaleMs }),
               stateDir: config.stateDir,
             }),
           ),
@@ -1548,6 +1652,7 @@ export const make = Effect.gen(function* () {
               dir,
               windowStartMs,
               transcriptsFromMemory || freshAt !== undefined,
+              dirs.filter((other) => other.provider === dir.provider).map((other) => other.dir),
             );
           },
           { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
@@ -1556,18 +1661,32 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
-    const flattenedScanDirs = scanDirs.flat();
-    if (
-      !scansFromMemory &&
-      !scanReadersCouldReuse &&
-      !flattenedScanDirs.some(
-        (source) =>
-          source.refreshing === true || source.status === "partial" || source.status === "failed",
-      )
-    ) {
-      lastScanReaderFreshAtMs = Math.max(lastScanReaderFreshAtMs, startedAtMs);
+    const scanned: ScannedDir[] = [...transcripts, ...pending];
+    for (const sources of scanDirs) {
+      if (sources.length === 0) continue;
+      scanned.push(...sources);
+      if (scansFromMemory) continue;
+      const provider = sources[0]!.provider;
+      if (
+        sources.some(
+          (source) =>
+            source.refreshing === true || source.status === "partial" || source.status === "failed",
+        )
+      ) {
+        lastScanReaderFreshAtMs.delete(provider);
+        continue;
+      }
+      const previousFreshAt = lastScanReaderFreshAtMs.get(provider);
+      if (
+        passScanMaxStaleMs !== undefined &&
+        previousFreshAt !== undefined &&
+        startedAtMs - previousFreshAt <= passScanMaxStaleMs
+      ) {
+        oldestReusedScanAtMs = Math.min(oldestReusedScanAtMs, previousFreshAt);
+      } else {
+        lastScanReaderFreshAtMs.set(provider, Math.max(previousFreshAt ?? 0, startedAtMs));
+      }
     }
-    const scanned: readonly ScannedDir[] = [...transcripts, ...pending, ...flattenedScanDirs];
     return { scanned, effectiveScannedAtMs: oldestReusedScanAtMs };
   });
 
@@ -1656,18 +1775,8 @@ export const make = Effect.gen(function* () {
     if (provisional && input.resolution !== "hour" && !scanCacheLoaded) {
       yield* ensurePersistedSummariesLoaded;
       const saved = persistedSummaries.get(persistedSummaryKey(input, settings))?.summary;
-      if (saved !== undefined && persistedSummaryMeta !== null) {
-        const [scanStat, ratesStat] = yield* Effect.all([
-          statFingerprint(scanCachePath),
-          statFingerprint(ratesCachePath),
-        ]);
-        if (
-          scanStat.size > 0 &&
-          scanStat.size === persistedSummaryMeta.scanCacheSize &&
-          scanStat.mtimeMs === persistedSummaryMeta.scanCacheMtimeMs &&
-          ratesStat.size === persistedSummaryMeta.ratesCacheSize &&
-          ratesStat.mtimeMs === persistedSummaryMeta.ratesCacheMtimeMs
-        ) {
+      if (saved !== undefined && persistedFingerprint !== undefined) {
+        if (persistedFingerprint === (yield* summaryFingerprint)) {
           const countedSources = new Set<string>();
           for (const bucket of saved.buckets) {
             countedSources.add(`${bucket.provider}\0${bucket.sourcePath ?? ""}`);
@@ -1905,27 +2014,20 @@ export const make = Effect.gen(function* () {
     };
     for (const files of filesByDir) {
       for (const file of files) {
-        if (
-          file.cached !== undefined &&
-          !file.preFiltered &&
-          !getFileMeta(file.cached).hasUnresolvedTier
-        ) {
+        if (file.cached !== undefined) {
           const meta = getFileMeta(file.cached);
+          if (meta.maxTimestampMs < windowStartMs || meta.minTimestampMs > windowEndMs) continue;
           if (
-            meta.allHaveDedupeKey ||
-            (meta.minTimestampMs >= strictWindowMinMs && meta.maxTimestampMs <= strictWindowMaxMs)
+            meta.minTimestampMs >= strictWindowMinMs &&
+            meta.maxTimestampMs <= strictWindowMaxMs
           ) {
             for (const item of meta.models) addRateModel(item.model, item.rateModel);
             continue;
           }
-          for (const record of file.records) {
-            if (record.dedupeKey !== null || inWindow(record.timestampMs)) {
-              addRateModel(record.model, record.rateModel);
-            }
-          }
-          continue;
         }
-        for (const record of file.records) addRateModel(record.model, record.rateModel);
+        for (const record of file.records) {
+          if (inWindow(record.timestampMs)) addRateModel(record.model, record.rateModel);
+        }
       }
     }
     // Capture fileCacheVersion before refreshForUnlistedModels or resolveServiceTiers can yield

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vite-plus/test";
 import type { DesktopUpdateState } from "@cheche/contracts";
 
 import {
-  getDesktopUpdateButtonTooltip,
   getDesktopUpdateActionError,
   installDesktopUpdate,
   resolveDesktopUpdateButtonAction,
@@ -38,7 +37,6 @@ describe("desktop update button state", () => {
       canRetry: true,
     };
     expect(resolveDesktopUpdateButtonAction(state)).toBe("download");
-    expect(getDesktopUpdateButtonTooltip(state)).toContain("Click to retry");
   });
 
   it("reports an install the desktop refuses after accepting it", async () => {

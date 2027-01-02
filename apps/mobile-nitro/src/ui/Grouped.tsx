@@ -8,7 +8,12 @@ import { useTheme } from "./theme.ts";
 /** An inset grouped card, like the RN app's settings sections. Rows get hairlines between them. */
 export function GroupedSection(props: {
   readonly title?: string;
+  /** Explains the section, or why its rows are locked. */
   readonly footer?: string;
+  /** What is wrong with the section's values, above the footer. */
+  readonly problem?: string | undefined;
+  /** Draws a hairline between rows, for forms. */
+  readonly separated?: boolean;
   readonly children: ReactNode;
 }) {
   const theme = useTheme();
@@ -29,7 +34,7 @@ export function GroupedSection(props: {
           <Fragment key={isValidElement(row) ? row.key : null}>
             {index === 0 ? null : (
               <View
-                layout={{ height: 1, marginLeft: 56 }}
+                layout={{ height: 1, marginLeft: props.separated ? 18 : 56 }}
                 style={{ background: theme.separator }}
               />
             )}
@@ -37,6 +42,16 @@ export function GroupedSection(props: {
           </Fragment>
         ))}
       </View>
+      {props.problem ? (
+        <Text
+          fontSize={14}
+          color={theme.danger}
+          numberOfLines={0}
+          layout={{ paddingHorizontal: 20 }}
+        >
+          {props.problem}
+        </Text>
+      ) : null}
       {props.footer === undefined ? null : (
         <Text
           fontSize={14}

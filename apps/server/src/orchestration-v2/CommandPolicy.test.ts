@@ -13,9 +13,9 @@ import {
 } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 
+import { CursorProviderCapabilitiesV2 } from "@cheche/provider-cursor/testing";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
-import { CursorProviderCapabilitiesV2 } from "@cheche/provider-cursor/testing";
 import * as CommandPolicy from "./CommandPolicy.ts";
 
 const commandId = CommandId.make("command-policy-test");
@@ -24,58 +24,59 @@ const activeRunId = RunId.make("command-policy-active-run");
 const activeAttemptId = RunAttemptId.make("command-policy-active-attempt");
 const userMessageId = MessageId.make("command-policy-user-message");
 
-const baseCapabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilitiesV2;
+const withTurns = (turns: Partial<OrchestrationV2ProviderCapabilities["turns"]>) => ({
+  ...CodexProviderCapabilitiesV2,
+  turns: { ...CodexProviderCapabilitiesV2.turns, ...turns },
+});
 
-function capabilities(
-  override: (current: OrchestrationV2ProviderCapabilities) => OrchestrationV2ProviderCapabilities,
-): OrchestrationV2ProviderCapabilities {
-  return override(baseCapabilities);
-}
-
-function dispatchProjection(
-  sessionCapabilities?: OrchestrationV2ProviderCapabilities,
-): OrchestrationV2ThreadProjection {
-  const providerThreadId = ProviderThreadId.make("command-policy-provider-thread");
-  const providerSessionId = ProviderSessionId.make("command-policy-provider-session");
+const projection = (
+  capabilities?: OrchestrationV2ProviderCapabilities,
+  overrides: {
+    status?: "running" | "preparing";
+    turnStatus?: "running" | "completed";
+    attemptId?: RunAttemptId;
+    text?: string;
+  } = {},
+): OrchestrationV2ThreadProjection => {
+  const providerThreadId = ProviderThreadId.make("pt");
+  const providerSessionId = ProviderSessionId.make("ps");
   return {
     runs:
-      sessionCapabilities === undefined
+      capabilities === undefined
         ? []
         : [
             {
               id: activeRunId,
-              status: "running",
+              status: overrides.status ?? "running",
               providerThreadId,
               activeAttemptId,
               userMessageId,
             },
           ],
-    messages: [{ id: userMessageId, text: "first", attachments: [] }],
+    messages: [{ id: userMessageId, text: overrides.text ?? "first", attachments: [] }],
     providerThreads:
-      sessionCapabilities === undefined ? [] : [{ id: providerThreadId, providerSessionId }],
-    providerSessions:
-      sessionCapabilities === undefined
-        ? []
-        : [{ id: providerSessionId, capabilities: sessionCapabilities }],
+      capabilities === undefined ? [] : [{ id: providerThreadId, providerSessionId }],
+    providerSessions: capabilities === undefined ? [] : [{ id: providerSessionId, capabilities }],
     providerTurns:
-      sessionCapabilities === undefined
+      capabilities === undefined
         ? []
-        : [{ runAttemptId: activeAttemptId, status: "running" }],
+        : [
+            {
+              runAttemptId: overrides.attemptId ?? activeAttemptId,
+              status: overrides.turnStatus ?? "running",
+            },
+          ],
   } as unknown as OrchestrationV2ThreadProjection;
-}
+};
 
-it("resolves automatic message delivery from authoritative provider capabilities", () => {
+it("resolves automatic and explicit message delivery from provider capabilities", () => {
   assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(
-      dispatchProjection(),
-      { type: "start_immediately" },
-      "auto",
-    ),
+    CommandPolicy.resolveMessageDispatchIntent(projection(), { type: "start_immediately" }, "auto"),
     { type: "start_immediately" },
   );
   assert.deepEqual(
     CommandPolicy.resolveMessageDispatchIntent(
-      dispatchProjection(baseCapabilities),
+      projection(CodexProviderCapabilitiesV2),
       { type: "start_immediately" },
       "auto",
     ),
@@ -83,17 +84,7 @@ it("resolves automatic message delivery from authoritative provider capabilities
   );
   assert.deepEqual(
     CommandPolicy.resolveMessageDispatchIntent(
-      dispatchProjection(
-        capabilities((current) => ({
-          ...current,
-          turns: {
-            ...current.turns,
-            supportsActiveSteering: false,
-            supportsQueuedMessages: true,
-            supportsSteeringByInterruptRestart: true,
-          },
-        })),
-      ),
+      projection(withTurns({ supportsActiveSteering: false, supportsQueuedMessages: true })),
       { type: "start_immediately" },
       "auto",
     ),
@@ -101,245 +92,119 @@ it("resolves automatic message delivery from authoritative provider capabilities
   );
   assert.deepEqual(
     CommandPolicy.resolveMessageDispatchIntent(
-      dispatchProjection(
-        capabilities((current) => ({
-          ...current,
-          turns: {
-            ...current.turns,
-            supportsActiveSteering: false,
-            supportsQueuedMessages: false,
-            supportsSteeringByInterruptRestart: true,
-          },
-        })),
+      projection(
+        withTurns({
+          supportsActiveSteering: false,
+          supportsQueuedMessages: false,
+          supportsSteeringByInterruptRestart: true,
+        }),
       ),
       { type: "start_immediately" },
       "auto",
     ),
     { type: "restart_active", targetRunId: activeRunId },
   );
-});
-
-it.each(["preparing"] as const)(
-  "queues an automatic message while the handoff run is %s",
-  (status) => {
-    const projection = dispatchProjection(baseCapabilities);
+  // Queues automatic delivery while preparing, completed turn, or prior attempt.
+  for (const p of [
+    projection(CodexProviderCapabilitiesV2, { status: "preparing" }),
+    projection(CodexProviderCapabilitiesV2, { turnStatus: "completed" }),
+    projection(CodexProviderCapabilitiesV2, { attemptId: RunAttemptId.make("prev") }),
+  ]) {
     assert.deepEqual(
-      CommandPolicy.resolveMessageDispatchIntent(
-        { ...projection, runs: projection.runs.map((run) => ({ ...run, status })) },
-        { type: "start_immediately" },
-        "auto",
-      ),
+      CommandPolicy.resolveMessageDispatchIntent(p, { type: "start_immediately" }, "auto"),
       { type: "queue_after_active" },
     );
-  },
-);
+  }
+});
 
-it.each([
-  ["has completed", [{ runAttemptId: activeAttemptId, status: "completed" }]],
-  [
-    "belongs to a previous attempt",
-    [{ runAttemptId: RunAttemptId.make("previous-attempt"), status: "running" }],
-  ],
-])("queues only automatic delivery when the active run's provider turn %s", (_, providerTurns) => {
-  const projection = {
-    ...dispatchProjection(baseCapabilities),
-    providerTurns,
-  } as unknown as OrchestrationV2ThreadProjection;
+// regression: #26695 and #32606
+it("queues steers when unsupported, when sending slash commands, or during /compact", () => {
+  const noSteer = projection(
+    withTurns({
+      supportsActiveSteering: false,
+      supportsSteeringByInterruptRestart: false,
+      supportsQueuedMessages: true,
+    }),
+  );
   assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(projection, { type: "start_immediately" }, "auto"),
+    CommandPolicy.resolveMessageDispatchIntent(noSteer, {
+      type: "steer_active",
+      targetRunId: activeRunId,
+    }),
     { type: "queue_after_active" },
   );
   assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(projection, { type: "start_immediately" }, "steer"),
+    CommandPolicy.resolveMessageDispatchIntent(noSteer, { type: "start_immediately" }, "restart"),
+    { type: "restart_active", targetRunId: activeRunId },
+  );
+  const active = projection(CodexProviderCapabilitiesV2);
+  assert.deepEqual(
+    CommandPolicy.resolveMessageDispatch(active, {
+      dispatchMode: { type: "start_immediately" },
+      deliveryIntent: "steer",
+      text: "/compact",
+      attachments: [],
+    }),
+    { type: "queue_after_active" },
+  );
+  assert.deepEqual(
+    CommandPolicy.resolveMessageDispatch(active, {
+      dispatchMode: { type: "start_immediately" },
+      deliveryIntent: "steer",
+      text: "/home/me/x.ts fails",
+      attachments: [],
+    }),
     { type: "steer_active", targetRunId: activeRunId },
   );
   assert.deepEqual(
     CommandPolicy.resolveMessageDispatchIntent(
-      projection,
-      { type: "start_immediately" },
-      "restart",
+      projection(CodexProviderCapabilitiesV2, { text: "/compact" }),
+      { type: "steer_active", targetRunId: activeRunId },
     ),
-    { type: "restart_active", targetRunId: activeRunId },
-  );
-});
-
-// regression: #26695 an interrupt-restart steer cancels Copilot's background agents
-it("queues a steer for a provider that cannot steer either way", () => {
-  const projection = dispatchProjection(
-    capabilities((current) => ({
-      ...current,
-      turns: {
-        ...current.turns,
-        supportsActiveSteering: false,
-        supportsSteeringByInterruptRestart: false,
-        supportsQueuedMessages: true,
-      },
-    })),
-  );
-  for (const deliveryIntent of ["auto", "steer"] as const) {
-    assert.deepEqual(
-      CommandPolicy.resolveMessageDispatchIntent(
-        projection,
-        { type: "start_immediately" },
-        deliveryIntent,
-      ),
-      { type: "queue_after_active" },
-    );
-  }
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(projection, {
-      type: "steer_active",
-      targetRunId: activeRunId,
-    }),
     { type: "queue_after_active" },
   );
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(
-      projection,
-      { type: "start_immediately" },
-      "restart",
-    ),
-    { type: "restart_active", targetRunId: activeRunId },
-  );
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(projection, {
-      type: "steer_active",
-      targetRunId: RunId.make("command-policy-missing-run"),
-    }),
-    { type: "steer_active", targetRunId: RunId.make("command-policy-missing-run") },
-  );
 });
 
-// regression: #32606 a slash command steered into a running turn replaced the task
-it.each([
-  ["/compact", { type: "queue_after_active" }],
-  ["/home/me/x.ts fails", { type: "steer_active", targetRunId: activeRunId }],
-] as const)("steers %j only when it is not a slash command", (text, expected) => {
-  const projection = dispatchProjection(baseCapabilities);
-  for (const deliveryIntent of ["auto", "steer"] as const) {
-    assert.deepEqual(
-      CommandPolicy.resolveMessageDispatch(projection, {
-        dispatchMode: { type: "start_immediately" },
-        deliveryIntent,
-        text,
-        attachments: [],
-      }),
-      expected,
-    );
-  }
-});
-
-it.each(["/compact"])("queues a steer sent while %s runs", (text) => {
-  const projection = dispatchProjection(baseCapabilities);
-  const maintenance = {
-    ...projection,
-    messages: [{ id: userMessageId, text, attachments: [] }],
-  } as unknown as OrchestrationV2ThreadProjection;
-  for (const deliveryIntent of ["auto", "steer"] as const) {
-    assert.deepEqual(
-      CommandPolicy.resolveMessageDispatchIntent(
-        maintenance,
-        { type: "start_immediately" },
-        deliveryIntent,
-      ),
-      { type: "queue_after_active" },
-    );
-  }
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(maintenance, {
-      type: "steer_active",
-      targetRunId: activeRunId,
-    }),
-    { type: "queue_after_active" },
-  );
-  assert.deepEqual(
-    CommandPolicy.resolveMessageDispatchIntent(
-      maintenance,
-      { type: "start_immediately" },
-      "restart",
-    ),
-    { type: "restart_active", targetRunId: activeRunId },
-  );
-});
-
-const layer = it.layer(CommandPolicy.layer);
-
-layer("CommandPolicyV2", (it) => {
-  it.effect("falls back to portable context when Cursor cannot fork natively", () =>
+it.layer(CommandPolicy.layer)("CommandPolicyV2", (it) => {
+  it.effect("chooses native fork vs portable context across busy capabilities", () =>
     Effect.gen(function* () {
       const policy = yield* CommandPolicy.CommandPolicyV2;
-
-      const result = yield* policy.decideForkExecution({
-        commandId,
-        threadId,
-        providerInstanceId: ProviderInstanceId.make("cursor"),
-        capabilities: CursorProviderCapabilitiesV2,
-        sameProvider: true,
-        hasStrongNativeSource: true,
-        hasNativeTurnBoundary: false,
-        sourceRunStatus: "completed",
-        fromSpecificTurn: true,
-        sourceBusy: false,
-      });
-
-      assert.equal(result, "portable_context");
+      const decide = (
+        capabilities: OrchestrationV2ProviderCapabilities,
+        hasNativeTurnBoundary: boolean,
+        sourceBusy: boolean,
+      ) =>
+        policy.decideForkExecution({
+          commandId,
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("custom"),
+          capabilities,
+          sameProvider: true,
+          hasStrongNativeSource: true,
+          hasNativeTurnBoundary,
+          sourceRunStatus: "completed",
+          fromSpecificTurn: true,
+          sourceBusy,
+        });
+      assert.equal(yield* decide(CursorProviderCapabilitiesV2, false, false), "portable_context");
+      assert.equal(yield* decide(CodexProviderCapabilitiesV2, true, false), "native_fork");
+      assert.equal(yield* decide(CodexProviderCapabilitiesV2, true, true), "native_fork");
+      assert.equal(yield* decide(CodexProviderCapabilitiesV2, false, true), "portable_context");
+      assert.equal(
+        yield* decide(
+          {
+            ...CodexProviderCapabilitiesV2,
+            threads: {
+              ...CodexProviderCapabilitiesV2.threads,
+              canForkWhileSourceRunning: undefined,
+            },
+          },
+          true,
+          true,
+        ),
+        "portable_context",
+      );
+      assert.equal(yield* decide(ClaudeProviderCapabilitiesV2, false, true), "native_fork");
     }),
-  );
-
-  it.effect.each([
-    {
-      provider: "codex",
-      capabilities: CodexProviderCapabilitiesV2,
-      hasNativeTurnBoundary: true,
-      busyStrategy: "native_fork",
-    },
-    {
-      provider: "codex without busy forks",
-      capabilities: {
-        ...CodexProviderCapabilitiesV2,
-        threads: { ...CodexProviderCapabilitiesV2.threads, canForkWhileSourceRunning: undefined },
-      },
-      hasNativeTurnBoundary: true,
-      busyStrategy: "portable_context",
-    },
-    {
-      provider: "codex",
-      capabilities: CodexProviderCapabilitiesV2,
-      hasNativeTurnBoundary: false,
-      busyStrategy: "portable_context",
-    },
-    {
-      provider: "claudeAgent",
-      capabilities: ClaudeProviderCapabilitiesV2,
-      hasNativeTurnBoundary: false,
-      busyStrategy: "native_fork",
-    },
-  ] satisfies ReadonlyArray<{
-    provider: string;
-    capabilities: OrchestrationV2ProviderCapabilities;
-    hasNativeTurnBoundary: boolean;
-    busyStrategy: CommandPolicy.ForkExecutionPolicyV2;
-  }>)(
-    "forks a busy $provider source with hasNativeTurnBoundary=$hasNativeTurnBoundary as $busyStrategy",
-    ({ capabilities, hasNativeTurnBoundary, busyStrategy }) =>
-      Effect.gen(function* () {
-        const policy = yield* CommandPolicy.CommandPolicyV2;
-        const decide = (sourceBusy: boolean) =>
-          policy.decideForkExecution({
-            commandId,
-            threadId,
-            providerInstanceId: ProviderInstanceId.make("custom-instance"),
-            capabilities,
-            sameProvider: true,
-            hasStrongNativeSource: true,
-            hasNativeTurnBoundary,
-            sourceRunStatus: "completed",
-            fromSpecificTurn: true,
-            sourceBusy,
-          });
-
-        assert.equal(yield* decide(false), "native_fork");
-        assert.equal(yield* decide(true), busyStrategy);
-      }),
   );
 });

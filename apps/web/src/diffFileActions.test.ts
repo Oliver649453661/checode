@@ -45,36 +45,25 @@ describe("openDiffFilePrimaryAction", () => {
     ).toBe("frontend/Dockerfile");
   });
 
-  it.each([
-    {
-      filePath: "Frontend/src\\index.ts",
-      workspaceRoot: "C:\\repo\\frontend",
-      repositoryRoot: "C:\\repo",
-      expected: "src/index.ts",
-    },
-  ])(
-    "resolves $filePath in $workspaceRoot",
-    ({ filePath, workspaceRoot, repositoryRoot, expected }) => {
-      expect(resolveDiffPathForWorkspace({ filePath, workspaceRoot, repositoryRoot })).toBe(
-        expected,
-      );
-    },
-  );
+  it("resolves case-insensitive Windows paths inside the workspace", () => {
+    expect(
+      resolveDiffPathForWorkspace({
+        filePath: "Frontend/src\\index.ts",
+        workspaceRoot: "C:\\repo\\frontend",
+        repositoryRoot: "C:\\repo",
+      }),
+    ).toBe("src/index.ts");
+  });
 
-  it.each([
-    {
-      filePath: "/repo/frontend/src/index.ts",
-      workspaceRoot: "/repo/frontend",
-      expected: "src/index.ts",
-    },
-  ])(
-    "opens absolute diff paths inside the workspace: $filePath",
-    ({ filePath, workspaceRoot, expected }) => {
-      expect(
-        resolveDiffPathForWorkspace({ filePath, workspaceRoot, repositoryRoot: workspaceRoot }),
-      ).toBe(expected);
-    },
-  );
+  it("opens absolute diff paths inside the workspace", () => {
+    expect(
+      resolveDiffPathForWorkspace({
+        filePath: "/repo/frontend/src/index.ts",
+        workspaceRoot: "/repo/frontend",
+        repositoryRoot: "/repo/frontend",
+      }),
+    ).toBe("src/index.ts");
+  });
 
   it.each(["backend/server.ts", "frontend2/app.ts", "frontend/../secret.ts", "/etc/passwd"])(
     "does not open an out-of-project diff path: %s",

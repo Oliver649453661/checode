@@ -3,17 +3,27 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { GitCommandError } from "@cheche/contracts";
-
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
-import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsSourceControlProvider from "./AzureDevOpsSourceControlProvider.ts";
+
+const hostLayer = TestSourceControlHost.layerWithRealGit({
+  git: { resolvePrimaryRemoteName: () => Effect.succeed("origin") },
+});
+const cliLayer = AzureDevOpsCli.layer.pipe(
+  Layer.provide(hostLayer),
+  Layer.provide(NodeServices.layer),
+  Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+);
 
 const withRepository = <A, E>(
   test: (input: {
@@ -47,23 +57,14 @@ const withRepository = <A, E>(
     yield* git("config", "user.name", "Test User");
     yield* git("config", "core.autocrlf", "false");
     yield* git("remote", "add", "origin", cwd);
-    const provider = yield* AzureDevOpsSourceControlProvider.make.pipe(
-      Effect.provide(Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({})),
-    );
+    const provider = yield* AzureDevOpsSourceControlProvider.make;
     return yield* test({
       git,
       write,
       commit,
       readTemplate: (treeish = "main") => provider.readChangeRequestTemplate!({ cwd, treeish }),
     });
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      TestSourceControlHost.layerWithRealGit({
-        git: { resolvePrimaryRemoteName: () => Effect.succeed("origin") },
-      }),
-    ),
-  );
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(hostLayer, cliLayer)));
 
 const publishMain = (git: (...args: string[]) => Effect.Effect<string, GitCommandError>) =>
   Effect.gen(function* () {

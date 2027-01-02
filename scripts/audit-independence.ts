@@ -32,10 +32,9 @@ const FORBIDDEN_PATHS = [
   "apps/web/src/hooks/useCheChatLink.ts",
 ] as const;
 
-const TIER1_FORBIDDEN_PATTERNS: ReadonlyArray<{
-  readonly label: string;
-  readonly pattern: RegExp;
-}> = [
+type TokenRule = { readonly label: string; readonly pattern: RegExp };
+
+const TIER1_FORBIDDEN_PATTERNS: readonly TokenRule[] = [
   { label: "pinglabs.workers.dev", pattern: /pinglabs\.workers\.dev/i },
   { label: "clerk.t3.codes", pattern: /clerk\.t3\.codes/i },
   { label: "pk_live_Y2xlcmsudDMuY29kZXMk", pattern: /pk_live_Y2xlcmsudDMuY29kZXMk/i },
@@ -49,16 +48,20 @@ const TIER1_FORBIDDEN_PATTERNS: ReadonlyArray<{
   { label: "@t3dotgg", pattern: /@t3dotgg\b/i },
 ];
 
-const TIER2_BRAND_PATTERNS: ReadonlyArray<{
-  readonly label: string;
-  readonly pattern: RegExp;
-}> = [
+const TIER2_BRAND_PATTERNS: readonly TokenRule[] = [
   { label: "t3.codes", pattern: /\bt3\.codes\b/i },
   { label: "T3 Tools", pattern: /\bt3\s+tools\b/i },
   { label: "T3 Code", pattern: /\bt3\s+code\b/i },
   { label: "pingdotgg", pattern: /\bpingdotgg\b/i },
   { label: "t3code", pattern: /\bt3code\b/i },
 ];
+
+const ANY_TOKEN = new RegExp(
+  [...TIER1_FORBIDDEN_PATTERNS, ...TIER2_BRAND_PATTERNS]
+    .map((rule) => rule.pattern.source)
+    .join("|"),
+  "i",
+);
 
 /**
  * Exact third-party open-source fork tarballs locked by `pnpm-lock.yaml` integrity hashes.
@@ -186,11 +189,11 @@ export const auditRepository = Effect.fn("IndependenceAudit.auditRepository")(fu
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const crypto = yield* Digest.Digest;
-  const findings: AuditFinding[] = [];
   const trackedFiles = (explicitFiles ?? (yield* listTrackedFiles(rootDir))).map(normalizeRelPath);
   const decoder = new TextDecoder();
 
-  for (const relPath of trackedFiles) {
+  const auditFile = Effect.fnUntraced(function* (relPath: string) {
+    const findings: AuditFinding[] = [];
     for (const forbidden of FORBIDDEN_PATHS) {
       if (forbidden.endsWith("/") ? relPath.startsWith(forbidden) : relPath === forbidden) {
         findings.push({
@@ -201,6 +204,7 @@ export const auditRepository = Effect.fn("IndependenceAudit.auditRepository")(fu
       }
     }
 
+    const ext = path.extname(relPath).toLowerCase();
     // Enforce strict allowlist inside apps/*/deps/ so unreviewed archives or code cannot hide there.
     if (isDepsPath(relPath)) {
       const readmeRel = ALLOWED_VENDOR_TARBALLS[relPath];
@@ -213,73 +217,65 @@ export const auditRepository = Effect.fn("IndependenceAudit.auditRepository")(fu
             file: relPath,
             detail: `Missing vendor provenance documentation (${readmeRel}) for ${tarballBase}`,
           });
-        } else {
-          const readmeText = yield* fs.readFileString(readmeAbs);
-          if (!readmeText.includes(tarballBase)) {
-            findings.push({
-              tier: "tier3-integrity",
-              file: readmeRel,
-              detail: `Vendor provenance README does not document ${tarballBase}`,
-            });
-          }
-        }
-        continue;
-      }
-
-      if (!VENDOR_PROVENANCE_READMES.has(relPath)) {
-        const ext = path.extname(relPath).toLowerCase();
-        if (ext === ".tgz" || ext === ".gz" || ext === ".zip") {
+        } else if (!(yield* fs.readFileString(readmeAbs)).includes(tarballBase)) {
           findings.push({
             tier: "tier3-integrity",
-            file: relPath,
-            detail:
-              "Unallowlisted vendor archive in deps/; register in ALLOWED_VENDOR_TARBALLS and document provenance in README.md",
+            file: readmeRel,
+            detail: `Vendor provenance README does not document ${tarballBase}`,
           });
-          continue;
         }
+        return findings;
+      }
+
+      if (!VENDOR_PROVENANCE_READMES.has(relPath) && [".tgz", ".gz", ".zip"].includes(ext)) {
+        findings.push({
+          tier: "tier3-integrity",
+          file: relPath,
+          detail:
+            "Unallowlisted vendor archive in deps/; register in ALLOWED_VENDOR_TARBALLS and document provenance in README.md",
+        });
+        return findings;
       }
     }
 
-    if (isSelfAuditScript(relPath) || isTier1SkippedVendorLockOrPatch(relPath)) {
-      continue;
-    }
-    const ext = path.extname(relPath).toLowerCase();
-    if (BINARY_OR_SKIP_EXTENSIONS.has(ext)) {
-      continue;
-    }
+    if (isSelfAuditScript(relPath) || isTier1SkippedVendorLockOrPatch(relPath)) return findings;
+    if (BINARY_OR_SKIP_EXTENSIONS.has(ext)) return findings;
 
     const absPath = path.resolve(rootDir, relPath);
-    if (!(yield* fs.exists(absPath))) {
-      continue;
-    }
+    if (!(yield* fs.exists(absPath))) return findings;
     const raw = yield* fs.readFile(absPath);
-    if (raw.includes(0)) {
-      continue;
-    }
+    if (raw.includes(0)) return findings;
     const text = decoder.decode(raw);
+    if (!ANY_TOKEN.test(text)) return findings;
 
-    for (const rule of TIER1_FORBIDDEN_PATTERNS) {
-      if (rule.pattern.test(text)) {
-        findings.push({
-          tier: "tier1-token",
-          file: relPath,
-          detail: `Forbidden upstream service/credential token (${rule.label}) detected`,
-        });
-      }
+    for (const { label, pattern } of TIER1_FORBIDDEN_PATTERNS) {
+      if (!pattern.test(text)) continue;
+      findings.push({
+        tier: "tier1-token",
+        file: relPath,
+        detail: `Forbidden upstream service/credential token (${label}) detected`,
+      });
     }
 
-    if (!isTier2Allowlisted(relPath)) {
-      for (const rule of TIER2_BRAND_PATTERNS) {
-        if (rule.pattern.test(text)) {
-          findings.push({
-            tier: "tier2-brand",
-            file: relPath,
-            detail: `Unallowlisted upstream brand/domain token (${rule.label}) detected`,
-          });
-        }
-      }
+    if (isTier2Allowlisted(relPath)) return findings;
+    for (const { label, pattern } of TIER2_BRAND_PATTERNS) {
+      if (!pattern.test(text)) continue;
+      findings.push({
+        tier: "tier2-brand",
+        file: relPath,
+        detail: `Unallowlisted upstream brand/domain token (${label}) detected`,
+      });
     }
-  }
+    return findings;
+  }, Effect.exit);
+
+  // Re-emit exits in tracked order, including when a later read fails first.
+  const byFile = yield* Stream.fromIterable(trackedFiles).pipe(
+    Stream.mapEffect(auditFile, { concurrency: 16 }),
+    Stream.flattenEffect(),
+    Stream.runCollect,
+  );
+  const findings = byFile.flat();
 
   const licensePath = path.resolve(rootDir, "LICENSE");
   if (!(yield* fs.exists(licensePath))) {

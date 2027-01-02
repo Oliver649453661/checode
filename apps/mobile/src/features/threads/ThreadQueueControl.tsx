@@ -10,10 +10,15 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
-import { queuePauseLabel, queuedRunMoves } from "@cheche/client-runtime/state/thread-workflows";
+import {
+  queuePauseLabel,
+  queuedRunMoves,
+  sendAllQueuedInput,
+} from "@cheche/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@cheche/client-runtime/user-message";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   type ChatAttachment,
   type EnvironmentId,
   type RunId,
@@ -41,11 +46,13 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { uuidv4 } from "../../lib/uuid";
 import { useAssetUrl } from "../../state/assets";
+import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
 import { useMissingWorkspace } from "./useThreadWorkspace";
 import { useQuietThreadShell } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
-import { serverEnvironment } from "../../state/server";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -144,7 +151,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
-  const workspaceMissing = useMissingWorkspace(useQuietThreadShell(target)) !== null;
+  const threadShell = useQuietThreadShell(target);
+  const workspaceMissing = useMissingWorkspace(threadShell) !== null;
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -162,12 +170,19 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     label: "resume queue",
     reportFailure: false,
   });
+  const sendAll = useAtomCommand(threadEnvironment.sendAllQueued, { reportFailure: false });
   const [resuming, setResuming] = useState(false);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
   const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const offersBatch = canOperate && workflow?.canSendAllQueued === true;
+  const queueBlocked =
+    !canOperate ||
+    workspaceMissing ||
+    (offersBatch &&
+      (editing !== null || editBlockedReason !== null || !!pendingRequests?.approvals.length));
   const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
@@ -262,32 +277,53 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {workflow?.isHeld && queuedRuns.length > 0 ? (
+      {workflow && (offersBatch || (workflow.isHeld && queuedRuns.length > 0)) ? (
         <View className="gap-2 py-3">
-          <Text className="text-sm text-foreground-muted">
-            {queuePauseLabel(workflow.holdReason, m)}
-          </Text>
+          {workflow.isHeld ? (
+            <Text className="text-sm text-foreground-muted">
+              {queuePauseLabel(workflow.holdReason, m)}
+            </Text>
+          ) : null}
           <Button
-            label={gt`Resume queue`}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            label={offersBatch ? gt`Send all` : gt`Resume queue`}
+            disabled={queueBlocked || resuming || busyRunId !== null}
             onPress={async () => {
-              if (workspaceMissing || busyRef.current) return;
+              if (queueBlocked || busyRef.current) return;
+              if (
+                appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(target)) !== workflow
+              )
+                return;
+              const batch = offersBatch
+                ? sendAllQueuedInput(workflow, CommandId.make(uuidv4()))
+                : null;
+              if (offersBatch && !batch) return;
               busyRef.current = true;
               setResuming(true);
-              const result = await resumeHeldQueue({
-                ...target,
-                input: { threadId: target.threadId },
+              const result = await (
+                batch
+                  ? sendAll({ environmentId: target.environmentId, input: batch })
+                  : resumeHeldQueue({ ...target, input: { threadId: target.threadId } })
+              ).finally(() => {
+                busyRef.current = false;
+                setResuming(false);
               });
-              busyRef.current = false;
-              setResuming(false);
-              // A usage limit holds the queue until the composer's Resume thread continues the run.
-              if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-                const error = squashAtomCommandFailure(result);
-                Dialog.alert(
-                  gt`Could not resume queue`,
-                  errorDisplayMessage(error, m) ?? gt`Try again.`,
-                );
+              if (result._tag === "Failure") {
+                if (!isAtomCommandInterrupted(result)) {
+                  const error = squashAtomCommandFailure(result);
+                  Dialog.alert(
+                    batch ? gt`Could not send queued messages` : gt`Could not resume queue`,
+                    errorDisplayMessage(error, m) ?? gt`Try again.`,
+                  );
+                }
+                return;
               }
+              armAgentAwarenessLiveActivityForLocalWork({
+                environmentId: target.environmentId,
+                threadTitle: threadShell?.title ?? "",
+                projectTitle:
+                  appAtomRegistry.get(environmentServerConfigsAtom).get(target.environmentId)
+                    ?.environment.label ?? "CheCode",
+              });
             }}
           />
         </View>
@@ -402,10 +438,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                       </Text>
                     </View>
                     {controls.isEditing ? (
-                      <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
+                      <Text className="shrink-0 text-2xs tracking-wide text-primary">
                         {gt({
                           context: "status badge on the queued message being edited",
-                        })`Editing`}
+                        })`Editing`.toUpperCase()}
                       </Text>
                     ) : null}
                   </Pressable>

@@ -5,6 +5,7 @@ import { isTestChangedFile } from "@cheche/shared/changedFileKind";
 import { AsyncResult } from "effect/reactivity";
 import { useCallback, useMemo, useState } from "react";
 
+import { useLocale, useMessages } from "../../i18n/messages.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { commandError, formatQueryError, pullRequests } from "../../state/forge.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -38,6 +39,8 @@ const NO_LOADS = new Map();
  * apps/mobile's usePullRequestDiff without commit diffs or loading withheld files one by one.
  */
 export function usePullRequestDiff(params: PullRequestParams) {
+  const m = useMessages();
+  const locale = useLocale();
   const target = useMemo(() => pullRequestTarget(params), [params]);
   const key = JSON.stringify(target);
   const [state, setState] = useState<{
@@ -57,10 +60,10 @@ export function usePullRequestDiff(params: PullRequestParams) {
     return page ? retainPullRequestDiffPage(loaded, cursor, page) : loaded;
   }, [cursor, key, page, state.key, state.pages]);
   if (state.key !== key || state.pages !== pages) setState({ key, cursor, pages });
-  const parsed = useMemo(
-    () => withWithheldFiles(getCachedPullRequestDiffPages(pages, key), NO_LOADS, false, key),
-    [key, pages],
-  );
+  const parsed = useMemo(() => {
+    const diff = getCachedPullRequestDiffPages(pages, key, m, locale);
+    return withWithheldFiles(diff, NO_LOADS, false, key, m, locale);
+  }, [key, pages, m, locale]);
   const nextCursor = pages.at(-1)?.result.nextCursor ?? null;
   const pending = result.waiting || result._tag === "Initial";
   const error = result._tag === "Failure" ? formatQueryError(result.cause) : null;

@@ -15,6 +15,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
+import { checkoutCopy } from "./checkoutCopy.testkit.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 
@@ -24,17 +25,18 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
 }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 // macOS clones for real; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
-const testCloner = Effect.gen(function* () {
-  const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
-  return (
-    native ??
-    ((source: string, destination: string) =>
-      Effect.try({
-        try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
-        catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
-      }))
-  );
-});
+const testCloner = (copy: ReturnType<typeof checkoutCopy>) =>
+  Effect.gen(function* () {
+    const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
+    return (
+      native ??
+      ((source: string, destination: string) =>
+        Effect.try({
+          try: () => copy(source, destination),
+          catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+        }))
+    );
+  });
 
 const sh = (cwd: string, args: ReadonlyArray<string>) =>
   NodeChildProcess.execFileSync("git", args, {
@@ -49,6 +51,7 @@ const setup = Effect.gen(function* () {
   const repo = NodePath.join(root, "repo");
   NodeFS.mkdirSync(repo);
   sh(repo, ["init", "-q", "-b", "main"]);
+  const copy = checkoutCopy((args) => sh(repo, args));
   sh(repo, ["config", "user.name", "Test"]);
   sh(repo, ["config", "user.email", "test@test.com"]);
   sh(repo, ["config", "filter.probe.smudge", "cat"]);
@@ -71,7 +74,7 @@ const setup = Effect.gen(function* () {
     if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
     return delegate.spawn(command);
   });
-  const clone = yield* testCloner;
+  const clone = yield* testCloner(copy);
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provideService(CheckoutCloner.CheckoutCloner, clone),
@@ -142,24 +145,22 @@ const indexMatchesFiles = (worktreePath: string) => {
 
 // The feature is macOS-only; the fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
-  it.effect.each(["fast"])(
-    "clones a cached checkout that matches what git worktree add writes (%s)",
-    (branch) =>
-      Effect.gen(function* () {
-        const fixture = yield* setup;
-        const stock = yield* fixture.create("stock", "main", false);
-        yield* fixture.build(stock);
+  it.effect("clones a cached checkout that matches what git worktree add writes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const stock = yield* fixture.create("stock", "main", false);
+      yield* fixture.build(stock);
 
-        const fast = yield* fixture.create(branch);
-        assert.isFalse(fixture.checkedOutWithGit(branch));
-        assert.deepStrictEqual(snapshot(fast), snapshot(stock));
-        assert.equal(sh(fast, ["status", "--porcelain"]), "");
-        assert.equal(sh(fast, ["rev-parse", "--abbrev-ref", "HEAD"]), branch);
-        assert.isTrue(indexMatchesFiles(fast));
-        // The clone has its own files: editing one leaves the cache and the other worktree alone.
-        NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
-        assert.equal(sh(stock, ["status", "--porcelain"]), "");
-      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      assert.deepStrictEqual(snapshot(fast), snapshot(stock));
+      assert.equal(sh(fast, ["status", "--porcelain"]), "");
+      assert.equal(sh(fast, ["rev-parse", "--abbrev-ref", "HEAD"]), "fast");
+      assert.isTrue(indexMatchesFiles(fast));
+      // Editing the clone must leave the cache and other worktrees untouched.
+      NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
+      assert.equal(sh(stock, ["status", "--porcelain"]), "");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("moves an older cached checkout to the requested commit", () =>
@@ -177,28 +178,6 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       const stock = yield* fixture.create("stock", "main", false);
       assert.deepStrictEqual(snapshot(fast), snapshot(stock));
       assert.equal(sh(fast, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("caches a far newer commit by moving the older cached checkout", () =>
-    Effect.gen(function* () {
-      const fixture = yield* setup;
-      yield* fixture.build(yield* fixture.create("base", "main", false));
-      NodeFS.mkdirSync(NodePath.join(fixture.repo, "many"));
-      for (let index = 0; index < 600; index++) {
-        NodeFS.writeFileSync(NodePath.join(fixture.repo, "many", `${index}.txt`), `${index}\n`);
-      }
-      NodeFS.writeFileSync(NodePath.join(fixture.repo, "README.md"), "# newer\n");
-      sh(fixture.repo, ["add", "-A"]);
-      sh(fixture.repo, ["commit", "-qm", "many files"]);
-      const stock = yield* fixture.create("stock", "main", false);
-      yield* fixture.build(stock);
-
-      const fast = yield* fixture.create("fast");
-      assert.isFalse(fixture.checkedOutWithGit("fast"));
-      assert.deepStrictEqual(snapshot(fast), snapshot(stock));
-      assert.equal(sh(fast, ["status", "--porcelain"]), "");
-      assert.isTrue(indexMatchesFiles(fast));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

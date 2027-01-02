@@ -13,19 +13,57 @@ import {
   parseMarkdownFileLink,
 } from "@cheche/shared/markdownLinks";
 import { isWindowsAbsolutePath } from "@cheche/shared/path";
+import { DIRECTION_MARK } from "./textDirection";
 import { hasRightToLeftLetter, textDirection } from "@cheche/shared/textDirection";
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkKeepWindowsProsePaths);
 export type MarkdownNode = Root | RootContent;
 
-// A message usually reaches native unchanged by the HTML pass, so the file link pass after it
-// would parse the same text again (~20 ms for a long reply on Android). These passes only read
-// the tree; parseMarkdownDocument hands its tree out, so it parses its own.
-let lastParse: { readonly markdown: string; readonly root: Root } | null = null;
-function parse(markdown: string): Root {
-  if (lastParse?.markdown !== markdown) lastParse = { markdown, root: parser.parse(markdown) };
-  return lastParse.root;
+const markdownCachesToClear: Array<() => void> = [];
+
+export function clearMarkdownDocumentCaches(): void {
+  for (const clear of markdownCachesToClear) clear();
 }
+
+// Keep repeated renders hot without retaining every prefix of a growing reply.
+function cached<T>(compute: (markdown: string) => T, budget = 384_000, entries = 128) {
+  const cache = new Map<string, T>();
+  let chars = 0;
+  let previous = "";
+  markdownCachesToClear.push(() => {
+    cache.clear();
+    chars = 0;
+    previous = "";
+  });
+  return (text: string): T => {
+    const hit = cache.get(text);
+    if (hit !== undefined) {
+      cache.delete(text);
+      cache.set(text, hit);
+      previous = text;
+      return hit;
+    }
+    if (previous.length >= 64 && text.startsWith(previous) && cache.delete(previous))
+      chars -= previous.length;
+    const result = compute(text);
+    if (text.length > 64_000) {
+      previous = "";
+      return result;
+    }
+    previous = text;
+    cache.set(text, result);
+    chars += text.length;
+    while (chars > budget || cache.size > entries) {
+      const oldest = cache.keys().next().value!;
+      cache.delete(oldest);
+      chars -= oldest.length;
+    }
+    return result;
+  };
+}
+
+// Only internal read-only passes share an AST. Callers of parseMarkdownDocument own theirs.
+const parse = cached((markdown) => parser.parse(markdown), 160_000, 32);
 
 interface MarkdownEdit {
   readonly start: number;
@@ -656,9 +694,9 @@ export function markdownWithNativeAutolinks(markdown: string): string {
   return applyMarkdownEdits(markdown, edits);
 }
 
-export function markdownForNativeParsing(markdown: string): string {
-  return markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown)));
-}
+export const markdownForNativeParsing = cached((markdown) =>
+  markdownWithImageParagraphs(markdownWithNativeAutolinks(normalizedMarkdown(markdown))),
+);
 
 export function parseMarkdownDocument(markdown: string): Root {
   return parser.parse(normalizedMarkdown(markdown));
@@ -713,8 +751,6 @@ export function markdownWithFileEmbeds(
   visit(root);
   return { markdown: applyMarkdownEdits(markdown, edits), fileHrefs };
 }
-
-const DIRECTION_MARK = { ltr: "‎", rtl: "‏" } as const;
 
 function proseText(node: MarkdownNode): string {
   if (node.type === "text") return node.value;

@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 
 import { discoverSshHosts, parseKnownHosts } from "./config.ts";
 
@@ -151,5 +152,91 @@ describe("ssh config", () => {
         ],
       );
     }),
+  );
+
+  it.effect(
+    "ignores Include paths through regular files and unreadable non-glob Include directories",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const homeDir = yield* makeTempHomeDir();
+        const sshDir = path.join(homeDir, ".ssh");
+        const regularFile = path.join(sshDir, "not-a-dir");
+        const blockedDir = path.join(sshDir, "blocked");
+        yield* fs.makeDirectory(blockedDir, { recursive: true });
+        yield* fs.writeFileString(regularFile, "plain file\n");
+        yield* fs.writeFileString(
+          path.join(sshDir, "config"),
+          [
+            "Host good-before",
+            "  HostName before.example.com",
+            "Host *",
+            "Include not-a-dir/sub.conf",
+            "Include not-a-dir/nested/*.conf",
+            "Host after-enotdir",
+            "  HostName after-enotdir.example.com",
+            "Host *",
+            "Include blocked/*.conf",
+            "Host good-after",
+            "  HostName after.example.com",
+            "",
+          ].join("\n"),
+        );
+
+        const enotdirTarget = path.resolve(regularFile, "sub.conf");
+        const wrappedFs = FileSystem.make({
+          ...fs,
+          access: (targetPath, options) =>
+            path.resolve(targetPath) === enotdirTarget
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Unknown",
+                    module: "FileSystem",
+                    method: "access",
+                    cause: Object.assign(new Error("ENOTDIR"), { code: "ENOTDIR" }),
+                  }),
+                )
+              : fs.access(targetPath, options),
+          readDirectory: (targetPath, options) =>
+            path.resolve(targetPath) === path.resolve(blockedDir)
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readDirectory",
+                    cause: Object.assign(new Error("EACCES"), { code: "EACCES" }),
+                  }),
+                )
+              : fs.readDirectory(targetPath, options),
+        });
+
+        const hosts = yield* discoverSshHosts({ homeDir }).pipe(
+          Effect.provideService(FileSystem.FileSystem, wrappedFs),
+        );
+        assert.deepEqual(hosts, [
+          {
+            alias: "after-enotdir",
+            hostname: "after-enotdir.example.com",
+            username: null,
+            port: null,
+            source: "ssh-config",
+          },
+          {
+            alias: "good-after",
+            hostname: "good-after",
+            username: null,
+            port: null,
+            source: "ssh-config",
+          },
+          {
+            alias: "good-before",
+            hostname: "before.example.com",
+            username: null,
+            port: null,
+            source: "ssh-config",
+          },
+        ]);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

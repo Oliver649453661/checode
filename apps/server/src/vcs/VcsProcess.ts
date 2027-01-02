@@ -1,9 +1,10 @@
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
-import * as Schedule from "effect/Schedule";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -24,6 +25,11 @@ import type { SourceControlProcessInput } from "@cheche/source-control-core/serv
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  gitLockContentionRetrySchedule,
+  isGitLockContentionStderr,
+  withGitRefMetadataLease,
+} from "./gitLocking.ts";
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -66,7 +72,7 @@ export class VcsProcess extends Context.Service<
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
-const VCS_PROCESS_CONCURRENCY = 8;
+const VCS_PROCESS_CONCURRENCY = 16;
 // Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
 const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
 
@@ -83,6 +89,7 @@ export const GIT_INDEX_LOCKED_DETAIL =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";
 
 export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
+const CHECKPOINT_DELETE_REFS_OPERATION = "GitVcsDriver.checkpoints.deleteCheckpointRefs";
 
 export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
   "-c",
@@ -94,7 +101,7 @@ export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
 // Caller operations are diagnostic strings; only known labels may become metric attributes.
 const gitMetricOperations = new Set([
   CHECKPOINT_CAPTURE_OPERATION,
-  "GitVcsDriver.checkpoints.deleteCheckpointRefs",
+  CHECKPOINT_DELETE_REFS_OPERATION,
   "GitVcsDriver.checkpoints.diffCheckpoints",
   "GitVcsDriver.checkpoints.hasHeadCommit",
   "GitVcsDriver.checkpoints.listAuthoredPaths",
@@ -117,17 +124,16 @@ const gitMetricOperations = new Set([
  * then update every spelling because Node may keep any one.
  * Leave invalid counts untouched so Git reports them.
  */
-export const gitConfigEnv = (
+const gitConfigEntriesEnv = (
   env: NodeJS.ProcessEnv,
-  key: string,
-  value: string,
+  entries: ReadonlyArray<readonly [string, string]>,
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv => {
   const countKeys = Object.keys(env).filter((name) =>
     platform === "win32" ? name.toUpperCase() === "GIT_CONFIG_COUNT" : name === "GIT_CONFIG_COUNT",
   );
-  const countKey = countKeys.at(-1) ?? "GIT_CONFIG_COUNT";
-  const inherited = env[countKey];
+  const countKey = countKeys.at(-1);
+  const inherited = countKey === undefined ? undefined : env[countKey];
   if (
     inherited !== undefined &&
     inherited !== "" &&
@@ -137,12 +143,24 @@ export const gitConfigEnv = (
     return {};
   }
   const count = inherited === undefined || inherited === "" ? 0 : Number.parseInt(inherited, 10);
-  return {
-    ...Object.fromEntries([...countKeys, countKey].map((name) => [name, String(count + 1)])),
-    [`GIT_CONFIG_KEY_${count}`]: key,
-    [`GIT_CONFIG_VALUE_${count}`]: value,
-  };
+  if (!Number.isSafeInteger(count + entries.length)) return {};
+  const result: NodeJS.ProcessEnv = {};
+  const next = String(count + entries.length);
+  if (countKey === undefined) result.GIT_CONFIG_COUNT = next;
+  for (const name of countKeys) result[name] = next;
+  for (const [offset, [key, value]] of entries.entries()) {
+    result[`GIT_CONFIG_KEY_${count + offset}`] = key;
+    result[`GIT_CONFIG_VALUE_${count + offset}`] = value;
+  }
+  return result;
 };
+
+export const gitConfigEnv = (
+  env: NodeJS.ProcessEnv,
+  key: string,
+  value: string,
+  platform: NodeJS.Platform,
+) => gitConfigEntriesEnv(env, [[key, value]], platform);
 
 /**
  * A project can contain a fake bare repository whose config runs commands such as `core.fsmonitor`.
@@ -159,13 +177,8 @@ const SERVER_GIT_CONFIG = [
   ["gc.auto", "0"],
 ] as const;
 
-export const serverGitConfigEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
-  const added: NodeJS.ProcessEnv = {};
-  for (const [key, value] of SERVER_GIT_CONFIG) {
-    Object.assign(added, gitConfigEnv({ ...env, ...added }, key, value, platform));
-  }
-  return added;
-};
+export const serverGitConfigEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) =>
+  gitConfigEntriesEnv(env, SERVER_GIT_CONFIG, platform);
 
 const REPOSITORY_SELECTORS = new Set([
   "GIT_DIR",
@@ -183,12 +196,15 @@ const REPOSITORY_SELECTORS = new Set([
 export const unsetInheritedRepositoryEnv = (
   inherited: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
-): NodeJS.ProcessEnv =>
-  Object.fromEntries(
-    Object.keys(inherited)
-      .filter((name) => REPOSITORY_SELECTORS.has(platform === "win32" ? name.toUpperCase() : name))
-      .map((name) => [name, undefined]),
-  );
+): NodeJS.ProcessEnv => {
+  const unset: NodeJS.ProcessEnv = {};
+  for (const name of Object.keys(inherited)) {
+    if (REPOSITORY_SELECTORS.has(platform === "win32" ? name.toUpperCase() : name)) {
+      unset[name] = undefined;
+    }
+  }
+  return unset;
+};
 
 const classifyNonZeroExit = (
   stderr: string,
@@ -223,7 +239,7 @@ const classifyNonZeroExit = (
 
 // Classify before discarding stderr; keep paths and process output out of errors.
 const isTransientGitExit = (stderr: string) =>
-  /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
+  isGitLockContentionStderr(stderr) ||
   /(?:unable to stat|lstat\(|error: open\()[^\n]+: no such file or directory/i.test(stderr);
 
 // On macOS, Git's fsync uses F_FULLFSYNC; writeout-only still uses fsync(2).
@@ -240,6 +256,8 @@ const canRetryFullFsync = (stderr: string) =>
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
+  const capturedFs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const capturedPath = yield* Effect.serviceOption(Path.Path);
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
   const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
@@ -269,6 +287,50 @@ export const make = Effect.gen(function* () {
             }
           }),
       );
+
+  const resolveCommonDirKey = Effect.fnUntraced(function* (cwd: string) {
+    const fsOption = Option.isSome(capturedFs)
+      ? capturedFs
+      : yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathOption = Option.isSome(capturedPath)
+      ? capturedPath
+      : yield* Effect.serviceOption(Path.Path);
+    if (Option.isNone(fsOption) || Option.isNone(pathOption)) return cwd;
+    const fs = fsOption.value;
+    const path = pathOption.value;
+    const canonicalize = (target: string) =>
+      fs.realPath(target).pipe(Effect.orElseSucceed(() => path.normalize(target)));
+    let dir = path.resolve(cwd);
+    for (;;) {
+      const dotGit = path.join(dir, ".git");
+      const info = yield* fs.stat(dotGit).pipe(Effect.option);
+      if (Option.isSome(info)) {
+        if (info.value.type === "Directory") return yield* canonicalize(dotGit);
+        if (info.value.type === "File") {
+          const content = yield* fs.readFileString(dotGit).pipe(Effect.orElseSucceed(() => ""));
+          const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+          if (match?.[1]) {
+            const gitDir = path.resolve(dir, match[1]);
+            const commonDirText = yield* fs
+              .readFileString(path.join(gitDir, "commondir"))
+              .pipe(Effect.orElseSucceed(() => ""));
+            const trimmed = commonDirText.trim();
+            return yield* canonicalize(trimmed.length > 0 ? path.resolve(gitDir, trimmed) : gitDir);
+          }
+        }
+        return yield* canonicalize(dotGit);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return yield* canonicalize(cwd);
+      dir = parent;
+    }
+  });
+
+  // Serialize fast ref metadata updates per gitCommonDir without holding global git process slots.
+  const withRefMetadataLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
+    resolveCommonDirKey(cwd).pipe(
+      Effect.flatMap((commonDir) => withGitRefMetadataLease(commonDir, hostPlatform, effect)),
+    );
 
   const hasGitConfigOverride = (env: NodeJS.ProcessEnv | undefined) => {
     if (env === undefined) return false;
@@ -316,7 +378,7 @@ export const make = Effect.gen(function* () {
           ...(input.command === "git" ? baseEnvs.unsetEnv : {}),
           // Failures are read by English patterns; without LANG, macOS Git follows the system language.
           // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
-          ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
+          ...(input.command === "git" ? { LANGUAGE: "C", GIT_OPTIONAL_LOCKS: "0" } : {}),
           ...input.env,
           ...gitConfig,
         },
@@ -425,7 +487,9 @@ export const make = Effect.gen(function* () {
           retryable:
             input.command === "git" &&
             failureKind === "command-failed" &&
-            isTransientGitExit(result.stderr),
+            (input.operation === CHECKPOINT_DELETE_REFS_OPERATION
+              ? isGitLockContentionStderr(result.stderr)
+              : isTransientGitExit(result.stderr)),
           ...(input.notFoundDetail === undefined ? {} : { notFoundDetail: input.notFoundDetail }),
         },
       );
@@ -458,10 +522,14 @@ export const make = Effect.gen(function* () {
     const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
     if (
       input.command === "git" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      input.onStdoutChunk === undefined
+      input.onStdoutChunk === undefined &&
+      (input.operation === CHECKPOINT_CAPTURE_OPERATION ||
+        input.operation === CHECKPOINT_DELETE_REFS_OPERATION)
     ) {
-      return yield* bounded.pipe(
+      const attempt = input.args.includes("update-ref")
+        ? withRefMetadataLock(input.cwd, bounded)
+        : bounded;
+      return yield* attempt.pipe(
         Effect.tapError((error) =>
           Effect.logDebug("checkpoint Git command failed", {
             operation: input.operation,
@@ -469,9 +537,8 @@ export const make = Effect.gen(function* () {
           }),
         ),
         Effect.retry({
-          times: 2,
           while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
-          schedule: Schedule.spaced(Duration.millis(75)),
+          schedule: gitLockContentionRetrySchedule,
         }),
       );
     }

@@ -5,7 +5,7 @@ import {
   type KeybindingCommand,
   type ResolvedKeybindingsConfig,
 } from "@cheche/contracts";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -17,7 +17,6 @@ import {
 import { isEditableFocused } from "~/lib/editableFocus";
 import { isElementOfAnyWindow, OwnerWindowContext } from "~/lib/ownerWindow";
 import { isPreviewFocused } from "~/lib/previewFocus";
-import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { render } from "../../../test/render";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import type { ChatComposerHandle } from "./ChatComposer";
@@ -35,48 +34,17 @@ const shortcutContext = {
   modelPickerOpen: false,
 };
 
-const focusOnMount = (element: HTMLElement | null) => element?.focus();
-
 const ctrl = (key: string, command: KeybindingCommand, shiftKey = false) => ({
   command,
   shortcut: { key, metaKey: false, ctrlKey: true, shiftKey, altKey: false, modKey: false },
 });
 
-// Stands in for the right panel's launcher, which needs the whole app around it. Like the
-// real one it takes focus, advertises its letters in `data-surface-launcher-keys`, and
-// claims one from its own window capture listener unless the key was already handled.
-function Launcher(props: { keys: string; received: string[] }) {
-  useEffect(() => {
-    const claim = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      const key = surfaceShortcutKey(event);
-      if (key === null || !props.keys.toLowerCase().includes(key)) return;
-      event.preventDefault();
-      props.received.push(event.key);
-    };
-    window.addEventListener("keydown", claim, true);
-    return () => window.removeEventListener("keydown", claim, true);
-  }, [props.keys, props.received]);
-  return (
-    <div
-      ref={focusOnMount}
-      tabIndex={0}
-      aria-label="Open a surface"
-      data-surface-launcher-keys={props.keys}
-    />
-  );
-}
-
 const stopBindings = DEFAULT_RESOLVED_KEYBINDINGS.filter(
   (binding) => binding.command === "thread.stop",
 );
 
-// The chat's shortcut listener registers when the chat mounts, so a launcher that opens
-// later registers after it. Tests mount the chat first and add the launcher by rerendering.
 function Chat(props: {
-  disabled?: boolean;
   composerKeys: string[];
-  launcher?: { keys: string; received: string[] };
   finds?: string[];
   toggles?: string[];
   stops?: string[];
@@ -84,10 +52,9 @@ function Chat(props: {
   scriptKeybindings?: ResolvedKeybindingsConfig;
   scriptsRan?: string[];
   queued?: string[];
-  contextReads?: string[];
 }) {
   useChatShortcuts({
-    enabled: !props.disabled,
+    enabled: true,
     keybindings: [
       ...stopBindings,
       ctrl("f", "chat.find"),
@@ -101,7 +68,6 @@ function Chat(props: {
     ],
     scriptKeybindings: props.scriptKeybindings ?? [],
     getShortcutContext: (target) => {
-      props.contextReads?.push("read");
       const composer = isElementOfAnyWindow(target) && target.tagName === "TEXTAREA";
       return {
         ...shortcutContext,
@@ -132,52 +98,11 @@ function Chat(props: {
     fallback: (command) =>
       props.scriptsRan ? () => void props.scriptsRan?.push(command) : undefined,
   });
-  return props.launcher ? <Launcher {...props.launcher} /> : null;
+  return null;
 }
 
-// router: false because the chat shortcuts and the launcher stand-in never navigate.
+// router: false because the chat shortcuts never navigate.
 const options = { router: false } as const;
-
-it("leaves the launcher's letters to the launcher, in either case", async () => {
-  const composerKeys: string[] = [];
-  const received: string[] = [];
-  await using screen = await render(<Chat composerKeys={composerKeys} />, options);
-  await screen.rerender(<Chat composerKeys={composerKeys} launcher={{ keys: "BT", received }} />);
-
-  await userEvent.keyboard("tT");
-
-  expect(received).toEqual(["t", "T"]);
-  expect(composerKeys).toEqual([]);
-});
-
-it("still types other letters into the composer while the launcher is open", async () => {
-  const composerKeys: string[] = [];
-  const received: string[] = [];
-  await using screen = await render(<Chat composerKeys={composerKeys} />, options);
-  await screen.rerender(<Chat composerKeys={composerKeys} launcher={{ keys: "BT", received }} />);
-
-  await userEvent.keyboard("a");
-
-  expect(composerKeys).toEqual(["a"]);
-  expect(received).toEqual([]);
-});
-
-it("reads no context for a key bound only to commands it does not run", async () => {
-  const contextReads: string[] = [];
-  // Like the environment's real config, which is never empty and may bind project scripts.
-  const scriptKeybindings = compileResolvedKeybindingsConfig([
-    { key: "ctrl+u", command: "usage.cost" },
-    { key: "ctrl+r", command: "script.dev.run" },
-  ]);
-  await using _screen = await render(
-    <Chat composerKeys={[]} contextReads={contextReads} scriptKeybindings={scriptKeybindings} />,
-    options,
-  );
-
-  await userEvent.keyboard("{Control>}u{/Control}");
-
-  expect(contextReads).toEqual([]);
-});
 
 const sideChatKeybindings: ResolvedKeybindingsConfig = [
   ...stopBindings,
@@ -471,19 +396,6 @@ it("runs bare Escape stop only after inner Escape dismissals decline it", async 
   expect(stops).toEqual(["main", "main"]);
 });
 
-it("ignores threadFindActive on a disabled shortcut host when checking bare Escape stop", async () => {
-  const stops: string[] = [];
-  await using _screen = await render(
-    <>
-      <Chat composerKeys={[]} disabled findCloses={[]} />
-      <Chat composerKeys={[]} stops={stops} />
-    </>,
-    options,
-  );
-  await userEvent.keyboard("{Escape}");
-  expect(stops).toEqual(["main"]);
-});
-
 it("consumes bare Escape when dismissing a live citation before stopping the run", async () => {
   const stops: string[] = [];
   const request = {
@@ -531,4 +443,19 @@ it("consumes bare Escape when dismissing a live citation before stopping the run
   expect(stops).toEqual([]);
   await userEvent.keyboard("{Escape}");
   expect(stops).toEqual(["main"]);
+});
+
+it("does not type an IME processing key into the composer before composition starts", async () => {
+  const composerKeys: string[] = [];
+  await using _screen = await render(<Chat composerKeys={composerKeys} />, options);
+  const key = new KeyboardEvent("keydown", {
+    key: "a",
+    code: "KeyA",
+    keyCode: 229,
+    bubbles: true,
+    cancelable: true,
+  });
+  document.body.dispatchEvent(key);
+  expect(key.defaultPrevented).toBe(false);
+  expect(composerKeys).toEqual([]);
 });

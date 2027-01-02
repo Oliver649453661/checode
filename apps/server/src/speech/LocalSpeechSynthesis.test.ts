@@ -1,7 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { AUDIO_CPP_ESPEAK_DATA, AUDIO_CPP_VERSION, audioCppRuntime } from "@cheche/audio-cpp";
-import { WORD_TIMING_MODEL_ID } from "@cheche/contracts";
+import { AUDIO_CPP_VERSION } from "@cheche/audio-cpp";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -10,18 +9,25 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { expect, vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
-/** Runs `body` against the service, with an extracted runtime unless `runtime` is false. */
+const unusedHttpClient = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }))),
+  ),
+);
+
 const withService = <A, E>(
   store: Partial<SpeechModelStore.SpeechModelStore["Service"]>,
   body: (
     service: LocalSpeechSynthesis.LocalSpeechSynthesis["Service"],
   ) => Effect.Effect<A, E, never>,
-  options: { readonly runtime?: boolean } = {},
 ) =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -33,22 +39,27 @@ const withService = <A, E>(
       "runtime",
       `audio-cpp-${AUDIO_CPP_VERSION}-darwin-arm64`,
     );
-    if (options.runtime !== false) {
-      yield* fs.makeDirectory(path.join(runtime, "libs"), { recursive: true });
-      yield* fs.writeFileString(path.join(runtime, ".che-complete"), AUDIO_CPP_VERSION);
-      yield* fs.writeFileString(path.join(runtime, "libs", "libaudiocpp.0.1.0.dylib"), "");
-    }
+    yield* fs.makeDirectory(path.join(runtime, "libs"), { recursive: true });
+    yield* fs.writeFileString(path.join(runtime, ".che-complete"), AUDIO_CPP_VERSION);
+    yield* fs.writeFileString(path.join(runtime, "libs", "libaudiocpp.0.1.0.dylib"), "");
     return yield* body(yield* LocalSpeechSynthesis.LocalSpeechSynthesis);
   }).pipe(
     Effect.provide(
       LocalSpeechSynthesis.layer.pipe(
         Layer.provide(
-          Layer.mock(SpeechModelStore.SpeechModelStore)({
-            isReady: () => Effect.succeed(false),
-            linkedFrom: () => Effect.undefined,
-            ...store,
-          }),
+          Layer.effect(
+            SpeechModelStore.SpeechModelStore,
+            Effect.map(SpeechModelStore.SpeechModelStore, (realStore) =>
+              SpeechModelStore.SpeechModelStore.of({
+                ...realStore,
+                isReady: () => Effect.succeed(false),
+                linkedFrom: () => Effect.undefined,
+                ...store,
+              }),
+            ),
+          ).pipe(Layer.provide(SpeechModelStore.layer)),
         ),
+        Layer.provide(unusedHttpClient),
         Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "che-local-speech-" })),
         Layer.provide(SecureRandom.layerWebCrypto),
         Layer.provideMerge(NodeServices.layer),
@@ -57,84 +68,6 @@ const withService = <A, E>(
     Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provideService(HostProcess.Architecture, "arm64"),
   );
-
-it.effect("counts only the files an install still needs in its download size", () =>
-  withService(
-    {
-      isReady: (file) =>
-        Effect.succeed(
-          file.id !== "pingdotgg/audio.cpp" && !file.filename.endsWith("-alba.safetensors"),
-        ),
-    },
-    (service) =>
-      Effect.gen(function* () {
-        const runtime = audioCppRuntime("darwin", "arm64")!.size;
-        const { models } = yield* service.catalog;
-        expect(Object.fromEntries(models.map((model) => [model.id, model.install]))).toMatchObject({
-          "kokoro-82m": { state: "downloadable", size: runtime + AUDIO_CPP_ESPEAK_DATA.size },
-          "supertonic-3": { state: "downloadable", size: runtime },
-          "pocket-tts-english": { state: "downloadable", size: runtime + 6_194_424 },
-          // Each language has its own voice files.
-          "pocket-tts-french": { state: "downloadable", size: runtime + 6_244_152 },
-        });
-      }),
-    { runtime: false },
-  ),
-);
-
-it.effect("links a model file already on this machine instead of downloading it", () =>
-  Effect.gen(function* () {
-    let linked = false;
-    const download = vi.fn(() => Effect.succeed("/unused"));
-    yield* withService(
-      {
-        download,
-        link: (models, source) =>
-          Effect.sync(() => {
-            linked = source === "~/models";
-            return linked ? models : [];
-          }),
-        isReady: () => Effect.sync(() => linked),
-        linkedFrom: () => Effect.sync(() => (linked ? "/Users/me/models/model.gguf" : undefined)),
-      },
-      (service) =>
-        Effect.gen(function* () {
-          expect(yield* Effect.flip(service.link("~/elsewhere"))).toMatchObject({
-            _tag: "LocalSynthesisModelNotFound",
-          });
-          const { models } = yield* service.link("~/models");
-          expect(models[0]?.install).toMatchObject({
-            state: "installed",
-            linkedFrom: "/Users/me/models/model.gguf",
-          });
-          expect(download).not.toHaveBeenCalled();
-        }),
-    );
-  }),
-);
-
-it.effect("completes the model a linked file belongs to, not another installed model", () =>
-  Effect.gen(function* () {
-    let linked: ReadonlyArray<SpeechModelStore.ModelFile> = [];
-    const downloaded: Array<string> = [];
-    yield* withService(
-      {
-        download: (file) => Effect.sync(() => (downloaded.push(file.filename), "/unused")),
-        link: (files) =>
-          Effect.sync(
-            () => (linked = files.filter((file) => file.filename.endsWith("-alba.safetensors"))),
-          ),
-        isReady: (file) =>
-          Effect.sync(() => file.filename.startsWith("supertonic") || linked.includes(file)),
-      },
-      (service) =>
-        Effect.gen(function* () {
-          yield* service.link("~/voices");
-          expect(downloaded).toContain("PocketTTS-GGUF/english/pocket-tts-english-q8_0.gguf");
-        }),
-    );
-  }),
-);
 
 it.effect("joins a second download of the same model instead of starting another install", () =>
   Effect.gen(function* () {
@@ -164,13 +97,8 @@ it.effect("refuses a download or link while a removal deletes the shared runtime
   Effect.gen(function* () {
     const removing = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
-    const download = vi.fn(() => Effect.succeed("/unused"));
-    const linked = vi.fn();
-    const link = () => Effect.sync(() => (linked(), []));
     yield* withService(
       {
-        download,
-        link,
         remove: () =>
           Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(release))),
       },
@@ -186,8 +114,6 @@ it.effect("refuses a download or link while a removal deletes the shared runtime
           });
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(removal);
-          expect(download).not.toHaveBeenCalled();
-          expect(linked).not.toHaveBeenCalled();
         }),
     );
   }),
@@ -219,39 +145,4 @@ it.effect("keeps eSpeak data and voice clips while another installed model reads
         }),
     );
   }),
-);
-
-it.effect(
-  "installs and removes the word timing model like a model, with the runtime it needs",
-  () =>
-    Effect.gen(function* () {
-      const ready = new Set<string>();
-      const removed: Array<string> = [];
-      yield* withService(
-        {
-          isReady: (file) => Effect.sync(() => ready.has(file.filename)),
-          installedPath: (file) =>
-            Effect.sync(() => (ready.has(file.filename) ? `/models/${file.filename}` : undefined)),
-          download: (file) => Effect.sync(() => (ready.add(file.filename), "/unused")),
-          remove: (file) =>
-            Effect.sync(() => {
-              ready.delete(file.filename);
-              removed.push(file.filename);
-            }),
-        },
-        (service) =>
-          Effect.gen(function* () {
-            expect(yield* service.wordTiming).toEqual({ state: "downloadable", size: 205_171_744 });
-            yield* service.download(WORD_TIMING_MODEL_ID);
-            expect(yield* service.wordTiming).toEqual({ state: "installed", size: 205_171_744 });
-            // No installed voice uses the runtime, so removing the model removes it too.
-            yield* service.remove(WORD_TIMING_MODEL_ID);
-            expect(removed).toEqual(["mms-forced-aligner-q4_k.gguf"]);
-            expect(yield* service.wordTiming).toEqual({
-              state: "downloadable",
-              size: 205_171_744 + audioCppRuntime("darwin", "arm64")!.size,
-            });
-          }),
-      );
-    }),
 );

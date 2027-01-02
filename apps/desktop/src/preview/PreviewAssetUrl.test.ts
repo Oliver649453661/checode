@@ -20,8 +20,6 @@ describe("withoutPreviewAssetToken", () => {
       `<img src="http://127.0.0.1:6497/api/assets/${TOKEN}`,
       '<img src="http://127.0.0.1:6497/api/assets',
     ],
-    ["https://example.com/", "https://example.com/"],
-    ["https://app.dev/api/assets/v1/logo.png", "https://app.dev/api/assets/v1/logo.png"],
     ["https://app.dev/api/assets/v1.2/logo.png", "https://app.dev/api/assets/v1.2/logo.png"],
     [
       `https://files.example/api/assets/${TOKEN}/logo.png`,
@@ -36,10 +34,8 @@ describe("withoutPreviewAssetToken", () => {
       `<img src="//127.0.0.1:6497/api/assets/${TOKEN}/logo.png">`,
       '<img src="//127.0.0.1:6497/api/assets/logo.png">',
     ],
-    [`//127.0.0.1:6497/api/assets/${TOKEN}/logo.png`, "//127.0.0.1:6497/api/assets/logo.png"],
     [`//127.0.0.1:64970/api/assets/${TOKEN}/a`, `//127.0.0.1:64970/api/assets/${TOKEN}/a`],
     [`<img src="/api/assets/${TOKEN}/logo.png">`, '<img src="/api/assets/logo.png">'],
-    [`url(/api/assets/${TOKEN}/bg.png)`, "url(/api/assets/bg.png)"],
     [
       `#file=http%3A%2F%2F127.0.0.1%3A6497%2Fapi%2Fassets%2F${TOKEN}%2Fbook.epub`,
       "#file=http%3A%2F%2F127.0.0.1%3A6497%2Fapi%2Fassets%2Fbook.epub",

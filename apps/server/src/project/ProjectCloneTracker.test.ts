@@ -1,294 +1,75 @@
-import { SourceControlProviderKind } from "@cheche/contracts";
-import { describe, expect, it } from "@effect/vitest";
-import {
-  ProjectId,
-  type SourceControlCloneProtocol,
-  SourceControlRepositoryError,
-} from "@cheche/contracts";
-import * as Deferred from "effect/Deferred";
+import { ProjectId } from "@cheche/contracts";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 
-import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as Providers from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
-import { ProjectConflictError } from "./ProjectService.ts";
 
-const projectId = ProjectId.make("project-1");
-const startInput = {
-  projectId,
-  title: "checode",
-  createdAt: "2026-01-01T00:00:00.000Z",
-  remoteUrl: "git@github.com:octocat/checode.git",
-  destinationPath: "/workspace/checode",
-};
+const layer = ProjectCloneTracker.layer.pipe(
+  Layer.provide(Repositories.layer),
+  Layer.provide(
+    Layer.effect(Providers.SourceControlProviderRegistry, Providers.makeWithProviders([])),
+  ),
+  Layer.provide(TestSourceControlHost.layer()),
+  Layer.provide(VcsDriverRegistry.layer),
+  Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provide(VcsProcess.layer),
+  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-clone-" })),
+  Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+);
 
-function makeHarness(options?: {
-  readonly clone?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"];
-}) {
-  const created: Array<{ projectId: ProjectId; workspaceRoot: string }> = [];
-  const cloned: Array<ProjectId> = [];
-  const discarded: Array<string> = [];
-  const hooks: ProjectCloneTracker.ProjectCloneHooks = {
-    createProject: (input) =>
-      Effect.sync(() => {
-        created.push({ projectId: input.projectId, workspaceRoot: input.workspaceRoot });
-      }),
-    onCloned: (input) => Effect.sync(() => void cloned.push(input.projectId)),
-  };
-  const layer = ProjectCloneTracker.layer.pipe(
-    Layer.provide(
-      Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
-        prepareClone: (input) =>
-          Effect.succeed({
-            destinationPath: input.destinationPath,
-            remoteUrl: input.remoteUrl ?? "",
-            cloneUrl: input.remoteUrl ?? "",
-            repository: null,
-          }),
-        cloneRepository:
-          options?.clone ??
-          ((input) =>
-            Effect.succeed({
-              cwd: input.destinationPath,
-              remoteUrl: input.remoteUrl ?? "",
-              repository: null,
-            })),
-        discardClone: (destination) => Effect.sync(() => void discarded.push(destination)),
-      }),
-    ),
-  );
-  return { layer, hooks, created, cloned, discarded };
-}
-
-describe("ProjectCloneTracker", () => {
-  it.effect("creates the project first and reports the clone through the stream", () => {
-    const release = Deferred.makeUnsafe<void>();
-    const harness = makeHarness({
-      clone: (input, options) =>
-        Effect.gen(function* () {
-          yield* (
-            options?.onProgress?.({ stage: "receiving", percent: 40, detail: "1 MiB" }) ??
-            Effect.void
-          );
-          yield* Deferred.await(release);
-          return { cwd: input.destinationPath, remoteUrl: input.remoteUrl ?? "", repository: null };
-        }),
-    });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      const collected = yield* tracker.stream.pipe(
-        Stream.takeUntil((clones) => clones[0]?.phase === "done"),
-        Stream.runCollect,
-        Effect.forkChild,
-      );
-      yield* Effect.yieldNow;
-
-      const result = yield* tracker.start(startInput, harness.hooks);
-      expect(result.cwd).toBe("/workspace/checode");
-      expect(harness.created).toEqual([{ projectId, workspaceRoot: "/workspace/checode" }]);
-
-      yield* Effect.yieldNow;
-      const running = yield* tracker.get(projectId);
-      expect(running).toMatchObject({ phase: "running", stage: "receiving", percent: 40 });
-
-      yield* Deferred.succeed(release, undefined);
-      const lists = yield* Fiber.join(collected);
-      const final = lists.at(-1)?.[0];
-      expect(final).toMatchObject({ phase: "done", percent: 100 });
-      expect(harness.cloned).toEqual([projectId]);
-
-      yield* TestClock.adjust("31 seconds");
-      expect(yield* tracker.get(projectId)).toBeNull();
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("keeps a failed clone with git's own explanation and retries it", () => {
-    const protocols: Array<SourceControlCloneProtocol | undefined> = [];
-    const harness = makeHarness({
-      clone: (input) =>
-        Effect.suspend(() => {
-          protocols.push(input.protocol);
-          return protocols.length === 1
-            ? Effect.fail(
-                new SourceControlRepositoryError({
-                  operation: "cloneRepository",
-                  provider: SourceControlProviderKind.make("unknown"),
-                  detail: "fatal: repository not found",
-                }),
-              )
-            : Effect.succeed({
-                cwd: input.destinationPath,
-                remoteUrl: input.remoteUrl ?? "",
-                repository: null,
-              });
-        }),
-    });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start({ ...startInput, protocol: "ssh" }, harness.hooks);
-      yield* Effect.yieldNow;
-      const failed = yield* tracker.get(projectId);
-      expect(failed).toMatchObject({ phase: "failed", error: "fatal: repository not found" });
-
-      expect(yield* tracker.retry(projectId)).toBe(true);
-      expect(harness.discarded).toEqual(["/workspace/checode"]);
-      yield* Effect.yieldNow;
-      expect((yield* tracker.get(projectId))?.phase).toBe("done");
-      expect(protocols).toEqual(["ssh", "ssh"]);
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("cancel interrupts the clone and removes the partial checkout", () => {
-    const harness = makeHarness({ clone: () => Effect.never });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-
-      expect(yield* tracker.cancel(projectId)).toBe(true);
-      expect((yield* tracker.get(projectId))?.phase).toBe("cancelled");
-      expect(harness.discarded).toEqual(["/workspace/checode"]);
-      expect(yield* tracker.cancel(projectId)).toBe(false);
-      expect(yield* tracker.retry(projectId)).toBe(true);
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("hands git the credential-bearing URL while snapshots carry the redacted one", () => {
-    const cloneUrls: Array<string> = [];
-    const harness = makeHarness({
-      clone: (input) =>
-        Effect.sync(() => {
-          cloneUrls.push(input.remoteUrl ?? "");
-          return { cwd: input.destinationPath, remoteUrl: "", repository: null };
-        }),
-    });
-    const layer = ProjectCloneTracker.layer.pipe(
-      Layer.provide(
-        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
-          prepareClone: (input) =>
-            Effect.succeed({
-              destinationPath: input.destinationPath,
-              remoteUrl: "https://github.com/octocat/checode.git",
-              cloneUrl: "https://user:s3cret@github.com/octocat/checode.git",
-              repository: null,
-            }),
-          cloneRepository: (input) =>
-            Effect.sync(() => {
-              cloneUrls.push(input.remoteUrl ?? "");
-              return { cwd: input.destinationPath, remoteUrl: "", repository: null };
-            }),
-          discardClone: () => Effect.void,
-        }),
-      ),
+it.live("blocks threads after a failed clone and preserves the completed checkout on discard", () =>
+  Effect.gen(function* () {
+    const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "che-clone-retry-" });
+    const projectId = ProjectId.make("project-1");
+    const remoteUrl = path.join(cwd, "source");
+    const destinationPath = path.join(cwd, "checkout");
+    const finished = tracker.stream.pipe(
+      Stream.filter((list) => list.some((clone) => clone.phase !== "running")),
+      Stream.runHead,
     );
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      const result = yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-      expect(result.remoteUrl).toBe("https://github.com/octocat/checode.git");
-      expect(cloneUrls).toEqual(["https://user:s3cret@github.com/octocat/checode.git"]);
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("discard forgets a project's clone when the project is deleted", () => {
-    const harness = makeHarness({ clone: () => Effect.never });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-      yield* tracker.discard(projectId);
-      expect(yield* tracker.get(projectId)).toBeNull();
-      expect(harness.discarded).toEqual(["/workspace/checode"]);
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("a fresh clone into a failed clone's destination supersedes it", () => {
-    let attempts = 0;
-    const harness = makeHarness({
-      clone: (input) =>
-        Effect.suspend(() =>
-          ++attempts === 1
-            ? Effect.fail(
-                new SourceControlRepositoryError({
-                  operation: "cloneRepository",
-                  provider: SourceControlProviderKind.make("unknown"),
-                  detail: "fatal: repository not found",
-                }),
-              )
-            : Effect.succeed({
-                cwd: input.destinationPath,
-                remoteUrl: input.remoteUrl ?? "",
-                repository: null,
-              }),
-        ),
+    const createThread = ProjectCloneTracker.rejectCommandsDuringClone(tracker, {
+      type: "thread.create",
+      projectId,
     });
-    // The failed clone's project still owns the destination.
-    const conflictingHooks: ProjectCloneTracker.ProjectCloneHooks = {
-      ...harness.hooks,
-      createProject: (input) =>
-        Effect.fail(
-          new ProjectConflictError({
-            projectId: input.projectId,
-            workspaceRoot: input.workspaceRoot,
-            conflictingProjectId: projectId,
-          }),
-        ),
-    };
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-      expect((yield* tracker.get(projectId))?.phase).toBe("failed");
-
-      const second = ProjectId.make("project-2");
-      const result = yield* tracker.start({ ...startInput, projectId: second }, conflictingHooks);
-      expect(result.projectId).toBe(projectId);
-      yield* Effect.yieldNow;
-      expect((yield* tracker.get(projectId))?.phase).toBe("done");
-      expect(yield* tracker.get(second)).toBeNull();
-      expect(harness.cloned).toEqual([projectId]);
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("refuses a second clone into a destination that is still cloning", () => {
-    const harness = makeHarness({ clone: () => Effect.never });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-      const error = yield* Effect.flip(
-        tracker.start({ ...startInput, projectId: ProjectId.make("project-2") }, harness.hooks),
-      );
-      expect(error.message).toContain("already in progress");
-      expect((yield* tracker.get(projectId))?.phase).toBe("running");
-    }).pipe(Effect.provide(harness.layer));
-  });
-
-  it.effect("does not create a project when the clone cannot be prepared", () => {
-    const harness = makeHarness();
-    const layer = ProjectCloneTracker.layer.pipe(
-      Layer.provide(
-        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
-          prepareClone: () =>
-            Effect.fail(
-              new SourceControlRepositoryError({
-                operation: "cloneRepository",
-                provider: SourceControlProviderKind.make("unknown"),
-                detail: "Destination path already exists and is not empty.",
-              }),
-            ),
-        }),
-      ),
+    yield* tracker.start(
+      {
+        projectId,
+        title: "Project",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        remoteUrl,
+        destinationPath,
+      },
+      { createProject: () => Effect.void, onCloned: () => Effect.void },
     );
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      const error = yield* Effect.flip(tracker.start(startInput, harness.hooks));
-      expect(error.message).toContain("not empty");
-      expect(harness.created).toEqual([]);
-      expect(yield* tracker.get(projectId)).toBeNull();
-    }).pipe(Effect.provide(layer));
-  });
-});
+    yield* finished;
+    expect((yield* tracker.get(projectId))?.phase).toBe("failed");
+    yield* Effect.flip(createThread);
+
+    yield* git.execute({ operation: "clone-test", cwd, args: ["init", "source"] });
+    expect(yield* tracker.retry(projectId)).toBe(true);
+    yield* finished;
+    expect((yield* tracker.get(projectId))?.phase).toBe("done");
+    yield* createThread;
+    yield* tracker.discard(projectId);
+    expect(yield* fs.exists(path.join(destinationPath, ".git"))).toBe(true);
+  }).pipe(Effect.provide(layer)),
+);

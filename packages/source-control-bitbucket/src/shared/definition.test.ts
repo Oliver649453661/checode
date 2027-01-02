@@ -43,16 +43,13 @@ describe("Bitbucket remotes", () => {
     expect(recognize("https://notbitbucket.example.com/workspace/repo.git")).toBeNull();
   });
 
-  it.each(["git@ssh.bitbucket.org:workspace/repo.git"])(
-    "recognises Bitbucket Cloud's SSH host in %s",
-    (url) => {
-      expect(recognize(url)).toEqual({
-        kind: "bitbucket",
-        name: "Bitbucket",
-        baseUrl: "https://bitbucket.org",
-      });
-    },
-  );
+  it("recognises Bitbucket Cloud's SSH host", () => {
+    expect(recognize("git@ssh.bitbucket.org:workspace/repo.git")).toEqual({
+      kind: "bitbucket",
+      name: "Bitbucket",
+      baseUrl: "https://bitbucket.org",
+    });
+  });
 });
 
 describe("Bitbucket repository keys", () => {

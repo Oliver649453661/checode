@@ -9,16 +9,18 @@ import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import * as Undici from "undici";
-import { afterAll, afterEach, beforeAll, describe, expect } from "vite-plus/test";
+import { afterAll, afterEach, beforeAll, describe, expect, vi } from "vite-plus/test";
 
 import {
   builtinFetchUsesHttp2,
   configureOutboundHttpProxy,
+  createHttp1EnvProxyDispatcher,
+  ensureLoopbackNoProxy,
   ignoreMacosTypeOfServiceEinval,
   installHttp1FetchDispatcher,
   normalizeWindowsNoProxy,
   parseWindowsProxyServer,
-  resolveWindowsSystemProxyEnv,
+  refreshWindowsSystemProxy,
 } from "./outboundHttp.ts";
 
 // Non-secret, self-signed 127.0.0.1 certificate, valid until 2126; ALPN h2 requires TLS.
@@ -131,17 +133,9 @@ describe("Windows system proxy resolution", () => {
       httpsProxy: "http://127.0.0.1:7897",
       allProxy: "http://127.0.0.1:7897",
     });
-
-    expect(parseWindowsProxyServer("http://127.0.0.1:7890")).toEqual({
-      httpProxy: "http://127.0.0.1:7890",
-      httpsProxy: "http://127.0.0.1:7890",
-      allProxy: "http://127.0.0.1:7890",
-    });
-
     expect(parseWindowsProxyServer("socks5://127.0.0.1:1080")).toEqual({
       allProxy: "socks5://127.0.0.1:1080",
     });
-
     expect(
       parseWindowsProxyServer("http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:1080"),
     ).toEqual({
@@ -149,45 +143,230 @@ describe("Windows system proxy resolution", () => {
       httpsProxy: "http://127.0.0.1:7898",
       allProxy: "socks5://127.0.0.1:1080",
     });
-
     expect(parseWindowsProxyServer("socks4=127.0.0.1:1080")).toEqual({
       allProxy: "socks4://127.0.0.1:1080",
     });
   });
 
-  it("merges lowercase no_proxy and removes the stale lowercase key when hydrating Windows proxy", () => {
-    const env: NodeJS.ProcessEnv = { no_proxy: "corp.local" };
+  it("normalizes WinInet ProxyOverride globs and deduplicates loopback NO_PROXY entries", () => {
+    expect(
+      normalizeWindowsNoProxy(
+        "*zhihu.com;*.qq.com;<local>;127.*;10.*;172.2*;wegame.com;*.cn",
+        "internal.corp",
+      ),
+    ).toBe(
+      "localhost,127.0.0.1,::1,[::1],internal.corp,.zhihu.com,.qq.com,127.0.0.0/8,10.0.0.0/8,wegame.com,.cn",
+    );
+    expect(ensureLoopbackNoProxy("corp.local,LOCALHOST,.internal")).toBe(
+      "localhost,127.0.0.1,::1,[::1],corp.local,.internal",
+    );
+  });
+
+  it("preserves only unambiguous IP wildcards and deduplicates existing subnets", () => {
+    const overrides = [
+      "10.*",
+      "100.64.*",
+      "100.127.*",
+      "192.168.7.*",
+      "[fd7a:115c:a1e0:*]",
+      "172.2*",
+      "10.0.*.8",
+      "999.*",
+      "01.2.*",
+      "192.168.*:80",
+      "[abcd::*]",
+      "*bad?",
+    ];
+    expect(normalizeWindowsNoProxy(overrides.join(";"), "10.0.0.0/8").split(",").slice(4)).toEqual([
+      "10.0.0.0/8",
+      "100.64.0.0/16",
+      "100.127.0.0/16",
+      "192.168.7.0/24",
+      "fd7a:115c:a1e0::/48",
+    ]);
+
+    const contiguous = [
+      ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*`),
+      ...Array.from({ length: 64 }, (_, i) => `100.${64 + i}.*`),
+    ];
+    expect(normalizeWindowsNoProxy(contiguous.join(";")).split(",").slice(4)).toEqual([
+      "172.16.0.0/12",
+      "100.64.0.0/10",
+    ]);
+  });
+
+  it("routes literal subnet members directly without bypassing nearby IPs or resolving names", async () => {
+    const direct = vi.spyOn(Undici.Agent.prototype, "dispatch").mockReturnValue(true);
+    const proxy = vi.spyOn(Undici.ProxyAgent.prototype, "dispatch").mockReturnValue(true);
+    const dispatcher = createHttp1EnvProxyDispatcher({
+      httpProxy: "http://127.0.0.1:1",
+      httpsProxy: "http://127.0.0.1:1",
+      noProxy: "100.64.0.0/10,fd7a:115c:a1e0::/48,.example.test,0.0.0.0/33,::/129,10.0.0.0/x",
+    });
+    try {
+      const send = (origin: string | URL) =>
+        dispatcher.dispatch({ origin, path: "/", method: "GET" }, {});
+      send("http://100.64.0.0");
+      send(new URL("https://100.127.255.255:3773"));
+      send("http://[fd7a:115c:a1e0::1]:3773");
+      send("https://api.example.test");
+      expect(direct).toHaveBeenCalledTimes(4);
+      expect(proxy).not.toHaveBeenCalled();
+      send("http://100.63.255.255");
+      send("https://100.128.0.0");
+      send("http://[fd7a:115c:a1e1::1]");
+      send("http://100.64.0.1.example.invalid");
+      send("http://10.0.0.1");
+      expect(proxy).toHaveBeenCalledTimes(5);
+      expect(direct).toHaveBeenCalledTimes(4);
+    } finally {
+      direct.mockRestore();
+      proxy.mockRestore();
+      await dispatcher.destroy();
+    }
+  });
+
+  it("stops bypassing a CIDR when the ambient NO_PROXY exclusion is removed", async () => {
+    vi.stubEnv("no_proxy", "127.0.0.0/8");
+    const dispatcher = createHttp1EnvProxyDispatcher({ httpsProxy: "http://127.0.0.1:1" });
+    const proxy = vi.spyOn(Undici.ProxyAgent.prototype, "dispatch").mockReturnValue(false);
+    try {
+      const response = await Undici.request(origin, { dispatcher });
+      expect(await response.body.text()).toBe("1.1");
+      expect(proxy).not.toHaveBeenCalled();
+      vi.stubEnv("no_proxy", "example.invalid");
+      dispatcher.dispatch({ origin, path: "/", method: "GET" }, {});
+      expect(proxy).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+      proxy.mockRestore();
+      await new Promise<void>((resolve) => dispatcher.destroy(resolve));
+    }
+  });
+
+  it("does not open direct connections after the dispatcher has been destroyed", async () => {
+    const dispatcher = createHttp1EnvProxyDispatcher({ noProxy: "127.0.0.0/8" });
+    await dispatcher.destroy();
+    await expect(Undici.request(origin, { dispatcher })).rejects.toMatchObject({
+      code: "UND_ERR_DESTROYED",
+    });
+  });
+
+  it("keeps HTTPS over HTTP/1.1 when only a CIDR excludes the loopback target", async () => {
+    const dispatcher = createHttp1EnvProxyDispatcher({
+      httpsProxy: "http://127.0.0.1:1",
+      noProxy: "127.0.0.0/8",
+    });
+    try {
+      Undici.setGlobalDispatcher(dispatcher);
+      installHttp1FetchDispatcher();
+      expect(Undici.getGlobalDispatcher()).toBe(dispatcher);
+      expect(await versionViaGlobalDispatcher()).toBe("1.1");
+    } finally {
+      await dispatcher.close();
+    }
+  });
+
+  it("preserves explicit proxy env, drops stale lowercase no_proxy, and skips Windows lookup", () => {
+    const winEnv: NodeJS.ProcessEnv = { no_proxy: "corp.local" };
     configureOutboundHttpProxy({
       platform: "win32",
       arch: "x64",
-      env,
+      env: winEnv,
       readWindowsSettings: () => ({
         proxyEnable: true,
         proxyServer: "127.0.0.1:7897",
         proxyOverride: "*.cn;<local>",
       }),
     });
+    expect(winEnv.no_proxy).toBeUndefined();
+    expect(winEnv.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1],corp.local,.cn");
 
-    expect(env.no_proxy).toBeUndefined();
-    expect(env.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1],corp.local,.cn");
+    let queried = false;
+    const explicitEnv: NodeJS.ProcessEnv = {
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "corp.local",
+      no_proxy: "intranet.local",
+    };
+    configureOutboundHttpProxy({
+      platform: "win32",
+      arch: "x64",
+      env: explicitEnv,
+      readWindowsSettings: () => {
+        queried = true;
+        return { proxyEnable: true, proxyServer: "127.0.0.1:7897" };
+      },
+    });
+    expect(queried).toBe(false);
+    expect(explicitEnv.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(explicitEnv.no_proxy).toBeUndefined();
+    expect(explicitEnv.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1],intranet.local,corp.local");
+    expect(explicitEnv.NODE_USE_ENV_PROXY).toBe("1");
+
+    let clearedQueried = false;
+    const clearedEnv: NodeJS.ProcessEnv = { HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "" };
+    configureOutboundHttpProxy({
+      platform: "win32",
+      arch: "x64",
+      env: clearedEnv,
+      readWindowsSettings: () => {
+        clearedQueried = true;
+        return { proxyEnable: true, proxyServer: "127.0.0.1:7897" };
+      },
+    });
+    expect(clearedQueried).toBe(false);
+    expect(clearedEnv.HTTP_PROXY).toBe("");
+    expect(clearedEnv.NODE_USE_ENV_PROXY).toBeUndefined();
   });
 
-  it("normalizes WinInet ProxyOverride globs and preserves loopback bypass entries", () => {
+  it("refreshes managed Windows proxy settings when toggled or moved to a new port", () => {
+    const env: NodeJS.ProcessEnv = { NO_PROXY: "corp.local" };
+    let settings: { proxyEnable: boolean; proxyServer?: string; proxyOverride?: string } = {
+      proxyEnable: false,
+    };
+    configureOutboundHttpProxy({
+      platform: "win32",
+      arch: "x64",
+      env,
+      readWindowsSettings: () => settings,
+    });
+    expect(env.HTTP_PROXY).toBeUndefined();
     expect(
-      normalizeWindowsNoProxy(
-        "*zhihu.com;*.qq.com;<local>;127.*;10.*;172.2*;wegame.com;*.cn",
-        "internal.corp",
-      ),
-    ).toBe("localhost,127.0.0.1,::1,[::1],internal.corp,.zhihu.com,.qq.com,wegame.com,.cn");
-  });
-
-  it("returns undefined when Windows system proxy is disabled", () => {
-    expect(
-      resolveWindowsSystemProxyEnv({
-        proxyEnable: false,
-        proxyServer: "127.0.0.1:7897",
+      refreshWindowsSystemProxy({
+        platform: "win32",
+        arch: "x64",
+        env,
+        readWindowsSettings: () => settings,
       }),
-    ).toBeUndefined();
+    ).toBe(false);
+
+    settings = { proxyEnable: true, proxyServer: "127.0.0.1:7897", proxyOverride: "*.cn" };
+    expect(
+      refreshWindowsSystemProxy({
+        platform: "win32",
+        arch: "x64",
+        env,
+        readWindowsSettings: () => settings,
+      }),
+    ).toBe(true);
+    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:7897");
+    expect(env.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1],corp.local,.cn");
+    expect(env.NODE_USE_ENV_PROXY).toBe("1");
+
+    settings = { proxyEnable: false };
+    expect(
+      refreshWindowsSystemProxy({
+        platform: "win32",
+        arch: "x64",
+        env,
+        readWindowsSettings: () => settings,
+      }),
+    ).toBe(true);
+    expect(env.HTTP_PROXY).toBeUndefined();
+    expect(env.HTTPS_PROXY).toBeUndefined();
+    expect(env.ALL_PROXY).toBeUndefined();
+    expect(env.NO_PROXY).toBe("corp.local");
+    expect(env.NODE_USE_ENV_PROXY).toBeUndefined();
   });
 
   it.effect(
@@ -195,56 +374,49 @@ describe("Windows system proxy resolution", () => {
     () =>
       Effect.gen(function* () {
         const proxiedUrls: Array<string> = [];
-        const proxyServer = yield* Effect.acquireRelease(
-          Effect.promise(
-            () =>
-              new Promise<NodeHttp.Server>((resolve) => {
-                const srv = NodeHttp.createServer((request, response) => {
-                  proxiedUrls.push(request.url ?? "");
-                  response.writeHead(200, { "content-type": "text/plain" });
-                  response.end("via-proxy");
-                });
-                srv.listen(0, "127.0.0.1", () => resolve(srv));
-              }),
-          ),
-          (srv) => Effect.promise(() => new Promise<void>((resolve) => srv.close(() => resolve()))),
-        );
-        const loopbackTarget = yield* Effect.acquireRelease(
-          Effect.promise(
-            () =>
-              new Promise<NodeHttp.Server>((resolve) => {
-                const srv = NodeHttp.createServer((_request, response) => {
-                  response.writeHead(200, { "content-type": "text/plain" });
-                  response.end("direct-loopback");
-                });
-                srv.listen(0, "127.0.0.1", () => resolve(srv));
-              }),
-          ),
-          (srv) => Effect.promise(() => new Promise<void>((resolve) => srv.close(() => resolve()))),
-        );
+        const makeServer = (handler: NodeHttp.RequestListener) =>
+          Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<NodeHttp.Server>((resolve) => {
+                  const srv = NodeHttp.createServer(handler);
+                  srv.listen(0, "127.0.0.1", () => resolve(srv));
+                }),
+            ),
+            (srv) =>
+              Effect.promise(() => new Promise<void>((resolve) => srv.close(() => resolve()))),
+          );
+        const proxyServer = yield* makeServer((request, response) => {
+          proxiedUrls.push(request.url ?? "");
+          response.writeHead(200, { "content-type": "text/plain" });
+          response.end("via-proxy");
+        });
+        const loopbackTarget = yield* makeServer((_request, response) => {
+          response.writeHead(200, { "content-type": "text/plain" });
+          response.end("direct-loopback");
+        });
 
         const hostEnv = yield* HostProcess.Environment;
-        const savedEnv = {
-          HTTP_PROXY: hostEnv.HTTP_PROXY,
-          HTTPS_PROXY: hostEnv.HTTPS_PROXY,
-          ALL_PROXY: hostEnv.ALL_PROXY,
-          NO_PROXY: hostEnv.NO_PROXY,
-          NODE_USE_ENV_PROXY: hostEnv.NODE_USE_ENV_PROXY,
-          http_proxy: hostEnv.http_proxy,
-          https_proxy: hostEnv.https_proxy,
-          all_proxy: hostEnv.all_proxy,
-          no_proxy: hostEnv.no_proxy,
-        };
-
+        const keys = [
+          "HTTP_PROXY",
+          "HTTPS_PROXY",
+          "ALL_PROXY",
+          "NO_PROXY",
+          "NODE_USE_ENV_PROXY",
+          "http_proxy",
+          "https_proxy",
+          "all_proxy",
+          "no_proxy",
+        ] as const;
+        const saved = Object.fromEntries(keys.map((key) => [key, hostEnv[key]]));
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-            for (const key of Object.keys(savedEnv)) {
-              delete hostEnv[key];
-            }
+            for (const key of keys) delete hostEnv[key];
           }),
           () =>
             Effect.sync(() => {
-              for (const [key, value] of Object.entries(savedEnv)) {
+              for (const key of keys) {
+                const value = saved[key];
                 if (value === undefined) delete hostEnv[key];
                 else hostEnv[key] = value;
               }
@@ -265,12 +437,6 @@ describe("Windows system proxy resolution", () => {
           }),
         });
 
-        expect(hostEnv.HTTP_PROXY).toBe(`http://127.0.0.1:${proxyPort}`);
-        expect(hostEnv.HTTPS_PROXY).toBe(`http://127.0.0.1:${proxyPort}`);
-        expect(hostEnv.ALL_PROXY).toBe(`http://127.0.0.1:${proxyPort}`);
-        expect(hostEnv.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1],.cn");
-        expect(hostEnv.NODE_USE_ENV_PROXY).toBe("1");
-
         const externalText = yield* HttpClient.get("http://example.invalid/probe").pipe(
           Effect.flatMap((response) => response.text),
           Effect.provide(FetchHttpClient.layer),
@@ -286,23 +452,4 @@ describe("Windows system proxy resolution", () => {
         expect(proxiedUrls).toHaveLength(1);
       }),
   );
-
-  it("preserves explicit caller proxy variables without querying Windows settings", () => {
-    const env: NodeJS.ProcessEnv = { HTTPS_PROXY: "http://127.0.0.1:7890" };
-    let queried = false;
-    configureOutboundHttpProxy({
-      platform: "win32",
-      arch: "x64",
-      env,
-      readWindowsSettings: () => {
-        queried = true;
-        return { proxyEnable: true, proxyServer: "127.0.0.1:7897" };
-      },
-    });
-
-    expect(queried).toBe(false);
-    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
-    expect(env.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1]");
-    expect(env.NODE_USE_ENV_PROXY).toBe("1");
-  });
 });

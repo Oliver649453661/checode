@@ -18,6 +18,7 @@ export type WindowsForegroundFocusTarget = {
 export type WindowsForegroundFocusThread = {
   readonly prepare: (target: WindowsForegroundFocusTarget) => Promise<boolean>;
   readonly focus: (target: WindowsForegroundFocusTarget) => Promise<boolean>;
+  readonly forget: (windowId: number) => void;
   readonly close: () => void;
 };
 
@@ -36,6 +37,7 @@ type FocusResult = {
 const unavailableThread = (): WindowsForegroundFocusThread => ({
   prepare: async () => false,
   focus: async () => false,
+  forget: () => undefined,
   close: () => undefined,
 });
 
@@ -112,7 +114,6 @@ export function startWindowsForegroundFocusThread(
     ready = false;
     for (const requestId of pending.keys()) finish(requestId, false);
     void timedOutWorker.terminate();
-    start();
   };
   const request = (type: FocusRequest["type"], target: WindowsForegroundFocusTarget) =>
     new Promise<boolean>((resolve) => {
@@ -135,6 +136,17 @@ export function startWindowsForegroundFocusThread(
   return {
     prepare: (target) => request("prepare", target),
     focus: (target) => request("focus", target),
+    forget: (windowId) => {
+      if (closed) return;
+      for (const [requestId, entry] of pending) {
+        if (entry.request.target.windowId === windowId) finish(requestId, false);
+      }
+      if (!ready || !worker) return;
+      try {
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        worker.postMessage({ type: "forget", windowId });
+      } catch {}
+    },
     close: () => {
       if (closed) return;
       closed = true;

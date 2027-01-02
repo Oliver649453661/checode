@@ -90,6 +90,7 @@ const WorkspaceConfig = Schema.Struct({
 type WorkspaceConfig = typeof WorkspaceConfig.Type;
 
 const StageWorkspaceConfig = Schema.Struct({
+  enableGlobalVirtualStore: Schema.optional(Schema.Boolean),
   supportedArchitectures: Schema.Struct({
     os: Schema.Array(Schema.String),
     cpu: Schema.Array(Schema.String),
@@ -235,6 +236,20 @@ export class MacPasskeySigningConfigurationResolutionError extends Schema.Tagged
 
   override get message(): string {
     return "Failed to resolve macOS passkey signing configuration.";
+  }
+}
+
+export class StagePackageMutationOutsideStageError extends Schema.TaggedError<StagePackageMutationOutsideStageError>()(
+  "StagePackageMutationOutsideStageError",
+  {
+    stageDir: Schema.String,
+    targetPath: Schema.String,
+    resolvedPath: Schema.String,
+    operation: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Refusing to ${this.operation} outside stage directory (${this.stageDir}): ${this.targetPath} resolves to ${this.resolvedPath}`;
   }
 }
 
@@ -608,6 +623,7 @@ const BUNDLE_SELF_CHECK_TIMEOUT = Duration.seconds(120);
 const WINDOWS_PRIMARY_NATIVE_PROBE_TIMEOUT = Duration.seconds(30);
 
 const WINDOWS_PRIMARY_FFF_PROBE_SOURCE = `
+const { createRequire } = await import("node:module");
 const { join } = await import("node:path");
 const { pathToFileURL } = await import("node:url");
 const { FileFinder } = await import(pathToFileURL(process.argv[1]).href);
@@ -622,6 +638,28 @@ const result = FileFinder.create({
 });
 if (!result.ok) throw new Error(result.error);
 result.value.destroy();
+const serverRequire = createRequire(process.argv[3]);
+const appRequire = process.argv[4] ? createRequire(process.argv[4]) : serverRequire;
+for (const [surface, req] of [["server", serverRequire], ["desktop", appRequire]]) {
+  const koffi = req("koffi");
+  const koffiPid = koffi.load("kernel32.dll").func("__stdcall", "GetCurrentProcessId", "uint32", [])();
+  if (koffiPid !== process.pid) {
+    throw new Error(\`\${surface} koffi GetCurrentProcessId mismatch: \${koffiPid} !== \${process.pid}\`);
+  }
+  const ffiRs = req("ffi-rs");
+  const libName = \`che-native-probe-kernel32-\${surface}\`;
+  ffiRs.open({ library: libName, path: "kernel32.dll" });
+  const ffiPid = ffiRs.load({
+    library: libName,
+    funcName: "GetCurrentProcessId",
+    retType: ffiRs.DataType.U32,
+    paramsType: [],
+    paramsValue: [],
+  });
+  if (ffiPid !== process.pid) {
+    throw new Error(\`\${surface} ffi-rs GetCurrentProcessId mismatch: \${ffiPid} !== \${process.pid}\`);
+  }
+}
 `;
 
 export class ExternalizedBundleError extends Schema.TaggedError<ExternalizedBundleError>()(
@@ -1028,8 +1066,13 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   // Native binaries for keyring and clerk passkeys are staged beside their loaders; skip duplicate subpackage copies.
   "!**/node_modules/@napi-rs/keyring-*/**/*.node",
   "!**/node_modules/@clerk/electron-passkeys-*/**/*.node",
-  // Unused 32-bit Windows FFI addon in 64-bit builds.
+  // Unused 32-bit Windows FFI addons and bundled C sources/import libraries in 64-bit builds.
   "!**/node_modules/@yuuang/ffi-rs-win32-ia32-msvc/**/*",
+  "!**/node_modules/@koromix/koffi-win32-ia32/**/*",
+  "!**/node_modules/@koromix/koffi-*/**/*.lib",
+  "!**/node_modules/koffi/src/koffi/src/**/*.{cc,hh,inc,def,S,asm}",
+  "!**/node_modules/koffi/vendor/**/*",
+  "!**/node_modules/koffi/doc/**/*",
   "!apps/desktop/gnome-extension",
   "!apps/desktop/gnome-extension/**/*",
 ] as const;
@@ -1082,6 +1125,8 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
   const unusedPrebuild = `**/node_modules/node-pty/prebuilds/win32-${unusedArch}`;
   const unusedConpty = `**/node_modules/node-pty/third_party/conpty/*/win10-${unusedArch}`;
   const unusedIa32Ffi = "**/node_modules/@yuuang/ffi-rs-win32-ia32-msvc";
+  const unusedIa32Koffi = "**/node_modules/@koromix/koffi-win32-ia32";
+  const unusedArchKoffi = `**/node_modules/@koromix/koffi-win32-${unusedArch}`;
 
   return [
     ...WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
@@ -1091,6 +1136,14 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
     `${unusedConpty}/**`,
     unusedIa32Ffi,
     `${unusedIa32Ffi}/**`,
+    unusedIa32Koffi,
+    `${unusedIa32Koffi}/**`,
+    unusedArchKoffi,
+    `${unusedArchKoffi}/**`,
+    "**/node_modules/@koromix/koffi-*/**/*.lib",
+    "**/node_modules/koffi/src/koffi/src/**/*.{cc,hh,inc,def,S,asm}",
+    "**/node_modules/koffi/vendor/**",
+    "**/node_modules/koffi/doc/**",
   ];
 }
 
@@ -1481,10 +1534,117 @@ export function resolveMergedStageDependencies(input: {
 }) {
   return {
     ...selectCliRuntimeExternalDependencies(input.serverDependencies),
-    ...input.desktopDependencies,
+    ...selectDesktopRuntimeExternalDependencies(input.desktopDependencies, input.platform),
     ...resolveFffNativeDependencies(input.platform, input.arch, input.fffNodeVersion),
   };
 }
+
+export const assertStagedPathWithinStageDir = Effect.fn("assertStagedPathWithinStageDir")(
+  function* (stageDir: string, targetPath: string, operation: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const resolvedStageDir = yield* fs.realPath(stageDir);
+    const resolvedPath = yield* fs.realPath(targetPath);
+    const relativePath = path.relative(resolvedStageDir, resolvedPath);
+    if (
+      relativePath === "" ||
+      relativePath === ".." ||
+      relativePath.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativePath)
+    ) {
+      return yield* new StagePackageMutationOutsideStageError({
+        stageDir: resolvedStageDir,
+        targetPath,
+        resolvedPath,
+        operation,
+      });
+    }
+    return resolvedPath;
+  },
+);
+
+// The server uses createRequire for both SDK entry points, even in the CLI archive.
+export const pruneCursorSdkBuilds = Effect.fn("pruneCursorSdkBuilds")(function* (
+  stageDir: string,
+  options?: { readonly failOnExternal?: boolean },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const sdkDist = path.join(stageDir, "node_modules/@cursor/sdk/dist");
+  if (!(yield* fs.exists(path.join(sdkDist, "cjs/index.js")))) return;
+  const dist = yield* assertStagedPathWithinStageDir(
+    stageDir,
+    sdkDist,
+    "prune Cursor SDK builds",
+  ).pipe(
+    Effect.catchTags({
+      StagePackageMutationOutsideStageError: (error) =>
+        options?.failOnExternal ? Effect.fail(error) : Effect.succeed(null),
+    }),
+  );
+  if (dist === null) return;
+  for (const build of ["esm", "bundled"]) {
+    yield* fs.remove(path.join(dist, build), { recursive: true, force: true });
+  }
+});
+
+const stagedRuntimeExtras = {
+  "node-pty": ["test", "tests"],
+  undici: ["docs", "test", "tests"],
+  // Zod exports TypeScript sources. Its v3 benchmarks import a helper from tests.
+  zod: [
+    "src/v3/tests",
+    "src/v3/benchmarks",
+    "src/v4/classic/tests",
+    "src/v4/core/tests",
+    "src/v4/mini/tests",
+  ],
+};
+
+export const pruneStagedRuntime = Effect.fn("pruneStagedRuntime")(function* (
+  stageDir: string,
+  options?: { readonly failOnExternal?: boolean },
+) {
+  yield* pruneCursorSdkBuilds(stageDir, options);
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(stageDir);
+  for (const [name, extras] of Object.entries(stagedRuntimeExtras)) {
+    const entry = path.join(root, "node_modules", name);
+    if (!(yield* fs.exists(entry))) continue;
+    const dir = yield* assertStagedPathWithinStageDir(
+      root,
+      entry,
+      `prune ${name} runtime files`,
+    ).pipe(
+      Effect.catchTags({
+        StagePackageMutationOutsideStageError: (error) =>
+          options?.failOnExternal ? Effect.fail(error) : Effect.succeed(null),
+      }),
+    );
+    if (
+      dir === null ||
+      path.basename(dir) !== name ||
+      path.basename(path.dirname(dir)) !== "node_modules"
+    ) {
+      continue;
+    }
+    for (const extra of extras) {
+      const target = path.join(dir, extra);
+      // A nested path may pass through a link even when the package root is local.
+      if (!(yield* fs.exists(target)) || (yield* fs.realPath(target)) !== target) continue;
+      yield* fs.remove(target, { recursive: true, force: true });
+    }
+    if (name !== "node-pty") continue;
+    const lib = path.join(dir, "lib");
+    if (!(yield* fs.exists(lib)) || (yield* fs.realPath(lib)) !== lib) continue;
+    for (const file of yield* fs.readDirectory(lib, { recursive: true })) {
+      if (!file.endsWith(".test.js")) continue;
+      const target = path.join(lib, file);
+      if ((yield* fs.realPath(target)) === target) yield* fs.remove(target);
+    }
+  }
+});
 
 /** Cursor's helper lookup falls through the archive to this real resources tree. */
 export const stageCursorSdkPlatformPackages = Effect.fn("stageCursorSdkPlatformPackages")(
@@ -1568,7 +1728,11 @@ const stageKeyringNativeBinaries = Effect.fn("stageKeyringNativeBinaries")(funct
   const packageEntryPath = yield* fs.realPath(
     path.join(stageAppDir, "node_modules", "@napi-rs", "keyring", "index.js"),
   );
-  const packageDir = path.dirname(packageEntryPath);
+  const packageDir = yield* assertStagedPathWithinStageDir(
+    stageAppDir,
+    path.dirname(packageEntryPath),
+    "stage keyring native binaries",
+  );
   const packageRequire = NodeModule.createRequire(packageEntryPath);
 
   for (const artifact of resolveKeyringNativeArtifacts(platform, arch)) {
@@ -1599,7 +1763,11 @@ const stageClerkPasskeyNativeBinaries = Effect.fn("stageClerkPasskeyNativeBinari
   const packageEntryPath = yield* fs.realPath(
     path.join(stageAppDir, "node_modules", "@clerk", "electron-passkeys", "index.js"),
   );
-  const packageDir = path.dirname(packageEntryPath);
+  const packageDir = yield* assertStagedPathWithinStageDir(
+    stageAppDir,
+    path.dirname(packageEntryPath),
+    "stage Clerk passkey native binaries",
+  );
   const packageRequire = NodeModule.createRequire(packageEntryPath);
 
   for (const artifact of resolveClerkPasskeyNativeArtifacts(platform, arch)) {
@@ -1643,6 +1811,8 @@ export function createStageWorkspaceConfig(input: {
         };
 
   return {
+    // Staging mutates installed packages in place; never link into a shared global virtual store.
+    enableGlobalVirtualStore: false,
     supportedArchitectures,
     ...(allowBuilds && Object.keys(allowBuilds).length > 0 ? { allowBuilds } : {}),
     ...(patchedDependencies && Object.keys(patchedDependencies).length > 0
@@ -2757,13 +2927,14 @@ const validateBundledClientAssets = Effect.fn("build-desktop-artifact.validateBu
 export function resolveDesktopRuntimeDependencies(
   dependencies: Record<string, string> | undefined,
   catalog: Record<string, string>,
+  platform?: typeof BuildPlatform.Type,
 ): Record<string, string> {
   if (!dependencies || Object.keys(dependencies).length === 0) {
     return {};
   }
 
   return resolveCatalogDependencies(
-    selectDesktopRuntimeExternalDependencies(dependencies),
+    selectDesktopRuntimeExternalDependencies(dependencies, platform),
     catalog,
     "apps/desktop",
   );
@@ -3278,6 +3449,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
 
+  yield* pruneStagedRuntime(serverStageDir, { failOnExternal: true });
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
   yield* packWindowsServerAsar({
@@ -3359,6 +3531,11 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
     prefix: "checode-windows-primary-native-probe-",
   });
   const fffEntryPath = path.join(input.asarPath, "node_modules/@ff-labs/fff-node/dist/index.js");
+  const serverEntryPath = path.join(input.asarPath, "apps/server/dist/bin.mjs");
+  const appEntryPath = path.join(
+    input.packagedAppDir,
+    "resources/app.asar/apps/desktop/dist-electron/compileCache.cjs",
+  );
   const probeEnv = { ...process.env };
   delete probeEnv.ELECTRON_NO_ASAR;
   delete probeEnv.NODE_OPTIONS;
@@ -3369,15 +3546,14 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
       [
         "--no-global-search-paths",
         "--require",
-        path.join(
-          input.packagedAppDir,
-          "resources/app.asar/apps/desktop/dist-electron/compileCache.cjs",
-        ),
+        appEntryPath,
         "--input-type=module",
         "--eval",
         WINDOWS_PRIMARY_FFF_PROBE_SOURCE,
         fffEntryPath,
         probeRoot,
+        serverEntryPath,
+        appEntryPath,
       ],
       {
         cwd: input.packagedAppDir,
@@ -3908,7 +4084,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     resolvedServerDependencies,
   );
   const resolvedDesktopRuntimeDependencies = yield* Effect.try({
-    try: () => resolveDesktopRuntimeDependencies(desktopPackageJson.dependencies, workspaceCatalog),
+    try: () =>
+      resolveDesktopRuntimeDependencies(
+        desktopPackageJson.dependencies,
+        workspaceCatalog,
+        options.platform,
+      ),
     catch: (cause) =>
       new DesktopBuildDependencyResolutionError({
         kind: "desktop-runtime",
@@ -4213,6 +4394,9 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   );
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
+  if (options.platform !== "win") {
+    yield* pruneStagedRuntime(stageAppDir, { failOnExternal: true });
+  }
 
   if (options.platform === "win" && windowsServerAsarPath) {
     yield* stageWindowsServerSidecar({

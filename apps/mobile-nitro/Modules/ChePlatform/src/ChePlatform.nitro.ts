@@ -90,11 +90,14 @@ export declare class ChePlatform extends HybridObject {
   /** ES256 over `signingInput`, as the raw 64-byte `r‖s` pair. */
   signDpop(privateKey: ArrayBuffer, signingInput: ArrayBuffer): ArrayBuffer;
 
-  /** The cache file at `path` (relative to the app's cache directory), or `undefined`. Off the main thread. */
+  /** Reads plain or compressed cache text off the main thread, or returns `undefined` if missing. */
   readCacheFile(path: string): Promise<string | undefined>;
 
   /** Writes the cache file at `path` atomically, creating its directories. Off the main thread. */
   writeCacheFile(path: string, contents: string): Promise<void>;
+
+  /** Only for refetchable data: older clients cannot read compressed files. */
+  writeCompressedCacheFile(path: string, contents: string): Promise<void>;
 
   /** The bytes of the cache file at `path`. Off the main thread. */
   readCacheFileBytes(path: string): Promise<ArrayBuffer>;

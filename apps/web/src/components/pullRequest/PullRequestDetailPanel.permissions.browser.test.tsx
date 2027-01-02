@@ -19,17 +19,14 @@ import { readPendingWorkspaceDefault } from "~/lib/draftWorkspaceDefaults";
 import { installAppStyles } from "../../../test/appStyles";
 import { act, render } from "../../../test/render";
 
-const { command, executeQuery, newThread, permissions, prepareThread, reads, shown } = vi.hoisted(
-  () => ({
-    command: vi.fn(),
-    executeQuery: vi.fn(),
-    newThread: vi.fn(),
-    permissions: { checkout: true, operate: true },
-    prepareThread: vi.fn(),
-    reads: { diff: [] as unknown[] },
-    shown: { detail: null as PullRequestDetailView | null },
-  }),
-);
+const { command, executeQuery, newThread, permissions, prepareThread, shown } = vi.hoisted(() => ({
+  command: vi.fn(),
+  executeQuery: vi.fn(),
+  newThread: vi.fn(),
+  permissions: { checkout: true, operate: true },
+  prepareThread: vi.fn(),
+  shown: { detail: null as PullRequestDetailView | null },
+}));
 
 vi.mock(import("@cheche/client-runtime/state/runtime"), async (original) => ({
   ...(await original()),
@@ -76,19 +73,6 @@ vi.mock(import("~/state/usePullRequestStack"), async (original) => ({
     refresh: vi.fn(),
   })) as never,
 }));
-vi.mock(import("~/state/pullRequests"), async (original) => {
-  const actual = await original();
-  return {
-    ...actual,
-    pullRequestEnvironment: {
-      ...actual.pullRequestEnvironment,
-      diff: ((target: unknown) => {
-        reads.diff.push(target);
-        return actual.pullRequestEnvironment.diff(target as never);
-      }) as never,
-    },
-  };
-});
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
   useAtomCommand: (() => command) as never,
@@ -153,19 +137,13 @@ const detail: PullRequestDetailView = {
 
 const environmentId = EnvironmentId.make("environment");
 const draftId = DraftId.make("conflicts-draft");
-const panel = (
-  attach = false,
-  reference = detail,
-  shortcutsEnabled = false,
-  tabOnPage = false,
-  revealUrl?: string,
-) => (
+const panel = (attach = false, revealUrl?: string) => (
   <PullRequestDetailPanel
     environmentId={environmentId}
-    reference={reference}
+    reference={detail}
     context="page"
-    tabOnPage={tabOnPage}
-    shortcutsEnabled={shortcutsEnabled}
+    tabOnPage={false}
+    shortcutsEnabled={false}
     getShortcutContext={() => ({
       terminalFocus: false,
       terminalOpen: false,
@@ -182,7 +160,6 @@ const panel = (
 function setup() {
   permissions.checkout = true;
   permissions.operate = true;
-  reads.diff = [];
   shown.detail = detail;
   command.mockReset();
   executeQuery.mockReset();
@@ -337,7 +314,7 @@ it("does not request a host refresh for a missing reveal anchor while the thread
   const revealUrl = `${detail.url}#issuecomment-999`;
   const view = (background: boolean) => (
     <BackgroundThreadContext value={background}>
-      <div style={{ height: 600 }}>{panel(false, detail, false, false, revealUrl)}</div>
+      <div style={{ height: 600 }}>{panel(false, revealUrl)}</div>
     </BackgroundThreadContext>
   );
 

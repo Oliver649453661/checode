@@ -36,6 +36,7 @@ import {
   removeQueuedRun,
   reorderQueuedRun,
   resumeQueue,
+  sendAllQueued,
   sendQueuedRunNow,
   useQueuedRunEdit,
 } from "../../state/threadRun.ts";
@@ -46,7 +47,6 @@ import { MenuOverlay } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { loadComposerDraft } from "./Composer.tsx";
 import { useMissingWorkspace } from "./useThreadWorkspace.ts";
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -91,6 +91,13 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     { openQuestionCount: pendingRequests?.userInputs.length ?? 0 },
     m,
   );
+  const queueBusy = useRef(false);
+  const offersBatch = canOperate && workflow?.canSendAllQueued === true;
+  const queueBlocked =
+    !canOperate ||
+    workspaceMissing ||
+    (offersBatch &&
+      (editing !== null || editBlockedReason !== null || !!pendingRequests?.approvals.length));
   const offersSend = workflow?.canPromoteToSteer === true || workflow?.canSendNow === true;
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
@@ -100,13 +107,24 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     else if (hadQueuedRuns.current) uikit().dismissSheet();
   }, [queuedRuns.length]);
 
+  const canSteerEntry = (entry: (typeof queuedRuns)[number]) =>
+    !workspaceMissing &&
+    !entry.stopBlocksPromotion &&
+    (workflow?.canPromoteToSteer ?? false) &&
+    (entry.run.freshContext !== true || workflow?.promoteSkipsCompaction === true);
+
   const act = async (runId: RunId, action: QueueAction) => {
-    if (resuming || busyRunId !== null) return;
+    if (queueBusy.current || resuming || busyRunId !== null) return;
     const index = queuedRuns.findIndex(({ run }) => run.id === runId);
     const entry = queuedRuns[index];
     if (entry === undefined) return;
     if (action === "edit") {
-      if (editBlockedReason !== null) return;
+      if (
+        editBlockedReason !== null ||
+        entry.context?.guest !== undefined ||
+        editing?.runId === runId
+      )
+        return;
       const thread = appAtomRegistry.get(environmentThreadDetails.quietThreadAtom(target));
       const followsThreadSelection = entry.message?.followsThreadSelection === true;
       const originalText = restoreTrailingTokenSpace(
@@ -123,27 +141,37 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
         messageId: entry.messageId,
         originalText,
         existingAttachments: entry.attachments,
+        context: entry.context,
         followsThreadSelection,
         modelSelection: followsThreadSelection
           ? (thread?.projection.thread.modelSelection ?? entry.run.modelSelection)
           : entry.run.modelSelection,
       });
-      loadComposerDraft(target, originalText);
       uikit().dismissSheet();
       return;
     }
     const beforeRunId = movesFor(index).find(({ id }) => id === action)?.beforeRunId;
     if (action !== "steer" && action !== "remove" && beforeRunId === undefined) return;
-    if (action === "steer" && workspaceMissing) return;
+    if (
+      action === "steer" &&
+      (workspaceMissing ||
+        editing?.runId === runId ||
+        (!canSteerEntry(entry) && workflow?.canSendNow !== true))
+    )
+      return;
+    queueBusy.current = true;
     setBusyRunId(runId);
     setFailure(null);
-    const result =
+    const request =
       beforeRunId !== undefined
-        ? await reorderQueuedRun(target, runId, beforeRunId)
+        ? reorderQueuedRun(target, runId, beforeRunId)
         : action === "remove"
-          ? await removeQueuedRun(target, runId)
-          : await sendQueuedRunNow(target, runId);
-    setBusyRunId(null);
+          ? removeQueuedRun(target, runId)
+          : sendQueuedRunNow(target, runId);
+    const result = await request.finally(() => {
+      queueBusy.current = false;
+      setBusyRunId(null);
+    });
     if (action !== "remove" && result?._tag === "Failure") {
       const reason = Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
       setFailure({ reason, move: beforeRunId !== undefined });
@@ -152,25 +180,33 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
 
   return (
     <ScrollPage paddingHorizontal={20} paddingTop={8} paddingBottom={24} background={theme.sheet}>
-      {workflow?.isHeld && queuedRuns.length > 0 ? (
-        <View key="held" layout={{ gap: 8, paddingTop: 12, paddingBottom: 12 }}>
-          <Text fontSize={14} color={theme.muted}>
-            {queuePauseLabel(workflow.holdReason, m)}
-          </Text>
+      {workflow && (offersBatch || (workflow.isHeld && queuedRuns.length > 0)) ? (
+        <View key="queue" layout={{ gap: 8, paddingTop: 12, paddingBottom: 12 }}>
+          {workflow.isHeld ? (
+            <Text fontSize={14} color={theme.muted}>
+              {queuePauseLabel(workflow.holdReason, m)}
+            </Text>
+          ) : null}
           <Button
-            label={m(msg("Resume queue"))}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            label={offersBatch ? m(msg("Send all")) : m(msg("Resume queue"))}
+            disabled={queueBlocked || resuming || busyRunId !== null}
             onPress={() => {
-              if (workspaceMissing) return;
+              if (queueBlocked || queueBusy.current || busyRunId !== null) return;
+              queueBusy.current = true;
               setResuming(true);
-              void resumeQueue(target).then((result) => {
-                setResuming(false);
-                if (result._tag === "Failure") {
-                  const reason =
-                    Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
-                  setFailure({ reason });
-                }
-              });
+              setFailure(null);
+              void (offersBatch ? sendAllQueued(target, workflow) : resumeQueue(target))
+                .then((result) => {
+                  if (result?._tag === "Failure") {
+                    const reason =
+                      Cause.pretty(result.cause).split("\n")[0] ?? mNow(msg("Try again."));
+                    setFailure({ reason });
+                  }
+                })
+                .finally(() => {
+                  queueBusy.current = false;
+                  setResuming(false);
+                });
             }}
           />
         </View>
@@ -203,13 +239,11 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           {m(msg("No messages waiting in this queue."))}
         </Text>
       ) : null}
-      {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
+      {queuedRuns.map((entry, index) => {
+        const { run, text, attachments, context, message } = entry;
         const isEditing = editing?.runId === run.id;
         const busy = resuming || busyRunId !== null;
-        const canSteer =
-          !workspaceMissing &&
-          (workflow?.canPromoteToSteer ?? false) &&
-          (run.freshContext !== true || workflow?.promoteSkipsCompaction === true);
+        const canSteer = canSteerEntry(entry);
         const canSend =
           !busy && !workspaceMissing && (canSteer || (workflow?.canSendNow ?? false)) && !isEditing;
         const canEdit =
@@ -253,7 +287,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                   <Text fontSize={11} color={theme.primary}>
                     {m(
                       msg({ context: "status badge on the queued message being edited" })`Editing`,
-                    ).toLocaleUpperCase()}
+                    ).toUpperCase()}
                   </Text>
                 ) : null}
                 <MenuOverlay

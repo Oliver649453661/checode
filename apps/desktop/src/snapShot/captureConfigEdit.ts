@@ -39,7 +39,7 @@ function sameKeys(left: string, right: string) {
   }
 }
 
-export function captureConfigBinding(format: CaptureConfigFormat, appId: string, keys: string) {
+function captureConfigBinding(format: CaptureConfigFormat, appId: string, keys: string) {
   if (!/^[A-Za-z0-9_.-]+$/.test(appId)) throw new Error("Invalid capture application ID.");
   const chord = captureConfigKeys(keys);
   if (format === "niri") return niriCaptureBinding(appId).replace("Ctrl+Shift+2", chord.label);
@@ -79,7 +79,7 @@ function hyprlandBinds(source: string, lua: boolean) {
       );
     const modern =
       lua &&
-      /^\s*hl\.bind\(\s*(["'])(.*?)\1\s*,\s*hl\.dsp\.global\(\s*(["'])(.*?)\3\s*\)\s*\)\s*;?\s*(?:--.*)?$/.exec(
+      /^\s*hl\.bind\(\s*(["'])(.*?)\1\s*,\s*(?:hl\.dsp\.global\(\s*(["'])(.*?)\3\s*\)\s*\)\s*;?\s*(?:--.*)?$|.*)/.exec(
         line.trimEnd(),
       );
     if (legacy)
@@ -90,7 +90,12 @@ function hyprlandBinds(source: string, lua: boolean) {
         action: legacy[3]!.trim() === "global" ? legacy[4]!.trim() : "",
       });
     if (modern)
-      bindings.push({ start, end: start + line.length, keys: modern[2]!, action: modern[4]! });
+      bindings.push({
+        start,
+        end: start + line.length,
+        keys: modern[2]!,
+        action: modern[4] ?? "",
+      });
     start += line.length;
   }
   return bindings;
@@ -179,7 +184,7 @@ export function editCaptureConfig(
   if (operation === "remove") return { after, shortcut: keys };
   const conflict = niri
     ? niriConfigConflict(after, appId, keys)
-    : hyprlandBinds(after, false).some((bind) => sameKeys(bind.keys, keys));
+    : hyprlandBinds(after, format === "hyprland-lua").some((bind) => sameKeys(bind.keys, keys));
   if (conflict) throw new Error(`${keys} is already used in this config. Choose another shortcut.`);
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const binding = captureConfigBinding(format, appId, keys);

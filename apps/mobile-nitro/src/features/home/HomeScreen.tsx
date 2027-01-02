@@ -1,11 +1,16 @@
+import { threadJumpHintLabels } from "@cheche/client-runtime/thread-jump-hints";
+import { toggleThreadGroupCollapse } from "@cheche/client-runtime/state/thread-groups";
+import { ThreadGroupHeader, type GroupHeaderProps } from "./ThreadListParts.tsx";
 import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@cheche/client-runtime/state/shell";
 import {
-  buildThreadListV2Items,
-  buildThreadListV2ListItems,
+  buildThreadListItems,
+  threadGroupHeadingPermissions,
+  threadGroupHeadingsEqual,
+  buildThreadListRowItems,
   getThreadListV2OrderedSection,
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
@@ -13,7 +18,7 @@ import {
   threadListV2LayoutTime,
   type ProjectFolderDot,
   type ThreadListV2ProjectFolders,
-  type ThreadListV2ThreadListItem,
+  type ThreadListThreadRow,
 } from "@cheche/client-runtime/state/thread-list";
 import { computeThreadMoveAvailability } from "@cheche/client-runtime/state/thread-order";
 import {
@@ -143,9 +148,10 @@ import {
   type HardwareKeyboardCommand,
   nextEnvironmentId,
   threadJumpIndex,
+  threadJumpHints,
   useHardwareKeyboardCommand,
 } from "../keyboard/hardwareKeyboardCommands.ts";
-import { PendingTaskRow } from "./PendingTaskRow.tsx";
+import { openPendingTask, PendingTaskRow } from "./PendingTaskRow.tsx";
 import {
   HomeEmptyState,
   ListEmptyCard,
@@ -179,11 +185,14 @@ const NO_HARDWARE_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [];
 // Card and slim rows are different view trees; separate cell types let UIKit reuse a cell that
 // already holds the right one, so React updates it instead of rebuilding it mid-scroll.
 type Rows = {
+  top: null;
+  group: GroupHeaderProps;
   chips: { readonly groups: ReadonlyArray<FilterGroup | ChipButton> };
   thread: ThreadRowData;
   threadFolder: ThreadRowData;
   threadSlim: ThreadRowData;
   pending: {
+    readonly jumpHint: string | undefined;
     readonly task: PendingTask;
     readonly showDivider: boolean;
     readonly environmentLabel: string | null;
@@ -228,6 +237,8 @@ const SHELF_PREFERENCE = {
 } as const;
 
 const renderers: ListRenderers<Rows> = {
+  top: () => <View layout={{ height: 1 }} />,
+  group: ({ item }) => <ThreadGroupHeader {...item.data} />,
   chips: ({ item }) => <MenuChips groups={item.data.groups} inset={20} />,
   thread: ({ item }) => <ThreadListRow {...item.data} />,
   threadFolder: ({ item }) => <ThreadListRow {...item.data} />,
@@ -235,6 +246,7 @@ const renderers: ListRenderers<Rows> = {
   pending: ({ item }) => (
     <PendingTaskRow
       task={item.data.task}
+      jumpHint={item.data.jumpHint}
       showDivider={item.data.showDivider}
       environmentLabel={item.data.environmentLabel}
       machine={item.data.machine}
@@ -270,12 +282,22 @@ const sameThreadRow = (left: { data: ThreadRowData }, right: { data: ThreadRowDa
   threadRowsEqual(left.data, right.data);
 
 const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]> = {
+  top: () => true,
+  group: ({ data: a }, { data: b }) =>
+    threadGroupHeadingsEqual(a.heading, b.heading) &&
+    a.wake === b.wake &&
+    a.presets === b.presets &&
+    a.canPin === b.canPin &&
+    a.canSettle === b.canSettle &&
+    a.canSnooze === b.canSnooze &&
+    a.sidebarPane === b.sidebarPane,
   chips: (left, right) => left.key === right.key,
   thread: sameThreadRow,
   threadFolder: sameThreadRow,
   threadSlim: sameThreadRow,
   pending: (left, right) =>
     left.data.task === right.data.task &&
+    left.data.jumpHint === right.data.jumpHint &&
     left.data.showDivider === right.data.showDivider &&
     left.data.environmentLabel === right.data.environmentLabel &&
     left.data.machine === right.data.machine &&
@@ -754,9 +776,11 @@ function ChatsContent() {
     threadListSnoozedShelfExpanded: snoozedShelfExpanded,
     threadListSettledShelfExpanded: settledShelfExpanded,
   } = preferences;
+  const [toggledGroups, setToggledGroups] = useState<string[]>([]);
   const layout = useMemo(
     () =>
-      buildThreadListV2Items({
+      buildThreadListItems({
+        toggledGroupKeys: new Set(toggledGroups),
         pendingOrder,
         threads,
         environmentId: environmentFilter === "all" ? null : environmentFilter,
@@ -781,6 +805,7 @@ function ChatsContent() {
         selectedThreadKey,
       }),
     [
+      toggledGroups,
       pendingOrder,
       threads,
       environmentFilter,
@@ -819,7 +844,7 @@ function ChatsContent() {
   const snoozeLabelNow = `${now.slice(0, 16)}:00.000Z`;
   const items = useMemo(
     () =>
-      buildThreadListV2ListItems({
+      buildThreadListRowItems({
         items: layout.items,
         pendingTasks,
         projectFolders: layout.projectFolders,
@@ -833,7 +858,7 @@ function ChatsContent() {
         settledShelfExpanded,
         settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
         snoozeLabelNow,
-        snoozeEnvironmentIds,
+        groupHeadings: layout.groupHeadings,
         moveAvailability,
         resolve: m,
       }),
@@ -844,14 +869,13 @@ function ChatsContent() {
       snoozedShelfExpanded,
       settledShelfExpanded,
       snoozeLabelNow,
-      snoozeEnvironmentIds,
       moveAvailability,
       m,
     ],
   );
 
   const visibleThreads = useMemo(
-    () => items.flatMap((item) => (item.type === "v2-thread" ? [item.item.thread] : [])),
+    () => items.flatMap((item) => (item.type === "list-thread" ? [item.item.thread] : [])),
     [items],
   );
   const visibleKeys = useMemo(() => visibleThreads.map(threadSelectionKey), [visibleThreads]);
@@ -997,7 +1021,7 @@ function ChatsContent() {
     [preferences.threadRowLayout],
   );
   const contextFor = useCallback(
-    (item: ThreadListV2ThreadListItem): ThreadRowContext => {
+    (item: ThreadListThreadRow): ThreadRowContext => {
       const { thread, pinned } = item.item;
       const environmentId = thread.environmentId;
       const matchKey = threadSearchMatchKey({ environmentId, threadId: thread.id });
@@ -1172,10 +1196,33 @@ function ChatsContent() {
   const hiddenSettledCount = layout.hiddenSettledCount;
   const machineByEnvironmentId = listEnvironments.machineByEnvironmentId;
 
+  const jumpRows = useMemo(
+    () => items.filter((entry) => entry.type === "list-thread" || entry.type === "list-pending"),
+    [items],
+  );
+  // A new hold can freeze a different order while scrolling delays the native row update.
+  const submittedJumpOrder = useRef<ReadonlyArray<string> | null>(null);
+  const jumpHintsVisible = useSyncExternalStore(
+    threadJumpHints.subscribe,
+    threadJumpHints.getSnapshot,
+    threadJumpHints.getSnapshot,
+  );
+  // Chats and Settings each keep a list mounted; only the one on screen may fix the numbering.
+  const jumpHintByKey = useMemo(
+    () =>
+      jumpHintsVisible && focused
+        ? threadJumpHintLabels(
+            threadJumpHints.order(jumpRows.map((entry) => entry.key)),
+            Platform.OS === "ios" ? "ios" : "android",
+          )
+        : null,
+    [jumpHintsVisible, focused, jumpRows],
+  );
   // Chats stays mounted under a thread. Submit rows only when Chats is visible. A layout effect
   // hands rows known at mount to the list in the commit that mounts it; the list applies them in
   // a microtask, so they draw in the same frame instead of a scheduler turn later.
   useLayoutEffect(() => {
+    if (jumpHintByKey === null) submittedJumpOrder.current = null;
     if (!focused || !hasAnyThreads) return;
     // Android keeps Environment/Project filters in the header's funnel menu like apps/mobile.
     // A recalled search has no other visible sign, so its chip shows on Android too.
@@ -1196,7 +1243,7 @@ function ChatsContent() {
     const listRows: ListItem<Rows>[] = [];
     let includesThread = false;
     for (const entry of items) {
-      if (entry.type === "v2-thread") {
+      if (entry.type === "list-thread") {
         includesThread = true;
         listRows.push({
           type:
@@ -1206,15 +1253,20 @@ function ChatsContent() {
                 ? "threadFolder"
                 : "threadSlim",
           key: entry.key,
-          data: { item: entry, context: contextFor(entry) },
+          data: {
+            item: entry,
+            context: contextFor(entry),
+            jumpHint: jumpHintByKey?.get(entry.key),
+          },
         });
-      } else if (entry.type === "v2-pending") {
+      } else if (entry.type === "list-pending") {
         const environmentId = entry.pendingTask.environmentId;
         listRows.push({
           type: "pending",
           key: entry.key,
           data: {
             task: entry.pendingTask,
+            jumpHint: jumpHintByKey?.get(entry.key),
             showDivider: entry.showPendingDivider,
             environmentLabel:
               environmentCount > 1 ? (labelByEnvironmentId.get(environmentId) ?? null) : null,
@@ -1225,7 +1277,38 @@ function ChatsContent() {
             ),
           },
         });
-      } else if (entry.type === "v2-project-folder") {
+      } else if (entry.type === "list-group") {
+        const { heading } = entry;
+        const permissions = threadGroupHeadingPermissions({
+          heading,
+          canOperate: (id) => operateScopes.get(id)?.canOperate ?? false,
+          canTriage: (id) => !operateScopes.get(id)?.denied,
+          pinningEnvironmentIds: listEnvironments.pinningEnvironmentIds,
+          settlementEnvironmentIds,
+          snoozeEnvironmentIds,
+        });
+        const first = heading.environmentIds[0];
+        listRows.push({
+          type: "group",
+          key: entry.key,
+          data: {
+            heading,
+            wake: entry.sharedWakeLabelText,
+            presets:
+              first === undefined
+                ? undefined
+                : listEnvironments.snoozePresetsByEnvironmentId.get(first),
+            canPin: !selectionMode && permissions.canPin,
+            canSettle: !selectionMode && permissions.canSettle,
+            canSnooze: !selectionMode && permissions.canSnooze,
+            sidebarPane: inSidebar,
+            onToggle: () =>
+              setToggledGroups((previous) =>
+                toggleThreadGroupCollapse(previous, heading.section, heading.group.id),
+              ),
+          },
+        });
+      } else if (entry.type === "list-project-folder") {
         const scope = folderScopeByKey.get(entry.folderKey);
         if (scope === undefined) continue;
         const targetProject = resolveProjectFolderNewThreadProject({
@@ -1251,7 +1334,7 @@ function ChatsContent() {
               : {}),
           },
         });
-      } else if (entry.type === "v2-project-folder-more") {
+      } else if (entry.type === "list-project-folder-more") {
         listRows.push({
           type: "projectFolderMore",
           key: entry.key,
@@ -1263,9 +1346,9 @@ function ChatsContent() {
         });
       } else {
         const kind: ShelfKind =
-          entry.type === "v2-working-shelf"
+          entry.type === "list-working-shelf"
             ? "working"
-            : entry.type === "v2-snoozed-shelf"
+            : entry.type === "list-snoozed-shelf"
               ? "snoozed"
               : "settled";
         listRows.push({
@@ -1294,29 +1377,35 @@ function ChatsContent() {
         data: { hiddenCount: hiddenSettledCount, onPress: showMoreSettled, sidebarPane: inSidebar },
       });
     }
-    const next = [...chips, ...listRows];
+    const next: ListItem<Rows>[] = [...chips, ...listRows];
+    // Android anchors the first visible cell, even at the top when a new thread arrives.
+    if (Platform.OS === "android") next.unshift({ type: "top", key: "top", height: 1, data: null });
     // Retained row versions still incur a native snapshot apply when the source publishes.
     const changed =
       rows.itemCount !== next.length ||
       next.some((item, index) => !sameListItem(rows.getItem(index), item));
-    if (!changed) {
+    const submit = () => {
+      if (changed) rows.replaceData(next);
+      submittedJumpOrder.current = jumpHintByKey ? [...jumpHintByKey.keys()] : null;
       if (includesThread) markFirstThreadRowsSubmitted();
-      return;
-    }
-    if (rows.itemCount > 0 && isListScrolling()) {
+    };
+    if (changed && rows.itemCount > 0 && isListScrolling()) {
       let cancelled = false;
       void waitForScrollIdle().then(() => {
-        if (cancelled) return;
-        rows.replaceData(next);
-        if (includesThread) markFirstThreadRowsSubmitted();
+        if (!cancelled) submit();
       });
       return () => {
         cancelled = true;
       };
     }
-    rows.replaceData(next);
-    if (includesThread) markFirstThreadRowsSubmitted();
+    submit();
   }, [
+    jumpHintByKey,
+    listEnvironments.pinningEnvironmentIds,
+    listEnvironments.snoozePresetsByEnvironmentId,
+    settlementEnvironmentIds,
+    snoozeEnvironmentIds,
+    selectionMode,
     focused,
     hasAnyThreads,
     environmentCount,
@@ -1364,22 +1453,30 @@ function ChatsContent() {
 
   useHardwareKeyboardCommand(THREAD_JUMP_KEYBINDING_COMMANDS, (command) => {
     if (deletingSelection) return false;
-    let index = threadJumpIndex(command);
+    const index = threadJumpIndex(command);
     if (index < 0) return false;
-    for (const entry of items) {
-      if (entry.type !== "v2-thread") continue;
-      if (index-- === 0) {
-        if (selectionMode) cancelSelection();
-        rememberActiveThreadSearch();
-        openAppLink({
-          kind: "thread",
-          environmentId: entry.item.thread.environmentId,
-          threadId: entry.item.thread.id,
-        });
-        return true;
-      }
+    const order =
+      (jumpHintByKey !== null ? submittedJumpOrder.current : null) ??
+      threadJumpHints.order(jumpRows.map((row) => row.key));
+    const key = order[index];
+    const entry = jumpRows.find((row) => row.key === key);
+    if (entry === undefined) return false;
+    if (selectionMode) cancelSelection();
+    if (entry.type === "list-pending") {
+      const { pendingTask } = entry;
+      void openPendingTask(
+        pendingTask,
+        environmentCount > 1 ? (labelByEnvironmentId.get(pendingTask.environmentId) ?? null) : null,
+      );
+      return true;
     }
-    return false;
+    rememberActiveThreadSearch();
+    openAppLink({
+      kind: "thread",
+      environmentId: entry.item.thread.environmentId,
+      threadId: entry.item.thread.id,
+    });
+    return true;
   });
 
   useHardwareKeyboardCommand("cycleHost", () => {

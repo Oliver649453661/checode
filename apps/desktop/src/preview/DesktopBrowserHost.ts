@@ -97,6 +97,16 @@ const trackFrameSession = (
   }
 };
 
+// Workers and target bookkeeping never wait on a frame; holding focus for them re-acquires Chromium's
+// capture wake lock after a screenshot and keeps the display awake beside idle pages.
+const mayWaitOnFrame = (
+  frameSessions: ReadonlyMap<string, string>,
+  method: string,
+  sessionId: string | undefined,
+) =>
+  !method.startsWith("Target.") &&
+  (sessionId === undefined || [...frameSessions.values()].includes(sessionId));
+
 const watchFrameDetach =
   (tab: {
     readonly frameSessions: Map<string, string>;
@@ -128,6 +138,7 @@ interface AttachedTab {
   /** Each keeps the guest painting while whoever queued it still waits, and focused while `held`. */
   readonly waitingScreenshots: Array<{
     readonly start: () => void;
+    readonly cancel: () => void;
     readonly live: () => boolean;
     held: boolean;
   }>;
@@ -214,7 +225,7 @@ export class DesktopBrowserHost extends Context.Service<
   }
 >()("@cheche/desktop/preview/DesktopBrowserHost") {}
 
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const outbox = yield* PubSub.unbounded<DesktopBrowserEventType>();
   const pointers = yield* PubSub.sliding<{
     readonly key: DesktopBrowserTabKey;
@@ -278,6 +289,9 @@ export const make = Effect.gen(function* () {
               if (tab.screenshotTurn === turn) nextScreenshot(tab);
             })
             .then(resolve, reject);
+        },
+        cancel: () => {
+          reject(new Error("The preview connection that asked for this screenshot closed."));
         },
         live,
         held: true,
@@ -377,6 +391,16 @@ export const make = Effect.gen(function* () {
     if (!tab.frameStalled) return;
     tab.frameStalled = false;
     syncPainting(tab);
+  };
+
+  const stopNudging = (tab: AttachedTab) => {
+    if (tab.nudging === null) return;
+    runFork(Fiber.interrupt(tab.nudging));
+    endNudging(tab);
+  };
+
+  const drainWaitingScreenshots = (tab: AttachedTab) => {
+    for (const waiting of tab.waitingScreenshots.splice(0)) waiting.cancel();
   };
 
   /**
@@ -493,6 +517,8 @@ export const make = Effect.gen(function* () {
 
   const dropRelay = (tab: AttachedTab) => {
     tab.relay = null;
+    drainWaitingScreenshots(tab);
+    stopNudging(tab);
     tab.downloadCompletions.clear();
     tab.screencasts.clear();
     tab.agentUsed = false;
@@ -665,7 +691,9 @@ export const make = Effect.gen(function* () {
                     throw cause;
                   },
                 )
-              : holdFocus(tab, owner, forward);
+              : mayWaitOnFrame(tab.frameSessions, method, sessionId)
+                ? holdFocus(tab, owner, forward)
+                : forward();
         },
         sessionDetached: (owner) => {
           streamingOwners.delete(owner);
@@ -765,9 +793,18 @@ export const make = Effect.gen(function* () {
     const announced = tab.stopWaiting === null;
     tab.stopWaiting?.();
     tab.relay = null;
+    tab.screenshotTurn = null;
+    drainWaitingScreenshots(tab);
+    tab.frameWaits.clear();
+    stopNudging(tab);
+    tab.capturing.clear();
+    tab.screencasts.clear();
+    tab.focusPending.clear();
     tab.downloadCompletions.clear();
     tab.debuggee.debugger.off("message", tab.onMessage);
-    tab.debuggee.webContents.off("did-navigate", tab.onNewDocument);
+    if (!tab.debuggee.webContents.isDestroyed()) {
+      tab.debuggee.webContents.off("did-navigate", tab.onNewDocument);
+    }
     // Input routed to a frame would wait for a detach event the tab no longer hears.
     const listeners = [...tab.frameDetachListeners.values()].flatMap((set) => [...set]);
     tab.frameDetachListeners.clear();
@@ -873,9 +910,11 @@ export const make = Effect.gen(function* () {
     );
     tab.stopWaiting = () => {
       tab.stopWaiting = null;
-      webContents.off("dom-ready", ready);
-      webContents.off("did-stop-loading", ready);
-      webContents.off("did-fail-load", onFailLoad);
+      if (!webContents.isDestroyed()) {
+        webContents.off("dom-ready", ready);
+        webContents.off("did-stop-loading", ready);
+        webContents.off("did-fail-load", onFailLoad);
+      }
       runFork(Fiber.interrupt(timeout));
     };
     webContents.on("dom-ready", ready);

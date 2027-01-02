@@ -26,6 +26,8 @@ const presentations: Partial<Record<keyof TabStackRoutes | keyof SettingsRoutes,
   ThreadReviewComment: sheet(0.55),
   // apps/mobile draws this as a sheet over its terminal.
   ThreadTerminalOutput: sheet(0.75),
+  ThreadUsageAccounts: sheet(0.5),
+  ThreadGroupEdit: sheet(0.78),
   ThreadAgents: sheet(0.5),
   WorkflowStep: sheet(0.6),
   ThreadBackgroundWork: sheet(0.5),
@@ -51,6 +53,8 @@ const presentations: Partial<Record<keyof TabStackRoutes | keyof SettingsRoutes,
   ImagePreview: modal,
   VoiceModels: sheet(0.75),
   CloudVoice: sheet(0.75),
+  // A long form, so it opens at full height.
+  McpServer: { presentation: "formSheet", sheetDetents: [1] },
   Legal: modal,
 };
 

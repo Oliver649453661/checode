@@ -47,42 +47,53 @@ export const watchDirectoryEntry = (path: string, ready: Deferred.Deferred<void>
       pathOrDescriptor: directory,
       cause,
     });
-  const identity = () => {
-    try {
-      const info = NodeFS.statSync(path, { bigint: true });
-      return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
-    } catch {
-      return null;
-    }
-  };
-  // Filter in the native callback to avoid queueing and statting unrelated entries.
-  return Stream.callback<void, PlatformError.PlatformError>(
-    (events) =>
-      Effect.acquireRelease(
+  const identity = () =>
+    Effect.promise(() =>
+      NodeFS.promises.stat(path, { bigint: true }).then(
+        (info) => `${info.dev}:${info.ino}:${info.birthtimeNs}`,
+        () => null,
+      ),
+    );
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      // Windows reports changes to the folder for writes inside it. Collapse bursts while
+      // a slow stat is in flight, and always emit an event with no filename or before first stat.
+      const changes = yield* Queue.sliding<void, PlatformError.PlatformError | Cause.Done>(1);
+      let force = false;
+      let watched: string | null | undefined;
+      yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
-            let watched = identity();
             const watcher = NodeFS.watch(directory, (event, filename) => {
               if (filename !== name && filename !== null) return;
-              // Windows reports "change" for a folder whenever something inside it is written.
-              const current = identity();
-              const replaced = current !== watched;
-              watched = current;
-              if (replaced || event === "rename" || filename === null) {
-                Queue.offerUnsafe(events, undefined);
-              }
+              if (event === "rename" || filename === null || watched === undefined) force = true;
+              Queue.offerUnsafe(changes, undefined);
             });
             watcher.on("error", (error) =>
-              Queue.failCauseUnsafe(events, Cause.fail(watchError(error))),
+              Queue.failCauseUnsafe(changes, Cause.fail(watchError(error))),
             );
-            watcher.on("close", () => Queue.endUnsafe(events));
+            watcher.on("close", () => Queue.endUnsafe(changes));
             return watcher;
           },
           catch: watchError,
         }),
         (watcher) => Effect.sync(() => watcher.close()),
-      ).pipe(Effect.tap(() => Deferred.succeed(ready, undefined))),
-    { bufferSize: 1, strategy: "sliding" },
+      );
+      watched = yield* identity();
+      yield* Deferred.succeed(ready, undefined);
+      return Stream.fromQueue(changes).pipe(
+        Stream.filterEffect(() =>
+          Effect.gen(function* () {
+            const forced = force;
+            force = false;
+            const current = yield* identity();
+            const replaced = current !== watched;
+            watched = current;
+            return forced || replaced;
+          }),
+        ),
+      );
+    }),
   );
 };
 

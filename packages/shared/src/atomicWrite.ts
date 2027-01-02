@@ -34,9 +34,10 @@ const isUnsupportedSync = (error: PlatformError.PlatformError) => {
 };
 
 /** Resolves symlink targets before renaming so writes preserve the link. Iterable contents stream in bounded batches. */
-export const writeFileStringAtomically = (input: {
+export const writeFileStringAtomically = <E = never, R = never>(input: {
   readonly filePath: string;
   readonly contents: string | Iterable<string>;
+  readonly beforeRename?: Effect.Effect<void, E, R> | undefined;
 }) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -87,6 +88,7 @@ export const writeFileStringAtomically = (input: {
         }),
       );
       if (platform !== "win32") {
+        if (input.beforeRename) yield* input.beforeRename;
         yield* fs.rename(tempPath, targetPath);
         // Persists the rename. A directory without read access cannot be opened to sync, and
         // replacing in one needs only write and search access, so that save stands.
@@ -113,6 +115,7 @@ export const writeFileStringAtomically = (input: {
         Effect.option,
       );
       const before = yield* targetVersion;
+      if (input.beforeRename) yield* input.beforeRename;
       const firstAttempt = yield* Effect.result(fs.rename(tempPath, targetPath));
       if (Result.isSuccess(firstAttempt)) return;
       const lockError = firstAttempt.failure;
@@ -123,6 +126,7 @@ export const writeFileStringAtomically = (input: {
         yield* Effect.sleep(LOCKED_RENAME_RETRY_DELAY);
         const current = yield* targetVersion;
         if (Option.isNone(current) || current.value.id !== before.value.id) break;
+        if (input.beforeRename) yield* input.beforeRename;
         const attempt = yield* Effect.result(fs.rename(tempPath, targetPath));
         if (Result.isSuccess(attempt)) return;
         if (!isWindowsRenameLock(attempt.failure)) return yield* attempt.failure;

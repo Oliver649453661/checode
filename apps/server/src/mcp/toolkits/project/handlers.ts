@@ -15,9 +15,7 @@ import {
   Che_PROJECT_FILE_NAME,
 } from "@cheche/contracts";
 import type { Tool } from "effect/ai";
-import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
-import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
@@ -28,6 +26,7 @@ import { runOutcome } from "../../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
+import { resolveTarget } from "../../../pullRequest/pullRequestTarget.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as Project from "../../../project/ProjectService.ts";
@@ -58,6 +57,7 @@ import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as SpawnGroup from "../../spawnGroup.ts";
 import {
+  launchCommandId,
   loadCaller,
   newCommandId,
   readCaller,
@@ -201,18 +201,6 @@ const defaultWorktreeStrategy = Effect.fn("mcp.defaultWorktreeStrategy")(functio
   return { type: "worktree" as const, baseRef: branch };
 });
 
-/** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
-const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
-  namespace: string,
-  key: string,
-) {
-  const crypto = yield* Digest.Digest;
-  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
-  const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
-  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
-  return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
-});
-
 const access = Effect.gen(function* () {
   yield* readCaller();
   return yield* Project.ProjectService;
@@ -336,6 +324,27 @@ const launchesThread = McpToolAccess.startsThreads(
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const context = yield* readCaller();
       const { caller } = context;
+      if (input.reviewPullRequest !== undefined && !scope.capabilities.has("pull-requests")) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "A review thread requires pull request access.",
+        });
+      }
+      const reviewPullRequest =
+        input.reviewPullRequest === undefined
+          ? undefined
+          : yield* resolveTarget({ url: input.reviewPullRequest }, undefined).pipe(
+              Effect.tapError((cause) =>
+                Effect.logDebug("Invalid review pull request URL", { cause }),
+              ),
+              Effect.mapError(
+                () =>
+                  new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: "Pass a recognized pull request URL in reviewPullRequest.",
+                  }),
+              ),
+            );
       // A retry with the same key replays the first launch: the ids derive
       // from the caller and the key, and the launch service replays a
       // command it already accepted.
@@ -588,6 +597,7 @@ const launchesThread = McpToolAccess.startsThreads(
         commandId,
         threadId,
         projectId,
+        ...(reviewPullRequest === undefined ? {} : { reviewPullRequest }),
         title: firstLineTitle(input.title) ?? input.title,
         ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
         ...(input.generateTitle === true ? {} : { titleRenamed: true }),
@@ -730,9 +740,37 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "invalid_request",
             message: "Every message needs a createdAt that is a date.",
           });
+        const { scratch } = input;
+        if (
+          scratch !== undefined &&
+          (input.projectId !== undefined ||
+            input.bundle !== undefined ||
+            input.worktreePath !== undefined ||
+            input.branch !== undefined)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "A No project move cannot include a Git checkout or project.",
+          });
+        }
+        const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const projectId =
+          scratch === undefined
+            ? input.projectId
+            : (yield* folders.ensureScratchProject.pipe(
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+                ),
+              )).projectId;
+        if (projectId === undefined)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "A move needs a project or a No project folder.",
+          });
         const projects = yield* access;
         const project = yield* projects
-          .getById(input.projectId)
+          .getById(projectId)
           .pipe(Effect.mapError(unavailable), Effect.map(Option.getOrUndefined));
         if (project === undefined)
           return yield* new OrchestratorMcpFailure({
@@ -776,22 +814,35 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const imports = yield* ThreadImportService.ThreadImportService;
         const handoffs = yield* HandoffImport.HandoffImport;
         const bundle = input.bundle;
+        const uploadOwner = McpInvocationContext.pendingUploadOwner(scope);
         const workspace =
-          bundle === undefined
-            ? undefined
-            : handoffs.applyBundle({
-                projectId: input.projectId,
-                repoRoot: project.workspaceRoot,
-                handoffId: input.source.handoffId,
-                fenced: linkOrigin !== undefined && linkOriginIsFenced(linkOrigin),
-                bundle,
-                uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
-              });
+          scratch !== undefined
+            ? (threadId: ThreadId) =>
+                handoffs.applyScratch({
+                  attachmentId: scratch,
+                  uploadOwner,
+                  folders,
+                  projectId,
+                  threadId,
+                  title: input.title,
+                })
+            : bundle === undefined
+              ? undefined
+              : () =>
+                  handoffs.applyBundle({
+                    projectId,
+                    repoRoot: project.workspaceRoot,
+                    handoffId: input.source.handoffId,
+                    fenced: linkOrigin !== undefined && linkOriginIsFenced(linkOrigin),
+                    bundle,
+                    uploadOwner,
+                  });
         // A moved thread keeps its group only where Thread groups is on.
-        const { group, ...moved } = input;
+        const { group, scratch: _scratch, ...moved } = input;
         return yield* imports
           .importThread({
             ...moved,
+            projectId,
             ...(scope.threadGroups === true && group !== undefined ? { group } : {}),
             ...(worktreePath === undefined ? {} : { worktreePath }),
             runtimeMode: offeredMode,

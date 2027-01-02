@@ -20,13 +20,7 @@ const url = (relativeUrl: string, expiresAt: number): MintResult =>
 
 function setup(initial: MintResult) {
   let mints = 0;
-  const tasks: Array<() => void> = [];
-  const registry = AtomRegistry.make({
-    scheduleTask: (task) => {
-      tasks.push(task);
-      return () => {};
-    },
-  });
+  const registry = AtomRegistry.make();
   const server = Atom.make(initial).pipe(Atom.keepAlive);
   const query = Atom.readable(
     (get) => get(server),
@@ -37,7 +31,7 @@ function setup(initial: MintResult) {
   ).pipe(Atom.keepAlive);
   const family = makeLongLivedAssetUrlFamily(() => query, { minLifeMs: 100, now: () => 1_000 });
   const atom = family({ environmentId, input: { resource } });
-  let unmount = registry.mount(atom);
+  registry.mount(atom);
   // Readers adopt any Success, waiting or not, as `assetUrlStateFromResult` does.
   const relativeUrl = () => {
     const value = registry.get(atom);
@@ -47,12 +41,6 @@ function setup(initial: MintResult) {
     relativeUrl,
     mints: () => mints,
     serve: (result: MintResult) => registry.set(server, result),
-    remount: () => {
-      unmount();
-      // Runs the idle-TTL disposal, so the next mount builds a fresh node.
-      for (const task of tasks.splice(0)) task();
-      unmount = registry.mount(atom);
-    },
   };
 }
 

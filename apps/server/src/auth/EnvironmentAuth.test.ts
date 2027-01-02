@@ -769,26 +769,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           ).toBe("Failure");
 
           expect(listedPairingLinks.map((entry) => entry.id)).toContain(pairingCredential.id);
-          expect(listedPairingLinks.find((entry) => entry.id === pairingCredential.id)?.label).toBe(
-            "Julius iPhone",
+          expect(clientsBeforeRevoke).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                sessionId: administrativeSession.sessionId,
+                current: true,
+              }),
+              expect.objectContaining({
+                sessionId: clientSession.sessionId,
+                current: false,
+                client: expect.objectContaining({ label: "Julius iPhone", deviceType: "mobile" }),
+              }),
+            ]),
           );
-          expect(clientsBeforeRevoke).toHaveLength(2);
-          expect(
-            clientsBeforeRevoke.find((entry) => entry.sessionId === administrativeSession.sessionId)
-              ?.current,
-          ).toBe(true);
-          expect(
-            clientsBeforeRevoke.find((entry) => entry.sessionId === clientSession.sessionId)
-              ?.current,
-          ).toBe(false);
-          expect(
-            clientsBeforeRevoke.find((entry) => entry.sessionId === clientSession.sessionId)?.client
-              .label,
-          ).toBe("Julius iPhone");
-          expect(
-            clientsBeforeRevoke.find((entry) => entry.sessionId === clientSession.sessionId)?.client
-              .deviceType,
-          ).toBe("mobile");
           expect(revokedCount).toBe(1);
           expect(clientsAfterRevoke).toHaveLength(1);
           expect(clientsAfterRevoke[0]?.sessionId).toBe(administrativeSession.sessionId);
@@ -923,30 +916,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web" }))),
     );
 
-    it.effect.each(["Bearer"])(
-      "accepts %s for HTTP and socket upgrades regardless of page origin",
-      (scheme) =>
-        Effect.gen(function* () {
-          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-          const bearer = yield* serverAuth.issueSession();
-          const request = {
-            url: "/ws",
-            cookies: {},
-            headers: {
-              host: "192.168.1.50:3773",
-              origin: "http://192.168.1.50:8080",
-              authorization: `${scheme} ${bearer.token}`,
-            },
-          } as never;
-          const verified = yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc");
-          expect(verified.sessionId).toBe(bearer.sessionId);
-          expect((yield* serverAuth.authenticateHttpRequest(request)).sessionId).toBe(
-            bearer.sessionId,
-          );
-        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    it.effect("accepts Bearer for HTTP and socket upgrades regardless of page origin", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const bearer = yield* serverAuth.issueSession();
+        const request = {
+          url: "/ws",
+          cookies: {},
+          headers: {
+            host: "192.168.1.50:3773",
+            origin: "http://192.168.1.50:8080",
+            authorization: `Bearer ${bearer.token}`,
+          },
+        } as never;
+        const verified = yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc");
+        expect(verified.sessionId).toBe(bearer.sessionId);
+        expect((yield* serverAuth.authenticateHttpRequest(request)).sessionId).toBe(
+          bearer.sessionId,
+        );
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
-    it.effect("binds a DPoP session's RPC socket ticket to its proof key", () =>
+    it.effect("authenticates DPoP HTTP and rejects replay or misuse of bound socket tickets", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const sessions = yield* SessionStore.SessionStore;
@@ -962,6 +953,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const host = "192.168.1.50:3773";
         const socketUrl = `http://${host}/ws`;
         const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+        const token = exchanged.access_token;
+        const http = yield* serverAuth.authenticateHttpRequest({
+          method: "GET",
+          url: "/api/auth/session",
+          cookies: {},
+          headers: {
+            host,
+            authorization: `DPoP ${token}`,
+            dpop: key.sign({ method: "GET", url: `http://${host}/api/auth/session`, token, iat }),
+          },
+        } as never);
+        expect(http.sessionId).toBe(session.sessionId);
         const upgrade = (ticket: string, use: "rpc" | "media", proof?: string) =>
           serverAuth.authenticateWebSocketUpgrade(
             {
@@ -974,31 +977,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           );
 
         const rpc = yield* serverAuth.issueWebSocketTicket(session, { use: "rpc" });
-        const bare = yield* Effect.flip(upgrade(Redacted.value(rpc.ticket), "rpc"));
-        expect(bare._tag).toBe("ServerAuthInvalidCredentialError");
-        const signed = yield* upgrade(
-          Redacted.value(rpc.ticket),
-          "rpc",
-          key.sign({ method: "GET", url: socketUrl, token: Redacted.value(rpc.ticket), iat }),
+        const ticket = Redacted.value(rpc.ticket);
+        const sign = (signer: typeof key) =>
+          signer.sign({ method: "GET", url: socketUrl, token: ticket, iat });
+        const proof = sign(key);
+        expect((yield* Effect.flip(upgrade(ticket, "rpc")))._tag).toBe(
+          "ServerAuthInvalidCredentialError",
         );
-        expect(signed.sessionId).toBe(session.sessionId);
-
-        const wrongKey = yield* Effect.flip(
-          upgrade(
-            Redacted.value(rpc.ticket),
-            "rpc",
-            other.sign({ method: "GET", url: socketUrl, token: Redacted.value(rpc.ticket), iat }),
-          ),
+        expect((yield* upgrade(ticket, "rpc", proof)).sessionId).toBe(session.sessionId);
+        expect(yield* Effect.flip(upgrade(ticket, "rpc", proof))).toMatchObject({
+          _tag: "ServerAuthInvalidCredentialError",
+          dpopFailureReason: "replay",
+        });
+        expect((yield* Effect.flip(upgrade(ticket, "rpc", sign(other))))._tag).toBe(
+          "ServerAuthInvalidCredentialError",
         );
-        expect(wrongKey._tag).toBe("ServerAuthInvalidCredentialError");
-        const onMedia = yield* Effect.flip(
-          upgrade(
-            Redacted.value(rpc.ticket),
-            "media",
-            key.sign({ method: "GET", url: socketUrl, token: Redacted.value(rpc.ticket), iat }),
-          ),
+        expect((yield* Effect.flip(upgrade(ticket, "media", sign(key))))._tag).toBe(
+          "ServerAuthInvalidCredentialError",
         );
-        expect(onMedia._tag).toBe("ServerAuthInvalidCredentialError");
 
         const media = yield* serverAuth.issueWebSocketTicket(session, { use: "media" });
         expect((yield* upgrade(Redacted.value(media.ticket), "media")).sessionId).toBe(
@@ -1012,76 +1008,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         expect((yield* upgrade(Redacted.value(legacy.ticket), "rpc")).sessionId).toBe(
           session.sessionId,
         );
-      }).pipe(
-        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
-      ),
-    );
-
-    it.effect.each(["DPoP"])("accepts %s for a proof-bound HTTP request", (scheme) =>
-      Effect.gen(function* () {
-        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-        const key = makeDpopKey();
-        const { access_token: token } = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
-          "desktop-bootstrap-token",
-          ["orchestration:read"],
-          requestMetadata,
-          { proofKeyThumbprint: key.thumbprint },
-        );
-        const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
-        const request = {
-          method: "GET",
-          url: "/api/auth/session",
-          cookies: {},
-          headers: {
-            host: "192.168.1.50:3773",
-            authorization: `${scheme} ${token}`,
-            dpop: key.sign({
-              method: "GET",
-              url: "http://192.168.1.50:3773/api/auth/session",
-              token,
-              iat,
-            }),
-          },
-        } as never;
-        expect((yield* serverAuth.authenticateHttpRequest(request)).sessionId).toBeTypeOf("string");
-      }).pipe(
-        Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
-      ),
-    );
-
-    it.effect("rejects a replayed proof on a bound RPC socket ticket", () =>
-      Effect.gen(function* () {
-        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-        const sessions = yield* SessionStore.SessionStore;
-        const key = makeDpopKey();
-        const exchanged = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
-          "desktop-bootstrap-token",
-          ["orchestration:read"],
-          requestMetadata,
-          { proofKeyThumbprint: key.thumbprint },
-        );
-        const session = yield* sessions.verify(exchanged.access_token);
-        const rpc = yield* serverAuth.issueWebSocketTicket(session, { use: "rpc" });
-        const request = {
-          method: "GET",
-          url: `/ws?wsTicket=${Redacted.value(rpc.ticket)}&dpop=${key.sign({
-            method: "GET",
-            url: "http://192.168.1.50:3773/ws",
-            token: Redacted.value(rpc.ticket),
-            iat: Math.floor((yield* DateTime.now).epochMilliseconds / 1_000),
-          })}`,
-          cookies: {},
-          headers: { host: "192.168.1.50:3773" },
-        } as never;
-
-        yield* serverAuth.authenticateWebSocketUpgrade(request, "rpc");
-        const replayed = yield* Effect.flip(
-          serverAuth.authenticateWebSocketUpgrade(request, "rpc"),
-        );
-        expect(replayed._tag).toBe("ServerAuthInvalidCredentialError");
-        if (replayed._tag === "ServerAuthInvalidCredentialError") {
-          expect(replayed.dpopFailureReason).toBe("replay");
-        }
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),

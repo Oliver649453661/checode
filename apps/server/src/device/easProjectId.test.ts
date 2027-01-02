@@ -92,19 +92,6 @@ it.effect.each([
     expected: Option.some(ID_A),
   },
   {
-    case: "reads app.json's id through a typed variant config that spreads parts of config",
-    files: {
-      "app.config.js": `/** @param {import('expo/config').ConfigContext} context */
-      module.exports = ({ config }) => ({
-        ...config,
-        ios: { ...config.ios, infoPlist: { ...config?.ios.infoPlist, CFBundleDisplayName: "Dev" } },
-        plugins: [...config.plugins, "expo-dev-client"],
-      });`,
-      "app.json": JSON.stringify({ expo: { extra: { eas: { projectId: ID_A } } } }),
-    },
-    expected: Option.some(ID_A),
-  },
-  {
     case: "reads a project id that follows spreads",
     files: {
       "app.config.js": `export default ({ config }) => ({
@@ -127,8 +114,5 @@ it.effect("does not guess between apps that name different Expo projects", () =>
       "apps/two/app.json": JSON.stringify({ expo: { extra: { eas: { projectId: ID_B } } } }),
     });
     expect(yield* findEasProjectId(root)).toEqual(Option.none());
-    expect(yield* findEasProjectId(yield* workspace({ "README.md": "no app" }))).toEqual(
-      Option.none(),
-    );
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

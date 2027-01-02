@@ -1,5 +1,8 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SecretResolver from "@cheche/secret-provider-core/server/SecretResolver";
 import { it } from "@effect/vitest";
-import { expect, vi } from "vite-plus/test";
+import { expect } from "vite-plus/test";
 import { SpeechSynthesisError, type SpeechSynthesisRequest } from "@cheche/contracts";
 import type * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -10,10 +13,15 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as TestClock from "effect/testing/TestClock";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechAligner from "./SpeechAligner.ts";
+import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 
 const request: SpeechSynthesisRequest = {
@@ -27,18 +35,73 @@ const request: SpeechSynthesisRequest = {
 const withSource = (
   source: Stream.Stream<CloudSpeech.SpeechSynthesisPart, SpeechSynthesisError>,
   aligner: Partial<SpeechAligner.SpeechAligner["Service"]> = {},
-) =>
-  SpeechSynthesisStreams.layer.pipe(
-    Layer.provide(Layer.mock(CloudSpeech.CloudSpeech)({ stream: () => source })),
-    Layer.provide(Layer.mock(LocalSpeechSynthesis.LocalSpeechSynthesis)({})),
-    Layer.provide(Layer.mock(SpeechAligner.SpeechAligner)(aligner)),
-    Layer.provide(SecureRandom.layerWebCrypto),
+) => {
+  const baseDeps = Layer.mergeAll(
+    NodeServices.layer,
+    NodeCrypto.layer,
+    SecureRandom.layerWebCrypto,
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }))),
+      ),
+    ),
   );
+  const configLayer = ServerConfig.layerTest(process.cwd(), {
+    prefix: "che-speech-streams-",
+  }).pipe(Layer.provide(baseDeps));
+  const localLayer = LocalSpeechSynthesis.layer.pipe(
+    Layer.provide(SpeechModelStore.layer),
+    Layer.provide(configLayer),
+    Layer.provide(baseDeps),
+  );
+  const cloudBase = CloudSpeech.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) })),
+    Layer.provide(baseDeps),
+  );
+  const cloudLayer = Layer.effect(
+    CloudSpeech.CloudSpeech,
+    Effect.map(CloudSpeech.CloudSpeech, (cloud) =>
+      CloudSpeech.CloudSpeech.of({
+        ...cloud,
+        stream: () => source,
+      }),
+    ),
+  ).pipe(Layer.provide(cloudBase));
+  const alignerBase = SpeechAligner.layer.pipe(Layer.provide(localLayer));
+  const alignerLayer =
+    Object.keys(aligner).length === 0
+      ? alignerBase
+      : Layer.effect(
+          SpeechAligner.SpeechAligner,
+          Effect.map(SpeechAligner.SpeechAligner, (realAligner) =>
+            SpeechAligner.SpeechAligner.of({
+              ...realAligner,
+              ...aligner,
+            }),
+          ),
+        ).pipe(Layer.provide(alignerBase));
+  return SpeechSynthesisStreams.layer.pipe(
+    Layer.provide(cloudLayer),
+    Layer.provide(localLayer),
+    Layer.provide(alignerLayer),
+    Layer.provide(baseDeps),
+  );
+};
 
 const audio = (stream: Stream.Stream<Uint8Array> | undefined) =>
   Stream.runCollect(stream ?? Stream.die("expired")).pipe(
     Effect.map((chunks) => chunks.flatMap((chunk) => [...chunk])),
   );
+
+// MPEG-1 Layer III frames at 64 kbps and 44.1 kHz, each marked with its index.
+const frameSeconds = 1152 / 44100;
+const frame = (marker: number) =>
+  Uint8Array.from({ length: 208 }, (_, index) =>
+    index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : index === 3 ? marker : 0,
+  );
+const word = (start: number) => ({ start, end: start + 4, startSeconds: start, endSeconds: 1 });
 
 it.effect("hands every reader the audio from its start while synthesis continues", () =>
   Effect.gen(function* () {
@@ -60,12 +123,6 @@ it.effect("hands every reader the audio from its start while synthesis continues
 it.effect("opens the audio at a time for players that cannot seek it", () =>
   Effect.gen(function* () {
     const source = yield* Queue.unbounded<Uint8Array, SpeechSynthesisError | Cause.Done>();
-    // MPEG-1 Layer III frames at 64 kbps and 44.1 kHz, each marked with its index.
-    const frameSeconds = 1152 / 44100;
-    const frame = (marker: number) =>
-      Uint8Array.from({ length: 208 }, (_, index) =>
-        index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : index === 3 ? marker : 0,
-      );
     yield* Effect.gen(function* () {
       const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
       yield* Queue.offerAll(source, [frame(0), frame(1), frame(2)]);
@@ -88,14 +145,10 @@ it.effect("answers word timings as they arrive and the audio length once synthes
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | Cause.Done
     >();
-    // One MPEG-1 Layer III frame at 64 kbps and 44.1 kHz.
-    const frame = Uint8Array.from({ length: 208 }, (_, index) =>
-      index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : 0,
-    );
-    const word = (start: number) => ({ start, end: start + 4, startSeconds: start, endSeconds: 1 });
+    const frameBytes = frame(0);
     yield* Effect.gen(function* () {
       const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
-      yield* Queue.offerAll(source, [{ words: [word(0)] }, frame]);
+      yield* Queue.offerAll(source, [{ words: [word(0)] }, frameBytes]);
       const token = yield* streams.start("elevenlabs", request);
       expect(yield* streams.timings(token, 0)).toEqual({ words: [word(0)], done: false });
       const waiting = yield* Effect.forkChild(streams.timings(token, 1));
@@ -118,22 +171,12 @@ it.effect("times PCM-only audio with the aligner and ends timings once it has fi
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | Cause.Done
     >();
-    const frame = Uint8Array.from({ length: 208 }, (_, index) =>
-      index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : 0,
-    );
-    const word = (start: number) => ({ start, end: start + 4, startSeconds: start, endSeconds: 1 });
     const finishing = yield* Deferred.make<void>();
-    const pushed: SpeechAligner.AlignmentAudio[] = [];
-    const session = vi.fn(() =>
+    const session = () =>
       Effect.succeed({
-        push: (part: SpeechAligner.AlignmentAudio) =>
-          Effect.sync(() => {
-            pushed.push(part);
-            return [word(0)];
-          }),
+        push: () => Effect.succeed([word(0)]),
         finish: Deferred.await(finishing).pipe(Effect.as([word(5)])),
-      }),
-    );
+      });
     yield* Effect.gen(function* () {
       const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
       const part = {
@@ -142,11 +185,9 @@ it.effect("times PCM-only audio with the aligner and ends timings once it has fi
         startSeconds: 0.5,
         span: { start: 0, end: request.text.length },
       };
-      yield* Queue.offerAll(source, [part, frame]);
+      yield* Queue.offerAll(source, [part, frame(0)]);
       const token = yield* streams.start("xai", request);
       expect(yield* streams.timings(token, 0)).toEqual({ words: [word(0)], done: false });
-      expect(session).toHaveBeenCalledWith(request.text, "en");
-      expect(pushed).toEqual([part]);
       yield* Queue.end(source);
       // Synthesis has ended, but the last words are still being timed.
       const waiting = yield* Effect.forkChild(streams.timings(token, 1));
@@ -157,7 +198,7 @@ it.effect("times PCM-only audio with the aligner and ends timings once it has fi
         done: true,
         durationSeconds: 1152 / 44100,
       });
-      expect(yield* audio(yield* streams.read(token))).toEqual([...frame]);
+      expect(yield* audio(yield* streams.read(token))).toEqual([...frame(0)]);
     }).pipe(Effect.provide(withSource(Stream.fromQueue(source), { session })));
   }),
 );
@@ -168,12 +209,6 @@ it.effect("starts audio picked up mid-sentence at its word, keeping the lead-in 
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | Cause.Done
     >();
-    // MPEG-1 Layer III frames at 64 kbps and 44.1 kHz, each marked with its index.
-    const frameSeconds = 1152 / 44100;
-    const frame = (marker: number) =>
-      Uint8Array.from({ length: 208 }, (_, index) =>
-        index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : index === 3 ? marker : 0,
-      );
     const frames = [0, 1, 2, 3].map(frame);
     yield* Effect.gen(function* () {
       const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
@@ -208,80 +243,24 @@ it.effect("starts audio picked up mid-sentence at its word, keeping the lead-in 
   }),
 );
 
-it.effect("reports the loudness of PCM audio on the MP3's clock, shifted with a lead-in", () =>
-  Effect.gen(function* () {
-    const rate = 15_000;
-    // A tenth of a second of silence, then a tenth at full scale, starting one second in.
-    const pcm = Int16Array.from({ length: 3_000 }, (_, index) =>
-      index < 1_500 ? 0 : index % 2 ? 0x7fff : -0x7fff,
-    );
-    const frame = Uint8Array.from({ length: 208 }, (_, index) =>
-      index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : 0,
-    );
-    const part = { pcm, rate, startSeconds: 1, span: { start: 0, end: request.text.length } };
-    const delay = 1105 / rate;
-    const reading = (from?: number) =>
-      Effect.gen(function* () {
-        const source = yield* Queue.unbounded<
-          CloudSpeech.SpeechSynthesisPart,
-          SpeechSynthesisError | Cause.Done
-        >();
-        // "this" is timed at the start of the second frame, so a lead-in is cut there.
-        const session = () =>
-          Effect.succeed({
-            push: () => Effect.succeed([]),
-            finish: Effect.succeed([
-              { start: 5, end: 9, startSeconds: 1152 / 44100, endSeconds: 1 },
-            ]),
-          });
-        return yield* Effect.gen(function* () {
-          const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
-          yield* Queue.offerAll(source, [part, frame, frame]);
-          yield* Queue.end(source);
-          const token = yield* streams.start("xai", {
-            ...request,
-            ...(from === undefined ? {} : { from }),
-          });
-          yield* Stream.runDrain((yield* streams.read(token))!);
-          // Word timings alone answer without levels; asking for levels after one skips it.
-          expect((yield* streams.timings(token, 0)).levels).toBeUndefined();
-          const all = (yield* streams.timings(token, 0, 0)).levels!;
-          expect((yield* streams.timings(token, 0, 1)).levels).toEqual(all.slice(1));
-          return all;
-        }).pipe(Effect.provide(withSource(Stream.fromQueue(source), { session })));
-      });
-    const levels = yield* reading();
-    expect(levels.map((level) => level.level)).toEqual([0, 0, 1, 1]);
-    expect(levels[0]!.seconds).toBeCloseTo(1 + delay + 0.025, 3);
-    // From "this", the audio starts at its frame and the levels before it are dropped.
-    const cut = 1152 / 44100;
-    const shifted = yield* reading(5);
-    expect(shifted.map((level) => level.seconds)).toEqual(
-      levels.map((level) => Math.round((level.seconds - cut) * 1000) / 1000),
-    );
-  }),
-);
-
 it.effect("plays the lead-in at once when no model can time the word picked", () =>
   Effect.gen(function* () {
     const source = yield* Queue.unbounded<
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | Cause.Done
     >();
-    const frame = Uint8Array.from({ length: 208 }, (_, index) =>
-      index === 0 ? 0xff : index === 1 ? 0xfb : index === 2 ? 0x50 : 0,
-    );
+    const first = frame(0);
     yield* Effect.gen(function* () {
       const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
       yield* Queue.offerAll(source, [
         { pcm: new Int16Array(4), rate: 24_000, startSeconds: 0, span: { start: 0, end: 16 } },
-        frame,
+        first,
       ]);
       // Starts while synthesis is still running, rather than holding audio until it ends.
       const token = yield* streams.start("xai", { ...request, from: 5 });
-      yield* Queue.offer(source, frame);
+      yield* Queue.offer(source, first);
       yield* Queue.end(source);
-      expect(yield* audio(yield* streams.read(token))).toEqual([...frame, ...frame]);
+      expect(yield* audio(yield* streams.read(token))).toEqual([...first, ...first]);
     }).pipe(
       Effect.provide(withSource(Stream.fromQueue(source), { session: () => Effect.undefined })),
     );

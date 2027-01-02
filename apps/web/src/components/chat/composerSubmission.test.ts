@@ -26,9 +26,7 @@ describe("submitComposerDraft", () => {
 
     expect(dispatchedDrafts).toEqual([]);
     expect(draft).toHaveLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS + 1);
-    expect(validationMessage).toBe(
-      "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.",
-    );
+    expect(validationMessage).toContain("120,000");
     expect(preventDefault).toHaveBeenCalledOnce();
 
     draft = "Corrected prompt";

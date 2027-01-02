@@ -65,6 +65,8 @@ export type SpeechPlayback = {
   finished: Promise<void>;
   /** Reports each word as it is spoken, and null when none is; returns the unsubscribe. */
   words?: (listener: (word: SpokenWord | null) => void) => () => void;
+  /** The offset reading on would start from, for speech that can be placed without its words. */
+  position?: () => number;
   /** Moves to the word at offset `at` of the text it speaks; false while its time is unknown. */
   seek?: (at: number) => boolean;
   /** Plays at `speed` from now on, for players that can change rate mid-speech. */
@@ -72,6 +74,97 @@ export type SpeechPlayback = {
   /** Reports how loud what plays is, from 0 to 1, while it plays; returns the unsubscribe. */
   levels?: (listener: (level: number) => void) => () => void;
 };
+
+const CLOSING_GUILLEMET = /(?:[ \u00a0\u202f]*»["'”’)\]]*)?/u.source;
+const CLOSING_MARKS = /["'”’“)\]）」』]*/u.source + CLOSING_GUILLEMET;
+const SPACED_END = `[.!?۔।॥]${CLOSING_MARKS}`;
+const CJK_END = /[。！？]["'”’）」』]?[”’）」』]*/u.source;
+const ARABIC_QUESTION = /؟["'”’)\]]?[”’)\]]*/u.source + CLOSING_GUILLEMET;
+const RESTART_END = new RegExp(
+  String.raw`${SPACED_END}\s+|(?:${ARABIC_QUESTION}|${CJK_END})\s*|\n`,
+  "gu",
+);
+
+function readAloudSentenceEnds(text: string) {
+  const ends: number[] = [];
+  for (const match of text.matchAll(RESTART_END)) {
+    const end = match.index + match[0].length;
+    if (end < text.length && text.slice(ends.at(-1) ?? 0, end).trim()) ends.push(end);
+  }
+  return [...ends, text.length];
+}
+
+// Voices that have reported a word, so their later speech is spoken in one piece.
+const wordReportingVoices = new Set<string>();
+
+/**
+ * Queues speech by sentence until `voice` reports a word boundary, so speed changes
+ * keep their place even with platform engines that emit no word events.
+ */
+export function createSystemSpeech(input: {
+  readonly text: string;
+  readonly voice: string;
+  readonly speakPiece: (
+    text: string,
+    events: {
+      readonly onWord: (charIndex: number) => void;
+      readonly onDone: () => void;
+      readonly onError: (error: Error) => void;
+    },
+  ) => void;
+}) {
+  const { text, voice } = input;
+  const finished = Promise.withResolvers<void>();
+  const listeners = new Set<(word: SpokenWord | null) => void>();
+  let offset = 0;
+  let generation = 0;
+  return {
+    speak: () => {
+      const current = ++generation;
+      let queuedTo = offset;
+      const ends = wordReportingVoices.has(voice)
+        ? [text.length]
+        : readAloudSentenceEnds(text).filter((end) => end > offset);
+      const queue = (end: number) => {
+        const start = queuedTo;
+        queuedTo = end;
+        input.speakPiece(text.slice(start, end), {
+          onWord: (charIndex) => {
+            if (current !== generation) return;
+            wordReportingVoices.add(voice);
+            offset = start + charIndex;
+            const word = spokenWordAt(text, offset);
+            for (const listener of listeners) listener(word);
+            if (queuedTo < text.length) queue(text.length);
+          },
+          onDone: () => {
+            if (current !== generation) return;
+            offset = end;
+            if (end === text.length) finished.resolve();
+            else if (queuedTo === end) for (const next of ends.slice(1)) queue(next);
+          },
+          onError: (error) => {
+            if (current === generation) finished.reject(error);
+          },
+        });
+      };
+      queue(ends[0] ?? text.length);
+    },
+    interrupt: () => {
+      generation++;
+    },
+    finish: () => finished.resolve(),
+    fail: (error: Error) => finished.reject(error),
+    finished: finished.promise,
+    position: () => spokenWordAt(text, offset).start,
+    words: (listener: (word: SpokenWord | null) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
 
 /** What a read-aloud message is reading now, for clients to highlight. */
 export type ReadAloudHighlight = ReadAloudPosition & { readonly id: string };
@@ -440,7 +533,7 @@ export function createReadAloudController(
     readonly id: string;
     readonly markdown: string;
     readonly settings: ReadAloudSettings;
-    readonly words: ReadAloudWords;
+    readonly speech: ReadAloudSpeech;
   } | null = null;
   // Counts starts and user stops, so a start still waiting for its words knows it was superseded.
   let requests = 0;
@@ -497,7 +590,7 @@ export function createReadAloudController(
     const startPaused = keepPaused && paused;
     release();
     if (settings.provider === "off") return;
-    reading = { id, markdown, settings, words };
+    reading = { id, markdown, settings, speech };
     // Environments make speech picked up mid-sentence from the sentence's start, for context.
     // Platform engines cannot start partway into their audio, so they start at the word.
     const leadIn =
@@ -545,7 +638,7 @@ export function createReadAloudController(
         void next.finished.catch(() => {});
         await waitForResume();
         if (active !== owner) return;
-        do {
+        for (;;) {
           starting = true;
           await next.play();
           if (active !== owner) return;
@@ -555,7 +648,7 @@ export function createReadAloudController(
             await waitForResume();
             if (active !== owner) return;
           } else break;
-        } while (active === owner);
+        }
         publish({ id, status: "playing" });
         await next.finished;
         if (active !== owner) return;
@@ -656,12 +749,7 @@ export function createReadAloudController(
      */
     seek(id: string, from: number) {
       if (!reading || !isReading(id)) return null;
-      const speech = readAloudSpeech(
-        reading.markdown,
-        reading.settings.skipCodeBlocks,
-        reading.words,
-      );
-      const at = spokenWordStart(speech, from);
+      const at = spokenWordStart(reading.speech, from);
       if (at === undefined) return null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
         return Promise.resolve();
@@ -676,12 +764,15 @@ export function createReadAloudController(
         playback.setSpeed(speed);
         return Promise.resolve();
       }
-      const speech = readAloudSpeech(
-        current.markdown,
-        current.settings.skipCodeBlocks,
-        current.words,
-      );
-      const from = speech.sources.slice(spokenAt).find((source) => source >= 0);
+      if (playback?.position) spokenAt = chunkStart + playback.position();
+      let from: number | undefined;
+      for (let index = Math.max(0, spokenAt); index < current.speech.sources.length; index += 1) {
+        const source = current.speech.sources[index]!;
+        if (source >= 0) {
+          from = source;
+          break;
+        }
+      }
       return from === undefined
         ? null
         : start(current.id, current.markdown, reading.settings, from, true, true);

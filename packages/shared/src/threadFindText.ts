@@ -5,7 +5,10 @@ import {
   formatProviderSkillDisplayName,
   type InlineSkill,
 } from "./inlineSkills.ts";
-import { renderCodexInlineDirectivesAsMarkdown } from "./codexMarkdownDirectives.ts";
+import {
+  hasCodexDirectiveMarker,
+  renderCodexInlineDirectivesAsMarkdown,
+} from "./codexMarkdownDirectives.ts";
 import {
   artifactTemplateFromHastProperties,
   codexArtifactTemplatePresentationLabel,
@@ -108,6 +111,56 @@ interface TextTree {
   readonly children?: ReadonlyArray<TextTree>;
 }
 
+// Fall back for Markdown, autolinks, skill mentions and trimmed whitespace.
+// Pipes only need a fallback for possible table delimiters. A delimiter row starts with
+// whitespace, a colon, a dash or a pipe followed by optional spaces and a colon or dash.
+// Inline links need `](` and reference definitions need `]:` in the same message.
+const PLAIN_TEXT_DISQUALIFIER =
+  /[\u0000-\u0009\u000B-\u001F\u007F\uFEFF*~<\\@★\p{Sc}]|&(?:#|[a-z][a-z0-9]*;)|(?:^|\n)(?: |[#>=:]|\| *[:-]|[+-](?!\d)|\d{1,9}[.)](?:[ \n]|$))| (?=\n|$)|\][(:]|\bwww\.|\b(?:mailto|xmpp):/iu;
+
+// A slash after a letter or digit (src/app.ts, 1/5) cannot start a bare absolute path.
+const UNSAFE_SLASH = /(?<![a-z0-9])\//i;
+
+// `_` between ASCII letters or digits cannot open or close emphasis, but GFM still autolinks
+// `www.` after it. Tested before code spans are unwrapped: "`a`_b" can open emphasis.
+const UNSAFE_UNDERSCORE = /(?<![a-z0-9])_|_(?![a-z0-9])|_www\./i;
+
+function plainTextThreadFindSegments(markdown: string, preserveBreaks: boolean): string[] | null {
+  // CommonMark treats CRLF as one line ending; a lone CR stays disqualified.
+  if (markdown.includes("\r")) markdown = markdown.replace(/\r\n/g, "\n");
+  if (markdown.includes("/") && UNSAFE_SLASH.test(markdown)) return null;
+  if (PLAIN_TEXT_DISQUALIFIER.test(markdown)) return null;
+  if (hasCodexDirectiveMarker(markdown)) return null;
+  if (markdown.includes("_") && UNSAFE_UNDERSCORE.test(markdown)) return null;
+  if (markdown.includes("`")) {
+    // With only single backticks, `word` spans pair left to right and render as the word.
+    if (markdown.includes("``")) return null;
+    markdown = markdown.replace(/`(\w+)`/g, "$1");
+    if (markdown.includes("`")) return null;
+  }
+  let start = 0;
+  let end = markdown.length;
+  while (start < end && markdown[start] === "\n") start++;
+  while (end > start && markdown[end - 1] === "\n") end--;
+  if (start === end) return [];
+  const trimmed = markdown.slice(start, end);
+  const segments: string[] = [];
+  for (const paragraph of trimmed.split(/\n{2,}/)) {
+    if (!preserveBreaks) {
+      const normalized = paragraph.replace(/\n/g, " ");
+      if (normalized.trim()) segments.push(normalized);
+      continue;
+    }
+    const lines = paragraph.split("\n");
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index]!;
+      if (!line.trim()) continue;
+      segments.push(index === 0 ? line : ` ${line}`);
+    }
+  }
+  return segments;
+}
+
 function markdownThreadFindText(
   markdown: string,
   {
@@ -126,6 +179,8 @@ function markdownThreadFindText(
     theme: "dark" | "light" | undefined;
   },
 ): string[] {
+  const fast = plainTextThreadFindSegments(markdown, userMessage || lineBreaks);
+  if (fast !== null) return fast;
   const processor = userMessage
     ? userProcessor
     : lineBreaks
@@ -284,6 +339,76 @@ function markdownThreadFindText(
   visit(tree);
   flush();
   return segments;
+}
+
+// HTML, entities, footnotes, encoded links and legacy context can introduce new words.
+const GENERATED_TEXT = /<|\uFFFC|&(?:#|[a-z])|\[\^|%[\da-f]{2}|(?:che-citation|file):/i;
+
+const sourceWords = (text: string) =>
+  text
+    .normalize("NFD")
+    .toLowerCase()
+    .replace(/[^a-z\u3400-\u9fff]+/g, "|");
+
+// A blank before an unindented paragraph or heading closes the preceding block.
+// Never split a fence, references, insights, or paths that could disambiguate each other.
+function matchingSection(text: string, matches: (part: string) => boolean): string {
+  if (!text.includes("\n\n") || /[\r[★\uFEFF]/.test(text)) return text;
+  const fence = text.search(/`{3}|~{3}/);
+  if (fence >= 0 && !text.slice(0, fence).endsWith("\n\n")) return text;
+  const prose = fence < 0 ? text : text.slice(0, fence - 2);
+  const parts = prose.split(/\n\n(?=[\p{L}#|]|\*\*)/u, 17);
+  if (parts.length > 16) return text;
+  if (fence >= 0) parts.push(text.slice(fence));
+  if (parts.length === 1 || parts.filter((part) => /[\\/]|:\d|#L\d/i.test(part)).length > 1)
+    return text;
+  const candidates = parts.filter(matches);
+  return candidates.length === 1 ? candidates[0]! : text;
+}
+
+/** Returns the Markdown to render, or undefined only when a visible match is impossible. */
+export function threadFindSourceSelector(
+  query: string,
+  cwd: string | undefined,
+  hasSkills: boolean,
+) {
+  // One necessary fragment bounds the work even for a pasted paragraph. A file chip
+  // can also display parent directories and generated L/C markers.
+  const word = sourceWords(query)
+    .split("|")
+    .reduce((a, b) => (a.length >= b.length ? a : b))
+    .slice(0, 16);
+  const extra = `|l|c|${sourceWords(cwd ?? "")}|`;
+  const matches = (text: string) => {
+    const source = `|${sourceWords(text)}|`;
+    const has = (part: string) => source.includes(part) || extra.includes(part);
+    // Markup can join fragments, e.g. a**bc**d. Allow any suffix, then whole
+    // words, then a prefix. Each possible join is visited at most once.
+    const reachable = [true];
+    for (let start = 0; start < word.length; start++) {
+      if (!reachable[start]) continue;
+      const boundary = start ? "|" : "";
+      if (has(boundary + word.slice(start))) return true;
+      for (let end = start + 1; end < word.length; end++) {
+        const part = boundary + word.slice(start, end);
+        if (!has(part)) break;
+        if (has(part + "|")) reachable[end] = true;
+      }
+    }
+    return false;
+  };
+  return (text: string, splitAssistant: boolean) => {
+    if (
+      !word ||
+      text.trim() === "" ||
+      GENERATED_TEXT.test(text) ||
+      hasCodexDirectiveMarker(text) ||
+      (hasSkills && /\p{Sc}/u.test(text))
+    )
+      return text;
+    if (!matches(text)) return undefined;
+    return splitAssistant ? matchingSection(text, matches) : text;
+  };
 }
 
 /** Plans render `$skill` tokens literally (no skill chips), so they are indexed as written. */

@@ -50,25 +50,26 @@ import {
   type IsoDateTime,
   type ModelCapabilities,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2ShellStreamItem,
   type OrchestrationV2SubscribeShellInput,
   type OrchestrationV2SubscribeThreadInput,
-  type OrchestrationV2ThreadStreamItem,
   type ProjectEntry,
   type PullRequestDiffInput,
   type ResourceMonitorProcessSample,
   type ResourceMonitorSnapshotEvent,
   type ReviewDiffPreviewResult,
   type ServerConfigStreamEvent,
+  expandCompactServerConfig,
+  serverConfigSnapshotDigest,
   type ServerProvider,
-  type TerminalAttachStreamEvent,
   type VcsStatusLocalResult,
   type VcsStatusRemoteResult,
-  type VcsStatusStreamEvent,
   type WsSubscribeServerConfigRpc,
 } from "@cheche/contracts";
 import * as FeatureFlags from "@cheche/shared/FeatureFlags";
-import { KEYBINDINGS_DEFAULTS_DIGEST } from "@cheche/shared/keybindings";
+import {
+  KEYBINDINGS_DEFAULTS_DIGEST,
+  mergeWithDefaultKeybindings,
+} from "@cheche/shared/keybindings";
 import * as PtyAdapter from "@cheche/shared/PtyAdapter";
 import * as RelayClient from "@cheche/shared/relayClient";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
@@ -316,7 +317,9 @@ const CLIENT_SERVER_CONFIG_OPT_INS = {
   modelCapabilityProfiles: true,
   discoveryDeltas: true,
   checkStampDeltas: true,
-} satisfies Required<typeof WsSubscribeServerConfigRpc.payloadSchema.Type>;
+} satisfies Required<
+  Omit<typeof WsSubscribeServerConfigRpc.payloadSchema.Type, "knownConfigDigest">
+>;
 
 const query = (optIns: Readonly<Record<string, string>>) => new URLSearchParams(optIns).toString();
 const CLIENT_BOUNDED_QUERY = query(CLIENT_BOUNDED_OPT_INS);
@@ -430,6 +433,105 @@ function makeBenchmarkProviders(
   });
 }
 
+type RunCreatedPayload = Extract<OrchestrationV2DomainEvent, { type: "run.created" }>["payload"];
+type MessageUpdatedPayload = Extract<
+  OrchestrationV2DomainEvent,
+  { type: "message.updated" }
+>["payload"];
+
+function makeRunRecord(
+  id: RunId,
+  threadId: ThreadId,
+  ordinal: number,
+  providerInstanceId: ProviderInstanceId,
+  modelSelection: RunCreatedPayload["modelSelection"],
+  userMessageId: MessageId,
+  rootNodeId: NodeId,
+  occurredAt: DateTime.Utc,
+): RunCreatedPayload {
+  return {
+    id,
+    threadId,
+    ordinal,
+    providerInstanceId,
+    modelSelection,
+    providerThreadId: null,
+    userMessageId,
+    rootNodeId,
+    activeAttemptId: null,
+    status: "running",
+    requestedAt: occurredAt,
+    startedAt: occurredAt,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+}
+
+function makeMessageRecord(
+  id: MessageId,
+  threadId: ThreadId,
+  runId: RunId,
+  nodeId: NodeId,
+  role: MessageUpdatedPayload["role"],
+  text: string,
+  streaming: boolean,
+  occurredAt: DateTime.Utc,
+  createdBy: MessageUpdatedPayload["createdBy"],
+): MessageUpdatedPayload {
+  return {
+    id,
+    threadId,
+    runId,
+    nodeId,
+    role,
+    text,
+    attachments: [],
+    streaming,
+    createdAt: occurredAt,
+    updatedAt: occurredAt,
+    createdBy,
+    creationSource: "web",
+  };
+}
+
+function makeTurnItemBase(
+  id: TurnItemId,
+  threadId: ThreadId,
+  runId: RunId,
+  nodeId: NodeId,
+  providerThreadId: ProviderThreadId | null,
+  providerTurnId: ProviderTurnId | null,
+  nativeItemRef: {
+    readonly driver: ProviderDriverKind;
+    readonly nativeId: string;
+    readonly strength: "strong";
+  } | null,
+  ordinal: number,
+  status: "running" | "completed",
+  title: string | null,
+  startedAt: DateTime.Utc,
+  completedAt: DateTime.Utc | null,
+  updatedAt: DateTime.Utc,
+) {
+  return {
+    id,
+    threadId,
+    runId,
+    nodeId,
+    providerThreadId,
+    providerTurnId,
+    nativeItemRef,
+    parentItemId: null,
+    ordinal,
+    status,
+    title,
+    startedAt,
+    completedAt,
+    updatedAt,
+  };
+}
+
 function makeRichMultiTurnThreadBatches(input: {
   readonly threadId: ThreadId;
   readonly completedTurns: number;
@@ -477,45 +579,38 @@ function makeRichMultiTurnThreadBatches(input: {
       providerInstanceId,
       occurredAt,
     });
-    const runRecord = {
-      id: runId,
-      threadId: input.threadId,
-      ordinal: turn + 1,
+    const runRecord = makeRunRecord(
+      runId,
+      input.threadId,
+      turn + 1,
       providerInstanceId,
       modelSelection,
-      providerThreadId: null,
       userMessageId,
-      rootNodeId: nodeId,
-      activeAttemptId: null,
-      status: "running" as const,
-      requestedAt: runStartAt,
-      startedAt: runStartAt,
-      completedAt: null,
-      checkpointId: null,
-      contextHandoffId: null,
-    };
-    const itemBase = (idSuffix: string, title: string | null, timestamp: DateTime.Utc) => ({
-      id: TurnItemId.make(
-        `turn-item:provider:claudeAgent:native-item:${input.threadId}_${turn}_${idSuffix}`,
-      ),
-      threadId: input.threadId,
-      runId,
       nodeId,
-      providerThreadId,
-      providerTurnId,
-      nativeItemRef: {
-        driver: CLAUDE_PROVIDER,
-        nativeId: `${input.threadId}_${turn}_${idSuffix}`,
-        strength: "strong" as const,
-      },
-      parentItemId: null,
-      ordinal: ordinal++,
-      status: "completed" as const,
-      title,
-      startedAt: timestamp,
-      completedAt: timestamp,
-      updatedAt: timestamp,
-    });
+      runStartAt,
+    );
+    const itemBase = (idSuffix: string, title: string | null, timestamp: DateTime.Utc) =>
+      makeTurnItemBase(
+        TurnItemId.make(
+          `turn-item:provider:claudeAgent:native-item:${input.threadId}_${turn}_${idSuffix}`,
+        ),
+        input.threadId,
+        runId,
+        nodeId,
+        providerThreadId,
+        providerTurnId,
+        {
+          driver: CLAUDE_PROVIDER,
+          nativeId: `${input.threadId}_${turn}_${idSuffix}`,
+          strength: "strong",
+        },
+        ordinal++,
+        "completed",
+        title,
+        timestamp,
+        timestamp,
+        timestamp,
+      );
 
     const userText = `Turn ${turn + 1}: inspect the transport layer, isolate repeated serialization work, and verify compression ratios across routes.`;
     events.push(
@@ -524,20 +619,17 @@ function makeRichMultiTurnThreadBatches(input: {
         ...common(at(baseSec + 2)),
         id: nextEventId(),
         type: "message.updated",
-        payload: {
-          id: userMessageId,
-          threadId: input.threadId,
+        payload: makeMessageRecord(
+          userMessageId,
+          input.threadId,
           runId,
           nodeId,
-          role: "user",
-          text: userText,
-          attachments: [],
-          streaming: false,
-          createdAt: at(baseSec + 2),
-          updatedAt: at(baseSec + 2),
-          createdBy: "user",
-          creationSource: "web",
-        },
+          "user",
+          userText,
+          false,
+          at(baseSec + 2),
+          "user",
+        ),
       },
       {
         ...common(at(baseSec + 2)),
@@ -635,20 +727,17 @@ function makeRichMultiTurnThreadBatches(input: {
             ...common(at(sec + 3)),
             id: nextEventId(),
             type: "message.updated",
-            payload: {
-              id: midMsgId,
-              threadId: input.threadId,
+            payload: makeMessageRecord(
+              midMsgId,
+              input.threadId,
               runId,
               nodeId,
-              role: "assistant",
-              text: progressText,
-              attachments: [],
-              streaming: false,
-              createdAt: at(sec + 3),
-              updatedAt: at(sec + 3),
-              createdBy: "agent",
-              creationSource: "web",
-            },
+              "assistant",
+              progressText,
+              false,
+              at(sec + 3),
+              "agent",
+            ),
           },
           {
             ...common(at(sec + 3)),
@@ -697,20 +786,17 @@ function makeRichMultiTurnThreadBatches(input: {
           ...common(finalAt),
           id: nextEventId(),
           type: "message.updated",
-          payload: {
-            id: finalMsgId,
-            threadId: input.threadId,
+          payload: makeMessageRecord(
+            finalMsgId,
+            input.threadId,
             runId,
             nodeId,
-            role: "assistant",
-            text: finalText,
-            attachments: [],
-            streaming: false,
-            createdAt: finalAt,
-            updatedAt: finalAt,
-            createdBy: "agent",
-            creationSource: "web",
-          },
+            "assistant",
+            finalText,
+            false,
+            finalAt,
+            "agent",
+          ),
         },
         {
           ...common(finalAt),
@@ -992,6 +1078,49 @@ const collectUntil = Effect.fn("wireBench.collectUntil")(function* <T>(
   }
 });
 
+const subscribeToQueue = Effect.fn("wireBench.subscribeToQueue")(function* <T>(
+  client: MeasuredWsClient,
+  stream: Stream.Stream<T, unknown>,
+) {
+  const queue = yield* Queue.unbounded<T>();
+  yield* stream.pipe(
+    Stream.runForEach((item) => Queue.offer(queue, item)),
+    Scope.provide(client.scope),
+    Effect.forkIn(client.scope),
+  );
+  return queue;
+});
+
+const collectFreshWs = Effect.fn("wireBench.collectFreshWs")(function* <T, R = never>(
+  openWs: Effect.Effect<MeasuredWsClient, never, R>,
+  stream: (client: MeasuredWsClient) => Stream.Stream<T, unknown>,
+  collect: (s: Stream.Stream<T, unknown>) => Stream.Stream<T, unknown>,
+) {
+  const socket = yield* openWs;
+  const items = yield* collect(stream(socket)).pipe(
+    Stream.runCollect,
+    Scope.provide(socket.scope),
+    Effect.orDie,
+  );
+  yield* socket.recorder.awaitFlushed;
+  const totals = socket.recorder.totals();
+  yield* socket.close;
+  return { items, totals };
+});
+
+const vcsBranchDetails = (branch: string | null) => ({
+  isRepo: true,
+  branch,
+  hasPrimaryRemote: true,
+  defaultBranch: "main",
+  isDefaultBranch: false,
+  upstreamRef: "origin/feat/wire-transfer-benchmarks",
+  hasUpstream: true,
+  aheadCount: 4,
+  behindCount: 0,
+  aheadOfDefaultCount: 4,
+});
+
 const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
   mode: WireTransportMode,
 ) {
@@ -1059,18 +1188,18 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         NodeCrypto.layer,
       ).pipe(Layer.provideMerge(NodeServices.layer));
 
+      const layerSecretStore = ServerSecretStore.layer.pipe(Layer.provideMerge(layerCoreServices));
+
       const layerDesktopTelemetry = DesktopTelemetryReceiver.layerTest();
       const layerSettingsAndPower = Layer.mergeAll(
-        ServerSettings.layer.pipe(
-          Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layerTest())),
-        ),
+        ServerSettings.layer.pipe(Layer.provide(ManagedPolicy.layerTest())),
         HostPowerMonitor.layer.pipe(Layer.provide(layerDesktopTelemetry)),
         layerDesktopTelemetry,
-      ).pipe(Layer.provideMerge(layerCoreServices));
+      ).pipe(Layer.provideMerge(layerSecretStore));
 
       const layerConfigAndAuth = Layer.mergeAll(
         Keybindings.layer,
-        AssetSigner.layer.pipe(Layer.provide(ServerSecretStore.layer)),
+        AssetSigner.layer,
         WorkspacePreviewRevisions.layer,
         ServerLifecycleEvents.layer,
         BackgroundPolicy.layer,
@@ -1111,69 +1240,60 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
                         ...common,
                         id: EventId.make(`bench-dispatch-run:${command.commandId}`),
                         type: "run.created",
-                        payload: {
-                          id: dispatchRunId,
-                          threadId: command.threadId,
-                          ordinal: 2,
+                        payload: makeRunRecord(
+                          dispatchRunId,
+                          command.threadId,
+                          2,
                           providerInstanceId,
                           modelSelection,
-                          providerThreadId: null,
-                          userMessageId: command.messageId,
-                          rootNodeId: dispatchNodeId,
-                          activeAttemptId: null,
-                          status: "running",
-                          requestedAt: FIXED_TIME,
-                          startedAt: FIXED_TIME,
-                          completedAt: null,
-                          checkpointId: null,
-                          contextHandoffId: null,
-                        },
+                          command.messageId,
+                          dispatchNodeId,
+                          FIXED_TIME,
+                        ),
                       },
                       {
                         ...common,
                         id: EventId.make(`bench-dispatch-msg:${command.commandId}`),
                         type: "message.updated",
-                        payload: {
-                          id: command.messageId,
-                          threadId: command.threadId,
-                          runId: dispatchRunId,
-                          nodeId: dispatchNodeId,
-                          role: "user",
-                          text: command.text,
-                          attachments: [],
-                          streaming: false,
-                          createdAt: FIXED_TIME,
-                          updatedAt: FIXED_TIME,
-                          createdBy: "user",
-                          creationSource: "web",
-                        },
+                        payload: makeMessageRecord(
+                          command.messageId,
+                          command.threadId,
+                          dispatchRunId,
+                          dispatchNodeId,
+                          "user",
+                          command.text,
+                          false,
+                          FIXED_TIME,
+                          "user",
+                        ),
                       },
                       {
                         ...common,
                         id: EventId.make(`bench-dispatch-item:${command.commandId}`),
                         type: "turn-item.updated",
                         payload: {
-                          id: dispatchUserItemId,
+                          ...makeTurnItemBase(
+                            dispatchUserItemId,
+                            command.threadId,
+                            dispatchRunId,
+                            dispatchNodeId,
+                            null,
+                            null,
+                            null,
+                            1,
+                            "completed",
+                            null,
+                            FIXED_TIME,
+                            FIXED_TIME,
+                            FIXED_TIME,
+                          ),
                           type: "user_message",
                           createdBy: "user",
                           creationSource: "web",
                           inputIntent: "turn_start",
-                          threadId: command.threadId,
-                          runId: dispatchRunId,
-                          nodeId: dispatchNodeId,
-                          providerThreadId: null,
-                          providerTurnId: null,
-                          nativeItemRef: null,
-                          parentItemId: null,
-                          ordinal: 1,
-                          status: "completed",
-                          title: null,
                           messageId: command.messageId,
                           text: command.text,
                           attachments: [],
-                          startedAt: FIXED_TIME,
-                          completedAt: FIXED_TIME,
-                          updatedAt: FIXED_TIME,
                         },
                       },
                     ],
@@ -1218,18 +1338,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             inputStamp: vcsRefStamp,
             inputStampAfterLookup: Effect.succeed(vcsRefStamp),
             refsGeneration: 1,
-            details: {
-              isRepo: true,
-              branch,
-              hasPrimaryRemote: true,
-              defaultBranch: "main",
-              isDefaultBranch: false,
-              upstreamRef: "origin/feat/wire-transfer-benchmarks",
-              hasUpstream: true,
-              aheadCount: 4,
-              behindCount: 0,
-              aheadOfDefaultCount: 4,
-            },
+            details: vcsBranchDetails(branch),
           })),
         readRefSnapshot: () => Effect.sync(() => `${vcsRefStamp}\0wt`),
         upstreamDivergence: () =>
@@ -1237,18 +1346,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             refName: "feat/wire-transfer-benchmarks",
             aheadCount: 4,
             behindCount: 0,
-            details: {
-              isRepo: true,
-              hasPrimaryRemote: true,
-              defaultBranch: "main",
-              isDefaultBranch: false,
-              branch: "feat/wire-transfer-benchmarks",
-              upstreamRef: "origin/feat/wire-transfer-benchmarks",
-              hasUpstream: true,
-              aheadCount: 4,
-              behindCount: 0,
-              aheadOfDefaultCount: 4,
-            },
+            details: vcsBranchDetails("feat/wire-transfer-benchmarks"),
           }),
         remoteStatus: () => Effect.succeed(VCS_REMOTE_STATUS),
         invalidateLocalStatus: () => Effect.void,
@@ -1311,7 +1409,6 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(BuiltInDrivers.SourceControlDrivers)({ kinds: [], loaded: () => [] }),
         Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({}),
         Layer.mock(DocumentText.DocumentText)({}),
-        Layer.mock(ServerSecretStore.ServerSecretStore)({}),
         Layer.mock(SecretCheck.SecretCheck)({}),
         Layer.mock(WorkspacePaths.WorkspacePaths)({}),
         Layer.mock(TraceDiagnostics.TraceDiagnostics)({}),
@@ -1339,7 +1436,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(HostResources.HostResources)({ pressure: Stream.never }),
         Layer.mock(McpAppRequests.McpAppRequests)({}),
         Layer.mock(McpSignIn.McpSignIn)({}),
-        Layer.mock(ModelManifest.ModelManifest)({}),
+        ModelManifest.layerTest,
         Layer.mock(OtlpEndpointCheck.OtlpEndpointCheck)({}),
         Layer.mock(PairingGrantStore.PairingGrantStore)({}),
         Layer.mock(PeerLinks.PeerLinks)({}),
@@ -1347,7 +1444,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
         Layer.mock(PeerClientPairing.PeerClientPairing)({}),
         Layer.mock(ThreadHandoff.ThreadHandoff)({}),
-        Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
+        PortScanner.layerTest,
         Layer.mock(PreviewManager.PreviewManager)({}),
         Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),
         Layer.mock(ProcessResourceMonitor.ProcessResourceMonitor)({}),
@@ -1698,31 +1795,25 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
           ),
         );
 
-      const subscribeThread = Effect.fn("wireBench.subscribeThread")(function* (
+      const subscribeThread = (
         client: MeasuredWsClient,
         input: { readonly threadId: ThreadId; readonly afterSequence?: number },
-      ) {
-        const queue = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
-        yield* client.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
-          ...CLIENT_THREAD_SUBSCRIPTION,
-          ...input,
-        }).pipe(
-          Stream.runForEach((item) => Queue.offer(queue, item)),
-          Scope.provide(client.scope),
-          Effect.forkIn(client.scope),
+      ) =>
+        subscribeToQueue(
+          client,
+          client.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            ...CLIENT_THREAD_SUBSCRIPTION,
+            ...input,
+          }),
         );
-        return queue;
-      });
 
       const scenarios: WireScenarioInput[] = [];
 
       // ── Bucket 1: Cold Connect & Config ───────────────────────────────────────────────────
       const wsConfig = yield* openWs();
-      const configQueue = yield* Queue.unbounded<ServerConfigStreamEvent>();
-      yield* wsConfig.client[WS_METHODS.subscribeServerConfig](CLIENT_SERVER_CONFIG_OPT_INS).pipe(
-        Stream.runForEach((event) => Queue.offer(configQueue, event)),
-        Scope.provide(wsConfig.scope),
-        Effect.forkIn(wsConfig.scope),
+      const configQueue = yield* subscribeToQueue(
+        wsConfig,
+        wsConfig.client[WS_METHODS.subscribeServerConfig](CLIENT_SERVER_CONFIG_OPT_INS),
       );
       const isCompactSnapshotEvent = (
         event: ServerConfigStreamEvent,
@@ -1731,7 +1822,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
 
       let sawConfigSnapshot = false;
       let sawUsageSources = false;
-      yield* collectUntil(configQueue, (event) => {
+      const coldConfigEvents = yield* collectUntil(configQueue, (event) => {
         if (isCompactSnapshotEvent(event)) sawConfigSnapshot = true;
         if (event.type === "usageLimitSourcesUpdated") sawUsageSources = true;
         return sawConfigSnapshot && sawUsageSources;
@@ -1744,6 +1835,35 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
           id: "config-cold-open",
           label: "WS subscribeServerConfig cold open",
           totals: afterConfigColdOpen,
+        }),
+      );
+
+      // Reconnect before discovery changes the baseline this client just received.
+      const cold = coldConfigEvents.find(isCompactSnapshotEvent);
+      if (!cold) return yield* Effect.die("Missing compact config on cold open.");
+      const expanded = expandCompactServerConfig(cold.config);
+      const heldConfig = cold.config.keybindingsOverridesOnly
+        ? { ...expanded, keybindings: mergeWithDefaultKeybindings(expanded.keybindings) }
+        : expanded;
+      const { items: resumed, totals: reconnectTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) =>
+          socket.client[WS_METHODS.subscribeServerConfig]({
+            ...CLIENT_SERVER_CONFIG_OPT_INS,
+            knownConfigDigest: serverConfigSnapshotDigest(heldConfig),
+          }),
+        Stream.takeUntil((event) => event.type === "usageLimitSourcesUpdated"),
+      );
+      assert.equal(resumed[0]?.type, "snapshotUnchanged");
+      assert.isFalse(
+        resumed.some((event) => event.type === "snapshot" || event.type === "compactSnapshot"),
+      );
+      scenarios.push(
+        wsScenarioInput({
+          bucket: "reconnect-resume",
+          id: "config-reconnect-unchanged",
+          label: "WS subscribeServerConfig reconnect unchanged",
+          totals: reconnectTotals,
         }),
       );
 
@@ -1837,24 +1957,23 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       yield* wsConfig.close;
 
       // Server lifecycle bootstrap stream (welcome + ready).
-      const wsLifecycle = yield* openWs();
-      const lifecycleItems = yield* wsLifecycle.client[WS_METHODS.subscribeServerLifecycle](
-        {},
-      ).pipe(Stream.take(2), Stream.runCollect, Scope.provide(wsLifecycle.scope), Effect.orDie);
+      const { items: lifecycleItems, totals: lifecycleTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) => socket.client[WS_METHODS.subscribeServerLifecycle]({}),
+        Stream.take(2),
+      );
       assert.deepEqual(
         lifecycleItems.map((item) => item.type),
         ["welcome", "ready"],
       );
-      yield* wsLifecycle.recorder.awaitFlushed;
       scenarios.push(
         wsScenarioInput({
           bucket: "cold-connect-config",
           id: "server-lifecycle-subscribe",
           label: "WS subscribeServerLifecycle welcome and ready",
-          totals: wsLifecycle.recorder.totals(),
+          totals: lifecycleTotals,
         }),
       );
-      yield* wsLifecycle.close;
 
       // Shell snapshot cold + conditional re-fetch (tests ETag/304 automatically when added).
       const shellColdHttp = yield* httpGet(`/api/orchestration/shell?${CLIENT_SHELL_QUERY}`);
@@ -1890,17 +2009,15 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
 
       // Shell live updates: 5 sequential active-thread updates over subscribeShell.
       const wsShell = yield* openWs();
-      const shellQueue = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
-      yield* wsShell.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({
-        ...CLIENT_SHELL_SUBSCRIPTION,
-        afterSequence: decodedShell.snapshotSequence,
-        ...(decodedShell.projectIdentities !== undefined
-          ? { knownProjectIdentities: decodedShell.projectIdentities }
-          : {}),
-      }).pipe(
-        Stream.runForEach((item) => Queue.offer(shellQueue, item)),
-        Scope.provide(wsShell.scope),
-        Effect.forkIn(wsShell.scope),
+      const shellQueue = yield* subscribeToQueue(
+        wsShell,
+        wsShell.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({
+          ...CLIENT_SHELL_SUBSCRIPTION,
+          afterSequence: decodedShell.snapshotSequence,
+          ...(decodedShell.projectIdentities !== undefined
+            ? { knownProjectIdentities: decodedShell.projectIdentities }
+            : {}),
+        }),
       );
       yield* collectUntil(shellQueue, (item) => item.kind === "synchronized");
       yield* wsShell.recorder.awaitFlushed;
@@ -1973,29 +2090,24 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       );
 
       // Mobile path: socket cold open of the same folded finished thread.
-      const wsFolded = yield* openWs();
-      const foldedSocketItems = yield* wsFolded.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread](
-        {
-          ...CLIENT_THREAD_SUBSCRIPTION,
-          threadId: FOLDED_THREAD_ID,
-        },
-      ).pipe(
+      const { items: foldedSocketItems, totals: foldedSocketTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) =>
+          socket.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            ...CLIENT_THREAD_SUBSCRIPTION,
+            threadId: FOLDED_THREAD_ID,
+          }),
         Stream.takeUntil((item) => item.kind === "synchronized"),
-        Stream.runCollect,
-        Scope.provide(wsFolded.scope),
-        Effect.orDie,
       );
       assert.isTrue(foldedSocketItems.some((item) => item.kind === "snapshot"));
-      yield* wsFolded.recorder.awaitFlushed;
       scenarios.push(
         wsScenarioInput({
           bucket: "thread-open-paging",
           id: "thread-folded-socket-open",
           label: "WS folded finished thread cold open",
-          totals: wsFolded.recorder.totals(),
+          totals: foldedSocketTotals,
         }),
       );
-      yield* wsFolded.close;
 
       // Running long-turn thread cold open + older history page.
       const runningColdHttp = yield* httpGet(
@@ -2113,23 +2225,16 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       const liveMessageId = MessageId.make(`bench-live-msg-${mode}`);
       const liveAssistantId = TurnItemId.make(`bench-live-assistant-${mode}`);
       const liveCommandId = TurnItemId.make(`bench-live-cmd-${mode}`);
-      const liveRunRecord = {
-        id: liveRunId,
-        threadId: STREAM_THREAD_ID,
-        ordinal: 3,
-        providerInstanceId: liveProviderInstanceId,
-        modelSelection: { instanceId: liveProviderInstanceId, model: "gpt-5.4" },
-        providerThreadId: null,
-        userMessageId: liveUserMsgId,
-        rootNodeId: liveNodeId,
-        activeAttemptId: null,
-        status: "running" as const,
-        requestedAt: FIXED_TIME,
-        startedAt: FIXED_TIME,
-        completedAt: null,
-        checkpointId: null,
-        contextHandoffId: null,
-      };
+      const liveRunRecord = makeRunRecord(
+        liveRunId,
+        STREAM_THREAD_ID,
+        3,
+        liveProviderInstanceId,
+        { instanceId: liveProviderInstanceId, model: "gpt-5.4" },
+        liveUserMsgId,
+        liveNodeId,
+        FIXED_TIME,
+      );
       const liveCommon = (occurredAt: DateTime.Utc) => ({
         threadId: STREAM_THREAD_ID,
         runId: liveRunId,
@@ -2138,6 +2243,27 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         providerInstanceId: liveProviderInstanceId,
         occurredAt,
       });
+      const makeLiveItem =
+        (id: TurnItemId, ordinal: number, title: string | null) =>
+        (done: boolean, updatedAt: DateTime.Utc) =>
+          makeTurnItemBase(
+            id,
+            STREAM_THREAD_ID,
+            liveRunId,
+            liveNodeId,
+            liveProviderThreadId,
+            liveProviderTurnId,
+            null,
+            ordinal,
+            done ? "completed" : "running",
+            title,
+            FIXED_TIME,
+            done ? updatedAt : null,
+            updatedAt,
+          );
+      const reasoningItem = makeLiveItem(liveReasoningId, 100, "Reasoning");
+      const assistantItem = makeLiveItem(liveAssistantId, 101, null);
+      const commandItem = makeLiveItem(liveCommandId, 102, "Run test suite");
 
       yield* sink.write({
         events: [
@@ -2152,23 +2278,10 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             id: EventId.make(`bench-stream-r-create-${mode}`),
             type: "turn-item.updated",
             payload: {
-              id: liveReasoningId,
+              ...reasoningItem(false, FIXED_TIME),
               type: "reasoning",
-              threadId: STREAM_THREAD_ID,
-              runId: liveRunId,
-              nodeId: liveNodeId,
-              providerThreadId: liveProviderThreadId,
-              providerTurnId: liveProviderTurnId,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 100,
-              status: "running",
-              title: "Reasoning",
               text: "Analyzing transport framing and compression headroom.",
               streaming: true,
-              startedAt: FIXED_TIME,
-              completedAt: null,
-              updatedAt: FIXED_TIME,
             },
           },
         ],
@@ -2180,6 +2293,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       for (let chunk = 0; chunk < 25; chunk++) {
         reasoningText += ` Chunk ${chunk + 1}: checking repeated schema fields, RPC ack frames, and progressive delta growth across streaming items.`;
         const chunkAt = DateTime.makeUnsafe(DateTime.toEpochMillis(FIXED_TIME) + (chunk + 1) * 100);
+        const done = chunk === 24;
         const written = yield* sink.write({
           events: [
             {
@@ -2187,23 +2301,10 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
               id: EventId.make(`bench-stream-r-up-${mode}-${chunk}`),
               type: "turn-item.updated",
               payload: {
-                id: liveReasoningId,
+                ...reasoningItem(done, chunkAt),
                 type: "reasoning",
-                threadId: STREAM_THREAD_ID,
-                runId: liveRunId,
-                nodeId: liveNodeId,
-                providerThreadId: liveProviderThreadId,
-                providerTurnId: liveProviderTurnId,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 100,
-                status: chunk === 24 ? "completed" : "running",
-                title: "Reasoning",
                 text: reasoningText,
-                streaming: chunk !== 24,
-                startedAt: FIXED_TIME,
-                completedAt: chunk === 24 ? chunkAt : null,
-                updatedAt: chunkAt,
+                streaming: !done,
               },
             },
           ],
@@ -2220,44 +2321,28 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             ...liveCommon(FIXED_TIME),
             id: EventId.make(`bench-stream-a-msg-${mode}`),
             type: "message.updated",
-            payload: {
-              id: liveMessageId,
-              threadId: STREAM_THREAD_ID,
-              runId: liveRunId,
-              nodeId: liveNodeId,
-              role: "assistant",
-              text: assistantText,
-              attachments: [],
-              streaming: true,
-              createdAt: FIXED_TIME,
-              updatedAt: FIXED_TIME,
-              createdBy: "agent",
-              creationSource: "web",
-            },
+            payload: makeMessageRecord(
+              liveMessageId,
+              STREAM_THREAD_ID,
+              liveRunId,
+              liveNodeId,
+              "assistant",
+              assistantText,
+              true,
+              FIXED_TIME,
+              "agent",
+            ),
           },
           {
             ...liveCommon(FIXED_TIME),
             id: EventId.make(`bench-stream-a-create-${mode}`),
             type: "turn-item.updated",
             payload: {
-              id: liveAssistantId,
+              ...assistantItem(false, FIXED_TIME),
               type: "assistant_message",
-              threadId: STREAM_THREAD_ID,
-              runId: liveRunId,
-              nodeId: liveNodeId,
-              providerThreadId: liveProviderThreadId,
-              providerTurnId: liveProviderTurnId,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 101,
-              status: "running",
-              title: null,
               messageId: liveMessageId,
               text: assistantText,
               streaming: true,
-              startedAt: FIXED_TIME,
-              completedAt: null,
-              updatedAt: FIXED_TIME,
             },
           },
         ],
@@ -2272,6 +2357,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         const chunkAt = DateTime.makeUnsafe(
           DateTime.toEpochMillis(FIXED_TIME) + 3_000 + (chunk + 1) * 100,
         );
+        const done = chunk === 24;
         const written = yield* sink.write({
           events: [
             {
@@ -2279,24 +2365,11 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
               id: EventId.make(`bench-stream-a-up-${mode}-${chunk}`),
               type: "turn-item.updated",
               payload: {
-                id: liveAssistantId,
+                ...assistantItem(done, chunkAt),
                 type: "assistant_message",
-                threadId: STREAM_THREAD_ID,
-                runId: liveRunId,
-                nodeId: liveNodeId,
-                providerThreadId: liveProviderThreadId,
-                providerTurnId: liveProviderTurnId,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 101,
-                status: chunk === 24 ? "completed" : "running",
-                title: null,
                 messageId: liveMessageId,
                 text: assistantText,
-                streaming: chunk !== 24,
-                startedAt: FIXED_TIME,
-                completedAt: chunk === 24 ? chunkAt : null,
-                updatedAt: chunkAt,
+                streaming: !done,
               },
             },
           ],
@@ -2326,40 +2399,21 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             id: EventId.make(`bench-cmd-create-${mode}`),
             type: "turn-item.updated",
             payload: {
-              id: liveCommandId,
+              ...commandItem(false, FIXED_TIME),
               type: "command_execution",
-              threadId: STREAM_THREAD_ID,
-              runId: liveRunId,
-              nodeId: liveNodeId,
-              providerThreadId: liveProviderThreadId,
-              providerTurnId: liveProviderTurnId,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 102,
-              status: "running",
-              title: "Run test suite",
               input: "vp test run apps/server/integration",
               output: "",
-              startedAt: FIXED_TIME,
-              completedAt: null,
-              updatedAt: FIXED_TIME,
             },
           },
         ],
       });
       const wsCommand = yield* openWs();
-      const cmdFramesQueue = yield* Queue.unbounded<{
-        readonly kind: string;
-        readonly text: string;
-        readonly running: boolean;
-      }>();
-      yield* wsCommand.client[ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]({
-        threadId: STREAM_THREAD_ID,
-        itemId: liveCommandId,
-      }).pipe(
-        Stream.runForEach((frame) => Queue.offer(cmdFramesQueue, frame)),
-        Scope.provide(wsCommand.scope),
-        Effect.forkIn(wsCommand.scope),
+      const cmdFramesQueue = yield* subscribeToQueue(
+        wsCommand,
+        wsCommand.client[ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]({
+          threadId: STREAM_THREAD_ID,
+          itemId: liveCommandId,
+        }),
       );
       const initialCmdFrame = yield* Queue.take(cmdFramesQueue);
       assert.equal(initialCmdFrame.kind, "replace");
@@ -2390,24 +2444,11 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
             id: EventId.make(`bench-cmd-finish-${mode}`),
             type: "turn-item.updated",
             payload: {
-              id: liveCommandId,
+              ...commandItem(true, FIXED_TIME),
               type: "command_execution",
-              threadId: STREAM_THREAD_ID,
-              runId: liveRunId,
-              nodeId: liveNodeId,
-              providerThreadId: liveProviderThreadId,
-              providerTurnId: liveProviderTurnId,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 102,
-              status: "completed",
-              title: "Run test suite",
               input: "vp test run apps/server/integration",
               output: expectedBurstLines.join(""),
               exitCode: 0,
-              startedAt: FIXED_TIME,
-              completedAt: FIXED_TIME,
-              updatedAt: FIXED_TIME,
             },
           },
           {
@@ -2495,31 +2536,28 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         }),
       );
 
-      const wsIdleResume = yield* openWs();
-      const idleItems = yield* wsIdleResume.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
-        ...CLIENT_THREAD_SUBSCRIPTION,
-        threadId: FOLDED_THREAD_ID,
-        afterSequence: foldedSnapshot.snapshotSequence,
-      }).pipe(
+      const { items: idleItems, totals: idleTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) =>
+          socket.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            ...CLIENT_THREAD_SUBSCRIPTION,
+            threadId: FOLDED_THREAD_ID,
+            afterSequence: foldedSnapshot.snapshotSequence,
+          }),
         Stream.takeUntil((item) => item.kind === "synchronized"),
-        Stream.runCollect,
-        Scope.provide(wsIdleResume.scope),
-        Effect.orDie,
       );
       assert.deepEqual(
         idleItems.map((item) => item.kind),
         ["synchronized"],
       );
-      yield* wsIdleResume.recorder.awaitFlushed;
       scenarios.push(
         wsScenarioInput({
           bucket: "reconnect-resume",
           id: "resume-idle-thread",
           label: "WS idle thread resume",
-          totals: wsIdleResume.recorder.totals(),
+          totals: idleTotals,
         }),
       );
-      yield* wsIdleResume.close;
 
       const latestBeforeShortTurn = (yield* projectionStore.getThreadSnapshot(STREAM_THREAD_ID))
         .snapshotSequence;
@@ -2534,49 +2572,42 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
               : event.payload,
         })) as ReadonlyArray<OrchestrationV2DomainEvent>,
       });
-      const wsShortResume = yield* openWs();
-      const shortResumeItems = yield* wsShortResume.client[
-        ORCHESTRATION_V2_WS_METHODS.subscribeThread
-      ]({
-        ...CLIENT_THREAD_SUBSCRIPTION,
-        threadId: STREAM_THREAD_ID,
-        afterSequence: latestBeforeShortTurn,
-      }).pipe(
+      const { items: shortResumeItems, totals: shortResumeTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) =>
+          socket.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            ...CLIENT_THREAD_SUBSCRIPTION,
+            threadId: STREAM_THREAD_ID,
+            afterSequence: latestBeforeShortTurn,
+          }),
         Stream.takeUntil((item) => item.kind === "synchronized"),
-        Stream.runCollect,
-        Scope.provide(wsShortResume.scope),
-        Effect.orDie,
       );
       assert.isTrue(
         shortResumeItems.some(
           (item) => "sequence" in item && item.sequence === shortTurnStored.at(-1)!.sequence,
         ),
       );
-      yield* wsShortResume.recorder.awaitFlushed;
       scenarios.push(
         wsScenarioInput({
           bucket: "reconnect-resume",
           id: "resume-short-turn",
           label: "WS short turn replay resume",
-          totals: wsShortResume.recorder.totals(),
+          totals: shortResumeTotals,
         }),
       );
-      yield* wsShortResume.close;
 
       // ── Bucket 5: Terminal, VCS, Diff & SSE ───────────────────────────────────────────────
       // Real TerminalManager + OutputProtocol + Ws.layer terminalAttach burst + detach + re-attach.
       const wsTerm1 = yield* openWs();
-      const termQueue1 = yield* Queue.unbounded<TerminalAttachStreamEvent>();
-      yield* wsTerm1.client[WS_METHODS.terminalAttach]({
-        threadId: TERMINAL_THREAD_ID,
-        terminalId: "default",
-        cwd: terminalCwd,
-        cols: 120,
-        rows: 36,
-      }).pipe(
-        Stream.runForEach((event) => Queue.offer(termQueue1, event)),
-        Scope.provide(wsTerm1.scope),
-        Effect.forkIn(wsTerm1.scope),
+      const termQueue1 = yield* subscribeToQueue(
+        wsTerm1,
+        wsTerm1.client[WS_METHODS.terminalAttach]({
+          threadId: TERMINAL_THREAD_ID,
+          terminalId: "default",
+          cwd: terminalCwd,
+          cols: 120,
+          rows: 36,
+        }),
       );
       yield* collectUntil(termQueue1, (event) => event.type === "snapshot");
       const pty = ptyAdapter.processes[0];
@@ -2613,28 +2644,24 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
       yield* wsTerm1.close;
 
       // Re-attach on a fresh socket (measures full scrollback resend vs incremental attach).
-      const wsTerm2 = yield* openWs();
-      const reattachEvents = yield* wsTerm2.client[WS_METHODS.terminalAttach]({
-        threadId: TERMINAL_THREAD_ID,
-        terminalId: "default",
-        cwd: terminalCwd,
-        cols: 120,
-        rows: 36,
-        resume: true,
-      }).pipe(
+      const { items: reattachEvents, totals: reattachTotals } = yield* collectFreshWs(
+        openWs(),
+        (socket) =>
+          socket.client[WS_METHODS.terminalAttach]({
+            threadId: TERMINAL_THREAD_ID,
+            terminalId: "default",
+            cwd: terminalCwd,
+            cols: 120,
+            rows: 36,
+            resume: true,
+          }),
         Stream.takeUntil((event) => event.type === "snapshot"),
-        Stream.runCollect,
-        Scope.provide(wsTerm2.scope),
-        Effect.orDie,
       );
       const reattachSnap = reattachEvents.find((event) => event.type === "snapshot");
       assert.isDefined(reattachSnap);
       if (reattachSnap?.type === "snapshot") {
         assert.include(reattachSnap.snapshot.history, marker);
       }
-      yield* wsTerm2.recorder.awaitFlushed;
-      const reattachTotals = wsTerm2.recorder.totals();
-      yield* wsTerm2.close;
       scenarios.push(
         wsScenarioInput({
           bucket: "terminal-vcs-diff-sse",
@@ -2659,14 +2686,12 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
 
       // Real VcsStatusBroadcaster over real Ws.layer subscribeVcsStatus.
       const wsVcs = yield* openWs();
-      const vcsQueue = yield* Queue.unbounded<VcsStatusStreamEvent>();
-      yield* wsVcs.client[WS_METHODS.subscribeVcsStatus]({
-        cwd: BENCH_WORKSPACE_ROOT,
-        includeRemote: true,
-      }).pipe(
-        Stream.runForEach((event) => Queue.offer(vcsQueue, event)),
-        Scope.provide(wsVcs.scope),
-        Effect.forkIn(wsVcs.scope),
+      const vcsQueue = yield* subscribeToQueue(
+        wsVcs,
+        wsVcs.client[WS_METHODS.subscribeVcsStatus]({
+          cwd: BENCH_WORKSPACE_ROOT,
+          includeRemote: true,
+        }),
       );
       let sawLocal = false;
       let sawRemote = false;

@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
+import { normalizeProviderEnvironmentKeys } from "@cheche/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 export interface CodexHomeLayout {
@@ -37,6 +38,8 @@ const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.jso
 const ACCOUNT_MEMORY_DIRECTORIES = new Set(["memories", "memories_v2"]);
 // Codex writes originator-partitioned catalogs as models_cache.<originator>.json.
 const PARTITIONED_MODELS_CACHE_PATTERN = /^models_cache\.[^.]+\.json$/;
+// Windows SQLite derives WAL paths from the opened filename, even through a file symlink.
+const SQLITE_ENTRY_PATTERN = /\.sqlite(?:-wal|-shm|-journal)?$/iu;
 
 function isPrivateEntryName(entryName: string): boolean {
   return (
@@ -66,18 +69,64 @@ function resolveHomePath(path: Path.Path, home: string, value: string | undefine
   return path.resolve(expanded);
 }
 
-export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(function* (
+const CODEX_ENV_KEYS = new Set([
+  "CODEX_HOME",
+  "CODEX_SQLITE_HOME",
+  "CHECODE_CODEX_LAUNCH_ARGS",
+  "ACCESS_TOKEN",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+]);
+
+export function normalizeCodexEnvironment(
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+) {
+  return normalizeProviderEnvironmentKeys(environment, platform, CODEX_ENV_KEYS);
+}
+
+// An inherited home selects shared data. Only an explicit instance home opts out of isolation.
+type CodexHomeConfig = CodexSettings & { readonly inheritedHomePath?: string };
+
+export function codexHomeConfig(
   config: CodexSettings,
+  environment: NodeJS.ProcessEnv,
+): CodexHomeConfig {
+  const homePath = environment.CODEX_HOME;
+  return config.setupMode !== "managed" && !config.homePath.trim() && homePath?.trim()
+    ? { ...config, inheritedHomePath: homePath }
+    : config;
+}
+
+export function withCodexSqliteHome(
+  layout: CodexHomeLayout,
+  environment: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (layout.mode !== "authOverlay" || environment.CODEX_SQLITE_HOME?.trim()) return environment;
+  return { ...environment, CODEX_SQLITE_HOME: layout.sharedHomePath };
+}
+
+// Once resolved, the raw override must not replace the overlay's file-credential launch arguments.
+export function codexLaunchEnvironment(layout: CodexHomeLayout, environment: NodeJS.ProcessEnv) {
+  const resolved = withCodexSqliteHome(layout, environment);
+  if (layout.mode !== "authOverlay") return resolved;
+  const { CHECODE_CODEX_LAUNCH_ARGS: _override, ...rest } = resolved;
+  return { ...rest, CODEX_HOME: layout.effectiveHomePath };
+}
+
+export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(function* (
+  config: CodexHomeConfig,
 ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
-  const sharedHomePath = resolveHomePath(path, home, config.homePath);
+  const homePath = config.homePath.trim() ? config.homePath : config.inheritedHomePath;
+  const sharedHomePath = resolveHomePath(path, home, homePath);
   const shadowHomePath = config.shadowHomePath.trim();
   if (shadowHomePath.length === 0) {
     return {
       mode: "direct",
       sharedHomePath,
-      effectiveHomePath: config.homePath.trim().length > 0 ? sharedHomePath : undefined,
+      effectiveHomePath: homePath ? sharedHomePath : undefined,
       continuationKey: `codex:home:${sharedHomePath}`,
     };
   }
@@ -95,7 +144,7 @@ export const resolveCodexInstanceHomeLayout = Effect.fn("resolveCodexInstanceHom
   function* (
     stateDir: string,
     instanceId: ProviderInstanceId,
-    config: CodexSettings,
+    config: CodexHomeConfig,
   ): Effect.fn.Return<CodexHomeLayout, never, Path.Path> {
     const path = yield* Path.Path;
     const shadowHomePath =
@@ -141,7 +190,14 @@ export class CodexShadowHomeFileSystemError extends Schema.TaggedError<CodexShad
   "CodexShadowHomeFileSystemError",
   {
     ...CodexShadowHomeContext,
-    operation: Schema.Literals(["readLink", "makeDirectory", "readDirectory", "remove", "symlink"]),
+    operation: Schema.Literals([
+      "readLink",
+      "makeDirectory",
+      "readDirectory",
+      "remove",
+      "symlink",
+      "stat",
+    ]),
     path: Schema.String,
     targetPath: Schema.optional(Schema.String),
     entryName: Schema.optional(Schema.String),
@@ -190,7 +246,17 @@ export class CodexShadowHomePrivateEntrySymlinkError extends Schema.TaggedError<
   }
 }
 
+export class CodexShadowHomeWalConflictError extends Schema.TaggedError<CodexShadowHomeWalConflictError>()(
+  "CodexShadowHomeWalConflictError",
+  { ...CodexShadowHomeContext, path: Schema.String },
+) {
+  override get message(): string {
+    return `Cannot switch Codex databases while '${this.path}' contains uncheckpointed data. Close the SQLite writers and checkpoint the shadow database before retrying.`;
+  }
+}
+
 export const CodexShadowHomeError = Schema.Union([
+  CodexShadowHomeWalConflictError,
   CodexShadowHomeFileSystemError,
   CodexShadowHomePathConflictError,
   CodexShadowHomeEntryConflictError,
@@ -251,42 +317,59 @@ const readLinkState = Effect.fn("CodexHomeLayout.readLinkState")(function* (inpu
   );
 });
 
-const removePrivateSymlink = Effect.fn("CodexHomeLayout.removePrivateSymlink")(function* (input: {
+const obsoleteShadowLink = Effect.fn("CodexHomeLayout.obsoleteShadowLink")(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly sharedHomePath: string;
   readonly effectiveHomePath: string;
   readonly entryName: string;
-}): Effect.fn.Return<void, CodexShadowHomeError, Path.Path> {
+}): Effect.fn.Return<boolean, CodexShadowHomeError, Path.Path> {
   const path = yield* Path.Path;
   const privatePath = path.join(input.effectiveHomePath, input.entryName);
   const state = yield* readLinkState({
     ...input,
     linkPath: privatePath,
   });
-  if (state._tag === "Symlink") {
-    if (ACCOUNT_MEMORY_DIRECTORIES.has(input.entryName)) {
-      // Remove only a link left by the old shared-home layout. Keep custom storage paths.
-      const platform = yield* HostProcess.Platform;
-      const target = path.resolve(input.effectiveHomePath, state.target);
-      const shared = path.join(input.sharedHomePath, input.entryName);
-      if (normalizePathForCompare(target, platform) !== normalizePathForCompare(shared, platform)) {
-        return;
-      }
-    }
-    yield* input.fileSystem.remove(privatePath).pipe(
-      Effect.catchTags({
-        PlatformError: (cause) =>
+  if (state._tag !== "Symlink") return false;
+  if (
+    !ACCOUNT_MEMORY_DIRECTORIES.has(input.entryName) &&
+    !SQLITE_ENTRY_PATTERN.test(input.entryName)
+  ) {
+    return true;
+  }
+  const platform = yield* HostProcess.Platform;
+  const pointsToShared = (target: string, name: string) =>
+    normalizePathForCompare(path.resolve(input.effectiveHomePath, target), platform) ===
+    normalizePathForCompare(path.join(input.sharedHomePath, name), platform);
+  if (!pointsToShared(state.target, input.entryName)) return false;
+  if (/\.sqlite$/iu.test(input.entryName)) {
+    const wal = privatePath + "-wal";
+    const info = yield* input.fileSystem.stat(wal).pipe(
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+      Effect.mapError(
+        (cause) =>
           new CodexShadowHomeFileSystemError({
             sharedHomePath: input.sharedHomePath,
             effectiveHomePath: input.effectiveHomePath,
-            operation: "remove",
-            path: privatePath,
             entryName: input.entryName,
+            operation: "stat",
+            path: wal,
             cause,
           }),
-      }),
+      ),
     );
+    if (info && info.size > 0) {
+      const entryName = input.entryName + "-wal";
+      const link = yield* readLinkState({ ...input, entryName, linkPath: wal });
+      if (link._tag !== "Symlink" || !pointsToShared(link.target, entryName)) {
+        return yield* new CodexShadowHomeWalConflictError({
+          sharedHomePath: input.sharedHomePath,
+          effectiveHomePath: input.effectiveHomePath,
+          path: wal,
+        });
+      }
+    }
   }
+  return true;
 });
 
 const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (input: {
@@ -529,22 +612,40 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
   );
   const entries = new Set<string>(KNOWN_SHARED_DIRECTORIES);
   for (const entryName of sharedEntryNames) {
-    if (!isPrivateEntryName(entryName) && !SHADOW_LOCAL_ENTRY_NAMES.has(entryName)) {
+    if (
+      !isPrivateEntryName(entryName) &&
+      !SHADOW_LOCAL_ENTRY_NAMES.has(entryName) &&
+      !SQLITE_ENTRY_PATTERN.test(entryName)
+    ) {
       entries.add(entryName);
     }
   }
 
+  // Check the whole set before unlinking any database or sidecar.
+  const candidates = shadowEntryNames.filter(
+    (name) => (name !== "auth.json" && isPrivateEntryName(name)) || SQLITE_ENTRY_PATTERN.test(name),
+  );
+  const homes = { sharedHomePath: layout.sharedHomePath, effectiveHomePath };
+  const obsolete = yield* Effect.filter(candidates, (entryName) =>
+    obsoleteShadowLink({ fileSystem, ...homes, entryName }),
+  );
   yield* Effect.forEach(
-    shadowEntryNames,
-    (entryName) =>
-      entryName !== "auth.json" && isPrivateEntryName(entryName)
-        ? removePrivateSymlink({
-            fileSystem,
-            sharedHomePath: layout.sharedHomePath,
-            effectiveHomePath,
-            entryName,
-          })
-        : Effect.void,
+    obsolete,
+    (entryName) => {
+      const link = path.join(effectiveHomePath, entryName);
+      return fileSystem.remove(link).pipe(
+        Effect.mapError(
+          (cause) =>
+            new CodexShadowHomeFileSystemError({
+              ...homes,
+              operation: "remove",
+              path: link,
+              entryName,
+              cause,
+            }),
+        ),
+      );
+    },
     { discard: true },
   );
 

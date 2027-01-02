@@ -9,6 +9,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorAgentSdkProcessRunner from "./CursorAgentSdkProcessRunner.ts";
@@ -359,6 +360,45 @@ describe("CursorAgentSdkProcessRunner", () => {
           assert.include(protocolEvents, "interaction.update");
           assert.include(protocolEvents, "run.completed");
           assert.include(protocolEvents, "agent.close");
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "shares a worker only with the same checkout credentials and keeps credentials out of logs",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const scriptPath = yield* writeFakeWorker;
+          const logs: unknown[] = [];
+          let starts = 0;
+          const runner = yield* CursorAgentSdkProcessRunner.makeCursorAgentSdkProcessRunner({
+            resolveLaunch: Effect.succeed({
+              command: yield* HostProcess.ExecutablePath,
+              args: [scriptPath],
+              registerProcess: () => {
+                starts++;
+                return () => {};
+              },
+            }),
+            protocolLoggerFor: () => (event) => Effect.sync(() => void logs.push(event)),
+          });
+          const open = (index: number, token: string) =>
+            runner.open({
+              ...openInput,
+              threadId: ThreadId.make("thread-scope-" + index),
+              providerSessionId: ProviderSessionId.make("session-scope-" + index),
+              checkout: { environment: { GH_TOKEN: Redacted.make(token) } },
+            });
+          const a = yield* open(1, "work-test-token");
+          const b = yield* open(2, "work-test-token");
+          const c = yield* open(3, "other-test-token");
+          assert.equal(starts, 2);
+          assert.notInclude(JSON.stringify(logs), "-test-token");
+          yield* a.close;
+          yield* b.close;
+          assert.isTrue(c.isAlive?.());
+          yield* c.close;
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

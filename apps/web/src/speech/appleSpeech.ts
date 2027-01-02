@@ -1,8 +1,11 @@
 import { useSyncExternalStore } from "react";
 
+const EMPTY_PROBE_COOLDOWN_MS = 60_000;
 const emptyLocales: readonly string[] = [];
 let locales = emptyLocales;
 let probe: Promise<void> | undefined;
+let probedEmpty = false;
+let lastEmptyProbeAt = 0;
 const listeners = new Set<() => void>();
 
 export function readAppleSpeechLocales() {
@@ -24,22 +27,34 @@ export function resolveAppleSpeechLocale(
 }
 
 function probeLocales() {
-  if (locales.length === 0 && !probe && window.desktopBridge?.appleSpeech) {
-    probe = window.desktopBridge.appleSpeech
-      .supportedLocales()
-      .then((value) => {
-        if (value.length === 0) return;
-        locales = value;
-        listeners.forEach((notify) => notify());
-      })
-      .catch(() => {})
-      .finally(() => {
-        probe = undefined;
-      });
-  }
+  const appleSpeech = typeof window === "undefined" ? undefined : window.desktopBridge?.appleSpeech;
+  if (!appleSpeech || locales.length > 0 || probe) return;
+  if (probedEmpty && Date.now() - lastEmptyProbeAt < EMPTY_PROBE_COOLDOWN_MS) return;
+  probe = appleSpeech
+    .supportedLocales()
+    .then((value) => {
+      if (value.length === 0) {
+        probedEmpty = true;
+        lastEmptyProbeAt = Date.now();
+        return;
+      }
+      probedEmpty = false;
+      locales = value;
+      listeners.forEach((notify) => notify());
+    })
+    .catch(() => {
+      probedEmpty = true;
+      lastEmptyProbeAt = Date.now();
+    })
+    .finally(() => {
+      probe = undefined;
+    });
 }
 
 function subscribe(listener: () => void) {
+  if (typeof window === "undefined" || !window.desktopBridge?.appleSpeech) {
+    return () => {};
+  }
   if (listeners.size === 0) window.addEventListener("focus", probeLocales);
   listeners.add(listener);
   probeLocales();

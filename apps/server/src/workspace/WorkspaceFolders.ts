@@ -1,5 +1,7 @@
 import {
+  Che_PROJECT_FILE_NAME,
   PROJECT_TRACKED_FOLDERS_MAX,
+  trimAsciiWhitespace,
   type ProjectId,
   type ProjectTrackedFolder,
   type TaskFolder,
@@ -14,7 +16,6 @@ import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import { splitsSurrogatePair } from "@cheche/shared/assistantCitations";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { fromLenientJson } from "@cheche/shared/schemaJson";
-import { Che_PROJECT_FILE_NAME } from "@cheche/contracts";
 import { parseCheProjectFile } from "@cheche/shared/cheProjectFile";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,10 @@ import * as Schema from "effect/Schema";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  resolveGitCommonDirFromGitDir,
+  resolveGitDirInProcess,
+} from "../vcs/gitDirectoryFastPath.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 
@@ -79,6 +84,8 @@ export class WorkspaceFolders extends Context.Service<
 >()("che/workspace/WorkspaceFolders") {}
 
 const DETECTION_CONCURRENCY = 8;
+const GIT_COMMIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+const HAS_COMMITS_CACHE_CAPACITY = 512;
 // What `ProjectTrackedFolder.name` allows.
 const FOLDER_NAME_MAX = 128;
 const boundedName = (name: string) => {
@@ -636,6 +643,72 @@ const make = Effect.gen(function* () {
     ]);
   });
 
+  const hasCommitsCache = new Map<string, string>();
+  const rememberHasCommits = (gitDir: string, stamp: string) => {
+    hasCommitsCache.delete(gitDir);
+    hasCommitsCache.set(gitDir, stamp);
+    if (hasCommitsCache.size > HAS_COMMITS_CACHE_CAPACITY) {
+      hasCommitsCache.delete(hasCommitsCache.keys().next().value!);
+    }
+  };
+
+  // Resolves HEAD + loose ref in-process so listing repos avoids spawning Git in the common case.
+  const probeHasCommitsInProcess = Effect.fnUntraced(function* (folderPath: string) {
+    const miss = { resolved: undefined, gitDir: null, stamp: null } as const;
+    const resolved = yield* resolveGitDirInProcess(fileSystem, path, folderPath);
+    if (!resolved) return miss;
+    const { gitDir, gitDirInfo } = resolved;
+    const headPath = path.join(gitDir, "HEAD");
+    const headInfo = yield* fileSystem.stat(headPath).pipe(Effect.option);
+    if (Option.isNone(headInfo) || headInfo.value.type !== "File") {
+      hasCommitsCache.delete(gitDir);
+      return miss;
+    }
+    const stamp = [
+      gitDirInfo.dev,
+      Option.getOrElse(gitDirInfo.ino, () => -1),
+      headInfo.value.dev,
+      Option.getOrElse(headInfo.value.ino, () => -1),
+      headInfo.value.size,
+      Option.match(headInfo.value.mtime, { onNone: () => -1, onSome: (date) => date.getTime() }),
+    ].join(":");
+    const fallback = { resolved: undefined, gitDir, stamp } as const;
+    const hit = () => {
+      rememberHasCommits(gitDir, stamp);
+      return { resolved: true as const, gitDir, stamp };
+    };
+    if (hasCommitsCache.get(gitDir) === stamp) return hit();
+
+    const headContent = yield* fileSystem.readFileString(headPath).pipe(Effect.option);
+    if (Option.isNone(headContent)) return fallback;
+    const head = trimAsciiWhitespace(headContent.value);
+    if (GIT_COMMIT_OID_PATTERN.test(head)) return hit();
+    if (!head.startsWith("ref:")) return fallback;
+    const targetRef = trimAsciiWhitespace(head.slice(4));
+    if (
+      !targetRef.startsWith("refs/") ||
+      targetRef.includes("..") ||
+      targetRef.includes("\0") ||
+      targetRef.includes("\\") ||
+      targetRef === "refs/heads/.invalid" ||
+      targetRef.endsWith("/.invalid")
+    ) {
+      return fallback;
+    }
+    const commonDir = yield* resolveGitCommonDirFromGitDir(fileSystem, path, gitDir);
+    if (commonDir === undefined) return fallback;
+    const looseRefPath = path.resolve(commonDir, targetRef);
+    if (!isWithinRoot(path, looseRefPath, commonDir)) return fallback;
+    const looseRefContent = yield* readRegularFile(looseRefPath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.option,
+    );
+    return Option.isSome(looseRefContent) &&
+      GIT_COMMIT_OID_PATTERN.test(trimAsciiWhitespace(looseRefContent.value))
+      ? hit()
+      : fallback;
+  });
+
   const list: WorkspaceFolders["Service"]["list"] = Effect.fn("WorkspaceFolders.list")(
     function* (input) {
       const project = yield* readProject(input.projectId);
@@ -646,21 +719,28 @@ const make = Effect.gen(function* () {
           (folder) =>
             folder.state !== "git"
               ? Effect.succeed(folder)
-              : git
-                  .execute({
-                    operation: "WorkspaceFolders.list.hasCommits",
-                    cwd: folder.path,
-                    args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                    allowNonZeroExit: true,
-                  })
-                  .pipe(
-                    // With `--quiet`, an unresolved HEAD exits 1; a broken repository exits 128.
-                    Effect.map((result) =>
-                      result.exitCode === 1 ? { ...folder, hasCommits: false } : folder,
-                    ),
-                    // Unknown: leave it to the worktree plan, which checks again.
-                    Effect.orElseSucceed(() => folder),
-                  ),
+              : Effect.gen(function* () {
+                  const fast = yield* probeHasCommitsInProcess(folder.path);
+                  if (fast.resolved === true) return folder;
+                  return yield* git
+                    .execute({
+                      operation: "WorkspaceFolders.list.hasCommits",
+                      cwd: folder.path,
+                      args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                      allowNonZeroExit: true,
+                    })
+                    .pipe(
+                      // With `--quiet`, an unresolved HEAD exits 1; a broken repository exits 128.
+                      Effect.map((result) => {
+                        if (result.exitCode === 0 && fast.gitDir !== null && fast.stamp !== null) {
+                          rememberHasCommits(fast.gitDir, fast.stamp);
+                        }
+                        return result.exitCode === 1 ? { ...folder, hasCommits: false } : folder;
+                      }),
+                      // Unknown: leave it to the worktree plan, which checks again.
+                      Effect.orElseSucceed(() => folder),
+                    );
+                }),
           { concurrency: DETECTION_CONCURRENCY },
         ),
       };

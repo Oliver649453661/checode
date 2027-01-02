@@ -13,6 +13,7 @@ import {
   createProviderVersionAdvisory,
   homebrewOwnershipFromCommandPath,
   isNixStoreCommandPath,
+  makeCachedProviderMaintenanceResolution,
   makeManualOnlyProviderMaintenanceCapabilities,
   makeProviderMaintenanceCapabilities,
   normalizeCommandPath,
@@ -64,6 +65,7 @@ import {
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
+  type AntigravityProfile,
 } from "../antigravityAuthSupport.ts";
 import {
   antigravityModelOptions,
@@ -101,12 +103,14 @@ import {
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import {
+  mergeEnvironmentVariables,
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
 } from "@cheche/provider-core/server/instanceEnvironment";
 import { DeferringFailedCheck } from "@cheche/provider-core/server/managedProvider";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
+import { makeSingleFlight } from "../../singleFlight.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
@@ -419,8 +423,9 @@ export const AntigravityDriver: ProviderDriver<
       gcpLocation: settings.gcpLocation,
     };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
+    const hostEnvironment = yield* HostProcess.Environment;
     const processEnvironment = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment),
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     );
     const hostPlatform = yield* HostProcess.Platform;
     const userHome = resolveAntigravityUserHome(
@@ -530,7 +535,7 @@ export const AntigravityDriver: ProviderDriver<
       }
     });
     let activeObservation: AntigravityActiveObservation | undefined;
-    const resolveMaintenance = Effect.gen(function* () {
+    const resolveMaintenanceUncached = Effect.gen(function* () {
       const state = yield* managedRuntimeState;
       if (state === undefined) return manualAntigravityMaintenance;
       // Resolving can spawn PATH probes; a disabled instance must not launch `agy`.
@@ -562,6 +567,9 @@ export const AntigravityDriver: ProviderDriver<
       }
       return antigravityManagedMaintenanceCapabilities(state, updateManagedRuntime);
     });
+    const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
+      resolveMaintenanceUncached,
+    );
     const classifyModels = (draft: ServerProviderDraft) =>
       Effect.all([
         currentCatalog,
@@ -602,6 +610,38 @@ export const AntigravityDriver: ProviderDriver<
         }),
       );
 
+    const profilePrepSingleFlight = makeSingleFlight<
+      AntigravityProfile,
+      AcpErrors.AcpError | ProviderSetupError
+    >({ scope: driverScope });
+
+    // Coalesce concurrent identical profile preparations across parallel subagents on this instance.
+    const prepareProfileCoalesced = Effect.fn("AntigravityDriver.prepareProfile")(function* () {
+      return yield* profilePrepSingleFlight(
+        "profile",
+        prepareAntigravityProfile({
+          profileDirectory,
+          baseEnv: processEnvironment,
+          auth,
+          userHome,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError((cause) =>
+            isNodeRuntimeUnavailableError(cause.cause)
+              ? new ProviderSetupError({
+                  instanceId,
+                  operation: "start",
+                  detail: nodeRuntimeUnavailableMessage("Antigravity sign-in"),
+                  cause,
+                })
+              : cause,
+          ),
+        ),
+      );
+    });
+
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
@@ -632,26 +672,7 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
-      const profile = yield* prepareAntigravityProfile({
-        profileDirectory,
-        baseEnv: processEnvironment,
-        auth,
-        userHome,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.mapError((cause) =>
-          isNodeRuntimeUnavailableError(cause.cause)
-            ? new ProviderSetupError({
-                instanceId,
-                operation: "start",
-                detail: nodeRuntimeUnavailableMessage("Antigravity sign-in"),
-                cause,
-              })
-            : cause,
-        ),
-      );
+      const profile = yield* prepareProfileCoalesced();
       return {
         executable,
         spawn: buildAntigravityAcpSpawnInput({
@@ -729,7 +750,7 @@ export const AntigravityDriver: ProviderDriver<
         runtimeInput.cwd,
         threadEnvironment === undefined
           ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+          : mergeEnvironmentVariables(processEnvironment, threadEnvironment, hostPlatform),
       );
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
@@ -1065,7 +1086,11 @@ export const AntigravityDriver: ProviderDriver<
     const usage = yield* makeAntigravityUsageProbe({
       profileDirectory,
       authMethod: auth.authMethod,
-      environment: processEnvironment,
+      environment: mergeEnvironmentVariables(
+        processEnvironment,
+        AntigravityInstallation.antigravityProbeEnv,
+        hostPlatform,
+      ),
       executable: installation.acquire(settings.binaryPath, processEnvironment),
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -1274,7 +1299,10 @@ export const AntigravityDriver: ProviderDriver<
                   }),
               ),
             ),
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        sessionRetirement: provider.sessionRetirement,
+      },
       textGeneration,
       auth: authFlow.controller,
       invalidateCaches: installation.invalidateUpdateCheck,

@@ -23,7 +23,10 @@ import {
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import type { QueuedRunEdit } from "./queued-run-edit";
 import type { PendingThreadRequests } from "@cheche/client-runtime/state/thread-requests";
-import { sendApprovalFeedback } from "@cheche/client-runtime/state/thread-requests";
+import {
+  makeThreadRequestsResolvedAnnouncer,
+  sendApprovalFeedback,
+} from "@cheche/client-runtime/state/thread-requests";
 import { DateTime } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -42,6 +45,7 @@ const state = vi.hoisted(() => ({
   projection: null as OrchestrationV2ThreadProjection | null,
   pendingRequests: { approvals: [], userInputs: [] } as PendingThreadRequests,
   enqueue: vi.fn(async () => undefined),
+  suggestion: vi.fn(),
   queuedEdit: null as QueuedRunEdit | null,
   editQueuedRun: vi.fn(),
   freshPending: false,
@@ -58,6 +62,7 @@ const state = vi.hoisted(() => ({
   >,
   approve: vi.fn(),
   answer: vi.fn(),
+  dismiss: vi.fn(),
   feedback: vi.fn(),
   updateSettings: vi.fn(),
   question: {
@@ -80,6 +85,10 @@ const state = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("./orchestration", () => ({
+  orchestrationEnvironment: { v2: { promptSuggestion: state.suggestion } },
+}));
+vi.mock("./query", () => ({ useEnvironmentQuery: (data: unknown) => ({ data }) }));
 vi.mock("react", () => ({
   useCallback: <A>(callback: A) => callback,
   useEffect: () => {},
@@ -189,6 +198,7 @@ vi.mock("./threads", async () => {
     threadEnvironment: {
       respondToApproval: state.approve,
       respondToUserInput: state.answer,
+      dismissUserInput: state.dismiss,
       uploadFeedback: state.feedback,
       editQueuedRun: state.editQueuedRun,
     },
@@ -223,6 +233,7 @@ vi.mock("./use-composer-drafts", async () => {
     },
     updateComposerDraftSettings: state.updateSettings,
     ensureComposerDraftsLoaded: () => {},
+    flushComposerDrafts: async () => {},
     scheduleUnusedComposerAttachmentCleanup: () => {},
     appendComposerDraftAttachments: state.appendAttachments,
     appendComposerDraftText: vi.fn(),
@@ -297,6 +308,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   state.approve.mockResolvedValue(AsyncResult.success(undefined));
   state.answer.mockResolvedValue(AsyncResult.success(undefined));
+  state.dismiss.mockResolvedValue(AsyncResult.success(undefined));
   state.feedback.mockResolvedValue(AsyncResult.success({ feedbackId: "feedback" }));
 });
 
@@ -332,6 +344,24 @@ describe("mobile task permissions", () => {
     expect(state.clearDraft).not.toHaveBeenCalled();
     composer.onChangeDraftMessage("Edited locally");
     expect(state.draft.text).toBe("Edited locally");
+  });
+
+  it("only suggests the latest completed prompt when enabled", () => {
+    state.thread.latestRun = { runId: "run", status: "completed" };
+    state.suggestion.mockReturnValue({ runId: "run", text: "Next step" });
+    expect(useThreadComposerState(NO_SIDE_CHATS).promptSuggestion).toBeNull();
+    expect(state.suggestion).not.toHaveBeenCalled();
+    state.serverConfig = {
+      ...state.serverConfig!,
+      settings: { ...DEFAULT_SERVER_SETTINGS, promptSuggestionsEnabled: true },
+    };
+    expect(useThreadComposerState(NO_SIDE_CHATS).promptSuggestion).toBe("Next step");
+    expect(state.suggestion).toHaveBeenCalledWith({
+      environmentId: "secondary",
+      input: { threadId: "thread" },
+    });
+    state.thread.latestRun = { runId: "next", status: "completed" };
+    expect(useThreadComposerState(NO_SIDE_CHATS).promptSuggestion).toBeNull();
   });
 
   it("compacts a stale thread before sending unless kept or a fresh session is armed", async () => {
@@ -489,7 +519,7 @@ describe("mobile task permissions", () => {
     const restoring = useThreadComposerState({ startSideChat });
     const restoreOrder: string[] = [];
     state.mergeDraft.mockImplementationOnce(async (_key, content) => {
-      state.draft = { ...sent, text: "new text" };
+      state.draft = { ...sent, text: "new text", attachments: [] };
       await restoring.onSendMessage();
       restoreOrder.push(`merge ${content.text}`);
     });
@@ -632,6 +662,7 @@ describe("mobile task permissions", () => {
 
       useSelectedThreadRequests().onSelectUserInputOption(requestId, state.question, "TypeScript");
 
+      expect(state.draft.text).toBe(typed ? `Keep my draft\n\n${typed}` : "Keep my draft");
       expect(state.appendAttachments).toHaveBeenCalledWith(
         "secondary:thread",
         [image],
@@ -701,6 +732,39 @@ describe("mobile task permissions", () => {
       expect(answer).not.toHaveProperty("selectedOptionValues");
     },
   );
+
+  it("returns typed answers once when a dismissal resolves without answers", async () => {
+    state.grantedEnvironments.add("secondary");
+    const requestId = RuntimeRequestId.make("dismissed");
+    state.pendingRequests = {
+      approvals: [],
+      userInputs: [
+        {
+          requestId,
+          createdAt: "2026-09-05T00:00:00.000Z",
+          responseCapability: "live",
+          dismissible: true,
+          questions: [state.question],
+        },
+      ],
+    };
+    const announce = makeThreadRequestsResolvedAnnouncer(
+      EnvironmentId.make("secondary"),
+      ThreadId.make("thread"),
+    );
+    announce([{ id: requestId, status: "pending" }]);
+    useSelectedThreadRequests().onChangeUserInputCustomAnswer(
+      requestId,
+      state.question.id,
+      "Unsent",
+    );
+    await useSelectedThreadRequests().onDismissUserInput();
+    expect(state.dismiss).toHaveBeenCalledOnce();
+    expect(state.draft.text).toBe("Keep my draft");
+    announce([{ id: requestId, status: "resolved" }]);
+    announce([{ id: requestId, status: "resolved" }]);
+    expect(state.draft.text).toBe("Keep my draft\n\nUnsent");
+  });
 
   it("keeps answer drafts editable after revocation while blocking their submission", async () => {
     state.pendingRequests = {

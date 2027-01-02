@@ -54,6 +54,22 @@ export function highlightCodeToHast(
   return highlightedDocument(highlighter.codeToTokens(code, { lang: language, theme }));
 }
 
+const tokenizerCleanupRegistry =
+  typeof FinalizationRegistry !== "undefined"
+    ? new FinalizationRegistry<() => void>((cleanup) => {
+        cleanup();
+      })
+    : null;
+
+// Top-level factory prevents capturing the returned highlight handle in the cleanup closure.
+function createTokenizerCleanup(
+  tokenizer: ReturnType<DiffsHighlighter["createStreamTokenizer"]>,
+): () => void {
+  return () => {
+    tokenizer.dispose();
+  };
+}
+
 export function createIncrementalHighlightedDocument(
   highlighter: DiffsHighlighter,
   language: string,
@@ -62,17 +78,23 @@ export function createIncrementalHighlightedDocument(
   const options = { lang: language, theme };
   let shell: TokensResult | undefined;
   let tokenizer: ReturnType<DiffsHighlighter["createStreamTokenizer"]> | undefined;
+  let unregisterToken: object | undefined;
   let previous = "";
   const completedLines: ReturnType<typeof renderTokenLines> = [];
 
   function dispose() {
-    tokenizer?.dispose();
+    if (unregisterToken !== undefined) {
+      tokenizerCleanupRegistry?.unregister(unregisterToken);
+      unregisterToken = undefined;
+    }
+    const activeTokenizer = tokenizer;
     tokenizer = undefined;
     previous = "";
     completedLines.length = 0;
+    activeTokenizer?.dispose();
   }
 
-  return Object.assign(
+  const highlight = Object.assign(
     (code: string) => {
       // ANSI and partial CRLF sequences need the full-source normalization path.
       if (language === "ansi" || code.includes("\r")) {
@@ -82,7 +104,18 @@ export function createIncrementalHighlightedDocument(
       if (!code.startsWith(previous)) dispose();
       // Created on first use so an unknown language throws inside the caller's fallback.
       shell ??= highlighter.codeToTokens("", options);
-      tokenizer ??= highlighter.createStreamTokenizer(options);
+      if (tokenizer === undefined) {
+        const created = highlighter.createStreamTokenizer(options);
+        tokenizer = created;
+        if (tokenizerCleanupRegistry !== null) {
+          unregisterToken = {};
+          tokenizerCleanupRegistry.register(
+            highlight,
+            createTokenizerCleanup(created),
+            unregisterToken,
+          );
+        }
+      }
       const update = tokenizer.enqueue(code.slice(previous.length));
       if (update instanceof Promise) {
         dispose();
@@ -105,4 +138,6 @@ export function createIncrementalHighlightedDocument(
     },
     { dispose },
   );
+
+  return highlight;
 }

@@ -20,7 +20,6 @@ import {
   type GitPreparePullRequestThreadResult,
   type GitPullRequestRefInput,
   type VcsPullResult,
-  type VcsRemoveWorktreeInput,
   type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
@@ -31,6 +30,8 @@ import {
 } from "@cheche/contracts";
 
 import { trimAsciiWhitespace } from "@cheche/contracts";
+import { pathForRoot } from "@cheche/shared/NodePath";
+import { isPullRequestWorktreeLocalBranchName } from "./remoteRefs.ts";
 import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -103,7 +104,7 @@ export class GitWorkflowService extends Context.Service<
     readonly listLocalBranchNames: (cwd: string) => Effect.Effect<string[], GitCommandError>;
     readonly fetchRemote: (input: {
       readonly cwd: string;
-      readonly remoteName: string;
+      readonly remoteName?: string;
       readonly refName?: string;
     }) => Effect.Effect<void, GitCommandError>;
     readonly remoteExists: (input: {
@@ -141,9 +142,7 @@ export class GitWorkflowService extends Context.Service<
       cwd: string,
       remoteName: string,
     ) => Effect.Effect<string | null, GitCommandError>;
-    readonly removeWorktree: (
-      input: VcsRemoveWorktreeInput,
-    ) => Effect.Effect<void, GitCommandError>;
+    readonly removeWorktree: GitVcsDriver.GitVcsDriver["Service"]["removeWorktree"];
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
     }) => Effect.Effect<void, GitCommandError>;
@@ -302,6 +301,41 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
+  const readCurrentBranchInProcess = Effect.fnUntraced(function* (
+    cwd: string,
+    repository: VcsDriverRegistry.VcsDriverHandle["repository"],
+  ) {
+    const p = pathForRoot(repository.rootPath || cwd);
+    const dotGitPath =
+      repository.metadataPath !== null
+        ? p.resolve(cwd, repository.metadataPath)
+        : p.join(repository.rootPath, ".git");
+    const dotGitInfo = yield* fileSystem.stat(dotGitPath);
+    let gitDir: string;
+    if (dotGitInfo.type === "File") {
+      const gitFile = yield* fileSystem.readFileString(dotGitPath);
+      const match = /^gitdir:\s*(.+?)\r?$/m.exec(gitFile);
+      if (!match?.[1]) return undefined;
+      gitDir = p.resolve(p.dirname(dotGitPath), match[1].trim());
+    } else if (dotGitInfo.type === "Directory") {
+      gitDir = dotGitPath;
+    } else {
+      return undefined;
+    }
+    const head = trimAsciiWhitespace(yield* fileSystem.readFileString(p.join(gitDir, "HEAD")));
+    if (head.startsWith("ref:")) {
+      const targetRef = trimAsciiWhitespace(head.slice(4));
+      if (!targetRef || targetRef === "refs/heads/.invalid" || targetRef.endsWith("/.invalid")) {
+        return undefined;
+      }
+      return { branch: targetRef.replace(/^refs\/heads\//, "") || null };
+    }
+    if (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(head)) {
+      return { branch: null };
+    }
+    return undefined;
+  });
+
   const routeGitManager =
     <Input extends { readonly cwd: string }, Output>(
       operation: string,
@@ -376,8 +410,25 @@ export const make = Effect.gen(function* () {
     }),
     resolveCommit: git.resolveCommit,
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
-      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
+      const handle = yield* registry.detect({ cwd }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "GitWorkflowService.currentBranch",
+              cwd,
+              detail: "Failed to detect a VCS repository for this Git workflow.",
+              cause,
+            }),
+        ),
+      );
+      if (!handle) {
         return null;
+      }
+      const inProcess = yield* readCurrentBranchInProcess(cwd, handle.repository).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (inProcess !== undefined) {
+        return inProcess.branch;
       }
       const result = yield* git.execute({
         operation: "GitWorkflowService.currentBranch",
@@ -497,10 +548,17 @@ export const make = Effect.gen(function* () {
         Effect.andThen(git.listLocalBranchNames(cwd)),
       );
     }),
-    fetchRemote: Effect.fn("GitWorkflowService.fetchRemote")(function (input) {
-      return ensureGitCommand("GitWorkflowService.fetchRemote", input.cwd).pipe(
-        Effect.andThen(git.fetchRemote(input)),
-      );
+    fetchRemote: Effect.fn("GitWorkflowService.fetchRemote")(function* (input) {
+      yield* ensureGitCommand("GitWorkflowService.fetchRemote", input.cwd);
+      if (input.remoteName !== undefined)
+        return yield* git.fetchRemote({ ...input, remoteName: input.remoteName });
+      const branch = yield* git.readCurrentBranch(input.cwd);
+      const target =
+        branch && isPullRequestWorktreeLocalBranchName(branch)
+          ? yield* git.resolvePushTarget(input.cwd, { branch, hasUpstream: true })
+          : null;
+      const remoteName = target?.remoteName ?? (yield* git.resolvePrimaryRemoteName(input.cwd));
+      return yield* git.fetchRemote({ ...input, remoteName });
     }),
     remoteExists: Effect.fn("GitWorkflowService.remoteExists")(function (input) {
       return ensureGitCommand("GitWorkflowService.remoteExists", input.cwd).pipe(

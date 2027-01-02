@@ -31,27 +31,28 @@ const aggregate = (states: RelayAgentActivityState[]) =>
   makeAggregateState({ activeStates: states, terminalState: null, nowMs: 0 })!;
 
 describe("shared agent activity policy", () => {
-  it.each(["waiting_for_approval"] as const)(
-    "keeps an older %s ahead of five running rows",
-    (phase) => {
-      const running = Array.from({ length: 5 }, (_, i) => ({
-        ...state,
-        threadId: ThreadId.make(`running-${i}`),
-      }));
-      const waiting = { ...state, phase, updatedAt: "1969-12-31T23:59:00.000Z" };
-      const next = aggregate([...running, waiting]);
-      expect(next.activities[0]?.threadId).toBe(state.threadId);
-      expect(next.activeCount).toBe(6);
-      expect(next.activities).toHaveLength(5);
-      expect(
-        attentionTransitionRows({
-          previousAggregate: aggregate(running),
-          nextAggregate: next,
-          preferences,
-        }),
-      ).toMatchObject([{ threadId: state.threadId }]);
-    },
-  );
+  it("keeps an older waiting_for_approval ahead of five running rows", () => {
+    const running = Array.from({ length: 5 }, (_, i) => ({
+      ...state,
+      threadId: ThreadId.make(`running-${i}`),
+    }));
+    const waiting = {
+      ...state,
+      phase: "waiting_for_approval" as const,
+      updatedAt: "1969-12-31T23:59:00.000Z",
+    };
+    const next = aggregate([...running, waiting]);
+    expect(next.activities[0]?.threadId).toBe(state.threadId);
+    expect(next.activeCount).toBe(6);
+    expect(next.activities).toHaveLength(5);
+    expect(
+      attentionTransitionRows({
+        previousAggregate: aggregate(running),
+        nextAggregate: next,
+        preferences,
+      }),
+    ).toMatchObject([{ threadId: state.threadId }]);
+  });
 
   it("allows fresh unobserved completions for events, but not reconciliation or repeats", () => {
     const previousAggregate = aggregate([

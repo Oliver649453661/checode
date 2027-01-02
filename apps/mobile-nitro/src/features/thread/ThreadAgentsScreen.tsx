@@ -42,6 +42,7 @@ import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navi
 import { Text, View } from "nitro-ui-renderer";
 
 import { m as mNow, type MessageResolver, useMessages } from "../../i18n/messages.ts";
+import { useAppForeground, useIsFocused } from "../../lib/screenState.ts";
 import { useInspectorPane } from "../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
@@ -423,12 +424,20 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
   );
   const reach = useLinkedThreadReach(threadRef.environmentId, reachSubagents);
   const live = overview.liveCount > 0;
+  const focused = useIsFocused();
+  const foreground = useAppForeground();
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (!live) return;
+    if (!live || !focused || !foreground) return;
+    const immediate = setTimeout(() => {
+      setNowMs((prev) => (Date.now() - prev >= 1000 ? Date.now() : prev));
+    }, 0);
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [live]);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(timer);
+    };
+  }, [live, focused, foreground]);
 
   const open = (target: SubagentThreadTarget, title: string) => {
     if (target.linked !== undefined) {
@@ -562,14 +571,16 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
   );
 }
 
-/** Inline workflow cards rendered in the thread above the composer when workflows are active in the turn. */
+/** Cards above the composer for running workflows. The turn also lists finished ones, which would pile up over the chat. */
 export function ThreadInlineWorkflowCards(props: { readonly threadRef: ScopedThreadRef }) {
   const m = useMessages();
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const openInspectorPreview = useThreadInspectorPreviewOpener();
   const turn = useAtomValue(environmentThreadDetails.turnSubagentsAtom(props.threadRef));
-  const subagents = turn?.subagents ?? [];
   const workflowEntries = useMemo(() => {
+    const subagents = (turn?.subagents ?? []).filter(
+      (subagent) => subagent.workflow !== undefined && isActiveSubagentStatus(subagent.status),
+    );
     const groups = new Map(
       deriveWorkflowGroups(projectedSubagentsToRuntime(subagents), m).map((group) => [
         group.workflow.id,
@@ -580,7 +591,7 @@ export function ThreadInlineWorkflowCards(props: { readonly threadRef: ScopedThr
       const group = groups.get(subagent.id);
       return group === undefined ? [] : [{ subagent, group }];
     });
-  }, [m, subagents]);
+  }, [m, turn]);
 
   if (workflowEntries.length === 0) return null;
   return (

@@ -118,6 +118,9 @@ export function threadLinkContextReferences(
     record.contextId,
 ): { readonly text: string; readonly records: ReadonlyArray<ThreadContextRecord> } {
   const records = new Map<ComposerContextId, ThreadContextRecord>();
+  const copiedById = copied.length
+    ? new Map(copied.map((record) => [record.contextId, record]))
+    : null;
   const rewritten = replaceThreadLinks(text, (link, label) => {
     if (link.environmentId === null) return undefined;
     const candidates = threadLinkCandidates(link, link.environmentId);
@@ -136,13 +139,23 @@ export function threadLinkContextReferences(
         return known === undefined ? [] : [threadContextRecord(ref, known)];
       })[0] ??
       threadContextRecord(candidates[0]!, (label && threadLinkLabelText(label).trim()) || "Thread");
-    // Threads on two machines can share an id, as an imported provider session does.
-    const owner = `${found.environmentId}/${found.threadId}`;
+    // A URL can precede a copied chip with the same thread ID on another machine.
+    // Reserve the copied ID even before its link appears.
     let chipId = found.contextId;
     for (let attempt = 0; ; attempt += 1) {
-      const taken = records.get(chipId);
-      if (taken === undefined || `${taken.environmentId}/${taken.threadId}` === owner) break;
-      chipId = toKindScopedComposerContextId("thread", `${owner}/${attempt}`);
+      const taken = records.get(chipId) ?? copiedById?.get(chipId);
+      if (
+        taken === undefined ||
+        (taken.kind === "thread" &&
+          "threadId" in taken &&
+          taken.environmentId === found.environmentId &&
+          taken.threadId === found.threadId)
+      )
+        break;
+      chipId = toKindScopedComposerContextId(
+        "thread",
+        `${found.environmentId}/${found.threadId}/${attempt}`,
+      );
     }
     const record = chipId === found.contextId ? found : { ...found, contextId: chipId };
     const contextId = accept(record);
@@ -180,19 +193,36 @@ const FENCE_CLOSER = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
 // Parsed rather than matched: a fence ends with its list item or blockquote, and a four-space
 // indent is not one. Context extraction counts only closed fences: chips are appended at the end
 // of the prompt, and an unclosed fence above them would run to the end and silently drop their
-// context. Completion (`unclosed`) also treats a fence still being typed as code.
-function codeRanges(markdown: string, inline = false, unclosed = false) {
-  const ranges: Array<{ start: number; end: number }> = [];
-  if (!markdown.includes(inline ? "`" : "```") && !markdown.includes("~~~")) return ranges;
+// context. Completion also treats a fence still being typed as code.
+function codeRanges(
+  markdown: string,
+  mode: "fences" | "inline" | "completion" | "display" = "fences",
+) {
+  const ranges: Array<{ start: number; end: number; inline?: true }> = [];
+  const inline = mode !== "fences";
+  if (mode !== "display" && !markdown.includes(inline ? "`" : "```") && !markdown.includes("~~~"))
+    return ranges;
   // Remark omits the leading BOM from its offsets.
   const sourceOffset = markdown.startsWith("\uFEFF") ? 1 : 0;
   const visit = (node: Nodes) => {
-    if (node.type === "code" || (inline && node.type === "inlineCode")) {
+    if (
+      node.type === "code" ||
+      (inline && node.type === "inlineCode") ||
+      (mode === "display" &&
+        (node.type === "link" ||
+          node.type === "linkReference" ||
+          node.type === "image" ||
+          node.type === "imageReference"))
+    ) {
       const position = node.position;
       if (position?.start.offset === undefined || position.end.offset === undefined) return;
       const start = position.start.offset + sourceOffset;
       const end = position.end.offset + sourceOffset;
-      if (node.type === "inlineCode") {
+      if (node.type === "inlineCode" && mode === "inline") {
+        ranges.push({ start, end, inline: true });
+        return;
+      }
+      if (node.type !== "code" || mode === "display") {
         ranges.push({ start, end });
         return;
       }
@@ -211,7 +241,7 @@ function codeRanges(markdown: string, inline = false, unclosed = false) {
         valueLines + 2 <= sourceLines
       ) {
         ranges.push({ start, end });
-      } else if (unclosed && opener !== undefined) {
+      } else if (mode === "completion" && opener !== undefined) {
         // Include the end offset: the caret sits there while typing in the fence.
         ranges.push({ start, end: end + 1 });
       }
@@ -223,23 +253,23 @@ function codeRanges(markdown: string, inline = false, unclosed = false) {
   return ranges;
 }
 
-/** Completion stays out of Markdown code, as the web editor's code check does for its rich text. */
-export function isInsideMarkdownCode(markdown: string, cursor: number): boolean {
-  return codeRanges(markdown, true, true).some(({ start, end }) => start < cursor && cursor < end);
+export function markdownLinkExclusionRanges(markdown: string) {
+  return codeRanges(markdown, "display");
 }
 
-export function collectComposerContextReferences(
-  text: string,
-): ComposerContextReferenceOccurrence[] {
+/** Completion stays out of Markdown code, as the web editor's code check does for its rich text. */
+export function isInsideMarkdownCode(markdown: string, cursor: number): boolean {
+  return codeRanges(markdown, "completion").some(
+    ({ start, end }) => start < cursor && cursor < end,
+  );
+}
+
+function contextCandidates(text: string): ComposerContextReferenceOccurrence[] {
   const occurrences: ComposerContextReferenceOccurrence[] = [];
   if (!text.includes("](che-context:")) return occurrences;
-  const fences = codeRanges(text);
-  let fenceIndex = 0;
   for (const match of text.matchAll(CONTEXT_LINK)) {
     const start = match.index;
     const end = start + match[0].length;
-    while (fenceIndex < fences.length && fences[fenceIndex]!.end <= start) fenceIndex += 1;
-    if (fences[fenceIndex] !== undefined && end > fences[fenceIndex]!.start) continue;
     const parsed = parseComposerContextHref(match[3]!);
     if (!parsed) continue;
     occurrences.push({
@@ -252,6 +282,38 @@ export function collectComposerContextReferences(
     });
   }
   return occurrences;
+}
+
+function outsideCodeExamples(
+  text: string,
+  candidates: ComposerContextReferenceOccurrence[],
+  records?: ReadonlyMap<ComposerContextId, ComposerContextRecord | undefined>,
+): ComposerContextReferenceOccurrence[] {
+  if (candidates.length === 0) return candidates;
+  // Only unbound links enclosed in backticks can be inline examples. Fences exclude all links.
+  const firstTick = records ? text.indexOf("`") : -1;
+  const lastTick = firstTick < 0 ? -1 : text.lastIndexOf("`");
+  const checkInline =
+    lastTick > firstTick &&
+    candidates.some(
+      (ref) => firstTick < ref.start && ref.end <= lastTick && !records?.has(ref.contextId),
+    );
+  const ranges = codeRanges(text, checkInline ? "inline" : "fences");
+  if (ranges.length === 0) return candidates;
+  let index = 0;
+  return candidates.filter(({ start, end, contextId }) => {
+    while (index < ranges.length && ranges[index]!.end <= start) index++;
+    const code = ranges[index];
+    if (!code || code.start >= end) return true;
+    if (!code.inline) return false;
+    return code.start > start || code.end < end || records?.has(contextId) === true;
+  });
+}
+
+export function collectComposerContextReferences(
+  text: string,
+): ComposerContextReferenceOccurrence[] {
+  return outsideCodeExamples(text, contextCandidates(text));
 }
 
 export const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
@@ -285,7 +347,7 @@ export function isImageReferencesOnly(text: string): boolean {
   return (
     references.length > 0 &&
     references.every((reference) => reference.kind === "image") &&
-    replaceComposerContextReferences(text, () => "").trim() === ""
+    replaceOccurrences(text, references, () => "").trim() === ""
   );
 }
 
@@ -293,9 +355,17 @@ export function replaceComposerContextReferences(
   text: string,
   replace: (occurrence: ComposerContextReferenceOccurrence) => string,
 ): string {
+  return replaceOccurrences(text, collectComposerContextReferences(text), replace);
+}
+
+function replaceOccurrences(
+  text: string,
+  occurrences: ReadonlyArray<ComposerContextReferenceOccurrence>,
+  replace: (occurrence: ComposerContextReferenceOccurrence) => string,
+): string {
   let result = "";
   let cursor = 0;
-  for (const occurrence of collectComposerContextReferences(text)) {
+  for (const occurrence of occurrences) {
     result += text.slice(cursor, occurrence.start) + replace(occurrence);
     cursor = occurrence.end;
   }
@@ -474,31 +544,26 @@ export function projectComposerContextForProvider(input: {
   text: string;
   records: ReadonlyArray<ComposerContextRecord>;
 }): string {
-  const occurrences = collectComposerContextReferences(input.text);
-  if (occurrences.length === 0) return expandAssistantCitationsForProvider(input.text);
+  const candidates = contextCandidates(input.text);
+  if (candidates.length === 0) return expandAssistantCitationsForProvider(input.text);
   const recordsById = new Map<ComposerContextId, ComposerContextRecord | undefined>();
   for (const record of input.records) {
     recordsById.set(record.contextId, recordsById.has(record.contextId) ? undefined : record);
   }
-  // Drafts keep a chip the user wrapped in backticks; only an unbound link there is an example.
-  const inline = codeRanges(input.text, true);
-  const isExample = ({ contextId, start, end }: ComposerContextReferenceOccurrence) =>
-    !recordsById.has(contextId) && inline.some((code) => code.start <= start && end <= code.end);
+  const occurrences = outsideCodeExamples(input.text, candidates, recordsById);
   const body = expandAssistantCitationsForProvider(
-    replaceComposerContextReferences(input.text, (occurrence) =>
-      isExample(occurrence)
-        ? occurrence.source
-        : formatComposerContextProviderMarker(
-            recordsById.get(occurrence.contextId)?.kind ?? occurrence.kind,
-            occurrence.label,
-            occurrence.contextId,
-          ),
+    replaceOccurrences(input.text, occurrences, (occurrence) =>
+      formatComposerContextProviderMarker(
+        recordsById.get(occurrence.contextId)?.kind ?? occurrence.kind,
+        occurrence.label,
+        occurrence.contextId,
+      ),
     ),
   );
   const seen = new Set<ComposerContextId>();
   const entries: string[] = [];
   for (const occurrence of occurrences) {
-    if (seen.has(occurrence.contextId) || isExample(occurrence)) continue;
+    if (seen.has(occurrence.contextId)) continue;
     seen.add(occurrence.contextId);
     const record = recordsById.get(occurrence.contextId);
     const entry = formatEnvelopeEntry(

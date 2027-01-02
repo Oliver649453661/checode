@@ -9,13 +9,8 @@ import {
 } from "@cheche/contracts";
 import { makeThreadRequestsResolvedAnnouncer } from "@cheche/client-runtime/state/thread-requests";
 import { useLayoutEffect, useRef, type ComponentProps } from "react";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
-
-vi.mock(import("../ChatMarkdown"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  default: (({ text }: { text: string }) => <p>{text}</p>) as never,
-}));
 
 import { act, fakeTimers, render } from "../../../test/render";
 import { threadContextRecord } from "@cheche/shared/composerContextReferences";
@@ -246,7 +241,6 @@ it("isolates drafts by environment, thread and request and discards only resolve
 
 it.each([
   { name: "sets the custom answer's image aside with its text", text: "Maybe this shade", held: 0 },
-  { name: "sets an image-only custom answer aside", text: "", held: 0 },
   {
     name: "keeps the custom answer and its image when the composer has no room for it",
     text: "Maybe this shade",

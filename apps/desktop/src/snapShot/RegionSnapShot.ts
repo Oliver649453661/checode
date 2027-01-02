@@ -55,7 +55,7 @@ export type RegionSnapShotProcess = {
   readonly close: () => void;
 };
 
-export function startRegionSnapShotProcess(
+function startRegionSnapShotProcess(
   workerPath: string,
   fork: (workerPath: string) => RegionSnapShotChild = forkRegionSnapShotChild,
 ): RegionSnapShotProcess {
@@ -112,7 +112,11 @@ export function startRegionSnapShotProcess(
       try {
         await ready.promise;
         if (settled) return await result.promise;
-        child.send({ region });
+        try {
+          child.send({ region });
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error("Windows window capture failed."));
+        }
         return await result.promise;
       } finally {
         clearTimeout(timeout);

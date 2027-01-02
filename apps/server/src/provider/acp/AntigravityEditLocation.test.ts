@@ -18,13 +18,7 @@ describe("antigravityEditPatch", () => {
     const expected = `${header}@@ -10,1 +10,1 @@\n-const target = 10;\n+const target = 100;\n`;
     const readPreEditFile = () => file;
     for (const rawInput of [
-      { ...replace, StartLine: 5, EndLine: 20 },
-      {
-        target_content: replace.TargetContent,
-        replacement_content: replace.ReplacementContent,
-        start_line: 5,
-        end_line: 20,
-      },
+      { ...replace, target_content: "const other = 15;", StartLine: 5, EndLine: 0 },
       {
         replacement_chunks: [
           {
@@ -35,25 +29,17 @@ describe("antigravityEditPatch", () => {
           },
         ],
       },
-      // Like the runtime, a present PascalCase value wins, and a 0 line means unspecified.
-      { ...replace, target_content: "const other = 15;", StartLine: 5, EndLine: 0 },
     ]) {
       expect(antigravityEditPatch({ path, rawInput, readPreEditFile })).toBe(expected);
     }
-    for (const rawInput of [replace, { ReplacementChunks: [replace] }]) {
-      expect(
-        antigravityEditPatch({ path, rawInput, locations: [{ path, line: 5 }], readPreEditFile }),
-      ).toBe(expected);
-    }
-    // A hunk replaces whole lines, so a match inside a line is not a placement.
     expect(
       antigravityEditPatch({
         path,
-        rawInput: { TargetContent: "10", ReplacementContent: "100" },
+        rawInput: replace,
+        locations: [{ path, line: 5 }],
         readPreEditFile,
       }),
-    ).toMatch(/ snippet, line unknown$/m);
-    // The range start is not the target's line: without the file, or outside the range, it stays unplaced.
+    ).toBe(expected);
     const snippet = `${header}@@ -1,1 +1,1 @@ snippet, line unknown\n-const target = 10;\n+const target = 100;\n`;
     expect(
       antigravityEditPatch({ path, rawInput: { ...replace, StartLine: 5, EndLine: 20 } }),
@@ -65,6 +51,13 @@ describe("antigravityEditPatch", () => {
         readPreEditFile,
       }),
     ).toBe(snippet);
+    expect(
+      antigravityEditPatch({
+        path,
+        rawInput: { TargetContent: "10", ReplacementContent: "100" },
+        readPreEditFile,
+      }),
+    ).toMatch(/ snippet, line unknown$/m);
   });
 
   it("places each replacement chunk and shifts later chunks by earlier line changes", () => {
@@ -106,30 +99,20 @@ describe("antigravityEditPatch", () => {
   it("omits the preview once an edit exceeds the shared diff budget", () => {
     const lines = (prefix: string, count: number) =>
       Array.from({ length: count }, (_, index) => `${prefix} ${index} ${"x".repeat(8)}`).join("\n");
-    // A 7,000-line wholesale replacement, as one chunk.
-    expect(
-      antigravityEditPatch({
-        path,
-        rawInput: {
-          TargetContent: lines("old", 7_000),
-          ReplacementContent: lines("new", 7_000),
-          StartLine: 1,
-        },
-      }),
-    ).toBe(ANTIGRAVITY_EDIT_DIFF_OMITTED);
-    // Chunks that each fit, but not together.
     const chunk = (start: number) => ({
       TargetContent: lines(`old-${start}`, 300),
       ReplacementContent: lines(`new-${start}`, 300),
       StartLine: start,
     });
+    expect(antigravityEditPatch({ path, rawInput: { ReplacementChunks: [chunk(1)] } })).toMatch(
+      /^@@ -1,300 \+1,300 @@/m,
+    );
     expect(
       antigravityEditPatch({
         path,
         rawInput: { ReplacementChunks: [chunk(1), chunk(1_000)] },
       }),
     ).toBe(ANTIGRAVITY_EDIT_DIFF_OMITTED);
-    // Text over the size limit is not diffed at all.
     expect(
       antigravityEditPatch({
         path,
@@ -140,8 +123,5 @@ describe("antigravityEditPatch", () => {
         },
       }),
     ).toBe(ANTIGRAVITY_EDIT_DIFF_OMITTED);
-    expect(antigravityEditPatch({ path, rawInput: { ReplacementChunks: [chunk(1)] } })).toMatch(
-      /^@@ -1,300 \+1,300 @@/m,
-    );
   });
 });

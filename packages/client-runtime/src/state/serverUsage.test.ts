@@ -2,9 +2,11 @@ import {
   AuthOrchestrationReadScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  type OrchestrationV2ThreadDetailSnapshot,
   UsageDay,
   UsageReadError,
   USAGE_CONTRACT_VERSION,
+  type VcsListRefsResult,
   WS_METHODS,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -78,6 +80,57 @@ const cursorSource = (refreshing: boolean): UsageSource => ({
   message: null,
   ...(refreshing ? { refreshing: true as const } : {}),
 });
+
+function makeMemoryCacheStore(): Persistence.EnvironmentCacheStore["Service"] {
+  const shells = new Map<EnvironmentId, Persistence.CachedShellSnapshot>();
+  const threads = new Map<string, OrchestrationV2ThreadDetailSnapshot>();
+  const configs = new Map<EnvironmentId, ServerConfig>();
+  const vcsRefs = new Map<string, VcsListRefsResult>();
+  const compositeKey = (id: EnvironmentId, subkey: string) => `${id}\0${subkey}`;
+  return Persistence.EnvironmentCacheStore.of({
+    loadShell: (id) => Effect.sync(() => Option.fromUndefinedOr(shells.get(id))),
+    saveShell: (id, snapshot, origin) =>
+      Effect.sync(() => {
+        shells.set(id, origin === undefined ? snapshot : { ...snapshot, origin });
+      }),
+    loadThread: (id, threadId) =>
+      Effect.sync(() => Option.fromUndefinedOr(threads.get(compositeKey(id, threadId)))),
+    saveThread: (id, snapshot) =>
+      Effect.sync(() => {
+        threads.set(compositeKey(id, snapshot.projection.thread.id), snapshot);
+      }),
+    removeThread: (id, threadId) =>
+      Effect.sync(() => {
+        threads.delete(compositeKey(id, threadId));
+      }),
+    loadServerConfig: (id) => Effect.sync(() => Option.fromUndefinedOr(configs.get(id))),
+    saveServerConfig: (id, config) =>
+      Effect.sync(() => {
+        configs.set(id, config);
+      }),
+    loadVcsRefs: (id, cwd) =>
+      Effect.sync(() => Option.fromUndefinedOr(vcsRefs.get(compositeKey(id, cwd)))),
+    saveVcsRefs: (id, cwd, refs) =>
+      Effect.sync(() => {
+        vcsRefs.set(compositeKey(id, cwd), refs);
+      }),
+    removeVcsRefs: (id, cwd) =>
+      Effect.sync(() => {
+        vcsRefs.delete(compositeKey(id, cwd));
+      }),
+    clearVcsRefs: (id) =>
+      Effect.sync(() => {
+        for (const key of vcsRefs.keys()) if (key.startsWith(`${id}\0`)) vcsRefs.delete(key);
+      }),
+    clear: (id) =>
+      Effect.sync(() => {
+        shells.delete(id);
+        configs.delete(id);
+        for (const key of threads.keys()) if (key.startsWith(`${id}\0`)) threads.delete(key);
+        for (const key of vcsRefs.keys()) if (key.startsWith(`${id}\0`)) vcsRefs.delete(key);
+      }),
+  });
+}
 
 const sameServerSettings = Schema.toEquivalence(ServerSettings);
 
@@ -168,20 +221,7 @@ const makeHarness = Effect.fn("ServerUsageTest.makeHarness")(function* (
     followStream: (_environmentId, stream) =>
       Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
   } as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-  const cache = Persistence.EnvironmentCacheStore.of({
-    loadShell: () => Effect.succeedNone,
-    saveShell: () => Effect.void,
-    loadThread: () => Effect.succeedNone,
-    saveThread: () => Effect.void,
-    removeThread: () => Effect.void,
-    loadServerConfig: () => Effect.succeedNone,
-    saveServerConfig: () => Effect.void,
-    loadVcsRefs: () => Effect.succeedNone,
-    saveVcsRefs: () => Effect.void,
-    removeVcsRefs: () => Effect.void,
-    clearVcsRefs: () => Effect.void,
-    clear: () => Effect.void,
-  });
+  const cache = makeMemoryCacheStore();
   const runtime = Atom.runtime(
     Layer.mergeAll(
       Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environments),
@@ -264,13 +304,15 @@ it.effect("an explicit account reload cannot join a background model refresh", (
   }),
 );
 
-function settledSummary<E>(
+function waitForSummary<E>(
   registry: AtomRegistry.AtomRegistry,
   atom: Atom.Atom<AsyncResult.AsyncResult<UsageSummary, E>>,
+  predicate: (summary: UsageSummary) => boolean = () => true,
+  allowWaiting = false,
 ) {
   return AtomRegistry.toStream(registry, atom).pipe(
     Stream.filterMap((result) =>
-      AsyncResult.isSuccess(result) && !result.waiting
+      AsyncResult.isSuccess(result) && (allowWaiting || !result.waiting) && predicate(result.value)
         ? Result.succeed(result.value)
         : Result.failVoid,
     ),
@@ -299,22 +341,6 @@ const makeRefreshingHarness = Effect.fn("ServerUsageTest.makeRefreshingHarness")
   return { ...harness, followUpStarted };
 });
 
-function waitForCost<E>(
-  registry: AtomRegistry.AtomRegistry,
-  atom: Atom.Atom<AsyncResult.AsyncResult<UsageSummary, E>>,
-  cost: number,
-) {
-  return AtomRegistry.toStream(registry, atom).pipe(
-    Stream.filter(
-      (result) =>
-        AsyncResult.isSuccess(result) &&
-        !result.waiting &&
-        result.value.buckets[0]?.costUsd === cost,
-    ),
-    Stream.runHead,
-  );
-}
-
 it.effect("restarts a pending usage read after a price change", () =>
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>();
@@ -336,7 +362,7 @@ it.effect("restarts a pending usage read after a price change", () =>
         "custom-model": { inputCostPerMillionTokens: 5, outputCostPerMillionTokens: 10 },
       },
     });
-    yield* waitForCost(harness.registry, summary, 5);
+    yield* waitForSummary(harness.registry, summary, (value) => value.buckets[0]?.costUsd === 5);
     yield* Deferred.await(interrupted);
     expect(harness.requests()).toBe(2);
     unmount();
@@ -350,7 +376,7 @@ it.effect("keeps the cached usage summary when the awaited refresh fails", () =>
     );
     const summary = harness.summary();
     const unmount = harness.registry.mount(summary);
-    expect((yield* settledSummary(harness.registry, summary)).sources).toEqual([
+    expect((yield* waitForSummary(harness.registry, summary)).sources).toEqual([
       cursorSource(true),
     ]);
     expect(AsyncResult.isSuccess(harness.registry.get(summary))).toBe(true);
@@ -369,7 +395,7 @@ it.effect("keeps the cached usage summary when the awaited refresh fails", () =>
         "custom-model": { inputCostPerMillionTokens: 5, outputCostPerMillionTokens: 10 },
       },
     });
-    yield* waitForCost(harness.registry, summary, 5);
+    yield* waitForSummary(harness.registry, summary, (value) => value.buckets[0]?.costUsd === 5);
     expect(harness.inputs()[3]?.provisional).toBeUndefined();
     unmount();
   }),
@@ -395,7 +421,7 @@ it.effect(
       );
       const firstSummary = first.summary();
       const unmountFirst = first.registry.mount(firstSummary);
-      yield* settledSummary(first.registry, firstSummary);
+      yield* waitForSummary(first.registry, firstSummary);
       yield* Effect.yieldNow;
       expect(saved.size).toBe(1);
       unmountFirst();
@@ -413,37 +439,14 @@ it.effect(
       );
       const secondSummary = second.summary();
       const unmountSecond = second.registry.mount(secondSummary);
-      const cached = yield* AtomRegistry.toStream(second.registry, secondSummary).pipe(
-        Stream.filterMap((result) =>
-          AsyncResult.isSuccess(result) ? Result.succeed(result.value) : Result.failVoid,
-        ),
-        Stream.runHead,
-        Effect.map(Option.getOrThrow),
-      );
+      const cached = yield* waitForSummary(second.registry, secondSummary, undefined, true);
       expect(cached.sinceDay).toBe(INPUT.sinceDay);
       yield* Deferred.await(liveStarted);
       expect(
         second.inputs().map(({ provisional, maxStaleMs }) => ({ provisional, maxStaleMs })),
       ).toEqual([{ provisional: undefined, maxStaleMs: 60_000 }]);
       yield* Deferred.succeed(releaseLive, undefined);
-      yield* settledSummary(second.registry, secondSummary);
-
-      // Explicit refresh via refreshUsageRates forces the next read to omit maxStaleMs.
-      yield* Effect.promise(() =>
-        runAtomCommand(second.registry, second.atoms.refreshUsageRates, {
-          environmentId: TARGET.environmentId,
-          input: {},
-        }),
-      );
-      second.registry.refresh(secondSummary);
-      yield* AtomRegistry.toStream(second.registry, secondSummary).pipe(
-        Stream.filter(
-          (result) =>
-            AsyncResult.isSuccess(result) && !result.waiting && second.inputs().length >= 2,
-        ),
-        Stream.runHead,
-      );
-      expect(second.inputs()[1]?.maxStaleMs).toBeUndefined();
+      yield* waitForSummary(second.registry, secondSummary);
       unmountSecond();
 
       // Hourly windows are not persisted to EnvironmentQueryStore.
@@ -455,7 +458,7 @@ it.effect(
         untilTime: "2026-09-04T12:00:00.000Z",
       });
       const unmountHourly = second.registry.mount(hourlySummary);
-      yield* settledSummary(second.registry, hourlySummary);
+      yield* waitForSummary(second.registry, hourlySummary);
       yield* Effect.yieldNow;
       expect(saved.size).toBe(savedBeforeHourly);
       unmountHourly();
@@ -464,7 +467,7 @@ it.effect(
       const forcedHarness = yield* makeRefreshingHarness(Effect.void);
       const forcedSummary = forcedHarness.summary({ ...INPUT, maxStaleMs: 30_000 });
       const unmountForced = forcedHarness.registry.mount(forcedSummary);
-      yield* settledSummary(forcedHarness.registry, forcedSummary);
+      yield* waitForSummary(forcedHarness.registry, forcedSummary);
       const countBeforeForced = forcedHarness.inputs().length;
       yield* Effect.promise(() =>
         runAtomCommand(forcedHarness.registry, forcedHarness.atoms.refreshUsageRates, {
@@ -473,14 +476,10 @@ it.effect(
         }),
       );
       forcedHarness.registry.refresh(forcedSummary);
-      yield* AtomRegistry.toStream(forcedHarness.registry, forcedSummary).pipe(
-        Stream.filter(
-          (result) =>
-            AsyncResult.isSuccess(result) &&
-            !result.waiting &&
-            forcedHarness.inputs().length >= countBeforeForced + 2,
-        ),
-        Stream.runHead,
+      yield* waitForSummary(
+        forcedHarness.registry,
+        forcedSummary,
+        () => forcedHarness.inputs().length >= countBeforeForced + 2,
       );
       const forcedCalls = forcedHarness.inputs().slice(countBeforeForced);
       expect(

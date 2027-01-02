@@ -101,6 +101,7 @@ import type { RemoteClientConnectionState } from "../../lib/connection";
 import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
+  FORK_UNAVAILABLE,
   type ActiveTurnComposerAction,
 } from "@cheche/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
@@ -112,6 +113,9 @@ import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
 import { ComposerCommandPopover } from "./ComposerCommandPopover";
 import { ComposerPopoverAnchor } from "./ComposerPopoverAnchor";
 import { ComposerQueuedEditAttachments } from "./ComposerQueuedEdit";
+import { isForkComposerCommand } from "@cheche/shared/composerTrigger";
+import { watchShownPage } from "./threadForkNavigation";
+import type { ForkLatestCommand } from "./useForkFromRun";
 import { useComposerCommandMenu } from "./use-composer-command-menu";
 import type { ComposerEnvironmentCandidate } from "@cheche/client-runtime/composerThreadItems";
 import { offersLinkedEnvironments } from "@cheche/client-runtime/link-request";
@@ -142,6 +146,7 @@ const NO_MACHINES: ReadonlyArray<ComposerEnvironmentCandidate> = [];
 export interface ThreadComposerProps {
   readonly isDraft?: boolean;
   readonly canOperateThread: boolean;
+  readonly promptSuggestion?: string | null;
   readonly placeholder: string;
   readonly contentMaxWidth?: number;
   readonly draftControls?: ReactNode;
@@ -159,6 +164,7 @@ export interface ThreadComposerProps {
   } | null;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   readonly onFreshSession?: () => void;
+  readonly onForkLatest?: ForkLatestCommand | undefined;
   readonly offersSideChat?: boolean;
   readonly serverConfig: CheServerConfig | null;
   readonly queueCount: number;
@@ -311,6 +317,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     attachments: draftAttachments,
     context: draftContext,
   } = useComposerDraft(composerDraftKey);
+  const offeredPrompt = draftMessage.length === 0 ? props.promptSuggestion : null;
+  const acceptedPrompt = useRef<string | null>(null);
   const queuedEdit = props.queuedEdit ?? null;
   const queuedEditAttachments =
     queuedEdit === null ? [] : keptQueuedEditAttachments(queuedEdit.edit, draftContext);
@@ -388,6 +396,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       props.serverConfig?.providers ?? [],
       props.serverConfig?.usageLimitSources ?? [],
     );
+  const handlesFork = queuedEdit === null && !props.redirectsApproval;
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
     holdsOnlyText: draftAttachments.length === 0,
@@ -395,6 +404,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     sideChat: !props.redirectsApproval,
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
+    fork: handlesFork && draftContext === undefined,
     freshSession: props.onFreshSession !== undefined && draftContext === undefined,
   });
   const sendPresentation = resolveComposerSendPresentation(
@@ -462,6 +472,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     modelOptions: mentionModelOptions,
     modelProviders: props.serverConfig?.providers,
     ...(props.onFreshSession === undefined ? {} : { onFreshSession: props.onFreshSession }),
+    onForkLatest: draftAttachments.length === 0 && !draftContext ? props.onForkLatest : undefined,
     offersSideChat: props.offersSideChat === true,
   });
   const voiceInput = useVoiceInputController({
@@ -581,6 +592,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     const threadKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
     if (inFlightThreadIdsRef.current.has(threadKey)) return;
     inFlightThreadIdsRef.current.add(threadKey);
+    const stillOnSourcePage = watchShownPage();
     await inputRef.current?.flushPendingInput();
     const draftAtSend = getComposerDraftSnapshot(composerDraftKey);
     const stillSendable = () => {
@@ -595,6 +607,28 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
+    if (
+      handlesFork &&
+      !draftAtSend.attachments.length &&
+      !draftAtSend.context &&
+      isForkComposerCommand(draftAtSend.text)
+    ) {
+      if (!props.onForkLatest || !stillOnSourcePage()) {
+        inFlightThreadIdsRef.current.delete(threadKey);
+        if (stillOnSourcePage()) Dialog.alert(messages(FORK_UNAVAILABLE));
+        return;
+      }
+      await props
+        .onForkLatest(
+          () =>
+            stillOnSourcePage() &&
+            stillSendable() &&
+            !getComposerDraftSnapshot(composerDraftKey).context,
+          () => onChangeDraftMessage(""),
+        )
+        .finally(() => inFlightThreadIdsRef.current.delete(threadKey));
+      return;
+    }
     const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
@@ -931,9 +965,28 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   selection={composerMenu.selection}
                   onChangeText={(text) => {
                     perfProbe?.key();
-                    if (!isSubmissionLocked) props.onChangeDraftMessage(text);
+                    if (isSubmissionLocked) return;
+                    if (offeredPrompt && (text === " " || text === "\u3000")) {
+                      acceptedPrompt.current = offeredPrompt;
+                      props.onChangeDraftMessage(offeredPrompt);
+                      const end = offeredPrompt.length;
+                      requestAnimationFrame(() => {
+                        if (getComposerDraftSnapshot(composerDraftKey).text === offeredPrompt)
+                          inputRef.current?.setSelection({ start: end, end });
+                      });
+                      return;
+                    }
+                    acceptedPrompt.current = null;
+                    props.onChangeDraftMessage(text);
                   }}
-                  onSelectionChange={composerMenu.onSelectionChange}
+                  onSelectionChange={(selection) => {
+                    // The editor reports the typed space's caret immediately after the text event.
+                    const accepted = acceptedPrompt.current;
+                    acceptedPrompt.current = null;
+                    composerMenu.onSelectionChange(
+                      accepted ? { start: accepted.length, end: accepted.length } : selection,
+                    );
+                  }}
                   onPasteImages={(uris) => {
                     if (isSubmissionLocked) return;
                     pendingNativeImagePasteCountRef.current += 1;
@@ -1012,7 +1065,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     }
                     insertPaste();
                   }}
-                  placeholder={props.placeholder}
+                  placeholder={
+                    offeredPrompt ? `${gt`Space to use`} · ${offeredPrompt}` : props.placeholder
+                  }
                   onFocus={handleFocus}
                   onBlur={handleBlur}
                   onSubmit={(alternate) =>

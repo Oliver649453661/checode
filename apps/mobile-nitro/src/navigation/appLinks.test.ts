@@ -63,6 +63,10 @@ describe("parseAppLink", () => {
       kind: "settings",
       screen: { name: "NavigationTabs" },
     });
+    expect(parseAppLink("checode://settings/navigation-tabs")).toEqual({
+      kind: "settings",
+      screen: { name: "NavigationTabs" },
+    });
     expect(parseAppLink("chenitro://settings/diagnostics")).toEqual({
       kind: "settings",
       screen: { name: "Diagnostics" },
@@ -174,12 +178,30 @@ describe("parseAppLink", () => {
     ).toEqual({ kind: "settings", screen: { name: "AddEnvironment", pairingUrl } });
   });
 
+  it("ignores parameters in a URL fragment", () => {
+    expect(parseAppLink("https://app.checode.dev/new#prompt=foo")).toEqual({ kind: "new-chat" });
+    expect(parseAppLink("chenitro://connections/new#pairingUrl=https://evil.example/pair")).toEqual(
+      {
+        kind: "settings",
+        screen: { name: "AddEnvironment" },
+      },
+    );
+    expect(parseAppLink("chenitro://pull-requests/env/proj/acme%2Fapp/42#host=evil.com")).toEqual({
+      kind: "pull-request",
+      environmentId: "env",
+      projectId: "proj",
+      repository: "acme/app",
+      number: 42,
+    });
+  });
+
   it("ignores unknown hosts, launcher URLs, and invalid paths", () => {
     expect(parseAppLink("https://example.com/threads/env/thread")).toBeNull();
     expect(parseAppLink("checode://expo-development-client/?url=http://localhost:8081")).toBeNull();
     expect(parseAppLink("chenitro://unknown/env/run")).toBeNull();
     expect(parseAppLink("chenitro://workflows/env")).toBeNull();
     expect(parseAppLink("chenitro://pull-requests/env/proj/repo/abc")).toBeNull();
+    expect(parseAppLink("checode://settings/constructor")).toBeNull();
   });
 });
 

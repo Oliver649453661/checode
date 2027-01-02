@@ -107,9 +107,11 @@ function PendingHandoffRequest(props: {
   const toLink = linkable.find((machine) => machine.environmentId === wanted);
   const chosen = toLink === undefined ? handoffRequestTarget(options, wanted) : undefined;
   const target = toLink ?? chosen;
+  const scratch = targets.data?.scratch === true;
   const suggestedProject =
-    target?.environmentId === item.environmentId ? item.projectId : undefined;
+    !scratch && target?.environmentId === item.environmentId ? item.projectId : undefined;
   const needsProject =
+    !scratch &&
     suggestedProject === undefined &&
     (toLink !== undefined || chosen?.projectSelectionRequired === true);
   const project = useHandoffProject(
@@ -142,7 +144,7 @@ function PendingHandoffRequest(props: {
         threadId: item.threadId,
         environmentId,
         turnItemId: item.id,
-        ...(projectId === undefined ? {} : { projectId }),
+        ...(scratch || projectId === undefined ? {} : { projectId }),
       },
     });
 

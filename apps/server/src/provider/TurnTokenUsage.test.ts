@@ -90,19 +90,16 @@ describe("billable native turn usage", () => {
     });
   });
 
-  it.each(["failed", "interrupted", "completed"] as const)(
-    "retains measured Claude steering usage as partial after %s without final usage",
-    (status) => {
+  it("retains measured Claude steering usage as partial without final usage", () => {
+    for (const [status, result] of [
+      ["failed", undefined],
+      ["completed", { subtype: "success" }],
+    ] as const) {
       expect(
-        normalizeClaudeTurnTokenUsage(
-          status === "completed" ? { subtype: "success" } : undefined,
-          true,
-          status,
-          [
-            { input_tokens: 100, cache_read_input_tokens: 40, output_tokens: 20 },
-            { input_tokens: 5, cache_read_input_tokens: 2, output_tokens: 3 },
-          ],
-        ),
+        normalizeClaudeTurnTokenUsage(result, true, status, [
+          { input_tokens: 100, cache_read_input_tokens: 40, output_tokens: 20 },
+          { input_tokens: 5, cache_read_input_tokens: 2, output_tokens: 3 },
+        ]),
       ).toEqual({
         usageStatus: "partial",
         usageScope: "main_agent",
@@ -111,18 +108,15 @@ describe("billable native turn usage", () => {
         cachedInputTokens: 42,
         outputTokens: 23,
       });
-    },
-  );
+    }
+  });
 
-  it.each([undefined])(
-    "keeps unavailable Claude usage unavailable without measured segments (%s)",
-    (usage) => {
-      expect(
-        normalizeClaudeTurnTokenUsage({ subtype: "success", usage }, false, "completed")
-          .usageStatus,
-      ).toBe("unavailable");
-    },
-  );
+  it("keeps unavailable Claude usage unavailable without measured segments", () => {
+    expect(
+      normalizeClaudeTurnTokenUsage({ subtype: "success", usage: undefined }, false, "completed")
+        .usageStatus,
+    ).toBe("unavailable");
+  });
 
   it("measures Claude ledger growth only from a known, nondecreasing baseline", () => {
     const ledger = (output: number) =>

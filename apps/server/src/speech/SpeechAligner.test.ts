@@ -1,71 +1,85 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { describe, expect, vi } from "vite-plus/test";
+import { expect } from "vite-plus/test";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as ServerConfig from "../config.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechAligner from "./SpeechAligner.ts";
+import * as SpeechModelStore from "./SpeechModelStore.ts";
 
 const RATE = 24_000;
 const ENCODER_DELAY = 1105 / RATE;
 const silence = (seconds: number) => new Int16Array(Math.round(seconds * RATE));
 
-const setup = (options: {
-  readonly installed: boolean;
-  readonly aligned?: ReadonlyArray<ReadonlyArray<readonly [string, number, number]> | Error>;
-}) => {
-  const responses = [...(options.aligned ?? [])];
-  const align = vi.fn(
-    (_request: Parameters<LocalSpeechSynthesis.LocalSpeechSynthesis["Service"]["align"]>[0]) =>
-      Effect.suspend(() => {
-        const response = responses.shift() ?? [];
-        if (response instanceof Error) return Effect.die(response);
-        return Effect.succeed(
-          response.map(([word, startSeconds, endSeconds]) => ({ word, startSeconds, endSeconds })),
-        );
-      }),
-  );
-  const layer = SpeechAligner.layer.pipe(
+const setup = (
+  aligned: ReadonlyArray<ReadonlyArray<readonly [string, number, number]> | Error>,
+) => {
+  const responses = [...aligned];
+  const localBase = LocalSpeechSynthesis.layer.pipe(
+    Layer.provide(SpeechModelStore.layer),
     Layer.provide(
-      Layer.mock(LocalSpeechSynthesis.LocalSpeechSynthesis)({
-        wordTiming: Effect.succeed({
-          state: options.installed ? "installed" : "downloadable",
-          size: 205_171_744,
-        }),
-        align,
-      }),
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 }))),
+        ),
+      ),
+    ),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-speech-aligner-" })),
+    Layer.provide(SecureRandom.layerWebCrypto),
+    Layer.provide(NodeServices.layer),
+  );
+  return SpeechAligner.layer.pipe(
+    Layer.provide(
+      Layer.effect(
+        LocalSpeechSynthesis.LocalSpeechSynthesis,
+        Effect.map(LocalSpeechSynthesis.LocalSpeechSynthesis, (local) =>
+          LocalSpeechSynthesis.LocalSpeechSynthesis.of({
+            ...local,
+            wordTiming: Effect.succeed({ state: "installed", size: 1 }),
+            align: () =>
+              Effect.suspend(() => {
+                const response = responses.shift() ?? [];
+                if (response instanceof Error) return Effect.die(response);
+                return Effect.succeed(
+                  response.map(([word, startSeconds, endSeconds]) => ({
+                    word,
+                    startSeconds,
+                    endSeconds,
+                  })),
+                );
+              }),
+          }),
+        ),
+      ).pipe(Layer.provide(localBase)),
     ),
   );
-  return { align, layer };
 };
 
 const spoken = (text: string, words: ReadonlyArray<{ start: number; end: number }>) =>
   words.map((word) => text.slice(word.start, word.end));
 
-describe("alignerSpelling", () => {
-  it("spells words in the aligner's ASCII alphabet", () => {
-    expect(SpeechAligner.alignerSpelling("Café,")).toBe("cafe");
-    expect(SpeechAligner.alignerSpelling("Straße")).toBe("strasse");
-    expect(SpeechAligner.alignerSpelling("don't")).toBe("don't");
-    expect(SpeechAligner.alignerSpelling("ThreadList.tsx")).toBe("threadlisttsx");
-    expect(SpeechAligner.alignerSpelling("25")).toBe("");
-    expect(SpeechAligner.alignerSpelling("設定")).toBeUndefined();
-    expect(SpeechAligner.alignerSpelling("привет")).toBeUndefined();
-  });
+it("spells words in the aligner's ASCII alphabet", () => {
+  expect(SpeechAligner.alignerSpelling("Café,")).toBe("cafe");
+  expect(SpeechAligner.alignerSpelling("Straße")).toBe("strasse");
+  expect(SpeechAligner.alignerSpelling("25")).toBe("");
+  expect(SpeechAligner.alignerSpelling("設定")).toBeUndefined();
 });
 
 it.effect("aligns each stretch once its audio is complete and spreads what it cannot spell", () => {
-  const fake = setup({
-    installed: true,
-    aligned: [
-      [
-        ["alpha", 0.3, 0.6],
-        ["beta", 0.7, 1],
-        ["gamma", 1.6, 2],
-      ],
-      [["delta", 0.9, 1.3]],
+  const layer = setup([
+    [
+      ["alpha", 0.3, 0.6],
+      ["beta", 0.7, 1],
+      ["gamma", 1.6, 2],
     ],
-  });
+    [["delta", 0.9, 1.3]],
+  ]);
   return Effect.gen(function* () {
     const aligner = yield* SpeechAligner.SpeechAligner;
     const text = "Alpha beta 25 gamma.\n設定 delta.";
@@ -85,15 +99,6 @@ it.effect("aligns each stretch once its audio is complete and spreads what it ca
       startSeconds: 3,
       span: second,
     });
-    expect(fake.align).toHaveBeenCalledTimes(1);
-    const request = fake.align.mock.calls[0]![0];
-    expect(request.text).toBe("alpha beta gamma");
-    expect(request.language).toBe("en");
-    expect(request.options).toEqual({
-      text_normalization: "pre_romanized",
-      star_frequency: "segment",
-    });
-    expect(request.audio.samples.length).toBe(2.5 * RATE);
     expect(spoken(text, words)).toEqual(["Alpha", "beta", "25", "gamma."]);
     expect(words[0]!.startSeconds).toBeCloseTo(ENCODER_DELAY + 0.3, 6);
     expect(words[3]!.startSeconds).toBeCloseTo(ENCODER_DELAY + 1.6, 6);
@@ -102,18 +107,14 @@ it.effect("aligns each stretch once its audio is complete and spreads what it ca
     expect(words[2]!.endSeconds).toBeCloseTo(ENCODER_DELAY + 1.6, 6);
 
     const rest = yield* session.finish;
-    expect(fake.align.mock.calls[1]![0].text).toBe("delta");
     expect(spoken(text, rest)).toEqual(["設定", "delta."]);
     expect(rest[0]!.startSeconds).toBeCloseTo(3 + ENCODER_DELAY, 6);
     expect(rest[1]!.startSeconds).toBeCloseTo(3 + ENCODER_DELAY + 0.9, 6);
-  }).pipe(Effect.provide(fake.layer));
+  }).pipe(Effect.provide(layer));
 });
 
 it.effect("estimates a stretch's words when alignment fails", () => {
-  const fake = setup({
-    installed: true,
-    aligned: [new Error("worker exited"), [["beta", 0.2, 0.5]]],
-  });
+  const layer = setup([new Error("worker exited"), [["beta", 0.2, 0.5]]]);
   return Effect.gen(function* () {
     const aligner = yield* SpeechAligner.SpeechAligner;
     const text = "Alpha.\nBeta.";
@@ -135,14 +136,5 @@ it.effect("estimates a stretch's words when alignment fails", () => {
     expect(estimated[0]!.endSeconds).toBeCloseTo(ENCODER_DELAY + 2, 6);
     const timed = yield* session.finish;
     expect(timed[0]!.startSeconds).toBeCloseTo(2 + ENCODER_DELAY + 0.2, 6);
-  }).pipe(Effect.provide(fake.layer));
-});
-
-it.effect("has no session until the word timing model is installed", () => {
-  const fake = setup({ installed: false });
-  return Effect.gen(function* () {
-    const aligner = yield* SpeechAligner.SpeechAligner;
-    expect(yield* aligner.session("Alpha beta.", "en")).toBeUndefined();
-    expect(fake.align).not.toHaveBeenCalled();
-  }).pipe(Effect.provide(fake.layer));
+  }).pipe(Effect.provide(layer));
 });

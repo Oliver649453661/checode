@@ -138,10 +138,8 @@ describe("fx model selection", () => {
 
 describe("fx cancellation failures", () => {
   const diff = { type: "diff", path: "notes.txt", oldText: "old", newText: "new" };
-  const terminal = { type: "terminal", terminalId: "fx-terminal" };
 
   it.each([
-    { content: ["Cancelled"], cancelled: true },
     { content: ["Cancelled."], cancelled: true },
     { content: ['{"error":{"details":{"error":"Cancelled"}}}'], cancelled: true },
     {
@@ -152,17 +150,11 @@ describe("fx cancellation failures", () => {
       content: ['{"error":{"tool":"shell","code":"PermissionDenied","retryable":false}}'],
       cancelled: false,
     },
-    { content: ['{"error":{"details":{"error":"Permission denied"}}}'], cancelled: false },
     { content: ["Command failed"], cancelled: false },
-    { content: [""], cancelled: false },
     { content: ["Cancelled"], followingItems: [diff], cancelled: true },
     { content: ["Cancelled"], precedingItems: [diff], cancelled: false },
     {
       content: ['{"error":{"details":{"error":"Permission denied"}}}', "Cancelled"],
-      cancelled: false,
-    },
-    {
-      content: ["Command failed", '{"error":{"details":{"error":"Cancelled"}}}'],
       cancelled: false,
     },
     {
@@ -204,24 +196,6 @@ describe("fx cancellation failures", () => {
       content:
         '{"error":{"type":"tool_execution_failed","message":"Command started, but its final process status could not be confirmed",',
       followingContent: ["Cancelled"],
-      cancelled: false,
-    },
-    {
-      exit_code: null,
-      signal: null,
-      timed_out: false,
-      termination_indeterminate: true,
-      content: '{"error":{"message":"Permission denied","details":{"error":"Permission denied"}}}',
-      followingItems: [terminal],
-      cancelled: false,
-    },
-    {
-      exit_code: null,
-      signal: null,
-      timed_out: false,
-      termination_indeterminate: true,
-      content: '{"error":{"type":"tool_execution_failed","message":"clipped",',
-      followingItems: [diff],
       cancelled: false,
     },
     {

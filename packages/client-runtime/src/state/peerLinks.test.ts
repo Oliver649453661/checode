@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   PeerLinkThreadReadError,
+  ThreadId,
   WS_METHODS,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadStreamItem,
@@ -22,7 +23,14 @@ import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { LinkedThreadView } from "../linkedThread.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { v2MessageRow, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
-import { createPeerLinkEnvironmentAtoms, linkThroughRoutes } from "./peerLinks.ts";
+import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
+import {
+  createPeerLinkEnvironmentAtoms,
+  linkThroughRoutes,
+  subscribeMovedThreadDrafts,
+  threadCanChangeProject,
+  threadCanMoveNow,
+} from "./peerLinks.ts";
 
 // regression: #40544 earlier messages vanished when a linked thread's view opened again
 it.effect(
@@ -189,4 +197,111 @@ describe("linkThroughRoutes", () => {
       },
     ]);
   });
+});
+
+it("moves an unsent draft only after departure to an enabled machine", () => {
+  const from = scopeThreadRef(EnvironmentId.make("origin"), v2ThreadId);
+  const to = scopeThreadRef(EnvironmentId.make("dest"), ThreadId.make("moved"));
+  const registry = AtomRegistry.make();
+  const catalog = Atom.make({
+    isReady: true,
+    entries: new Map([[to.environmentId, { enabled: false }]]),
+  });
+  const handoff = { state: "departed" as const, handoffId: "move", label: "Dest", ...to };
+  const moves: unknown[] = [];
+  const drafts = Atom.make([scopedThreadKey(from)]);
+  const stop = subscribeMovedThreadDrafts({
+    registry,
+    draftKeysAtom: drafts,
+    threadRefsAtom: Atom.make([from]),
+    threadShellAtom: () => Atom.make({ handoff }),
+    catalogValueAtom: catalog as unknown as Parameters<
+      typeof subscribeMovedThreadDrafts
+    >[0]["catalogValueAtom"],
+    move: (source, target) => moves.push([source, target]),
+  });
+  try {
+    expect(moves).toEqual([]);
+    registry.set(drafts, [scopedThreadKey(from), scopedThreadKey(to)]);
+    registry.set(catalog, {
+      isReady: true,
+      entries: new Map([[to.environmentId, { enabled: true }]]),
+    });
+    expect(moves).toEqual([]);
+    registry.set(drafts, [scopedThreadKey(from)]);
+    expect(moves).toEqual([[from, to]]);
+  } finally {
+    stop();
+    registry.dispose();
+  }
+});
+
+it("moves each departing draft once when moving it synchronously publishes the remaining keys", () => {
+  const registry = AtomRegistry.make();
+  const target = EnvironmentId.make("target");
+  const sources = ["a", "b", "c"].map((id) =>
+    scopeThreadRef(EnvironmentId.make("origin"), ThreadId.make(id)),
+  );
+  const occupied = scopedThreadKey(scopeThreadRef(target, ThreadId.make("c")));
+  const drafts = Atom.make([...sources.map(scopedThreadKey), occupied]);
+  const departed = Atom.make(false);
+  const calls: string[] = [];
+  const stop = subscribeMovedThreadDrafts({
+    registry,
+    draftKeysAtom: drafts,
+    threadRefsAtom: Atom.make(sources),
+    catalogValueAtom: Atom.make({ isReady: true, entries: new Map() }),
+    threadShellAtom: (ref) =>
+      Atom.map(departed, (done) =>
+        done
+          ? {
+              handoff: {
+                state: "departed" as const,
+                handoffId: "move",
+                label: "Target",
+                environmentId: target,
+                threadId: ref.threadId,
+              },
+            }
+          : null,
+      ),
+    move: (from, to) => {
+      calls.push(from.threadId);
+      registry.set(
+        drafts,
+        registry
+          .get(drafts)
+          .map((key) => (key === scopedThreadKey(from) ? scopedThreadKey(to) : key)),
+      );
+    },
+  });
+  try {
+    Atom.batch(() => registry.set(departed, true));
+    expect(calls).toEqual(["a", "b"]);
+    expect(registry.get(drafts)).toContain(occupied);
+    expect(registry.get(drafts)).toContain(scopedThreadKey(sources[2]!));
+  } finally {
+    stop();
+    registry.dispose();
+  }
+});
+
+it("does not suggest moving a held queue or changing a side chat's project", () => {
+  const thread = {
+    archivedAt: null,
+    handoff: null,
+    runtime: null,
+    pendingBackgroundTasks: [],
+    source: {},
+  } as unknown as Parameters<typeof threadCanMoveNow>[0];
+  expect(threadCanMoveNow(thread)).toBe(true);
+  expect(threadCanMoveNow({ ...thread, source: { ...thread.source, handoffBlocked: true } })).toBe(
+    false,
+  );
+  expect(
+    threadCanChangeProject({
+      lineage: { ...v2Projection.thread.lineage, sideChat: true },
+      handoff: null,
+    }),
+  ).toBe(false);
 });

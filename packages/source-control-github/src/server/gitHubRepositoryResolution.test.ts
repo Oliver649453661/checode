@@ -128,5 +128,21 @@ describe("parseGitHubRepositorySelector", () => {
     ]) {
       assert.strictEqual(parseGitHubRepositorySelector(selector, "github.com"), null, selector);
     }
+    for (const [selector, expected] of [
+      ["git@github.com:acme/web.git", { host: "github.com", owner: "acme", name: "web" }],
+      ["git@github.com-work_user:acme/web.git", { host: "github.com", owner: "acme", name: "web" }],
+      ["git@gitlab.com:acme/web.git", null],
+      ["git@github.com:acme/web/extra.git", null],
+    ] as const) {
+      assert.deepStrictEqual(
+        parseGitHubRepositorySelector(selector, "github.com"),
+        expected,
+        selector,
+      );
+    }
+    assert.deepStrictEqual(
+      parseGitHubRepositorySelector("git@GHE.corp.example:acme/web.git", "ghe.corp.example"),
+      { host: "ghe.corp.example", owner: "acme", name: "web" },
+    );
   });
 });

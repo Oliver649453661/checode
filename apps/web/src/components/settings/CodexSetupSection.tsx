@@ -36,6 +36,7 @@ import { Input } from "../ui/input";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingsRow } from "./settingsLayout";
 import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
+import { ProviderSignInMenu } from "./ProviderSignInMenu";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import {
   isLocalConnection,
@@ -603,6 +604,7 @@ function ManagedCodexSetup({
         >
           <div className="min-w-0 flex-1">
             <Input
+              data-broadcast-field
               aria-label={gt`ChatGPT sign-in redirect URL`}
               type="password"
               autoComplete="off"
@@ -703,6 +705,9 @@ function ManagedCodexSetup({
             {authActive ? (
               <>
                 {waitingControl}
+                {url && auth?.phase === "waiting" && !finishingSignIn ? (
+                  <ProviderSignInMenu url={url} disabled={readOnly || pending} />
+                ) : null}
                 {!finishingSignIn && (
                   <Button
                     size="sm"

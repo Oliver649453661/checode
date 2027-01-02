@@ -96,6 +96,7 @@ export function pullRequestFootnoteExtensions(
   if (withMode === undefined) byMode.set(footnotes, (withMode = { ...base, footnotes }));
   return withMode;
 }
+const MAX_MARKDOWN_EXTENSIONS = 200;
 const markdownExtensions = new Map<string, MarkdownExtensions>();
 
 /**
@@ -111,15 +112,23 @@ export function pullRequestMarkdownExtensions(
   if (repositoryUrl === undefined) return NO_EXTENSIONS;
   const key = `${changeRequest.provider}\u0000${repositoryUrl}`;
   let extensions = markdownExtensions.get(key);
-  if (extensions === undefined) {
-    extensions = {
-      changeRequest: {
-        repositoryUrl,
-        autolinks: changeRequestReferenceAutolinker(changeRequest),
-      },
-      githubEmoji: changeRequest.provider === "github",
-    };
+  if (extensions !== undefined) {
+    markdownExtensions.delete(key);
     markdownExtensions.set(key, extensions);
+    return extensions;
+  }
+  extensions = {
+    changeRequest: {
+      repositoryUrl,
+      autolinks: changeRequestReferenceAutolinker(changeRequest),
+    },
+    githubEmoji: changeRequest.provider === "github",
+  };
+  markdownExtensions.set(key, extensions);
+  while (markdownExtensions.size > MAX_MARKDOWN_EXTENSIONS) {
+    const oldest = markdownExtensions.keys().next().value;
+    if (oldest === undefined) break;
+    markdownExtensions.delete(oldest);
   }
   return extensions;
 }

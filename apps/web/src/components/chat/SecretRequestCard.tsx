@@ -36,8 +36,9 @@ import {
   MinusIcon,
   ShieldCheckIcon,
 } from "lucide-react";
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } from "react";
 import { flushSync } from "react-dom";
+import { textDirection } from "~/textDirection";
 
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
@@ -69,13 +70,25 @@ export function SecretRequestCard(props: {
         icon={<Icon className="size-3.5 text-icon-muted" aria-hidden />}
         label={
           <>
-            {item.label} · {display.label}
+            <bdi dir={textDirection(item.label)}>{item.label}</bdi> · {display.label}
           </>
         }
       />
     );
   }
   return <PendingSecretRequestForm environmentId={props.environmentId} item={item} />;
+}
+
+type FillSecret = (value: string) => boolean;
+const pendingRequests = new Map<string, Set<FillSecret>>();
+
+export function fillPendingSecretRequest(
+  environmentId: EnvironmentId,
+  threadId: string,
+  value: string,
+) {
+  const requests = pendingRequests.get(`${environmentId}\u0000${threadId}`);
+  return requests ? [...requests].reverse().some((fill) => fill(value)) : false;
 }
 
 const NO_SOURCES: ReadonlyArray<SecretRequestSource> = [];
@@ -124,6 +137,33 @@ function PendingSecretRequestForm(props: {
     source === null
       ? secretRequestAnswerInput(item, { type: "save", values }) !== null
       : reference.trim().length > 0;
+
+  const formRef = useRef<HTMLFormElement>(null);
+  const fill = useEffectEvent((value: string) => {
+    if (inFlight.current || source !== null) return false;
+    const index = inputs.findIndex(
+      (input) => input.secret && !secretRequestValue(values, input.key),
+    );
+    const input = inputs[index];
+    if (!input) return false;
+    flushSync(() => {
+      setError(null);
+      setValues((current) => ({ ...current, [input.key]: value }));
+    });
+    formRef.current?.ownerDocument.getElementById(inputId(index))?.focus();
+    return true;
+  });
+  const requestKey = `${props.environmentId}\u0000${item.threadId}`;
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- register the mounted request as a paste target for this thread
+  useEffect(() => {
+    const requests = pendingRequests.get(requestKey) ?? new Set<FillSecret>();
+    const take = (value: string) => fill(value);
+    pendingRequests.set(requestKey, requests.add(take));
+    return () => {
+      requests.delete(take);
+      if (!requests.size) pendingRequests.delete(requestKey);
+    };
+  }, [requestKey]);
 
   const send = async (reply: SecretRequestReply) => {
     const input = secretRequestAnswerInput(item, reply);
@@ -187,6 +227,7 @@ function PendingSecretRequestForm(props: {
 
   return (
     <form
+      ref={formRef}
       data-v2-item-type={item.type}
       className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
       onSubmit={onSubmit}
@@ -204,14 +245,25 @@ function PendingSecretRequestForm(props: {
     >
       <div className="flex min-w-0 flex-col gap-1">
         {multiple ? (
-          <p className="text-sm font-medium text-foreground">{item.label}</p>
+          <p dir={textDirection(item.label)} className="text-sm font-medium text-foreground">
+            {item.label}
+          </p>
         ) : (
-          <label htmlFor={inputId(0)} className="text-sm font-medium text-foreground">
+          <label
+            dir={textDirection(item.label)}
+            htmlFor={inputId(0)}
+            className="text-sm font-medium text-foreground"
+          >
             {item.label}
           </label>
         )}
         {item.reason.trim() ? (
-          <p className="text-sm wrap-anywhere text-muted-foreground">{item.reason}</p>
+          <p
+            dir={textDirection(item.reason)}
+            className="text-sm wrap-anywhere text-muted-foreground"
+          >
+            {item.reason}
+          </p>
         ) : null}
       </div>
       {link !== null ? (
@@ -372,7 +424,11 @@ function SecretRequestField(props: {
   if (props.label === undefined) return control;
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label htmlFor={props.id} className="text-xs font-medium text-muted-foreground">
+      <label
+        dir={textDirection(props.label)}
+        htmlFor={props.id}
+        className="text-xs font-medium text-muted-foreground"
+      >
         {props.label}
       </label>
       {control}

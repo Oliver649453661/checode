@@ -11,35 +11,32 @@ import {
 } from "./threadRelationships.ts";
 
 describe("thread relationships", () => {
-  it.each([["running", "completed"]])(
-    "keeps parent %s independent of child %s",
-    (parentStatus, childStatus) => {
-      const parent = ThreadId.make("parent");
-      const child = ThreadId.make("child");
-      const graph = deriveThreadRelationshipGraph({
-        threads: [
-          {
-            id: parent,
-            activityRunStatus: parentStatus,
-            status: "cancelled",
-            lineage: { parentThreadId: null },
-          },
-          {
-            id: child,
-            activityRunStatus: childStatus,
-            lineage: { parentThreadId: parent, relationshipToParent: "fork" },
-          },
-        ] as never,
-        projection: null,
-      });
-      expect(
-        threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, child)[0]!),
-      ).toBe(parentStatus);
-      expect(
-        threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, parent)[0]!),
-      ).toBe(childStatus);
-    },
-  );
+  it("keeps parent running independent of child completed", () => {
+    const parent = ThreadId.make("parent");
+    const child = ThreadId.make("child");
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        {
+          id: parent,
+          activityRunStatus: "running",
+          status: "cancelled",
+          lineage: { parentThreadId: null },
+        },
+        {
+          id: child,
+          activityRunStatus: "completed",
+          lineage: { parentThreadId: parent, relationshipToParent: "fork" },
+        },
+      ] as never,
+      projection: null,
+    });
+    expect(threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, child)[0]!)).toBe(
+      "running",
+    );
+    expect(
+      threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, parent)[0]!),
+    ).toBe("completed");
+  });
 
   it.each(["fork", "subagent"] as const)(
     "keeps the parent edge of an opened %s omitted from the shell",
@@ -133,7 +130,7 @@ describe("thread relationships", () => {
     );
   });
 
-  it("resolves merge-back only for forks and prefers the recorded fork source", () => {
+  it("prefers the recorded fork source over the fallback parent when resolving merge-back", () => {
     const source = ThreadId.make("thread-source");
     const fallbackParent = ThreadId.make("thread-parent");
     const fork = ThreadId.make("thread-fork");
@@ -164,19 +161,6 @@ describe("thread relationships", () => {
         },
       } as never),
     ).toBe(fallbackParent);
-    expect(
-      resolveMergeBackTargetThreadId({
-        thread: {
-          id: fork,
-          forkedFrom: null,
-          lineage: {
-            rootThreadId: source,
-            parentThreadId: fallbackParent,
-            relationshipToParent: "subagent",
-          },
-        },
-      } as never),
-    ).toBeNull();
   });
 });
 

@@ -399,7 +399,9 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
 
   return AcpAgent.of({
     raw: {
-      notifications: transport.incoming,
+      get notifications() {
+        return transport.incoming;
+      },
       request: transport.request,
       notify: transport.notify,
     },

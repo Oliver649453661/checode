@@ -550,6 +550,10 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.notificationMode !== DEFAULT_UNIFIED_SETTINGS.notificationMode
       ? [gt`Thread notifications`]
       : []),
+    ...(settings.notificationsOnlyWhenNeeded !==
+    DEFAULT_UNIFIED_SETTINGS.notificationsOnlyWhenNeeded
+      ? [gt`Only when a thread needs you`]
+      : []),
     ...(settings.inAppNotificationsEnabled !== DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled
       ? [gt`In-app notifications`]
       : []),
@@ -586,6 +590,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip
       ? [gt`Composer context`]
       : []),
+    ...(settings.sharedPanelWidth !== DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth
+      ? [gt`Share right panel width across threads`]
+      : []),
     ...getChangedTypographySettingLabels(settings, messages),
     ...(!isDefaultSidebarRowLayout(resolveSidebarRowLayout(settings.sidebarRowLayout))
       ? [gt`Sidebar thread rows`]
@@ -620,6 +627,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.sideThreadOpenTarget !== DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget
       ? [gt`Open subagents and side chats in`]
       : []),
+    ...(settings.fileLinkOpenTarget !== DEFAULT_UNIFIED_SETTINGS.fileLinkOpenTarget
+      ? [gt`Open file links in`]
+      : []),
     ...(settings.toolCallVisibility !== DEFAULT_UNIFIED_SETTINGS.toolCallVisibility
       ? [gt`Tool calls in chat`]
       : []),
@@ -643,8 +653,15 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt`Continue threads after restarts`]
       : []),
     ...(isBackgroundActivityDirty ? [gt`Background activity`] : []),
+    ...(settings.keepScreenOn !== DEFAULT_UNIFIED_SETTINGS.keepScreenOn
+      ? [gt`Keep the screen on`]
+      : []),
+    ...(settings.backgroundCompactionEnabled !==
+    DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled
+      ? [gt`Background compaction`]
+      : []),
     ...(settings.keepAwakeWhileAgentsWork !== DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork
-      ? [gt`Keep awake while agents work`]
+      ? [gt`Keep computer awake while agents work`]
       : []),
     ...(settings.defaultThreadEnvMode !== DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode
       ? [gt`New thread mode`]
@@ -748,8 +765,10 @@ export function useSettingsRestore(onRestored?: () => void) {
       timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
       notificationMode: DEFAULT_UNIFIED_SETTINGS.notificationMode,
       inAppNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled,
+      notificationsOnlyWhenNeeded: DEFAULT_UNIFIED_SETTINGS.notificationsOnlyWhenNeeded,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
+      sharedPanelWidth: DEFAULT_UNIFIED_SETTINGS.sharedPanelWidth,
       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,
       diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
       diffLayout: DEFAULT_UNIFIED_SETTINGS.diffLayout,
@@ -759,6 +778,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sendShortcut: DEFAULT_UNIFIED_SETTINGS.sendShortcut,
       followUpBehavior: DEFAULT_UNIFIED_SETTINGS.followUpBehavior,
       sideThreadOpenTarget: DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget,
+      fileLinkOpenTarget: DEFAULT_UNIFIED_SETTINGS.fileLinkOpenTarget,
       toolCallVisibility: DEFAULT_UNIFIED_SETTINGS.toolCallVisibility,
       screenReaderAnnouncements: DEFAULT_UNIFIED_SETTINGS.screenReaderAnnouncements,
       screenReaderWindowTitle: DEFAULT_UNIFIED_SETTINGS.screenReaderWindowTitle,
@@ -779,6 +799,8 @@ export function useSettingsRestore(onRestored?: () => void) {
       autoUpdateProviders: DEFAULT_UNIFIED_SETTINGS.autoUpdateProviders,
       continueThreadsAfterServerUpdate: DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
       backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
+      keepScreenOn: DEFAULT_UNIFIED_SETTINGS.keepScreenOn,
+      backgroundCompactionEnabled: DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled,
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
       backgroundActivityProfile: DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile,
       automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
@@ -898,6 +920,20 @@ export function GeneralSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
+        <SettingsRow
+          {...setting("notifications-only-when-needed")}
+          description={<T>Approvals, questions and failures. Finished turns stay quiet.</T>}
+          control={
+            <Switch
+              checked={settings.notificationsOnlyWhenNeeded}
+              disabled={settings.notificationMode === "off"}
+              onCheckedChange={(checked) =>
+                updateSettings({ notificationsOnlyWhenNeeded: checked })
+              }
+              aria-label={gt`Only when a thread needs you`}
+            />
+          }
+        />
         <SettingsRow
           {...setting("in-app-notifications")}
           description={
@@ -1534,6 +1570,53 @@ export function ChatSettingsPanel() {
         />
       </SettingsSection>
 
+      <SettingsSection id="file-links" title={gt`File links`}>
+        <SettingsRow
+          {...setting("file-link-open-target")}
+          description={gt`Where a click on a file in the chat opens it. The dialog leaves the side panel as it is.`}
+          resetAction={
+            settings.fileLinkOpenTarget !== DEFAULT_UNIFIED_SETTINGS.fileLinkOpenTarget ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset where file links open to default`}
+                onClick={() =>
+                  updateSettings({
+                    fileLinkOpenTarget: DEFAULT_UNIFIED_SETTINGS.fileLinkOpenTarget,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Select
+              value={settings.fileLinkOpenTarget}
+              onValueChange={(value) => {
+                if (value === "dialog" || value === "panel") {
+                  updateSettings({ fileLinkOpenTarget: value });
+                }
+              }}
+            >
+              <SelectTrigger
+                size="sm"
+                className="w-auto min-w-0"
+                aria-label={gt`Open file links in`}
+              >
+                <SelectValue>
+                  {settings.fileLinkOpenTarget === "dialog" ? gt`Dialog` : gt`Side panel`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                <SelectItem value="dialog">
+                  <T>Dialog</T>
+                </SelectItem>
+                <SelectItem value="panel">
+                  <T>Side panel</T>
+                </SelectItem>
+              </SelectPopup>
+            </Select>
+          }
+        />
+      </SettingsSection>
+
       <SettingsSection id="activity" title={gt`Activity`}>
         <ToolCallVisibilityRow />
       </SettingsSection>
@@ -1901,9 +1984,9 @@ export function DiffsSettingsPanel() {
   );
 }
 
-/** The Providers panel can render without a settings scope, as its tests do; this row needs one. */
-export function CompactIdleThreadsRow() {
-  return useOptionalSettingsScope() === null ? null : <ScopedCompactIdleThreadsRow />;
+/** Provider defaults require a settings scope, which standalone instances may lack. */
+export function ProviderCompactionRows() {
+  return useOptionalSettingsScope() === null ? null : <ScopedProviderCompactionRows />;
 }
 
 const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode, string | Msg> = {
@@ -1912,7 +1995,7 @@ const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode, string | Msg> = {
   off: msg({ context: "idle thread compaction mode" })`Never`,
 };
 
-function ScopedCompactIdleThreadsRow() {
+function ScopedProviderCompactionRows() {
   const setting = useSearchableSetting();
   const gt = useGT();
   const messages = useMessages();
@@ -1922,57 +2005,92 @@ function ScopedCompactIdleThreadsRow() {
   const idleCompaction = scopedIdleCompaction(targets.length > 0 ? targets : [{ settings }]);
 
   return (
-    <SettingsRow
-      serverScoped
-      settingKeys={["idleCompaction", "compactIdleThreads"]}
-      mixed={idleCompaction.mixed}
-      {...setting("compact-idle-threads")}
-      description={gt`When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.`}
-      resetAction={
-        globalIdleCompaction(settings) !== globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS) ? (
-          <SettingResetButton
-            ariaLabel={gt`Reset compact idle threads to default`}
-            onClick={() =>
-              updateSettings({ idleCompaction: globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS) })
-            }
-          />
-        ) : null
-      }
-      control={
-        <Select
-          value={idleCompaction.mixed ? null : globalIdleCompaction(settings)}
-          onValueChange={(value) => {
-            const mode = IDLE_COMPACTION_MODES.find((candidate) => candidate.value === value);
-            if (mode) updateSettings({ idleCompaction: mode.value });
-          }}
-        >
-          <SelectTrigger size="sm" className="w-full sm:w-56" aria-label={gt`Compact idle threads`}>
-            <SelectValue>
-              {(value: string | null) =>
-                value === null
-                  ? gt`Mixed`
-                  : IDLE_COMPACTION_MODES.some((mode) => mode.value === value)
-                    ? messages(IDLE_COMPACTION_MODE_LABELS[value as IdleCompactionMode])
-                    : undefined
+    <>
+      <SettingsRow
+        serverScoped
+        {...setting("background-compaction")}
+        settingKeys={["backgroundCompactionEnabled"]}
+        description={gt`Prepare context summaries in the background so long threads can resume sooner. Pre-generated summaries count toward usage even if you never use them. Individual providers can override this setting.`}
+        resetAction={
+          settings.backgroundCompactionEnabled !==
+          DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled ? (
+            <SettingResetButton
+              ariaLabel={gt`Reset background compaction to default`}
+              onClick={() =>
+                updateSettings({
+                  backgroundCompactionEnabled: DEFAULT_UNIFIED_SETTINGS.backgroundCompactionEnabled,
+                })
               }
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {IDLE_COMPACTION_MODES.map((mode) => (
-              <SelectItem
-                hideIndicator
-                key={mode.value}
-                value={mode.value}
-                // A server from before modes has only the on/off switch, so it cannot store "Never".
-                disabled={mode.value === "off" && !idleCompaction.neverAvailable}
-              >
-                {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-      }
-    />
+            />
+          ) : null
+        }
+        control={
+          <ScopedSwitch
+            settingKeys={["backgroundCompactionEnabled"]}
+            checked={settings.backgroundCompactionEnabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ backgroundCompactionEnabled: Boolean(checked) })
+            }
+            aria-label={setting("background-compaction").title}
+          />
+        }
+      />
+      <SettingsRow
+        serverScoped
+        settingKeys={["idleCompaction", "compactIdleThreads"]}
+        mixed={idleCompaction.mixed}
+        {...setting("compact-idle-threads")}
+        description={gt`When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.`}
+        resetAction={
+          globalIdleCompaction(settings) !== globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS) ? (
+            <SettingResetButton
+              ariaLabel={gt`Reset compact idle threads to default`}
+              onClick={() =>
+                updateSettings({ idleCompaction: globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS) })
+              }
+            />
+          ) : null
+        }
+        control={
+          <Select
+            value={idleCompaction.mixed ? null : globalIdleCompaction(settings)}
+            onValueChange={(value) => {
+              const mode = IDLE_COMPACTION_MODES.find((candidate) => candidate.value === value);
+              if (mode) updateSettings({ idleCompaction: mode.value });
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              className="w-full sm:w-56"
+              aria-label={gt`Compact idle threads`}
+            >
+              <SelectValue>
+                {(value: string | null) =>
+                  value === null
+                    ? gt`Mixed`
+                    : IDLE_COMPACTION_MODES.some((mode) => mode.value === value)
+                      ? messages(IDLE_COMPACTION_MODE_LABELS[value as IdleCompactionMode])
+                      : undefined
+                }
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {IDLE_COMPACTION_MODES.map((mode) => (
+                <SelectItem
+                  hideIndicator
+                  key={mode.value}
+                  value={mode.value}
+                  // A server from before modes has only the on/off switch, so it cannot store "Never".
+                  disabled={mode.value === "off" && !idleCompaction.neverAvailable}
+                >
+                  {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
+      />
+    </>
   );
 }
 
@@ -2419,6 +2537,7 @@ export function MaintenanceSettingsPanel() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const { scope, environment, connectedEnvironments } = useSettingsScope();
+  const mixedKeepAwake = useScopedSettingsMixed(["keepAwakeWhileAgentsWork"]);
   const environmentId = environment?.environmentId ?? null;
   const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
   const hasServerTargets = connectedEnvironments.length > 0;
@@ -2550,7 +2669,32 @@ export function MaintenanceSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ keepAwakeWhileAgentsWork: Boolean(checked) })
               }
-              aria-label={gt`Keep awake while agents work`}
+              aria-label={setting("keep-awake-while-agents-work").title}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          settingKeys={["keepScreenOn"]}
+          {...setting("keep-screen-on")}
+          description={gt`Keep the display on while agents work. This requires the computer to stay awake and can use more battery.`}
+          resetAction={
+            settings.keepScreenOn !== DEFAULT_UNIFIED_SETTINGS.keepScreenOn ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset keep the screen on to default`}
+                onClick={() =>
+                  updateSettings({ keepScreenOn: DEFAULT_UNIFIED_SETTINGS.keepScreenOn })
+                }
+              />
+            ) : null
+          }
+          control={
+            <ScopedSwitch
+              settingKeys={["keepScreenOn"]}
+              checked={settings.keepAwakeWhileAgentsWork && settings.keepScreenOn}
+              disabled={!settings.keepAwakeWhileAgentsWork || mixedKeepAwake}
+              onCheckedChange={(checked) => updateSettings({ keepScreenOn: Boolean(checked) })}
+              aria-label={setting("keep-screen-on").title}
             />
           }
         />

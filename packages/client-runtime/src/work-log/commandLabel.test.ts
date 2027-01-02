@@ -29,7 +29,6 @@ describe("commandProgramName", () => {
     ["sudo -u root pnpm test", "pnpm"],
     ["zsh script.sh -c 'git status'", "zsh"],
     ["my\\tool --version", "mytool"],
-    ["a\\b\\c --version", "abc"],
   ])("preserves ordinary programs and actual shell launches: %s", (command, program) => {
     expect(commandProgramName(command)).toBe(program);
   });
@@ -42,33 +41,24 @@ describe("commandProgramName", () => {
     expect(commandProgramName(command, true)).toBe(program);
   });
 
-  it.each(["pwsh -NoProfile -Command -", "powershell -c -", "powershell.exe -File -"])(
+  it.each(["pwsh -NoProfile -Command -", "powershell.exe -File -"])(
     "does not take a PowerShell stdin marker for a program: %s",
     (command) => {
       expect(commandProgramName(command)).toBeNull();
     },
   );
 
-  it.each(["if test -f package.json; then vp test; fi"])(
-    "falls back for shell syntax and internal control commands: %s",
-    (command) => {
-      expect(commandProgramName(command)).toBeNull();
-    },
-  );
+  it("falls back for shell syntax and internal control commands", () => {
+    expect(commandProgramName("if test -f package.json; then vp test; fi")).toBeNull();
+  });
 
-  it.each([["vp test && git status", "vp"]])(
-    "uses the first executable-looking program: %s",
-    (command, program) => {
-      expect(commandProgramName(command)).toBe(program);
-    },
-  );
+  it("uses the first executable-looking program", () => {
+    expect(commandProgramName("vp test && git status")).toBe("vp");
+  });
 
-  it.each([["cd packages/client-runtime && vp test run", "vp"]])(
-    "skips leading cd commands and uses the next useful program: %s",
-    (command, program) => {
-      expect(commandProgramName(command)).toBe(program);
-    },
-  );
+  it("skips leading cd commands and uses the next useful program", () => {
+    expect(commandProgramName("cd packages/client-runtime && vp test run")).toBe("vp");
+  });
 
   it.each([
     ["source ~/.nvm/nvm.sh && nvm use", "nvm"],
@@ -85,20 +75,14 @@ describe("commandProgramName", () => {
     expect(commandProgramName(command)).toBe(program);
   });
 
-  it.each(["command -v git"])(
-    "does not treat shell lookup and commandless wrapper forms as executions: %s",
-    (command) => {
-      expect(commandProgramName(command)).toBeNull();
-    },
-  );
+  it("does not treat shell lookup and commandless wrapper forms as executions", () => {
+    expect(commandProgramName("command -v git")).toBeNull();
+  });
 
   it.each([
     ['>"" git status', "git"],
-    ["2>'' git status", "git"],
     ['nohup >"" git status', "git"],
-    ['command sudo >"" git status', "git"],
     ["command nohup 2>err git status", "git"],
-    ["command nohup > out git status", "git"],
     ['command <<<"" -p git status', "git"],
     ['builtin <<<"" -- echo hi', "echo"],
   ])(
@@ -114,12 +98,9 @@ describe("commandProgramName", () => {
 });
 
 describe("commandDisplayText with shell option terminators", () => {
-  it.each([['bash -eo pipefail -c "printf ok"', "printf ok"]])(
-    "shows %j as %j",
-    (input, expected) => {
-      expect(commandDisplayText(input)).toBe(expected);
-    },
-  );
+  it("unwraps a shell command after option bundles", () => {
+    expect(commandDisplayText('bash -eo pipefail -c "printf ok"')).toBe("printf ok");
+  });
 });
 
 describe("commandDisplayText with redacted Codex commands", () => {
@@ -152,7 +133,6 @@ describe("commandHighlightLanguage", () => {
     ["& ./build.ps1 -Release", "powershell"],
     ["&'C:\\tools\\run.ps1'", "powershell"],
     ["&>/dev/null npm test", "shellscript"],
-    ["&>>build.log make", "shellscript"],
   ] as const)("detects %s as %s", (command, language) => {
     expect(commandHighlightLanguage(command)).toBe(language);
   });

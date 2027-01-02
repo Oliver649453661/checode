@@ -1,16 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { ServerProviderModel } from "@cheche/contracts";
 import type * as ModelCatalog from "@cheche/provider-core/server/ModelCatalog";
 
 import { applyCodexModelCatalog } from "./codexModelCatalog.ts";
-
-const model = (overrides: Partial<ServerProviderModel>): ServerProviderModel => ({
-  slug: "gpt-test",
-  name: "GPT Test",
-  isCustom: false,
-  capabilities: null,
-  ...overrides,
-});
 
 const entry = (
   overrides: Partial<ModelCatalog.ProviderCatalogModel> & { readonly slug: string },
@@ -37,14 +28,14 @@ const catalog: ModelCatalog.ProviderCatalog = {
   ],
 };
 
-const draft = (version: string | null, models: ReadonlyArray<ServerProviderModel> = []) => ({
+const draft = (version: string | null, slugs: ReadonlyArray<string> = []) => ({
   enabled: true,
   installed: true,
   version,
   status: "ready" as const,
   auth: { status: "authenticated" as const },
   checkedAt: "2026-01-01T00:00:00.000Z",
-  models,
+  models: slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null })),
   slashCommands: [],
   skills: [],
 });
@@ -56,9 +47,9 @@ describe("applyCodexModelCatalog", () => {
     ]);
     for (const result of [
       applyCodexModelCatalog(draft("1.2.0"), catalog),
-      applyCodexModelCatalog(draft("1.1.9", [model({ slug: "openai.gpt-next" })]), catalog),
+      applyCodexModelCatalog(draft("1.1.9", ["openai.gpt-next"]), catalog),
       applyCodexModelCatalog(draft(null), catalog),
-      applyCodexModelCatalog(draft("1.1.9", [model({ slug: "gpt-next" })]), {
+      applyCodexModelCatalog(draft("1.1.9", ["gpt-next"]), {
         ...catalog,
         models: [{ ...catalog.models[0]!, slug: "openai.gpt-next" }],
       }),

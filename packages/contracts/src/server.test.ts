@@ -14,10 +14,14 @@ import {
   compactProviderModelCapabilities,
   expandCompactServerConfig,
   expandProviderModelCapabilities,
+  expandSnapshotUnchangedConfig,
   resolveEnvironmentMachineKind,
+  type ServerConfig,
   ServerConfigProviderStatusDeltasPayload,
   ServerConfigStreamEvent,
   ServerProvider,
+  serverConfigSnapshotDigest,
+  serverConfigSnapshotUnchangedEvent,
   serverProviderCheckStamps,
   serverProviderDeltas,
   ServerProviders,
@@ -59,6 +63,35 @@ const baseProviderSnapshot = {
   auth: { status: "authenticated" },
   checkedAt: "2026-04-10T00:00:00.000Z",
   models: [],
+};
+
+const baseCompactConfig = {
+  environment: {
+    environmentId: EnvironmentId.make("env-1"),
+    label: "Env",
+    platform: { os: "linux" as const, arch: "x64" as const },
+    serverVersion: "1.0.0",
+    capabilities: { repositoryIdentity: true },
+  },
+  auth: {
+    policy: "loopback-browser" as const,
+    bootstrapMethods: [] as const,
+    sessionMethods: ["browser-session-cookie" as const],
+    sessionCookieName: "che_session",
+  },
+  cwd: "/tmp",
+  keybindingsConfigPath: "/tmp/keybindings.json",
+  keybindings: [] as const,
+  issues: [] as const,
+  providers: [] as const,
+  availableEditors: [] as const,
+  observability: {
+    logsDirectoryPath: "/tmp/logs",
+    localTracingEnabled: false,
+    otlpTracesEnabled: false,
+    otlpMetricsEnabled: false,
+    otlpLogsEnabled: false,
+  },
 };
 
 describe("provider status deltas", () => {
@@ -543,32 +576,8 @@ describe("model capability profiles", () => {
         version: 1,
         type: "compactSnapshot",
         config: {
-          environment: {
-            environmentId: "env-1",
-            label: "Env",
-            platform: { os: "linux", arch: "x64" },
-            serverVersion: "1.0.0",
-            capabilities: { repositoryIdentity: true },
-          },
-          auth: {
-            policy: "loopback-browser",
-            bootstrapMethods: [],
-            sessionMethods: ["browser-session-cookie"],
-            sessionCookieName: "che_session",
-          },
-          cwd: "/tmp",
-          keybindingsConfigPath: "/tmp/keybindings.json",
-          keybindings: [],
-          issues: [],
+          ...baseCompactConfig,
           providers: [rawProvider],
-          availableEditors: [],
-          observability: {
-            logsDirectoryPath: "/tmp/logs",
-            localTracingEnabled: false,
-            otlpTracesEnabled: false,
-            otlpMetricsEnabled: false,
-            otlpLogsEnabled: false,
-          },
           sparseSettings: {},
           modelCapabilityProfiles: rawProfiles,
         },
@@ -629,6 +638,8 @@ describe("SERVER_SETTINGS_DEFAULTS_DIGEST", () => {
     expect(canonicalJsonDigest({ a: 1, b: { y: true, x: "hi" } })).toBe(
       canonicalJsonDigest({ b: { x: "hi", y: true }, a: 1 }),
     );
+    // Clients and servers of different versions compare these digests, so the output is pinned.
+    expect(canonicalJsonDigest({ a: 1, b: { y: "é漢", x: "hi" } })).toBe("2c7090e5b78e7f0d");
     const encodedDefaults = encodeServerSettingsJson(DEFAULT_SERVER_SETTINGS) as Record<
       string,
       unknown
@@ -826,71 +837,7 @@ describe("sparse ServerSettings wire encoding", () => {
     expect(sparseBytes).toBeLessThan(legacyBytes * 0.1);
   });
 
-  it("expands CompactServerConfig with sparseSettings and modelCapabilityProfiles", () => {
-    const compact = expandCompactServerConfig({
-      environment: {
-        environmentId: EnvironmentId.make("env-1"),
-        label: "Env",
-        platform: { os: "linux", arch: "x64" },
-        serverVersion: "1.0.0",
-        capabilities: { repositoryIdentity: true },
-      },
-      auth: {
-        policy: "loopback-browser",
-        bootstrapMethods: [],
-        sessionMethods: ["browser-session-cookie"],
-        sessionCookieName: "che_session",
-      },
-      cwd: "/tmp",
-      keybindingsConfigPath: "/tmp/keybindings.json",
-      keybindings: [],
-      issues: [],
-      providers: [],
-      availableEditors: [],
-      observability: {
-        logsDirectoryPath: "/tmp/logs",
-        localTracingEnabled: false,
-        otlpTracesEnabled: false,
-        otlpMetricsEnabled: false,
-        otlpLogsEnabled: false,
-      },
-      sparseSettings: { defaultAutoPull: true },
-    });
-    expect(compact.settings.defaultAutoPull).toBe(true);
-    expect(compact.settings.enableProviderUpdateChecks).toBe(true);
-    expect(compact).not.toHaveProperty("sparseSettings");
-  });
-
   it("rejects compactSnapshot payloads that omit both settings and sparseSettings", () => {
-    const baseCompactConfig = {
-      environment: {
-        environmentId: EnvironmentId.make("env-1"),
-        label: "Env",
-        platform: { os: "linux" as const, arch: "x64" as const },
-        serverVersion: "1.0.0",
-        capabilities: { repositoryIdentity: true },
-      },
-      auth: {
-        policy: "loopback-browser" as const,
-        bootstrapMethods: [] as const,
-        sessionMethods: ["browser-session-cookie" as const],
-        sessionCookieName: "che_session",
-      },
-      cwd: "/tmp",
-      keybindingsConfigPath: "/tmp/keybindings.json",
-      keybindings: [] as const,
-      issues: [] as const,
-      providers: [] as const,
-      availableEditors: [] as const,
-      observability: {
-        logsDirectoryPath: "/tmp/logs",
-        localTracingEnabled: false,
-        otlpTracesEnabled: false,
-        otlpMetricsEnabled: false,
-        otlpLogsEnabled: false,
-      },
-    };
-
     expect(() =>
       decodeServerConfigStreamEvent({
         version: 1,
@@ -903,16 +850,16 @@ describe("sparse ServerSettings wire encoding", () => {
       /settings or sparseSettings/,
     );
 
-    const emptySparse = decodeServerConfigStreamEvent({
+    const sparseSnapshot = decodeServerConfigStreamEvent({
       version: 1,
       type: "compactSnapshot",
-      config: { ...baseCompactConfig, sparseSettings: {} },
+      config: { ...baseCompactConfig, sparseSettings: { defaultAutoPull: true } },
     });
-    expect(emptySparse.type).toBe("compactSnapshot");
-    if (emptySparse.type === "compactSnapshot") {
-      expect(expandCompactServerConfig(emptySparse.config).settings).toEqual(
-        DEFAULT_SERVER_SETTINGS,
-      );
+    expect(sparseSnapshot.type).toBe("compactSnapshot");
+    if (sparseSnapshot.type === "compactSnapshot") {
+      const expanded = expandCompactServerConfig(sparseSnapshot.config);
+      expect(expanded.settings).toEqual({ ...DEFAULT_SERVER_SETTINGS, defaultAutoPull: true });
+      expect(expanded).not.toHaveProperty("sparseSettings");
     }
 
     const fullSettings = decodeServerConfigStreamEvent({
@@ -930,5 +877,88 @@ describe("sparse ServerSettings wire encoding", () => {
     if (fullSettings.type === "compactSnapshot") {
       expect(expandCompactServerConfig(fullSettings.config).settings.defaultAutoPull).toBe(true);
     }
+  });
+
+  it("computes a stable serverConfigSnapshotDigest and expands snapshotUnchanged without dropping loaded catalogs", () => {
+    const provider = decodeServerProvider({
+      ...baseProviderSnapshot,
+      checkedAt: "2026-06-01T12:00:00.000Z",
+      models: [{ slug: "gpt-5", name: "GPT-5", isCustom: false, capabilities: null }],
+      slashCommands: [{ name: "compact" }],
+      catalogDigest: "cat-digest-1",
+      usageLimits: {
+        checkedAt: "2026-06-01T12:00:00.000Z",
+        windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 25 }],
+      },
+      versionAdvisory: {
+        status: "current",
+        currentVersion: "1.0.0",
+        latestVersion: "1.0.0",
+        updateCommand: null,
+        canUpdate: false,
+        checkedAt: "2026-06-01T12:00:00.000Z",
+        message: null,
+      },
+    });
+    const baseConfig: ServerConfig = {
+      ...expandCompactServerConfig({
+        ...baseCompactConfig,
+        providers: [provider],
+        sparseSettings: {},
+      }),
+      settings: { ...DEFAULT_SERVER_SETTINGS, automaticGitFetchInterval: Duration.seconds(30) },
+      serverTime: "2026-06-01T12:00:00.000Z",
+    };
+
+    const baseDigest = serverConfigSnapshotDigest(baseConfig);
+    const clientCachedConfig: ServerConfig = {
+      ...baseConfig,
+      serverTime: "2026-06-01T12:05:00.000Z",
+      lastEventLoopStall: { detectedAt: "2026-06-01T12:04:00.000Z", durationMs: 2500, cpuCount: 8 },
+      settings: { ...baseConfig.settings, automaticGitFetchInterval: Duration.millis(30_000) },
+      providers: [
+        {
+          ...provider,
+          checkedAt: "2026-06-01T12:05:00.000Z",
+          loadedCatalogDigest: "cat-digest-1",
+          slashCommands: [{ name: "compact" }, { name: "review" }],
+          skills: [{ name: "deploy", path: "/skills/deploy", enabled: true }],
+          usageLimits: { ...provider.usageLimits!, checkedAt: "2026-06-01T12:05:00.000Z" },
+          versionAdvisory: { ...provider.versionAdvisory!, checkedAt: "2026-06-01T12:05:00.000Z" },
+        },
+      ],
+    };
+    expect(serverConfigSnapshotDigest(clientCachedConfig)).toBe(baseDigest);
+    expect(
+      serverConfigSnapshotDigest({
+        ...baseConfig,
+        providers: [{ ...provider, catalogDigest: "cat-digest-2" }],
+      }),
+    ).not.toBe(baseDigest);
+
+    const rebuilt = expandSnapshotUnchangedConfig(
+      clientCachedConfig,
+      serverConfigSnapshotUnchangedEvent({
+        ...baseConfig,
+        serverTime: "2026-06-01T12:10:00.000Z",
+        providers: [
+          {
+            ...provider,
+            checkedAt: "2026-06-01T12:10:00.000Z",
+            usageLimits: { ...provider.usageLimits!, checkedAt: "2026-06-01T12:10:00.000Z" },
+            versionAdvisory: { ...provider.versionAdvisory!, checkedAt: null },
+          },
+        ],
+      }),
+    );
+    expect(rebuilt.serverTime).toBe("2026-06-01T12:10:00.000Z");
+    expect(rebuilt.lastEventLoopStall).toBeUndefined();
+    expect(rebuilt.providers[0]).toMatchObject({
+      checkedAt: "2026-06-01T12:10:00.000Z",
+      loadedCatalogDigest: "cat-digest-1",
+      slashCommands: [{ name: "compact" }, { name: "review" }],
+      usageLimits: { checkedAt: "2026-06-01T12:10:00.000Z" },
+      versionAdvisory: { checkedAt: null },
+    });
   });
 });

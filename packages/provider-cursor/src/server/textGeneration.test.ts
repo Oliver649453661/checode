@@ -12,8 +12,9 @@ import { beforeEach, vi } from "vite-plus/test";
 
 import { makeCursorTextGeneration } from "./textGeneration.ts";
 import * as CursorSdk from "./CursorSdk.ts";
+import type { loadCursorSdk, loadCursorSqlite } from "./sdk.ts";
 
-const cursorSdkMock = vi.hoisted(() => ({
+const cursorSdkMock = {
   create: vi.fn<(options: unknown) => Promise<unknown>>(),
   send: vi.fn<(prompt: string) => Promise<unknown>>(),
   close: vi.fn(),
@@ -26,22 +27,26 @@ const cursorSdkMock = vi.hoisted(() => ({
     result:
       '{"subject":"Add generated commit message","body":"- verify cursor sdk text generation"}',
   })),
-}));
+};
 
-vi.mock("./sdk.ts", () => ({
-  loadCursorSdk: () => ({
-    Agent: { create: cursorSdkMock.create },
-    createAgentPlatform: vi.fn(),
-  }),
-  loadCursorSqlite: () => ({ SqliteLocalAgentStore: { open: cursorSdkMock.storeOpen } }),
-}));
+const fakeCursorSdkLayer = Layer.succeed(CursorSdk.CursorSdk, {
+  load: () =>
+    ({
+      Agent: { create: cursorSdkMock.create },
+      createAgentPlatform: vi.fn(),
+    }) as unknown as ReturnType<typeof loadCursorSdk>,
+  loadSqlite: () =>
+    ({ SqliteLocalAgentStore: { open: cursorSdkMock.storeOpen } }) as unknown as ReturnType<
+      typeof loadCursorSqlite
+    >,
+});
 
 let hasCustomPolicy = false;
 const layerFs = FileSystem.layerNoop({
   exists: () => Effect.succeed(hasCustomPolicy),
   makeTempDirectoryScoped: () => Effect.succeed("/isolated-text-generation"),
 });
-const layerTest = CursorSdk.layer.pipe(Layer.provideMerge(Layer.merge(layerFs, Path.layer)));
+const layerTest = fakeCursorSdkLayer.pipe(Layer.provideMerge(Layer.merge(layerFs, Path.layer)));
 
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
 const cursorSettings = decodeCursorSettings({ enabled: true });
@@ -196,39 +201,41 @@ describe("CursorTextGeneration", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect.each([{ name: "invalid JSON", result: "Add a generated commit message" }])(
-    "retries $name with a fresh agent before returning a commit message",
-    ({ result }) =>
-      Effect.gen(function* () {
-        cursorSdkMock.prompt
-          .mockResolvedValueOnce({ id: "invalid-output", status: "finished", result })
-          .mockImplementationOnce(async () => {
-            expect(cursorSdkMock.close).toHaveBeenCalledOnce();
-            return {
-              id: "valid-output",
-              status: "finished",
-              result: '{"subject":"Add generated commit message","body":""}',
-            };
-          });
-        const generation = yield* makeCursorTextGeneration(cursorSettings, {
-          CURSOR_API_KEY: "test-cursor-key",
+  it.effect("retries invalid JSON with a fresh agent before returning a commit message", () =>
+    Effect.gen(function* () {
+      cursorSdkMock.prompt
+        .mockResolvedValueOnce({
+          id: "invalid-output",
+          status: "finished",
+          result: "Add a generated commit message",
+        })
+        .mockImplementationOnce(async () => {
+          expect(cursorSdkMock.close).toHaveBeenCalledOnce();
+          return {
+            id: "valid-output",
+            status: "finished",
+            result: '{"subject":"Add generated commit message","body":""}',
+          };
         });
-        const generated = yield* generation.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/cursor",
-          stagedSummary: "M file.ts",
-          stagedPatch: "diff",
-          modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "auto"),
-        });
+      const generation = yield* makeCursorTextGeneration(cursorSettings, {
+        CURSOR_API_KEY: "test-cursor-key",
+      });
+      const generated = yield* generation.generateCommitMessage({
+        cwd: process.cwd(),
+        branch: "feature/cursor",
+        stagedSummary: "M file.ts",
+        stagedPatch: "diff",
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "auto"),
+      });
 
-        expect(generated).toEqual({
-          subject: "Add generated commit message",
-          body: "",
-        });
-        expect(cursorSdkMock.create).toHaveBeenCalledTimes(2);
-        expect(cursorSdkMock.close).toHaveBeenCalledTimes(2);
-        expect(cursorSdkMock.storeDispose).toHaveBeenCalledOnce();
-      }).pipe(Effect.provide(layerTest)),
+      expect(generated).toEqual({
+        subject: "Add generated commit message",
+        body: "",
+      });
+      expect(cursorSdkMock.create).toHaveBeenCalledTimes(2);
+      expect(cursorSdkMock.close).toHaveBeenCalledTimes(2);
+      expect(cursorSdkMock.storeDispose).toHaveBeenCalledOnce();
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("generates thread titles through Cursor SDK text generation", () =>

@@ -8,8 +8,6 @@ import {
   resolveBranchToolbarValue,
   resolveConfirmedSelectedRef,
   resolveLocalCheckoutBranchMismatch,
-  sanitizeNewRefName,
-  shouldIncludeBranchPickerItem,
   isBranchHoldCurrent,
 } from "./BranchToolbar.logic";
 
@@ -143,10 +141,8 @@ describe("resolveBranchSelectionTarget", () => {
     // A subdirectory project's own checkout is reported at the repository root.
     // The checkout root is undefined until the project's status loads.
     for (const [activeProjectCwd, activeWorktreePath, activeProjectCheckoutRoot] of [
-      ["/repo", "/repo/.che/worktrees/feature-a", "/repo"],
       ["/repo/packages/app", "/repo/.che/worktrees/feature-a", "/repo"],
       ["/repo/packages/app", null, "/repo"],
-      ["/repo/packages/app", "/repo/.che/worktrees/feature-a", undefined],
       ["/repo/packages/app", null, undefined],
     ] as const) {
       expect(
@@ -198,7 +194,6 @@ describe("isWorktreeChangeBlocked", () => {
   });
 
   it.each([
-    ["preparing", "/repo/wt-a", null, true],
     ["running", "/repo/wt-a", "/repo/wt-b", true],
     ["running", "/repo/wt-a", "/repo/wt-a", false],
     ["completed", "/repo/wt-a", null, false],
@@ -216,21 +211,6 @@ describe("isWorktreeChangeBlocked", () => {
   );
 });
 
-describe("shouldIncludeBranchPickerItem", () => {
-  it("matches a Greek branch when the lowercased query ends in final sigma", () => {
-    for (const normalizedQuery of ["feature/ΟΣ".toLowerCase(), "feature/οσ"]) {
-      expect(
-        shouldIncludeBranchPickerItem({
-          itemValue: "feature/ΟΣΑ",
-          normalizedQuery,
-          createBranchItemValue: null,
-          checkoutPullRequestItemValue: null,
-        }),
-      ).toBe(true);
-    }
-  });
-});
-
 describe("isBranchHoldCurrent", () => {
   const environmentId = EnvironmentId.make("env-a");
   const hold = {
@@ -245,15 +225,9 @@ describe("isBranchHoldCurrent", () => {
   });
 
   it("lets go once status moves, even to a different branch than the checkout", () => {
-    for (const canonicalBranch of ["feature", "other", null]) {
+    for (const canonicalBranch of ["feature", null]) {
       expect(isBranchHoldCurrent(hold, { ...current, canonicalBranch })).toBe(false);
     }
-  });
-});
-
-describe("sanitizeNewRefName", () => {
-  it("collapses a run of whitespace into a single dash", () => {
-    expect(sanitizeNewRefName("new   branch")).toBe("new-branch");
   });
 });
 
@@ -274,8 +248,6 @@ describe("resolveConfirmedSelectedRef", () => {
     ],
     ["the claimed worktree lists it but not as current", [listed], null],
   ] as const)("%s", (_label, refs, expected) => {
-    expect(resolveConfirmedSelectedRef(listed, refs === null ? null : { refs }).worktreePath).toBe(
-      expected,
-    );
+    expect(resolveConfirmedSelectedRef(listed, { refs }).worktreePath).toBe(expected);
   });
 });

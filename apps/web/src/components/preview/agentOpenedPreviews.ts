@@ -43,7 +43,7 @@ import { environmentServerConfigsAtom } from "../../state/server";
  * Shows browsers an agent or another client revealed for a thread: floating
  * over chat, or focusing an existing panel tab when the reveal is forced.
  */
-export function revealServerTabs(
+function revealServerTabs(
   threadRef: ScopedThreadRef,
   sessions: ReadonlyArray<PreviewSessionSnapshot>,
   options: { readonly autoShowFloatingPreview: boolean },

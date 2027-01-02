@@ -1,16 +1,20 @@
-import { resolveProviderProbeTimeoutMs } from "@cheche/provider-core/server/snapshotProbe";
+import {
+  parseCliVersionResult,
+  resolveProviderProbeTimeoutMs,
+} from "@cheche/provider-core/server/snapshotProbe";
 import { parseSemver } from "@cheche/shared/semver";
 import * as Cache from "effect/Cache";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Ref from "effect/Ref";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import { parseGenericCliVersion } from "@cheche/provider-core/server/snapshotProbe";
 
 export interface ProbedOpenCode {
   readonly generation: "v1" | "v2";
@@ -33,9 +37,6 @@ function probed(version: string | null | undefined): ProbedOpenCode | undefined 
   if (!version || major === undefined) return undefined;
   return { generation: major >= 2 ? "v2" : "v1", version };
 }
-
-export const classifyOpenCodeCliVersion = (output: string) =>
-  probed(parseGenericCliVersion(output));
 
 // Cross-version paths return HTML 200s, so require JSON; either version returns 401 for bad passwords.
 function classifyOpenCodeProbeResponse(
@@ -66,7 +67,7 @@ export const probeOpenCodeBinary = Effect.fn("probeOpenCodeBinary")(function* (
     OPENCODE_VERSION_PROBE_TIMEOUT_MS,
     environment,
   );
-  const { stdout } = yield* runtime
+  const commandResult = yield* runtime
     .runOpenCodeCommand({
       binaryPath,
       args: ["--version"],
@@ -84,7 +85,7 @@ export const probeOpenCodeBinary = Effect.fn("probeOpenCodeBinary")(function* (
           ),
       }),
     );
-  const result = classifyOpenCodeCliVersion(stdout);
+  const result = probed(parseCliVersionResult(commandResult));
   if (result) return result;
   return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
     operation: "probeOpenCodeBinary",
@@ -185,17 +186,45 @@ export const probeOpenCodeRuntime = (
 
 // Only 2.x is kept: 1.x can be upgraded in place while Che runs, and 2.x converts the shared
 // database, so going back is unsupported.
-export const makeOpenCodeRuntimeProbe = <E>(probe: Effect.Effect<ProbedOpenCode, E>) =>
-  Effect.map(
-    Cache.makeWith(() => probe, {
-      capacity: 1,
-      timeToLive: (exit) =>
-        Exit.isSuccess(exit) && exit.value.generation === "v2" ? Duration.infinity : Duration.zero,
-    }),
-    (cache) => ({
-      get: Cache.get(cache, undefined),
-      refresh: Cache.refresh(cache, undefined),
-      lastSuccess: Cache.getSuccess(cache, undefined),
-      record: (probed: ProbedOpenCode) => Cache.set(cache, undefined, probed),
-    }),
+export const makeOpenCodeRuntimeProbe = Effect.fn("makeOpenCodeRuntimeProbe")(function* <E>(
+  probe: Effect.Effect<ProbedOpenCode, E>,
+) {
+  // Coalesce concurrent cold gets and refreshes onto one subprocess / HTTP probe.
+  const inFlightRef = yield* Ref.make<Deferred.Deferred<ProbedOpenCode, E> | undefined>(undefined);
+  const singleFlightProbe: Effect.Effect<ProbedOpenCode, E> = Effect.acquireUseRelease(
+    Ref.modify(
+      inFlightRef,
+      (
+        current,
+      ): readonly [
+        { readonly deferred: Deferred.Deferred<ProbedOpenCode, E>; readonly owner: boolean },
+        Deferred.Deferred<ProbedOpenCode, E>,
+      ] => {
+        if (current !== undefined) return [{ deferred: current, owner: false }, current];
+        const deferred = Deferred.makeUnsafe<ProbedOpenCode, E>();
+        return [{ deferred, owner: true }, deferred];
+      },
+    ),
+    (claim) =>
+      claim.owner
+        ? probe.pipe(
+            Effect.onExit((exit) => Deferred.done(claim.deferred, exit).pipe(Effect.asVoid)),
+          )
+        : Deferred.await(claim.deferred),
+    (claim) =>
+      claim.owner
+        ? Ref.update(inFlightRef, (current) => (current === claim.deferred ? undefined : current))
+        : Effect.void,
   );
+  const cache = yield* Cache.makeWith(() => singleFlightProbe, {
+    capacity: 1,
+    timeToLive: (exit) =>
+      Exit.isSuccess(exit) && exit.value.generation === "v2" ? Duration.infinity : Duration.zero,
+  });
+  return {
+    get: Cache.get(cache, undefined),
+    refresh: Cache.refresh(cache, undefined),
+    lastSuccess: Cache.getSuccess(cache, undefined),
+    record: (probed: ProbedOpenCode) => Cache.set(cache, undefined, probed),
+  };
+});

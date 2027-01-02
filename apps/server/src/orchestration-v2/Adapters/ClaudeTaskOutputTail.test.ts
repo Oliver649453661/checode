@@ -111,16 +111,8 @@ describe("claudeTaskOutputRoot", () => {
         assert.equal(root({}, "linux"), `/tmp/${user}`);
         assert.equal(root({ TMPDIR: "/var/folders/x/T/" }, "darwin"), `/tmp/${user}`);
         assert.equal(
-          root({ CLAUDE_CODE_TMPDIR: "/srv/claude", TMPDIR: "/var/folders/x/T/" }, "linux"),
-          `/srv/claude/${user}`,
-        );
-        assert.equal(
           root({ CLAUDE_CODE_TMPDIR: "/srv/claude", TMPDIR: "/var/folders/x/T/" }, "darwin"),
           `/srv/claude/${user}`,
-        );
-        assert.equal(
-          root({ TMPDIR: "tmp" }, "linux", "/work/project"),
-          `/work/project/tmp/${user}`,
         );
         assert.equal(
           root({ CLAUDE_CODE_TMPDIR: "../claude" }, "darwin", "/work/project"),

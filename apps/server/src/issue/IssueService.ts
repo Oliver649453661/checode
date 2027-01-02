@@ -10,7 +10,9 @@ import * as Exit from "effect/Exit";
 import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import {
+  issueLinkMetadata,
   IssueOperationError,
   IssueTrackerKind,
   IssueUnavailableError,
@@ -54,6 +56,8 @@ import {
 } from "@cheche/source-control-core/server/IssueTracker";
 import { asIssueTrackerAccount } from "@cheche/source-control-core/server/IssueTrackerHost";
 import { parseUrl } from "@cheche/shared/url";
+import type { PullRequestProviderApi } from "@cheche/source-control-core/server/PullRequestProvider";
+import * as ServerSettings from "../serverSettings.ts";
 
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -83,11 +87,15 @@ class DetailRead implements Equal.Equal {
   }
 }
 
-/** One issue as one tracker account sees it; the host's credential is the server's own. */
-function detailCacheKey(project: ProjectTrackerBinding, key: string): string {
-  return [project.tracker, project.host, project.accountId ?? "", project.scope, key]
-    .map((part) => part.toLowerCase())
-    .join(" ");
+function detailCacheKey(project: ProjectTrackerBinding, key: string, credential: string): string {
+  return JSON.stringify([
+    project.tracker,
+    project.host,
+    project.accountId,
+    credential,
+    project.scope.toLowerCase(),
+    key.toLowerCase(),
+  ]);
 }
 
 const interactive =
@@ -117,8 +125,12 @@ interface ProjectTrackerBinding {
 /** A project the registry has a tracker for, ready to serve reads and writes. */
 interface SupportedProject extends ProjectTrackerBinding {
   readonly project: OrchestrationProjectShell;
-  readonly api: IssueTrackerApi;
+  readonly api: IssueTrackerApi & Pick<PullRequestProviderApi, "credentialScope">;
 }
+
+const credentialScope = (project: SupportedProject) =>
+  project.api.credentialScope?.({ host: project.host, repository: project.scope }) ??
+  Effect.succeed("");
 
 /**
  * The git-host path of resolution: the tracker is the host's own, named like the remote's
@@ -248,9 +260,32 @@ const make = Effect.gen(function* () {
     capacity: DETAIL_CACHE_CAPACITY,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? DETAIL_CACHE_TTL : Duration.zero),
   });
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  if (Option.isSome(settings)) {
+    const changes = yield* settings.value.subscribeChanges;
+    const initial = yield* settings.value.getSettings.pipe(
+      Effect.map((value) => value.sourceControlHosts),
+      Effect.orElseSucceed(() => null),
+    );
+    yield* changes.pipe(
+      Stream.map((value) => value.sourceControlHosts),
+      (updates) => Stream.concat(Stream.make(initial), updates),
+      Stream.changesWith(Equal.equals),
+      Stream.drop(1),
+      Stream.runForEach(() => Cache.invalidateAll(details)),
+      Effect.forkScoped,
+    );
+  }
   /** After a write, the next read must see it. */
-  const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
-    Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
+  const invalidateDetail = (project: SupportedProject, key: string) =>
+    credentialScope(project).pipe(
+      Effect.flatMap((scope) =>
+        Cache.invalidate(
+          details,
+          new DetailRead(detailCacheKey(project, key, scope), Effect.never),
+        ),
+      ),
+    );
 
   const resolveStandaloneBindings = Effect.fn("IssueService.resolveStandaloneBindings")(function* (
     binding: IssueTrackerProjectBinding | undefined,
@@ -482,16 +517,22 @@ const make = Effect.gen(function* () {
     const sort = input.sort ?? "updated";
     // Only a narrowed listing compares against the signed-in account; `all` never reads it.
     const viewerRequests = new Map<string, Effect.Effect<string, IssueTrackerError>>();
+    const viewerKeys = new Map<SupportedProject, string>();
     for (const project of involvement === "all" ? [] : scopes.values()) {
-      const key = viewerKey(project);
+      const credential = yield* credentialScope(project);
+      const key = `${viewerKey(project)}\0${credential}`;
+      viewerKeys.set(project, key);
       if (viewerRequests.has(key)) continue;
       const request = yield* Effect.cached(
-        project.api
-          .getViewer({ cwd: project.project.workspaceRoot, host: project.host })
-          .pipe(Effect.tap((viewer) => Effect.sync(() => viewers.set(key, viewer)))),
+        project.api.getViewer({
+          cwd: project.project.workspaceRoot,
+          host: project.host,
+          scope: project.scope,
+        }),
       );
       viewerRequests.set(key, request);
     }
+    const accountKey = (project: SupportedProject) => viewerKeys.get(project) ?? viewerKey(project);
 
     // Every project counts once, including worktrees of a scope read once below and forks.
     const counted = new Set<string>();
@@ -519,12 +560,12 @@ const make = Effect.gen(function* () {
     const hostAccounts = new Map<string, Set<string>>();
     for (const project of scopes.values()) {
       const accounts = hostAccounts.get(project.host) ?? new Set();
-      hostAccounts.set(project.host, accounts.add(viewerKey(project)));
+      hostAccounts.set(project.host, accounts.add(accountKey(project)));
     }
     const unusable = new Map<string, string>();
     const usable = new Set<string>();
     const recordFailure = (project: SupportedProject, failure: IssueTrackerError) => {
-      if (isTrackerUnusable(failure)) unusable.set(viewerKey(project), trackerDetail(failure));
+      if (isTrackerUnusable(failure)) unusable.set(accountKey(project), trackerDetail(failure));
       else usable.add(project.host);
     };
 
@@ -539,9 +580,15 @@ const make = Effect.gen(function* () {
           const filter: Effect.Effect<IssueInvolvementFilter, IssueTrackerError> =
             involvement === "all"
               ? Effect.succeed({ involvement })
-              : viewerRequests
-                  .get(viewerKey(project))!
-                  .pipe(Effect.map((viewer) => ({ involvement, viewer })));
+              : viewerRequests.get(accountKey(project))!.pipe(
+                  Effect.map((viewer) => {
+                    // Credential fingerprints never leave the server.
+                    const scoped =
+                      project.api.credentialScope && hostAccounts.get(project.host)!.size > 1;
+                    viewers.set(scoped ? listCursorKey(project) : viewerKey(project), viewer);
+                    return { involvement, viewer };
+                  }),
+                );
           const page = yield* filter.pipe(
             Effect.flatMap((filter) =>
               project.api.listIssues({
@@ -649,28 +696,22 @@ const make = Effect.gen(function* () {
     capabilities: project.api.capabilities,
   });
 
-  const detail: IssueService["Service"]["detail"] = (input) =>
-    requireProject(input).pipe(
-      Effect.tap((project) =>
-        input.refresh === true ? invalidateDetail(project, input.key) : Effect.void,
-      ),
-      Effect.flatMap((project) =>
-        Cache.get(
-          details,
-          new DetailRead(
-            detailCacheKey(project, input.key),
-            project.api
-              .getIssue({
-                cwd: project.project.workspaceRoot,
-                host: project.host,
-                scope: project.scope,
-                key: input.key,
-              })
-              .pipe(Effect.mapError(toIssueError("detail"))),
-          ),
-        ).pipe(Effect.map((issue) => toDetail(project, issue))),
-      ),
+  const detail: IssueService["Service"]["detail"] = Effect.fnUntraced(function* (input) {
+    const project = yield* requireProject(input);
+    const read = new DetailRead(
+      detailCacheKey(project, input.key, yield* credentialScope(project)),
+      project.api
+        .getIssue({
+          cwd: project.project.workspaceRoot,
+          host: project.host,
+          scope: project.scope,
+          key: input.key,
+        })
+        .pipe(Effect.mapError(toIssueError("detail"))),
     );
+    if (input.refresh) yield* Cache.invalidate(details, read);
+    return toDetail(project, yield* Cache.get(details, read));
+  });
 
   const linkMetadata: IssueService["Service"]["linkMetadata"] = (input) =>
     requireProject(input).pipe(
@@ -682,7 +723,12 @@ const make = Effect.gen(function* () {
           scope: project.scope,
           key: input.key,
         }).pipe(
-          Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
+          Effect.map((issue) => ({
+            title: issue.title,
+            url: issue.url,
+            displayKey: issue.displayKey,
+            ...issueLinkMetadata(issue),
+          })),
           Effect.mapError(toIssueError("detail")),
         );
       }),

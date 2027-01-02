@@ -7,7 +7,6 @@ import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
 import { formatWorktreePathForDisplay } from "../../worktreeCleanup";
 import { contextMenuSourceOf } from "../../contextMenuSource";
-import { requestCustomSnooze } from "../customSnoozeDialogStore";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
 import { resolveThreadCurrentPullRequestLink } from "@cheche/client-runtime/thread-pull-requests";
@@ -65,8 +64,10 @@ import {
   XIcon,
 } from "lucide-react";
 import {
+  lazy,
   memo,
   Fragment,
+  Suspense,
   useRef,
   useState,
   useSyncExternalStore,
@@ -130,8 +131,8 @@ import {
   useLinkedThreadPullRequestWithSupport,
   ThreadSearchPullRequestNumber,
 } from "../ThreadStatusIndicators";
-import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
-import { useThreadShell } from "../../state/entities";
+import type { SnoozePreset } from "../Sidebar.snooze";
+import { useQuietThreadShell } from "../../state/entities";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -142,8 +143,14 @@ import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../provi
 import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
 import { InlineButton } from "../ui/button";
 import { Kbd } from "../ui/kbd";
-import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { preloadChunk } from "~/lib/chunkReloadGuard";
+
+const loadSidebarSnoozeMenu = () => import("./SidebarSnoozeMenu");
+const LazySidebarSnoozeMenu = lazy(() =>
+  loadSidebarSnoozeMenu().then((module) => ({ default: module.SidebarSnoozeMenu })),
+);
+const preloadSidebarSnoozeMenu = () => preloadChunk(loadSidebarSnoozeMenu);
 import {
   SidebarThreadHostPressureIcon,
   SidebarThreadHostPressureLine,
@@ -160,9 +167,14 @@ import {
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { useThreadHasUnsentDraft } from "../../composerDraftStore";
-import { ThreadDetailsIssueRows } from "../chat/ThreadDetailsIssueRows";
 import { IssueGlyph, issueStatePresentation } from "../issue/issuePresentation";
 import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
+
+const LazyThreadDetailsIssueRows = lazy(() =>
+  import("../chat/ThreadDetailsIssueRows").then((module) => ({
+    default: module.ThreadDetailsIssueRows,
+  })),
+);
 
 // The fields thread rows show. Provider status pushes refresh `checkedAt`,
 // status and auth on every provider; leaving those out keeps each
@@ -302,6 +314,45 @@ function SidebarProviderStack(props: {
       {current}
     </span>
   );
+}
+
+function resolveThreadModelLabel(
+  providerEntry: SidebarProviderEntry | null,
+  modelSlug: string,
+): string {
+  const selectedModel = providerEntry?.models.find((model) => model.slug === modelSlug);
+  return selectedModel
+    ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
+    : formatModelSlugName(modelSlug);
+}
+
+function buildThreadTooltipKey(input: {
+  readonly thread: SidebarThreadSummary;
+  readonly projectDisplayName: string | null;
+  readonly environmentLabel: string | null;
+  readonly environmentMachine: EnvironmentMachineKind;
+  readonly showInstanceBadge: boolean;
+  readonly modelLabel: string;
+  readonly branchMismatchCurrentBranch: string | undefined;
+  readonly terminalStatusColorClass: string | undefined;
+  readonly terminalProcessCount: number;
+}): string {
+  return [
+    input.thread.title,
+    input.thread.branch ?? "",
+    input.thread.worktreePath ?? "",
+    input.thread.runtime?.lastError ?? "",
+    input.thread.runtime?.lastErrorClass ?? "",
+    String(input.thread.pullRequests.length),
+    input.projectDisplayName ?? "",
+    input.environmentLabel ?? "",
+    input.environmentMachine,
+    input.showInstanceBadge ? "1" : "0",
+    input.modelLabel,
+    input.branchMismatchCurrentBranch ?? "",
+    input.terminalStatusColorClass ?? "",
+    String(input.terminalProcessCount),
+  ].join("\0");
 }
 
 function SidebarThreadTooltip({
@@ -474,63 +525,45 @@ function SnoozeMenuButton(props: {
   timestampFormat: TimestampFormat;
   environmentId: EnvironmentId;
 }) {
-  const { open, onOpenChange, onSnooze, timestampFormat, environmentId } = props;
+  const { open, onOpenChange } = props;
   const gt = useGT();
-  const messages = useMessages();
-  const presets = open
-    ? // oxlint-disable-next-line react/purity -- Presets are resolved only while the menu is open, so each opening reads a fresh time.
-      resolveSnoozePresets(new Date(), timestampFormat, environmentId, messages)
-    : [];
-  return (
-    <Menu open={open} onOpenChange={onOpenChange}>
-      <SharedTooltipTrigger
-        render={
-          <MenuTrigger
-            render={
-              <button
-                type="button"
-                aria-label={gt`Snooze thread`}
-                onClick={(event) => event.stopPropagation()}
-                onDoubleClick={(event) => event.stopPropagation()}
-                className="inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
-              />
-            }
-          />
-        }
-        label={
-          <>
-            <T>Snooze thread</T>
-          </>
-        }
-      >
-        <ClockIcon className="size-3" />
-      </SharedTooltipTrigger>
-      <MenuPopup side="bottom" align="end">
-        {presets.map((preset) => (
-          <MenuItem
-            key={preset.id}
-            onClick={(event) => {
-              event.stopPropagation();
-              const picked = pickSnoozePreset(presets, preset.id, timestampFormat, environmentId);
-              if (picked) onSnooze(picked);
-            }}
-          >
-            {preset.label}
-            <MenuItemDetail>{preset.whenLabel}</MenuItemDetail>
-          </MenuItem>
-        ))}
-        {presets.length > 0 ? <MenuSeparator /> : null}
-        <MenuItem
-          onClick={async (event) => {
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) {
+    setMounted(true);
+  }
+  const fallbackButton = (
+    <SharedTooltipTrigger
+      render={
+        <button
+          type="button"
+          aria-label={gt`Snooze thread`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onPointerEnter={preloadSidebarSnoozeMenu}
+          onFocus={preloadSidebarSnoozeMenu}
+          onClick={(event) => {
             event.stopPropagation();
-            const choice = await requestCustomSnooze();
-            if (choice) onSnooze(choice);
+            setMounted(true);
+            onOpenChange(true);
           }}
-        >
-          <T>Custom…</T>
-        </MenuItem>
-      </MenuPopup>
-    </Menu>
+          onDoubleClick={(event) => event.stopPropagation()}
+          className="inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
+        />
+      }
+      label={
+        <>
+          <T>Snooze thread</T>
+        </>
+      }
+    >
+      <ClockIcon className="size-3" />
+    </SharedTooltipTrigger>
+  );
+  if (!mounted) return fallbackButton;
+  return (
+    <Suspense fallback={fallbackButton}>
+      <LazySidebarSnoozeMenu {...props} />
+    </Suspense>
   );
 }
 
@@ -605,8 +638,8 @@ export const SortableThreadRow = memo(function SortableThreadRow(
     isDragging: isDragging && !contextDrag,
   };
   // The sidebar arranges rows from quiet shells, which hold still while a
-  // thread streams; reading the live shell here re-renders only this row.
-  const liveThread = useThreadShell(
+  // thread streams; reading the quiet shell avoids streaming timestamp churn.
+  const liveThread = useQuietThreadShell(
     scopeThreadRef(rowProps.thread.environmentId, rowProps.thread.id),
   );
   // A runtime on the arranged copy but not the run-less live shell is the list's launch overlay.
@@ -1018,15 +1051,21 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const showInstanceBadge =
     providerEntry !== null &&
     shouldShowInstanceBadge(providerEntry, props.providerEntryByInstanceId.values());
-  const selectedModel = providerEntry?.models.find(
-    (model) => model.slug === thread.modelSelection.model,
-  );
-  const modelLabel = selectedModel
-    ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
-    : formatModelSlugName(thread.modelSelection.model);
+  const modelLabel = resolveThreadModelLabel(providerEntry, thread.modelSelection.model);
 
   const projectIconFallbacks = props.projectIconFallbacks ?? [];
-  const detailsTooltip = (
+  const detailsTooltipKey = buildThreadTooltipKey({
+    thread: checkoutThread,
+    projectDisplayName: props.projectDisplayName,
+    environmentLabel: props.environmentLabel,
+    environmentMachine: props.environmentMachine,
+    showInstanceBadge,
+    modelLabel,
+    branchMismatchCurrentBranch: branchMismatch?.currentBranch,
+    terminalStatusColorClass: terminalStatus?.colorClass,
+    terminalProcessCount,
+  });
+  const renderDetailsTooltip = () => (
     <SidebarThreadTooltip
       thread={checkoutThread}
       project={props.project}
@@ -1377,15 +1416,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       capText={false}
       side="right"
     >
-      <ThreadDetailsIssueRows
-        links={(thread.issues ?? []).slice(0, LINKED_ITEMS_PREVIEW_LIMIT)}
-        threadRef={threadRef}
-        compact={false}
-        mountScope="sidebar-tooltip"
-        onOpen={() => {
-          if (!props.isRouteThread) onThreadActivate(threadRef);
-        }}
-      />
+      <Suspense fallback={null}>
+        <LazyThreadDetailsIssueRows
+          links={(thread.issues ?? []).slice(0, LINKED_ITEMS_PREVIEW_LIMIT)}
+          threadRef={threadRef}
+          compact={false}
+          mountScope="sidebar-tooltip"
+          onOpen={() => {
+            if (!props.isRouteThread) onThreadActivate(threadRef);
+          }}
+        />
+      </Suspense>
       <LinkedItemsOverflow
         hidden={issueCount - LINKED_ITEMS_PREVIEW_LIMIT}
         onShowAll={openLinkedItems}
@@ -1839,7 +1880,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         ) : null}
         <ThreadHoverCardTrigger
-          card={detailsTooltip}
+          card={renderDetailsTooltip}
+          cardKey={detailsTooltipKey}
           disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview}
           render={
             <div
@@ -2107,7 +2149,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       style={{ ...sortableRootProps.style, containIntrinsicSize: `auto ${cardHeight}` }}
     >
       <ThreadHoverCardTrigger
-        card={detailsTooltip}
+        card={renderDetailsTooltip}
+        cardKey={detailsTooltipKey}
         disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview}
         render={
           <div
@@ -2299,12 +2342,13 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   scrollIntoView: boolean;
   isRouteActive: boolean;
   resultId: string;
+  resultIndex: number;
   searchMatch: EnvironmentThreadSearchMatch | null;
   searchQuery: string;
   /** The query `searchMatch` was found for, which lags `searchQuery` while a search runs. */
   searchMatchQuery?: string;
-  onHighlight: () => void;
-  onSelect: () => void;
+  onHighlight: (resultIndex: number) => void;
+  onSelect: (thread: SidebarThreadSummary) => void;
   onContextMenu: (
     threadRef: ScopedThreadRef,
     position: { x: number; y: number },
@@ -2314,7 +2358,8 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
 }) {
   const messages = useMessages();
   const thread =
-    useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
+    useQuietThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ??
+    props.thread;
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
     statusLabel: null,
@@ -2365,12 +2410,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   const showInstanceBadge =
     providerEntry !== null &&
     shouldShowInstanceBadge(providerEntry, props.providerEntryByInstanceId.values());
-  const selectedModel = providerEntry?.models.find(
-    (model) => model.slug === thread.modelSelection.model,
-  );
-  const modelLabel = selectedModel
-    ? getTriggerDisplayModelName(selectedModel, providerEntry?.driverKind)
-    : thread.modelSelection.model;
+  const modelLabel = resolveThreadModelLabel(providerEntry, thread.modelSelection.model);
   const runningTerminalIds = useThreadRunningTerminalIds({
     environmentId: thread.environmentId,
     threadId: thread.id,
@@ -2385,6 +2425,35 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
     },
     addFolders: () => {},
   });
+  const searchDetailsTooltipKey = buildThreadTooltipKey({
+    thread: checkoutThread,
+    projectDisplayName: props.projectDisplayName,
+    environmentLabel: props.environmentLabel,
+    environmentMachine: props.environmentMachine,
+    showInstanceBadge,
+    modelLabel,
+    branchMismatchCurrentBranch: branchMismatch?.currentBranch,
+    terminalStatusColorClass: terminalStatus?.colorClass,
+    terminalProcessCount: runningTerminalIds.length,
+  });
+  const renderSearchDetailsTooltip = () => (
+    <SidebarThreadTooltip
+      thread={checkoutThread}
+      project={props.project}
+      projectIconFallbacks={projectIconFallbacks}
+      projectDisplayName={props.projectDisplayName}
+      environmentLabel={props.environmentLabel}
+      environmentMachine={props.environmentMachine}
+      providerEntry={providerEntry}
+      providerEntryByInstanceId={props.providerEntryByInstanceId}
+      showInstanceBadge={showInstanceBadge}
+      modelInstanceId={modelInstanceId}
+      modelLabel={modelLabel}
+      branchMismatch={branchMismatch}
+      terminalStatus={terminalStatus}
+      terminalProcessCount={runningTerminalIds.length}
+    />
+  );
   return (
     <li
       ref={props.scrollIntoView ? scrollHighlightedResultIntoView : undefined}
@@ -2393,24 +2462,8 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
       {...fileDropHandlers}
     >
       <ThreadHoverCardTrigger
-        card={
-          <SidebarThreadTooltip
-            thread={checkoutThread}
-            project={props.project}
-            projectIconFallbacks={projectIconFallbacks}
-            projectDisplayName={props.projectDisplayName}
-            environmentLabel={props.environmentLabel}
-            environmentMachine={props.environmentMachine}
-            providerEntry={providerEntry}
-            providerEntryByInstanceId={props.providerEntryByInstanceId}
-            showInstanceBadge={showInstanceBadge}
-            modelInstanceId={modelInstanceId}
-            modelLabel={modelLabel}
-            branchMismatch={branchMismatch}
-            terminalStatus={terminalStatus}
-            terminalProcessCount={runningTerminalIds.length}
-          />
-        }
+        card={renderSearchDetailsTooltip}
+        cardKey={searchDetailsTooltipKey}
         render={
           <button
             ref={rowRef}
@@ -2423,7 +2476,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             aria-describedby={`${props.resultId}-pr`}
             aria-label={accessibility.label}
             {...dragListeners}
-            onMouseMove={props.onHighlight}
+            onMouseMove={() => props.onHighlight(props.resultIndex)}
             // Focus stays in the search box, as for Enter. A focused result would lose focus as
             // the results close, and its recovery scrolls the list away from the opened thread.
             // dnd-kit ignores a prevented press, so the drag listener runs first.
@@ -2431,7 +2484,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
               dragListeners?.onPointerDown?.(event);
               event.preventDefault();
             }}
-            onClick={props.onSelect}
+            onClick={() => props.onSelect(props.thread)}
             onContextMenu={(event) => {
               event.preventDefault();
               props.onContextMenu(

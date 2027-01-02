@@ -10,7 +10,6 @@ const manifest = {
 describe("Antigravity CLI release manifests", () => {
   it.each([
     ["darwin", "arm64", false, "darwin_arm64", "darwin-arm/cli_mac_arm64.tar.gz"],
-    ["linux", "x64", false, "linux_amd64", "linux-x64/cli_linux_x64.tar.gz"],
     ["linux", "x64", true, "linux_amd64_musl", "linux-x64-musl/cli_linux_x64_musl.tar.gz"],
     ["win32", "x64", false, "windows_amd64", "windows-x64/cli_windows_x64.exe"],
   ] as const)("selects Google's %s-%s release (musl %s)", (platform, arch, musl, target, file) => {

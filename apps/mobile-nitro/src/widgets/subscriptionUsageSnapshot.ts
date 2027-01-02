@@ -342,3 +342,35 @@ export function subscriptionUsageDeadlines(
     .filter((deadline) => deadline > now)
     .sort((a, b) => a - b);
 }
+
+function sameSnapshotValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) {
+    return false;
+  }
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!sameSnapshotValue(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  for (const key in leftRecord) {
+    if (!Object.hasOwn(leftRecord, key)) continue;
+    if (!sameSnapshotValue(leftRecord[key], rightRecord[key])) return false;
+  }
+  for (const key in rightRecord) {
+    if (rightRecord[key] !== undefined && !Object.hasOwn(leftRecord, key)) return false;
+  }
+  return true;
+}
+
+export function sameSubscriptionUsageSnapshot(
+  left: SubscriptionUsageSnapshot,
+  right: SubscriptionUsageSnapshot,
+): boolean {
+  return sameSnapshotValue(left, right);
+}

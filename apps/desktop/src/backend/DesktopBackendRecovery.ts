@@ -233,21 +233,28 @@ export function make(input: {
         await directory.verify();
         const path = NodePath.join(directory.path, `${prefix}.${NodeCrypto.randomUUID()}.json`);
         const writePath = isDarwin ? path : `${path}.partial`;
-        // Take the lock at creation so recovery can distinguish a partial write from a crash.
-        {
-          await using file = await NodeFSP.open(
-            writePath,
-            NodeFS.constants.O_WRONLY |
-              NodeFS.constants.O_CREAT |
-              NodeFS.constants.O_EXCL |
-              O_EXLOCK,
-            0o600,
-          );
-          await file.writeFile(
-            JSON.stringify({ version: 1, bootId, scope: prefix, launcher, backend }),
-          );
+        let opened = false;
+        try {
+          // Take the lock at creation so recovery can distinguish a partial write from a crash.
+          {
+            await using file = await NodeFSP.open(
+              writePath,
+              NodeFS.constants.O_WRONLY |
+                NodeFS.constants.O_CREAT |
+                NodeFS.constants.O_EXCL |
+                O_EXLOCK,
+              0o600,
+            );
+            opened = true;
+            await file.writeFile(
+              JSON.stringify({ version: 1, bootId, scope: prefix, launcher, backend }),
+            );
+          }
+          if (writePath !== path) await NodeFSP.rename(writePath, path);
+        } catch (error) {
+          if (opened) await NodeFSP.unlink(writePath).catch(() => undefined);
+          throw error;
         }
-        if (writePath !== path) await NodeFSP.rename(writePath, path);
         return path;
       } catch (error) {
         input.onError("record backend", error);

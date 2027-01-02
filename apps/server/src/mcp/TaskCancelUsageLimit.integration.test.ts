@@ -13,6 +13,7 @@ import {
   ProviderTurnId,
   ThreadId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderFailure,
 } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -195,6 +196,150 @@ const makeLayer = (
   return layerTest;
 };
 
+const startParentAndDelegate = Effect.fnUntraced(function* (input: {
+  readonly prefix: string;
+  readonly projectId: string;
+  readonly parentThreadId: string;
+  readonly taskPrompt: string;
+  readonly otherThreadId?: string;
+  readonly interrupt?: () => Effect.Effect<void>;
+  readonly registerSweeps?: (sweeps: Map<string, Effect.Effect<void>>) => void;
+}) {
+  const cwd = yield* checkpointWorkspace(input.prefix);
+  const turns: Array<StartedTurn> = [];
+  const sweeps = new Map<string, Effect.Effect<void>>();
+  const layerTest = makeLayer(
+    makeAdapter(cwd, turns, input.interrupt ?? (() => Effect.void)),
+    sweeps,
+  );
+  input.registerSweeps?.(sweeps);
+  return { cwd, turns, sweeps, layerTest };
+});
+
+const emitTurnTerminal = (
+  entry: StartedTurn,
+  turn: { readonly id: ProviderTurnId; readonly providerThreadId: ProviderThreadId },
+  status: "completed" | "failed" | "interrupted",
+  failure: OrchestrationV2ProviderFailure | null,
+) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const terminalEvent: ProviderAdapter.ProviderAdapterV2Event =
+      status === "failed"
+        ? {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turn.providerThreadId,
+            providerTurnId: turn.id,
+            runOrdinal: entry.turn.runOrdinal,
+            failureItemOrdinal: 1,
+            status: "failed",
+            failure: failure ?? {
+              class: "unknown",
+              message: "Turn failed.",
+              code: null,
+              retryable: null,
+            },
+            threadDisposition: "reusable",
+          }
+        : {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turn.providerThreadId,
+            providerTurnId: turn.id,
+            runOrdinal: entry.turn.runOrdinal,
+            status,
+            failure: null,
+            threadDisposition: "reusable",
+          };
+    yield* Effect.forEach(
+      [
+        {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: { ...turn, status, completedAt: now } as never,
+        },
+        terminalEvent,
+      ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+      (event) => Queue.offer(entry.events, event),
+      { discard: true },
+    );
+  });
+
+const dispatchParentAndChild = Effect.fnUntraced(function* (input: {
+  readonly cwd: string;
+  readonly projectId: ProjectId;
+  readonly parentThreadId: ThreadId;
+  readonly otherThreadId?: ThreadId;
+  readonly taskText: string;
+  readonly parentText?: string;
+}) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+    orchestrator.streamDomainEvents.pipe(
+      Stream.filter(predicate),
+      Stream.take(1),
+      Stream.runDrain,
+      Effect.forkScoped,
+    );
+  const turnRunning = () =>
+    watch((event) => event.type === "provider-turn.updated" && event.payload.status === "running");
+  const createThread = (threadId: ThreadId, title: string, key: string) =>
+    orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(key),
+      threadId,
+      projectId: input.projectId,
+      title,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: input.cwd,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  yield* createThread(input.parentThreadId, "Parent", "create-parent");
+  if (input.otherThreadId !== undefined) {
+    yield* createThread(input.otherThreadId, "Other", "create-other");
+  }
+  const parentRunning = yield* turnRunning();
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("start-parent"),
+    threadId: input.parentThreadId,
+    messageId: MessageId.make("message:start-parent"),
+    text: input.parentText ?? "Delegate a long task",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* worker.drain();
+  yield* Fiber.join(parentRunning);
+  const parentRun = (yield* orchestrator.getThreadProjection(input.parentThreadId)).runs[0]!;
+  const childRunning = yield* turnRunning();
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make("delegate"),
+    parentThreadId: input.parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: input.taskText,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    completionWake: "always",
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  yield* worker.drain();
+  yield* Fiber.join(childRunning);
+  const task = (yield* orchestrator.getThreadProjection(input.parentThreadId)).subagents[0]!;
+  return { orchestrator, worker, watch, parentRun, task };
+});
+
 // A delegated child that fails on a usage limit is armed to continue at the reset.
 // Once its parent cancels the task, nothing is waiting for that continuation.
 it.effect.each([
@@ -205,82 +350,29 @@ it.effect.each([
   "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed",
   ({ cancel, cancelStatus, resumed }) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("task-cancel-usage-limit");
-      // Set while the provider's usage-limit result is already on its way.
       let limitInFlight: Effect.Effect<void> = Effect.void;
-      const turns: Array<StartedTurn> = [];
-      const adapter = makeAdapter(cwd, turns, () => limitInFlight);
-      const sweeps = new Map<string, Effect.Effect<void>>();
-      const layerTest = makeLayer(adapter, sweeps);
+      const { cwd, turns, sweeps, layerTest } = yield* startParentAndDelegate({
+        prefix: "task-cancel-usage-limit",
+        projectId: "project:task-cancel-limit",
+        parentThreadId: "thread:task-cancel-limit-parent",
+        taskPrompt: "Review the change",
+        interrupt: () => limitInFlight,
+      });
 
       yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const parentThreadId = ThreadId.make("thread:task-cancel-limit-parent");
+        const { orchestrator, worker, watch, task } = yield* dispatchParentAndChild({
+          cwd,
+          projectId: ProjectId.make("project:task-cancel-limit"),
+          parentThreadId,
+          parentText: "Delegate a review",
+          taskText: "Review the change",
+        });
         const sweep = Effect.andThen(
           Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
           worker.drain(),
         );
-        const parentThreadId = ThreadId.make("thread:task-cancel-limit-parent");
-        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
-          orchestrator.streamDomainEvents.pipe(
-            Stream.filter(predicate),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.forkScoped,
-          );
-        const turnRunning = () =>
-          watch(
-            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-          );
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("create-parent"),
-          threadId: parentThreadId,
-          projectId: ProjectId.make("project:task-cancel-limit"),
-          title: "Parent",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: cwd,
-          createdBy: "user",
-          creationSource: "web",
-        });
-        const parentRunning = yield* turnRunning();
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("start-parent"),
-          threadId: parentThreadId,
-          messageId: MessageId.make("message:start-parent"),
-          text: "Delegate a review",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* worker.drain();
-        yield* Fiber.join(parentRunning);
-
-        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
-        const childRunning = yield* turnRunning();
-        yield* orchestrator.dispatch({
-          type: "delegated_task.request",
-          commandId: CommandId.make("delegate"),
-          parentThreadId,
-          parentRunId: parentRun.id,
-          parentNodeId: parentRun.rootNodeId!,
-          task: "Review the change",
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          completionWake: "always",
-          createdBy: "agent",
-          creationSource: "mcp",
-        });
-        yield* worker.drain();
-        yield* Fiber.join(childRunning);
-        const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
         const childThreadId = task.childThreadId!;
         const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
         const childTurn = (yield* orchestrator.getThreadProjection(childThreadId))
@@ -314,34 +406,13 @@ it.effect.each([
             event.payload.id === child.turn.runId &&
             event.payload.status === "failed",
         );
-        const hitLimit = Effect.forEach(
-          [
-            {
-              type: "provider_turn.updated",
-              driver,
-              providerTurn: { ...childTurn, status: "failed", completedAt: now },
-            },
-            {
-              type: "turn.terminal",
-              driver,
-              providerThreadId: childTurn.providerThreadId,
-              providerTurnId: childTurn.id,
-              runOrdinal: child.turn.runOrdinal,
-              failureItemOrdinal: 1,
-              status: "failed",
-              failure: {
-                class: "usage_limit",
-                message: "Claude usage limit reached.",
-                code: null,
-                retryable: null,
-                resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
-              },
-              threadDisposition: "reusable",
-            },
-          ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
-          (event) => Queue.offer(child.events, event),
-          { discard: true },
-        );
+        const hitLimit = emitTurnTerminal(child, childTurn, "failed", {
+          class: "usage_limit",
+          message: "Claude usage limit reached.",
+          code: null,
+          retryable: null,
+          resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+        });
         let cancelled: string | null = null;
         if (cancel === "as its limit lands") {
           limitInFlight = hitLimit;
@@ -373,102 +444,28 @@ it.effect.each([
 // "Turn into project" as unfinished work.
 it.effect("task_cancel cancels the follow-up its parent queued in the child", () =>
   Effect.gen(function* () {
-    const cwd = yield* checkpointWorkspace("task-cancel-queued-follow-up");
-    const turns: Array<StartedTurn> = [];
-    // Set once the child runs: the provider confirms Stop by ending its turn.
     let onInterrupt: Effect.Effect<void> = Effect.void;
-    const layerTest = makeLayer(
-      makeAdapter(cwd, turns, () => onInterrupt),
-      new Map(),
-    );
+    const { cwd, turns, layerTest } = yield* startParentAndDelegate({
+      prefix: "task-cancel-queued-follow-up",
+      projectId: "project:task-cancel-follow-up",
+      parentThreadId: "thread:task-cancel-follow-up-parent",
+      taskPrompt: "Run sleep 150",
+      interrupt: () => onInterrupt,
+    });
 
     yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       const parentThreadId = ThreadId.make("thread:task-cancel-follow-up-parent");
-      const turnRunning = () =>
-        orchestrator.streamDomainEvents.pipe(
-          Stream.filter(
-            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkScoped,
-        );
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-parent"),
-        threadId: parentThreadId,
+      const { orchestrator, worker, task } = yield* dispatchParentAndChild({
+        cwd,
         projectId: ProjectId.make("project:task-cancel-follow-up"),
-        title: "Parent",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: cwd,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      const parentRunning = yield* turnRunning();
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("start-parent"),
-        threadId: parentThreadId,
-        messageId: MessageId.make("message:start-parent"),
-        text: "Delegate a long task",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* worker.drain();
-      yield* Fiber.join(parentRunning);
-
-      const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
-      const childRunning = yield* turnRunning();
-      yield* orchestrator.dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make("delegate"),
         parentThreadId,
-        parentRunId: parentRun.id,
-        parentNodeId: parentRun.rootNodeId!,
-        task: "Run sleep 150",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        completionWake: "always",
-        createdBy: "agent",
-        creationSource: "mcp",
+        taskText: "Run sleep 150",
       });
-      yield* worker.drain();
-      yield* Fiber.join(childRunning);
-      const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
       const childThreadId = task.childThreadId!;
       const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
       const childTurn = (yield* orchestrator.getThreadProjection(childThreadId)).providerTurns[0]!;
-      const now = yield* DateTime.now;
-      onInterrupt = Effect.forEach(
-        [
-          {
-            type: "provider_turn.updated",
-            driver,
-            providerTurn: { ...childTurn, status: "interrupted", completedAt: now },
-          },
-          {
-            type: "turn.terminal",
-            driver,
-            providerThreadId: childTurn.providerThreadId,
-            providerTurnId: childTurn.id,
-            runOrdinal: child.turn.runOrdinal,
-            status: "interrupted",
-            failure: null,
-            threadDisposition: "reusable",
-          },
-        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
-        (event) => Queue.offer(child.events, event),
-        { discard: true },
-      );
+      onInterrupt = emitTurnTerminal(child, childTurn, "interrupted", null);
 
       const scope: McpInvocationScope = {
         environmentId: EnvironmentId.make("environment:task-cancel-follow-up"),
@@ -522,129 +519,34 @@ const withListedDelegate = <A, E>(
   }) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
-    const cwd = yield* checkpointWorkspace("task-listed-delegate");
-    const turns: Array<StartedTurn> = [];
-    const layerTest = makeLayer(
-      makeAdapter(cwd, turns, () => Effect.void),
-      new Map(),
-    );
+    const { cwd, turns, layerTest } = yield* startParentAndDelegate({
+      prefix: "task-listed-delegate",
+      projectId: "project:task-listed-delegate",
+      parentThreadId: "thread:task-listed-delegate-parent",
+      taskPrompt: "Run sleep 900",
+    });
 
     yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const projectId = ProjectId.make("project:task-listed-delegate");
       const parentThreadId = ThreadId.make("thread:task-listed-delegate-parent");
       const otherThreadId = ThreadId.make("thread:task-listed-delegate-other");
-      const turnRunning = () =>
-        orchestrator.streamDomainEvents.pipe(
-          Stream.filter(
-            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkScoped,
-        );
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-parent"),
-        threadId: parentThreadId,
-        projectId,
-        title: "Parent",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: cwd,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-other"),
-        threadId: otherThreadId,
-        projectId,
-        title: "Other",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: cwd,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      const parentRunning = yield* turnRunning();
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("start-parent"),
-        threadId: parentThreadId,
-        messageId: MessageId.make("message:start-parent"),
-        text: "Delegate a long task",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* worker.drain();
-      yield* Fiber.join(parentRunning);
-
-      const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
-      const childRunning = yield* turnRunning();
-      yield* orchestrator.dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make("delegate"),
+      const { orchestrator, worker, watch, parentRun, task } = yield* dispatchParentAndChild({
+        cwd,
+        projectId: ProjectId.make("project:task-listed-delegate"),
         parentThreadId,
-        parentRunId: parentRun.id,
-        parentNodeId: parentRun.rootNodeId!,
-        task: "Run sleep 900",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        completionWake: "always",
-        createdBy: "agent",
-        creationSource: "mcp",
+        otherThreadId,
+        taskText: "Run sleep 900",
       });
-      yield* worker.drain();
-      yield* Fiber.join(childRunning);
-      const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
-
-      // The parent ends its turn while its delegate keeps running.
       const parent = turns.find((entry) => entry.turn.threadId === parentThreadId)!;
       const parentTurn = (yield* orchestrator.getThreadProjection(parentThreadId))
         .providerTurns[0]!;
-      const parentSettled = yield* orchestrator.streamDomainEvents.pipe(
-        Stream.filter(
-          (event) =>
-            event.type === "run.updated" &&
-            event.payload.id === parentRun.id &&
-            event.payload.status !== "running",
-        ),
-        Stream.take(1),
-        Stream.runDrain,
-        Effect.forkScoped,
+      const parentSettled = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === parentRun.id &&
+          event.payload.status !== "running",
       );
-      const now = yield* DateTime.now;
-      yield* Effect.forEach(
-        [
-          {
-            type: "provider_turn.updated",
-            driver,
-            providerTurn: { ...parentTurn, status: "completed", completedAt: now },
-          },
-          {
-            type: "turn.terminal",
-            driver,
-            providerThreadId: parentTurn.providerThreadId,
-            providerTurnId: parentTurn.id,
-            runOrdinal: parent.turn.runOrdinal,
-            status: "completed",
-            failure: null,
-            threadDisposition: "reusable",
-          },
-        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
-        (event) => Queue.offer(parent.events, event),
-        { discard: true },
-      );
+      yield* emitTurnTerminal(parent, parentTurn, "completed", null);
       yield* Fiber.join(parentSettled);
       yield* worker.drain();
 

@@ -194,17 +194,19 @@ const restartOnFeatureFlagChange = Effect.fn("desktop.restartOnFeatureFlagChange
         startedWith = flags;
         yield* logBootstrapInfo("restarting backend for changed CHECODE_FEATURE_FLAGS");
         yield* backend.stop();
+        if (yield* Ref.get(state.quitting)) return;
         yield* backend.start;
       }),
     ),
   );
 });
 
-const startLocalBackend = Effect.gen(function* () {
+const startLocalBackend = Effect.fn("desktop.startLocalBackend")(function* (userDataPath: string) {
   const state = yield* DesktopState.DesktopState;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  const cliCommand = yield* DesktopCliCommand.DesktopCliCommand;
   yield* logBootstrapInfo("bootstrap start");
 
   const settings = yield* desktopSettings.get;
@@ -219,11 +221,12 @@ const startLocalBackend = Effect.gen(function* () {
   yield* installDesktopIpcHandlers();
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
   const legacyLocalStorage = yield* DesktopLegacyLocalStorage.DesktopLegacyLocalStorage;
-  const userDataPath = yield* (yield* DesktopAppIdentity.DesktopAppIdentity).resolveUserDataPath;
 
   if (!settings.localEnvironmentEnabled) {
-    // Before any window: the preload merges these items before the app reads storage.
-    yield* legacyLocalStorage.load(userDataPath);
+    // Before any window or shim install: preload merges legacy items and first-launch checks prior files.
+    yield* Effect.all([legacyLocalStorage.load(userDataPath), cliCommand.prepareFirstLaunch], {
+      concurrency: "unbounded",
+    });
     yield* logBootstrapInfo("bootstrap skipping local environment (disabled in settings)");
     return false;
   }
@@ -235,10 +238,11 @@ const startLocalBackend = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  // Overlap legacy local-storage read, backend recovery/ownership check, and backend port scan.
-  const [, ownershipAvailable, backendPortSelection] = yield* Effect.all(
+  // Overlap legacy local-storage read, first-launch CLI check, backend recovery/ownership, and port scan.
+  const [, , ownershipAvailable, backendPortSelection] = yield* Effect.all(
     [
       legacyLocalStorage.load(userDataPath),
+      cliCommand.prepareFirstLaunch,
       DesktopBackendPool.recoverLocalBackend.pipe(
         Effect.andThen(
           settings.wslOnly && settings.wslBackendEnabled
@@ -261,6 +265,7 @@ const startLocalBackend = Effect.gen(function* () {
       m(msg("This Che home is unavailable")),
       DesktopHomeOwner.homeOwnedMessage(owner),
     );
+    yield* Ref.set(state.quitting, true);
     yield* (yield* ElectronApp.ElectronApp).quit;
     return false;
   }
@@ -295,7 +300,7 @@ const startLocalBackend = Effect.gen(function* () {
     serverExposureState.mode === "local-only"
   ) {
     yield* logBootstrapWarning(
-      "bootstrap fell back to local-only because no advertised network host was available",
+      "bootstrap kept backend local-only because managed policy restricts remote client access",
     );
   }
 
@@ -315,7 +320,7 @@ const startLocalBackend = Effect.gen(function* () {
     ),
   );
   return true;
-}).pipe(Effect.withSpan("desktop.startLocalBackend"));
+});
 
 const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: boolean) {
   const state = yield* DesktopState.DesktopState;
@@ -391,7 +396,27 @@ const startup = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const previewPasskeys = yield* PreviewPasskeys.PreviewPasskeys;
 
-  yield* shellEnvironment.installIntoProcess;
+  const isWindowsDataRoot =
+    environment.platform === "win32" && isNonSystemWindowsDrivePath(environment.baseDir);
+  const tmpDir = isWindowsDataRoot ? environment.path.join(environment.baseDir, "tmp") : undefined;
+  const crashDir = isWindowsDataRoot
+    ? environment.path.join(environment.baseDir, "logs", "crashes")
+    : undefined;
+
+  yield* Effect.all(
+    [
+      shellEnvironment.installIntoProcess,
+      desktopSettings.load,
+      ...(isWindowsDataRoot && tmpDir !== undefined && crashDir !== undefined
+        ? [
+            fileSystem.makeDirectory(tmpDir, { recursive: true }).pipe(Effect.ignore),
+            fileSystem.makeDirectory(crashDir, { recursive: true }).pipe(Effect.ignore),
+            fileSystem.makeDirectory(environment.logDir, { recursive: true }).pipe(Effect.ignore),
+          ]
+        : []),
+    ],
+    { concurrency: "unbounded" },
+  );
   const hasCommandLinePasswordStore =
     preReadyElectronOptions.linuxPasswordStoreCommandLine !== null;
   const linuxElectronOptions =
@@ -414,26 +439,17 @@ const startup = Effect.gen(function* () {
       );
     }
   }
-  const userDataPath = yield* appIdentity.resolveUserDataPath;
-  yield* electronApp.setPath("userData", userDataPath);
-  if (environment.platform === "win32" && isNonSystemWindowsDrivePath(environment.baseDir)) {
-    const tmpDir = environment.path.join(environment.baseDir, "tmp");
-    const crashDir = environment.path.join(environment.baseDir, "logs", "crashes");
-    yield* Effect.all(
-      [
-        fileSystem.makeDirectory(tmpDir, { recursive: true }).pipe(Effect.ignore),
-        fileSystem.makeDirectory(crashDir, { recursive: true }).pipe(Effect.ignore),
-        fileSystem.makeDirectory(environment.logDir, { recursive: true }).pipe(Effect.ignore),
-      ],
-      { concurrency: "unbounded" },
-    );
+  const userDataPath = clerk.userDataPath ?? (yield* appIdentity.resolveUserDataPath);
+  if (clerk.userDataPath === undefined) {
+    yield* electronApp.setPath("userData", userDataPath);
+  }
+  if (isWindowsDataRoot && tmpDir !== undefined && crashDir !== undefined) {
     yield* electronApp.setPath("sessionData", userDataPath);
     yield* electronApp.setPath("temp", tmpDir);
     yield* electronApp.setPath("logs", environment.logDir);
     yield* electronApp.setPath("crashDumps", crashDir);
   }
   yield* logStartupInfo("runtime logging configured", { logDir: environment.logDir });
-  yield* desktopSettings.load;
 
   if (linuxElectronOptions !== null) {
     const xdgDesktop = yield* LinuxDesktopSessionConfig;
@@ -447,7 +463,7 @@ const startup = Effect.gen(function* () {
   }
 
   yield* appIdentity.configure;
-  yield* lifecycle.register;
+  yield* lifecycle.register(updates.isInstallActive);
   yield* clerk.configure;
 
   yield* electronApp.whenReady.pipe(
@@ -461,20 +477,23 @@ const startup = Effect.gen(function* () {
       backend: Option.getOrElse(selectedBackend, () => "unknown"),
     });
   }
-  yield* appIdentity.configure;
   // Sets canInstallUpdates, which the backend bootstrap payload reads.
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;
   yield* DesktopStartupRecovery.listen;
-  const backendStarted = yield* startLocalBackend.pipe(
+  const backendStarted = yield* startLocalBackend(userDataPath).pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );
+  const state = yield* DesktopState.DesktopState;
+  if (yield* Ref.get(state.quitting)) return;
   yield* watchLocalEnvironmentBootstraps().pipe(Effect.forkScoped);
   yield* previewPasskeys.configure;
   // Build native application menu concurrently so it does not gate main window creation / first paint.
   yield* applicationMenu.configure.pipe(Effect.forkScoped);
   // Portal identity is prepared pre-ready; MIME helpers must not gate the backend or window.
-  yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
+  if (environment.platform === "linux") {
+    yield* linuxUrlHandler.register.pipe(Effect.forkScoped);
+  }
   yield* bootstrap(backendStarted).pipe(
     Effect.catchCause((cause) => fatalStartupCause("bootstrap", cause)),
   );

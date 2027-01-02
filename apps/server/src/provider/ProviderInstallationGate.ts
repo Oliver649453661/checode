@@ -1,5 +1,6 @@
 import type { ProviderInstanceId } from "@cheche/contracts";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,6 +17,11 @@ interface InstanceGate {
 
 const ROOM_PERMITS = Number.MAX_SAFE_INTEGER;
 
+interface DrainOptions<A, E, R> {
+  readonly drainTimeout: Duration.Input;
+  readonly onTimeout: Effect.Effect<A, E, R>;
+}
+
 export class ProviderInstallationGate extends Context.Service<
   ProviderInstallationGate,
   {
@@ -28,6 +34,7 @@ export class ProviderInstallationGate extends Context.Service<
     readonly update: <A, E, R>(
       instanceIds: ReadonlyArray<ProviderInstanceId>,
       effect: Effect.Effect<A, E, R>,
+      options?: DrainOptions<A, E, R>,
     ) => Effect.Effect<A, E, R>;
     /** Non-blocking update: skips immediately with Option.none() if any instance is busy or updating. */
     readonly tryUpdate?: <A, E, R>(
@@ -79,6 +86,7 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
   const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(
     instanceIds: ReadonlyArray<ProviderInstanceId>,
     effect: Effect.Effect<A, E, R>,
+    options?: DrainOptions<A, E, R>,
   ) {
     // A stable order keeps two updates that share instances from deadlocking.
     const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
@@ -86,16 +94,21 @@ export const layer = Layer.sync(ProviderInstallationGate, () => {
       Effect.sync(() => {
         for (const gate of instanceGates) gate.updating += 1;
       }),
-      () => {
-        const drained = instanceGates.reduceRight(
-          (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
-          effect,
-        );
-        return instanceGates.reduceRight(
-          (inner, gate) => gate.turnstile.withPermits(1)(inner),
-          drained,
-        );
-      },
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            // Only the wait is bounded. Interrupting a running installer can break the CLI.
+            const drain = Effect.gen(function* () {
+              for (const gate of instanceGates) yield* gate.turnstile.takeScoped(1);
+              for (const gate of instanceGates) yield* gate.room.takeScoped(ROOM_PERMITS);
+            });
+            if (options === undefined) yield* drain;
+            else if (Option.isNone(yield* drain.pipe(Effect.timeoutOption(options.drainTimeout)))) {
+              return yield* options.onTimeout;
+            }
+            return yield* effect;
+          }),
+        ),
       () =>
         Effect.sync(() => {
           for (const gate of instanceGates) gate.updating = Math.max(0, gate.updating - 1);

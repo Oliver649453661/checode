@@ -12,7 +12,6 @@ import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
 import { remarkGithubAlerts } from "./markdownGithubAlerts.ts";
 import { remarkNormalizeListItemIndentation } from "./markdownListIndentation.ts";
-import { remarkKeepOrderedListNumbers } from "./markdownOrderedListNumbers.ts";
 import {
   remarkEnableLeadingWhitespace,
   remarkKeepLeadingWhitespace,
@@ -41,6 +40,20 @@ type MarkdownImageHastNode = {
 
 // Whole tags, attributes, and comments, so closing-anchor text inside them never counts as a tag.
 const RAW_HTML_TAG_PATTERN = /<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z](?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+const RAW_TEXT_TAGS = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/;
+const CLOSING_HTML_TAG = /^<\/([a-z]+)\s*>$/i;
+const OPENING_HTML_TAG = /^<([a-z]+)(?:\s|\/?>)/i;
+const BARE_OPEN_ANCHOR = /^<a\s*\/?>$/i;
+const RAW_TEXT_CLOSERS = new Map<string, RegExp>();
+
+function rawTextCloser(tagName: string): RegExp {
+  let closer = RAW_TEXT_CLOSERS.get(tagName);
+  if (!closer) {
+    closer = new RegExp(`</${tagName}\\s*>`, "gi");
+    RAW_TEXT_CLOSERS.set(tagName, closer);
+  }
+  return closer;
+}
 
 /**
  * Follows raw anchors the way the browser will: a bare `<a>` that never closes stays text, and
@@ -53,40 +66,40 @@ function scanRawHtmlAnchors(rawType: "raw" | "html") {
     // A bare `<a>` opened in an attributed anchor closes it only if the bare one closes too.
     const nested = new Set<MarkdownImageHastNode>();
     let rawTextTag: string | undefined;
+    let tags: RegExp | undefined;
     const visit = (node: MarkdownImageHastNode) => {
       if (node.type === rawType && typeof node.value === "string") {
-        const tags = new RegExp(RAW_HTML_TAG_PATTERN);
-        let offset = 0;
-        while (rawTextTag !== "plaintext") {
-          // Raw text ends at its closing tag even inside comment-looking text.
-          const matcher = rawTextTag ? new RegExp(`</${rawTextTag}\\s*>`, "gi") : tags;
-          matcher.lastIndex = offset;
-          const match = matcher.exec(node.value);
-          if (!match) break;
-          const [tag] = match;
-          offset = matcher.lastIndex;
-          if (rawTextTag) {
-            rawTextTag = undefined;
-            continue;
-          }
-          if (tag.startsWith("<!--")) continue;
-          const closing = /^<\/([a-z]+)\s*>$/i.exec(tag)?.[1]?.toLowerCase();
-          const opening = /^<([a-z]+)(?:\s|\/?>)/i.exec(tag)?.[1]?.toLowerCase();
-          if (
-            opening &&
-            /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/.test(opening)
-          ) {
-            rawTextTag = opening;
-          } else if (opening === "a") {
-            const bare = node.value === tag && /^<a\s*\/?>$/i.test(tag);
-            if (anchors.at(-1) === null) {
-              if (bare) nested.add(node);
-              else anchors.pop();
+        if (node.value.includes("<")) {
+          tags ??= new RegExp(RAW_HTML_TAG_PATTERN);
+          let offset = 0;
+          while (rawTextTag !== "plaintext") {
+            // Raw text ends at its closing tag even inside comment-looking text.
+            const matcher = rawTextTag ? rawTextCloser(rawTextTag) : tags;
+            matcher.lastIndex = offset;
+            const match = matcher.exec(node.value);
+            if (!match) break;
+            const [tag] = match;
+            offset = matcher.lastIndex;
+            if (rawTextTag) {
+              rawTextTag = undefined;
+              continue;
             }
-            anchors.push(bare ? node : null);
-          } else if (closing === "a") {
-            const anchor = anchors.pop();
-            if (anchor && nested.has(anchor)) anchors.pop();
+            if (tag.startsWith("<!--")) continue;
+            const closing = CLOSING_HTML_TAG.exec(tag)?.[1]?.toLowerCase();
+            const opening = OPENING_HTML_TAG.exec(tag)?.[1]?.toLowerCase();
+            if (opening && RAW_TEXT_TAGS.test(opening)) {
+              rawTextTag = opening;
+            } else if (opening === "a") {
+              const bare = node.value === tag && BARE_OPEN_ANCHOR.test(tag);
+              if (anchors.at(-1) === null) {
+                if (bare) nested.add(node);
+                else anchors.pop();
+              }
+              anchors.push(bare ? node : null);
+            } else if (closing === "a") {
+              const anchor = anchors.pop();
+              if (anchor && nested.has(anchor)) anchors.pop();
+            }
           }
         }
       } else if (rawType === "html" && node.type === "text" && (rawTextTag || anchors.length > 0)) {
@@ -98,6 +111,12 @@ function scanRawHtmlAnchors(rawType: "raw" | "html") {
     };
 
     visit(tree);
+    if (anchors.length === 0 && anchorAt.size === 0) {
+      return {
+        bare: new Set<MarkdownImageHastNode>(),
+        insideAnchor: () => false,
+      };
+    }
     const bare = new Set(anchors.filter((anchor) => anchor !== null));
     return {
       bare,
@@ -108,7 +127,9 @@ function scanRawHtmlAnchors(rawType: "raw" | "html") {
 }
 
 function rehypePreserveBareAnchorPlaceholders() {
-  return (tree: MarkdownImageHastNode) => {
+  return (tree: MarkdownImageHastNode, file?: { readonly value?: unknown }) => {
+    const source = typeof file?.value === "string" ? file.value : undefined;
+    if (source !== undefined && source.length > 0 && !source.includes("<")) return;
     for (const anchor of scanRawHtmlAnchors("raw")(tree).bare) anchor.type = "text";
   };
 }
@@ -122,7 +143,6 @@ export const CHAT_MARKDOWN_REMARK_PLUGINS: PluggableList = [
   remarkKeepAutolinkSuffixes,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
-  remarkKeepOrderedListNumbers,
   remarkNormalizeListItemIndentation,
   remarkLinkAbsoluteFilePaths,
   remarkCodexDirectives,
@@ -141,7 +161,6 @@ export const CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
   remarkKeepLeadingWhitespace,
   remarkKeepWindowsPaths,
   remarkGithubAlerts,
-  remarkKeepOrderedListNumbers,
   remarkNormalizeListItemIndentation,
   remarkLinkAbsoluteFilePaths,
   remarkCodexDirectives,
@@ -192,30 +211,47 @@ function needsHtmlParser(node: MarkdownImageHastNode, scope: HtmlScope): boolean
     ) {
       return true;
     }
-    inner = {
-      anchor: scope.anchor || tagName === "a",
-      paragraph: scope.paragraph || tagName === "p",
-      heading: scope.heading || heading,
-    };
-    const properties = node.properties ?? {};
-    for (const key of Object.keys(properties)) {
-      const value = properties[key];
-      const info = find(html, key);
-      if (
-        value === false ||
-        value === null ||
-        value === undefined ||
-        Number.isNaN(value) ||
-        (!value && info.boolean)
-      ) {
-        delete properties[key];
-      } else if (value === true && !info.boolean && !info.overloadedBoolean) {
-        properties[key] = "";
+    const nextAnchor = scope.anchor || tagName === "a";
+    const nextParagraph = scope.paragraph || tagName === "p";
+    const nextHeading = scope.heading || heading;
+    if (
+      nextAnchor !== scope.anchor ||
+      nextParagraph !== scope.paragraph ||
+      nextHeading !== scope.heading
+    ) {
+      inner = {
+        anchor: nextAnchor,
+        paragraph: nextParagraph,
+        heading: nextHeading,
+      };
+    }
+    const properties = node.properties;
+    if (properties !== undefined) {
+      // `delete` inside `for...in` is far slower in V8 than over a key snapshot.
+      for (const key of Object.keys(properties)) {
+        const value = properties[key];
+        const info = find(html, key);
+        if (
+          value === false ||
+          value === null ||
+          value === undefined ||
+          Number.isNaN(value) ||
+          (!value && info.boolean)
+        ) {
+          delete properties[key];
+        } else if (value === true && !info.boolean && !info.overloadedBoolean) {
+          properties[key] = "";
+        }
       }
     }
-    delete (node as { data?: unknown }).data;
+    if ("data" in node) delete (node as { data?: unknown }).data;
   }
-  return (node.children ?? []).some((child) => needsHtmlParser(child, inner));
+  const children = node.children;
+  if (children === undefined || children.length === 0) return false;
+  for (let i = 0; i < children.length; i += 1) {
+    if (needsHtmlParser(children[i]!, inner)) return true;
+  }
+  return false;
 }
 
 const TOP_SCOPE: HtmlScope = { anchor: false, paragraph: false, heading: false };
@@ -307,7 +343,8 @@ function remarkBreakAroundImageLines() {
   return (tree: Root) => {
     const visit = (node: Root | RootContent) => {
       if (node.type === "paragraph") breakLinesAroundImages(node);
-      else if ("children" in node) node.children.forEach(visit);
+      else if (node.type !== "heading" && node.type !== "table" && "children" in node)
+        node.children.forEach(visit);
     };
     visit(tree);
   };
@@ -325,7 +362,7 @@ type MarkdownAstNode = {
 
 function remarkKeepAutolinkSuffixes(): Transformer<Root> {
   return (tree, file) => {
-    const source = String(file);
+    const source = String(file).replace(/^\uFEFF/, "");
     const visit = (node: Root | RootContent) => {
       if (!("children" in node) || node.type === "link" || node.type === "linkReference") return;
       for (let index = 0; index < node.children.length; index++) {
@@ -369,13 +406,17 @@ function remarkKeepAutolinkSuffixes(): Transformer<Root> {
   };
 }
 function remarkLinkAbsoluteFilePaths(): Transformer<Root> {
-  return (tree) => {
+  return (tree, file) => {
+    const source = typeof file?.value === "string" ? file.value : undefined;
     // Raw `<a>` tags are sibling html nodes, so text inside one is not under a link node.
-    const { insideAnchor } = scanRawHtmlAnchors("html")(tree);
+    const insideAnchor =
+      source !== undefined && source.length > 0 && !source.includes("<")
+        ? undefined
+        : scanRawHtmlAnchors("html")(tree).insideAnchor;
     const visit = (node: Root | RootContent) => {
       if (!("children" in node) || node.type === "link" || node.type === "linkReference") return;
       node.children = node.children.flatMap((child): typeof node.children => {
-        if (child.type !== "text" || insideAnchor(child)) {
+        if (child.type !== "text" || insideAnchor?.(child)) {
           visit(child);
           return [child];
         }
@@ -383,7 +424,12 @@ function remarkLinkAbsoluteFilePaths(): Transformer<Root> {
         let offset = 0;
         for (const { index, path } of absoluteFilePathMatches(child.value)) {
           if (index > offset) parts.push({ type: "text", value: child.value.slice(offset, index) });
-          parts.push({ type: "link", url: path, children: [{ type: "text", value: path }] });
+          parts.push({
+            type: "link",
+            // A path in prose holds no escapes: `%20` in it is part of the file's name.
+            url: path.replaceAll("%", "%25"),
+            children: [{ type: "text", value: path }],
+          });
           offset = index + path.length;
         }
         if (offset === 0) return [child];
@@ -399,6 +445,7 @@ function remarkLinkAbsoluteFilePaths(): Transformer<Root> {
 function remarkPreserveCodeMeta() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode) => {
+      if (node.type === "paragraph" || node.type === "heading" || node.type === "table") return;
       if (node.type === "code" && typeof node.meta === "string" && node.meta.trim().length > 0) {
         node.data = {
           ...node.data,
@@ -441,14 +488,35 @@ function remarkNormalizeLinksAndTagInlineCode() {
   };
 }
 
-export function remarkAssistantInsights(this: Processor) {
+function attachAssistantInsights(this: Processor) {
   return (tree: Root, file: { value: unknown }) => {
     const text = String(file.value);
     // Positions skip the one leading BOM the parser consumes; the reparse keeps it for that.
     const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
     const source = text.slice(bom.length);
     if (!source.includes("★ Insight")) return;
-    const protectedRanges: { start: number; end: number; code: boolean }[] = [];
+    const allRanges: { start: number; end: number }[] = [];
+    const codeRanges: { start: number; end: number }[] = [];
+    let allOutOfOrder = false;
+    let codeOutOfOrder = false;
+    const pushRange = (
+      ranges: { start: number; end: number }[],
+      start: number,
+      end: number,
+      isCode: boolean,
+    ) => {
+      if (start >= end) return;
+      const last = ranges.at(-1);
+      if (last && start < last.start) {
+        if (isCode) codeOutOfOrder = true;
+        else allOutOfOrder = true;
+        ranges.push({ start, end });
+      } else if (last && start <= last.end) {
+        if (end > last.end) last.end = end;
+      } else {
+        ranges.push({ start, end });
+      }
+    };
     const inspect = (node: RootContent | PhrasingContent) => {
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
@@ -457,23 +525,44 @@ export function remarkAssistantInsights(this: Processor) {
           node.type === "code" ||
           node.type === "html" ||
           (node.type === "inlineCode" && node.position?.start.line !== node.position?.end.line);
-        if (code || node.type === "list" || node.type === "blockquote")
-          protectedRanges.push({ start, end, code });
+        if (code || node.type === "list" || node.type === "blockquote") {
+          pushRange(allRanges, start, end, false);
+          if (code) pushRange(codeRanges, start, end, true);
+        }
       }
       if ("children" in node) node.children.forEach(inspect);
     };
     tree.children.forEach(inspect);
+    const normalizeRanges = (ranges: { start: number; end: number }[]) => {
+      ranges.sort((left, right) => left.start - right.start);
+      let write = 0;
+      for (const range of ranges) {
+        const prev = write > 0 ? ranges[write - 1] : undefined;
+        if (prev && range.start <= prev.end) {
+          if (range.end > prev.end) prev.end = range.end;
+        } else {
+          ranges[write++] = range;
+        }
+      }
+      ranges.length = write;
+    };
+    if (allOutOfOrder) normalizeRanges(allRanges);
+    if (codeOutOfOrder) normalizeRanges(codeRanges);
     const starts = new Set<number>();
     const offsets: { original: number; rewritten: number; prefix: number }[] = [];
     let indent: string | undefined;
     let original = 0;
     let rewritten = 0;
+    let allCursor = 0;
+    let codeCursor = 0;
     const lines = source.split(/(?<=\n)|(?<=\r)(?!\n)/u).map((line, index) => {
       const value = line.replace(/[\r\n]+$/u, "");
-      const blocked = protectedRanges.some(
-        (range) =>
-          original >= range.start && original < range.end && (indent === undefined || range.code),
-      );
+      const ranges = indent === undefined ? allRanges : codeRanges;
+      let cursor = indent === undefined ? allCursor : codeCursor;
+      while (cursor < ranges.length && ranges[cursor]!.end <= original) cursor++;
+      if (indent === undefined) allCursor = cursor;
+      else codeCursor = cursor;
+      const blocked = cursor < ranges.length && original >= ranges[cursor]!.start;
       const opening =
         indent === undefined && !blocked
           ? /^( {0,3})(`?)★ Insight[ \t]+─{3,}\2[ \t]*$/u.exec(value)
@@ -522,11 +611,16 @@ export function remarkAssistantInsights(this: Processor) {
   };
 }
 
-const imageSourceProcessor = unified()
-  .use(remarkParse)
-  .use(CHAT_MARKDOWN_REMARK_PLUGINS)
-  .use(remarkRehype, { allowDangerousHtml: true })
-  .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+export const remarkAssistantInsights = attachAssistantInsights;
+
+function createImageSourceProcessor() {
+  return unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+}
+let imageSourceProcessor: ReturnType<typeof createImageSourceProcessor> | undefined;
 
 interface ImageSourceNode {
   readonly type: string;
@@ -539,6 +633,8 @@ interface ImageSourceNode {
  * Collect the fallback and every theme variant so images are available to all viewers.
  */
 export function chatMarkdownImageSources(markdown: string): Array<string> {
+  // Every image starts as `![` or raw HTML; no plugin in this pipeline synthesizes one.
+  if (!markdown.includes("!") && !markdown.includes("<")) return [];
   const sources: Array<string> = [];
   const visit = (node: ImageSourceNode) => {
     if (node.type === "element" && node.tagName === "img") {
@@ -556,11 +652,15 @@ export function chatMarkdownImageSources(markdown: string): Array<string> {
     }
     node.children?.forEach(visit);
   };
-  visit(imageSourceProcessor.runSync(imageSourceProcessor.parse(markdown)) as ImageSourceNode);
+  const processor = (imageSourceProcessor ??= createImageSourceProcessor());
+  visit(processor.runSync(processor.parse(markdown)) as ImageSourceNode);
   return sources;
 }
 
-const linkDestinationProcessor = unified().use(remarkParse).use(remarkKeepWindowsPaths);
+function createLinkDestinationProcessor() {
+  return unified().use(remarkParse).use(remarkKeepWindowsPaths);
+}
+let linkDestinationProcessor: ReturnType<typeof createLinkDestinationProcessor> | undefined;
 
 // An angle destination cannot hold an unescaped `<` or `>`, or end on a lone backslash.
 const ANGLE_DESTINATION_CONTENT = /^(?:[^\\<>]|\\.)*$/;
@@ -571,7 +671,8 @@ export function decodeMarkdownLinkEscapes(href: string): string {
   if (href.includes("&")) {
     // The extractor drops angle brackets, and only that form keeps an unmatched `)` in the path.
     const destination = ANGLE_DESTINATION_CONTENT.test(href) ? `<${href}>` : href;
-    const paragraph = linkDestinationProcessor.parse(`[](${destination})`).children[0];
+    const processor = (linkDestinationProcessor ??= createLinkDestinationProcessor());
+    const paragraph = processor.parse(`[](${destination})`).children[0];
     const link = paragraph?.type === "paragraph" ? paragraph.children[0] : undefined;
     if (link?.type === "link") return link.url;
   }

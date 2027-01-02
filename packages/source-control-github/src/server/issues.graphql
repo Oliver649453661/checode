@@ -74,6 +74,7 @@ fragment IssueDetailFields on Issue {
   viewerCanClose
   viewerCanReopen
   ...Reactions
+  ...Reactors
   comments(last: 100) {
     totalCount
     pageInfo {
@@ -90,6 +91,7 @@ fragment IssueDetailFields on Issue {
       createdAt
       url
       ...Reactions
+      ...Reactors
     }
   }
   closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
@@ -269,8 +271,21 @@ query IssueComments($owner: String!, $name: String!, $number: Int!, $cursor: Str
           createdAt
           url
           ...Reactions
+          ...Reactors
         }
       }
+    }
+  }
+}
+
+fragment IssueLinkFields on Issue {
+  number
+  title
+  url
+  labels(first: 100) {
+    nodes {
+      name
+      color
     }
   }
 }
@@ -278,9 +293,19 @@ query IssueComments($owner: String!, $name: String!, $number: Int!, $cursor: Str
 query IssueLinkMetadata($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      number
-      title
-      url
+      ...IssueLinkFields
+    }
+  }
+}
+
+query IssueLinkWithDependencies($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      ...IssueLinkFields
+      state
+      issueDependenciesSummary {
+        blockedBy
+      }
     }
   }
 }
@@ -455,6 +480,9 @@ query IssueSearchWithStatus($q: String!, $cursor: String, $rows: Int!) {
     nodes {
       ... on Issue {
         ...IssueRow
+        issueDependenciesSummary {
+          blockedBy
+        }
         status {
           ...PlanningStatusFields
         }
@@ -493,6 +521,9 @@ query IssueDetailWithStatus($owner: String!, $name: String!, $number: Int!) {
     }
     issue(number: $number) {
       ...IssueDetailFields
+      issueDependenciesSummary {
+        blockedBy
+      }
       viewerCanSetStatus
       status {
         ...PlanningStatusFields

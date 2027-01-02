@@ -1,25 +1,57 @@
+import { ServerSettings } from "@cheche/contracts";
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientResponse, type HttpClientRequest } from "effect/http";
 import { GraphQLClient, GraphQLResolver } from "effect/graphql";
-import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
+import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import { PullRequestBatchesGraphQLGroup } from "./pullRequestBatches.graphql.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 
-const appSignedOut = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-  enabled: false,
-  token: () => Effect.succeedNone,
-  invalidate: () => Effect.void,
-});
+const decodeSettings = Schema.decodeSync(ServerSettings);
+const appSettings = (accessToken: string) =>
+  decodeSettings({
+    sourceControlHosts: {
+      github: {
+        signIns: {
+          "github.com": JSON.stringify({
+            accessToken,
+            accessTokenExpiresAt: null,
+            refreshToken: null,
+            refreshTokenExpiresAt: null,
+          }),
+        },
+      },
+    },
+  });
+
+const appLayer = (http: Layer.Layer<HttpClient.HttpClient>, appToken?: string) =>
+  GitHubAppSignIn.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        TestSourceControlHost.layer(
+          appToken === undefined ? undefined : { settings: appSettings(appToken) },
+        ),
+        FeatureFlags.layerTest(
+          appToken === undefined ? undefined : { githubAppClientId: Option.some("test-app-id") },
+        ),
+        http,
+      ),
+    ),
+  );
 
 const NOW = Date.parse("2026-10-05T12:00:00.000Z");
 
@@ -29,6 +61,13 @@ function harness(
 ) {
   const requests: Array<HttpClientRequest.HttpClientRequest> = [];
   let invalidations = 0;
+  const http = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) => {
+      requests.push(request);
+      return Effect.succeed(HttpClientResponse.fromWeb(request, respond(request)));
+    }),
+  );
   const services = Layer.mergeAll(
     Layer.succeed(GitHubCredentials.GitHubCredentials, {
       get: (host) =>
@@ -45,22 +84,10 @@ function harness(
           invalidations++;
         }),
     }),
-    Layer.succeed(
-      HttpClient.HttpClient,
-      HttpClient.make((request) => {
-        requests.push(request);
-        return Effect.succeed(HttpClientResponse.fromWeb(request, respond(request)));
-      }),
-    ),
+    http,
     GitHubQuota.layer,
     SourceControlRateLimit.layer,
-    options?.appToken === undefined
-      ? appSignedOut
-      : Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-          enabled: true,
-          token: () => Effect.succeedSome(options.appToken ?? ""),
-          invalidate: () => Effect.void,
-        }),
+    appLayer(http, options?.appToken),
   );
   const layer = GitHubRest.layer.pipe(Layer.provideMerge(services));
   return { layer, requests, invalidations: () => invalidations };
@@ -91,6 +118,13 @@ const readStats = (host: string, number = 7) =>
   });
 
 const stats = { additions: 3, deletions: 1 };
+const resetAt = NOW + 600_000;
+const exhausted = (resource: string) => ({
+  "x-ratelimit-resource": resource,
+  "x-ratelimit-limit": "10000",
+  "x-ratelimit-remaining": "0",
+  "x-ratelimit-reset": String(resetAt / 1000),
+});
 
 describe("GitHubGraphQlAuth", () => {
   it.effect("asks again with the user's own credential when the app token gets NOT_FOUND", () => {
@@ -146,7 +180,92 @@ describe("GitHubGraphQlAuth", () => {
     },
   );
 
-  it.effect("pauses the host on a RATE_LIMITED answer sent with HTTP 200", () => {
+  it.effect(
+    "batches a repository's lookups only with lookups read as the same account, which a rule picks over the app",
+    () => {
+      const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+      const http = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          requests.push(request);
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              json({
+                data: {
+                  _0_repository: { pullRequest: stats },
+                  _1_repository: { pullRequest: stats },
+                },
+              }),
+            ),
+          );
+        }),
+      );
+      const layer = GitHubRest.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            Layer.succeed(GitHubCredentials.GitHubCredentials, {
+              // A rule reads `acme` as `work`; every other repository as the host's own login.
+              get: (host, repository) =>
+                Effect.succeed({
+                  host,
+                  token: Redacted.make(repository === "acme/web" ? "work-token" : "personal-token"),
+                  source: "gh" as const,
+                  fingerprint: `${host}:${repository === "acme/web" ? "work" : "personal"}`,
+                  ...(repository === "acme/web" ? { ruled: true } : {}),
+                }),
+              saved: () => Effect.succeedNone,
+              fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+              invalidate: () => Effect.void,
+            }),
+            http,
+            GitHubQuota.layer,
+            SourceControlRateLimit.layer,
+            appLayer(http, "app-token"),
+          ),
+        ),
+      );
+      return Effect.gen(function* () {
+        const policy = yield* GitHubRequestPolicy.GitHubRequestPolicy;
+        const client = yield* GraphQLClient.make(
+          PullRequestBatchesGraphQLGroup.middleware(GitHubGraphQlClient.GitHubGraphQlAuth),
+        ).pipe(Effect.provide(GitHubGraphQlClient.layer));
+        const resolver = GraphQLResolver.aliased(client.PullRequestStats, {
+          batchKey: GitHubGraphQlClient.batchKey,
+        });
+        const lookup = (owner: string, number: number) =>
+          policy.withRepositoryAccount(
+            { host: "github.com", repository: `${owner}/web` },
+            GraphQLResolver.request({ owner, name: "web", number }, resolver).pipe(
+              Effect.provideService(GitHubGraphQlClient.GitHubGraphQlTarget, {
+                host: "github.com",
+                operation: "stats",
+              }),
+            ),
+          );
+        yield* Effect.all([lookup("acme", 1), lookup("someone", 2), lookup("other", 3)], {
+          concurrency: "unbounded",
+        });
+        const bodyFor = (token: string) => {
+          const body = requests.find(
+            (request) => request.headers["authorization"] === `Bearer ${token}`,
+          )?.body;
+          return body?._tag === "Uint8Array" ? new TextDecoder().decode(body.body) : "";
+        };
+        expect(requests.map((request) => request.headers["authorization"]).toSorted()).toEqual([
+          "Bearer app-token",
+          "Bearer work-token",
+        ]);
+        expect(bodyFor("work-token")).toContain('"acme"');
+        expect(bodyFor("work-token")).not.toContain('"someone"');
+        expect(bodyFor("app-token")).toContain('"someone"');
+        expect(bodyFor("app-token")).toContain('"other"');
+        expect(bodyFor("app-token")).not.toContain('"acme"');
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("keeps a shared pause when a RATE_LIMITED answer omits the quota resource", () => {
     const reset = Math.floor(NOW / 1000) + 600;
     const { layer, requests } = harness(() =>
       json(
@@ -166,6 +285,58 @@ describe("GitHubGraphQlAuth", () => {
       expect(requests).toHaveLength(1);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect.each(["graphql", "core"] as const)(
+    "only pauses the exhausted %s quota for the credential that spent it",
+    (resource) => {
+      const headers = exhausted(resource);
+      const { layer, requests } = harness((request) => {
+        if (requests.length === 1) {
+          return resource === "graphql"
+            ? json(
+                {
+                  data: null,
+                  errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+                },
+                { headers },
+              )
+            : json({ message: "API rate limit exceeded" }, { status: 403, headers });
+        }
+        return request.url.endsWith("/graphql")
+          ? json({ data: { _0_repository: { pullRequest: stats } } })
+          : json({ login: "octocat" });
+      });
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const api = yield* GitHubRest.GitHubRest;
+        const graphql = Effect.asVoid(readStats("github.com"));
+        const rest = Effect.asVoid(
+          api.rest({ host: "github.com", operation: "user", path: "user" }),
+        );
+        const [blocked, available] =
+          resource === "graphql" ? ([graphql, rest] as const) : ([rest, graphql] as const);
+        expect(yield* Effect.flip(blocked)).toMatchObject({
+          _tag: "GitHubApiRateLimitError",
+          retryAt: resetAt,
+          resource,
+        });
+        yield* available;
+        expect(
+          yield* Effect.flip(
+            blocked.pipe(Effect.provideService(SourceControlRateLimit.Interactive, true)),
+          ),
+        ).toMatchObject({
+          _tag: "SourceControlRateLimitPausedError",
+          retryAt: resetAt,
+          resource,
+        });
+        yield* blocked.pipe(Effect.provideService(SourceControlRateLimit.CredentialScope, "other"));
+        expect(requests).toHaveLength(3);
+        yield* TestClock.setTime(resetAt);
+        yield* blocked;
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("traces the query hash and quota, never the variables, token or URL", () => {
     const spans: Array<Tracer.NativeSpan> = [];
@@ -212,6 +383,10 @@ describe("GitHubGraphQlAuth", () => {
         { data: null, errors: [{ message: "You have exceeded a secondary rate limit." }] },
         { status: 403, headers: { "retry-after": "60" } },
       ),
+      json(
+        { message: "You have exceeded a secondary rate limit." },
+        { status: 403, headers: exhausted("graphql") },
+      ),
     ];
     const { layer, invalidations } = harness(() => answers.shift()!);
     return Effect.gen(function* () {
@@ -224,9 +399,94 @@ describe("GitHubGraphQlAuth", () => {
         _tag: "GitHubApiRateLimitError",
         retryAt: NOW + 60_000,
       });
+      const host = "github.secondary.test";
+      expect((yield* Effect.flip(readStats(host)))._tag).toBe("GitHubApiRateLimitError");
+      const api = yield* GitHubRest.GitHubRest;
+      const rest = api.rest({ host, operation: "user", path: "user" });
+      expect((yield* Effect.flip(rest))._tag).toBe("SourceControlRateLimitPausedError");
       expect(invalidations()).toBe(1);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "asks again with the user's own credential when the app token gets FORBIDDEN on its final quota point",
+    () => {
+      const { layer, requests } = harness(
+        (request) =>
+          request.headers["authorization"] === "Bearer app-token"
+            ? json(
+                {
+                  data: { _0_repository: null },
+                  errors: [
+                    { type: "FORBIDDEN", message: "Resource not accessible by integration" },
+                  ],
+                },
+                { headers: exhausted("graphql") },
+              )
+            : json({ data: { _0_repository: { pullRequest: stats } } }),
+        { appToken: "app-token" },
+      );
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        expect(yield* readStats("github.com")).toEqual({ repository: { pullRequest: stats } });
+        expect(requests.map((request) => request.headers["authorization"])).toEqual([
+          "Bearer app-token",
+          "Bearer secret",
+        ]);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect(
+    "isolates background and interactive GraphQL batches so reserve quota is never shared",
+    () => {
+      const reset = Math.floor(NOW / 1000) + 600;
+      const { layer, requests } = harness(() =>
+        json(
+          { data: { _0_repository: { pullRequest: stats } } },
+          {
+            headers: {
+              "x-ratelimit-resource": "graphql",
+              "x-ratelimit-limit": "5000",
+              "x-ratelimit-remaining": "100",
+              "x-ratelimit-reset": String(reset),
+            },
+          },
+        ),
+      );
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        // Seed the low balance into the 10% reserve window.
+        yield* readStats("github.com", 1).pipe(
+          Effect.provideService(SourceControlRateLimit.Interactive, true),
+        );
+        requests.length = 0;
+
+        const client = yield* GraphQLClient.make(
+          PullRequestBatchesGraphQLGroup.middleware(GitHubGraphQlClient.GitHubGraphQlAuth),
+        ).pipe(Effect.provide(GitHubGraphQlClient.layer));
+        const resolver = GraphQLResolver.aliased(client.PullRequestStats, {
+          batchKey: GitHubGraphQlClient.batchKey,
+        });
+        const lookup = (number: number, interactive: boolean) =>
+          GraphQLResolver.request({ owner: "acme", name: "web", number }, resolver).pipe(
+            Effect.provideService(GitHubGraphQlClient.GitHubGraphQlTarget, {
+              host: "github.com",
+              operation: "stats",
+            }),
+            Effect.provideService(SourceControlRateLimit.Interactive, interactive),
+          );
+
+        const [backgroundExit, interactiveResult] = yield* Effect.all(
+          [Effect.flip(lookup(2, false)), lookup(3, true)],
+          { concurrency: "unbounded" },
+        );
+        expect(backgroundExit._tag).toBe("SourceControlRateLimitPausedError");
+        expect(interactiveResult).toEqual({ repository: { pullRequest: stats } });
+        expect(requests).toHaveLength(1);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("keeps the quota reserve for interactive requests", () => {
     const reset = Math.floor(NOW / 1000) + 600;

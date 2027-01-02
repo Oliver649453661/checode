@@ -32,7 +32,6 @@ function makeShell(input: {
   readonly sessionStatus?: "starting" | "running" | "ready" | "error";
   readonly pending?: "approval" | "user-input";
   readonly pendingUserInputAt?: string | null;
-  readonly turnRequestedAt?: string | null;
   readonly turnCompletedAt?: string | null;
 }): ThreadSnoozeShell {
   const threadId = ThreadId.make("thread-1");
@@ -60,7 +59,7 @@ function makeShell(input: {
         : {
             turnId: TurnId.make("turn-1"),
             state: "completed",
-            requestedAt: input.turnRequestedAt === undefined ? SNOOZED_AT : input.turnRequestedAt,
+            requestedAt: SNOOZED_AT,
             startedAt: null,
             completedAt: input.turnCompletedAt,
             assistantMessageId: null,
@@ -86,67 +85,56 @@ describe("effectiveSnoozed", () => {
     expect(effectiveSnoozed({ ...shell, pendingUserInputAt: "invalid" }, { now: NOW })).toBe(false);
   });
 
-  it.each([false])(
-    "snoozes existing source questions with blocking=%s and wakes for newer ones",
-    (blocking) => {
-      const shell: ThreadSnoozeShell = {
-        ...makeShell({ snoozedUntil: FUTURE_WAKE }),
-        source: {
-          pendingRuntimeRequest: {
-            id: RuntimeRequestId.make("question"),
-            kind: "user_input",
-            blocking,
-            createdAt: DateTime.makeUnsafe(SNOOZED_AT),
-          },
+  it("snoozes existing non-blocking source questions and wakes for newer ones", () => {
+    const shell: ThreadSnoozeShell = {
+      ...makeShell({ snoozedUntil: FUTURE_WAKE }),
+      source: {
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make("question"),
+          kind: "user_input",
+          blocking: false,
+          createdAt: DateTime.makeUnsafe(SNOOZED_AT),
         },
-      };
-      expect(canSnooze(shell, { now: NOW })).toBe(true);
-      expect(effectiveSnoozed(shell, { now: NOW })).toBe(true);
-      const newQuestion = {
-        ...shell,
-        source: {
-          pendingRuntimeRequest: {
-            ...shell.source!.pendingRuntimeRequest!,
-            createdAt: DateTime.makeUnsafe("2026-04-10T10:00:00.000Z"),
-          },
+      },
+    };
+    expect(canSnooze(shell, { now: NOW })).toBe(true);
+    expect(effectiveSnoozed(shell, { now: NOW })).toBe(true);
+    const newQuestion = {
+      ...shell,
+      source: {
+        pendingRuntimeRequest: {
+          ...shell.source!.pendingRuntimeRequest!,
+          createdAt: DateTime.makeUnsafe("2026-04-10T10:00:00.000Z"),
         },
-      };
-      expect(effectiveSnoozed(newQuestion, { now: NOW })).toBe(false);
-      expect(threadWokeAt(newQuestion, { now: NOW })).toBe("2026-04-10T10:00:00.000Z");
-      const approval = {
-        ...shell,
-        source: {
-          pendingRuntimeRequest: {
-            ...shell.source!.pendingRuntimeRequest!,
-            kind: "command" as const,
-          },
+      },
+    };
+    expect(effectiveSnoozed(newQuestion, { now: NOW })).toBe(false);
+    expect(threadWokeAt(newQuestion, { now: NOW })).toBe("2026-04-10T10:00:00.000Z");
+    const approval = {
+      ...shell,
+      source: {
+        pendingRuntimeRequest: {
+          ...shell.source!.pendingRuntimeRequest!,
+          kind: "command" as const,
         },
-      };
-      expect(canSnooze(approval, { now: NOW })).toBe(false);
-      expect(effectiveSnoozed(approval, { now: NOW })).toBe(false);
-    },
-  );
+      },
+    };
+    expect(canSnooze(approval, { now: NOW })).toBe(false);
+    expect(effectiveSnoozed(approval, { now: NOW })).toBe(false);
+  });
 
   it.each([
-    {
-      reason: "stale failure",
-      completedAt: "2026-04-10T08:00:00.000Z",
-      pending: undefined,
-      wokeAt: null,
-    },
+    { reason: "stale failure", completedAt: "2026-04-10T08:00:00.000Z", wokeAt: null },
     {
       reason: "fresh failure",
       completedAt: "2026-04-10T10:00:00.000Z",
-      pending: undefined,
       wokeAt: "2026-04-10T10:00:00.000Z",
     },
   ] as const)(
     "uses the wake event time for $reason despite newer metadata",
-    ({ completedAt, pending, wokeAt }) => {
+    ({ completedAt, wokeAt }) => {
       const shell: ThreadSnoozeShell = {
         ...makeShell({ snoozedUntil: FUTURE_WAKE }),
-        hasPendingApprovals: pending === "approval",
-        hasPendingUserInput: pending === "user-input",
         runtime: { status: "failed", updatedAt: "2026-04-10T11:00:00.000Z" },
         latestRun: { status: "failed", requestedAt: "2026-04-10T07:00:00.000Z", completedAt },
       };

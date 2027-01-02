@@ -465,7 +465,6 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
         )
       }
       active={live}
-      shimmer={live}
     />
   );
   const { groupId } = row;
@@ -489,7 +488,6 @@ function LiveActivityRow({
   toolIcon,
   failed = false,
   active = false,
-  shimmer = false,
 }: {
   label: ReactNode;
   iconName?: WorkEntryIconName;
@@ -498,110 +496,57 @@ function LiveActivityRow({
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
-  shimmer?: boolean;
-}) {
-  const animated = active && !failed;
-  const showShimmer = animated && shimmer;
-  return (
-    <div
-      ref={animated ? observeVisibleAnimation : undefined}
-      className="relative min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
-    >
-      <LiveActivityContent
-        label={label}
-        iconName={iconName}
-        iconNode={iconNode}
-        toolIcon={toolIcon}
-        failed={failed}
-        announceFailure={failed}
-        active={animated && !shimmer}
-        animateIcon={animated}
-      />
-      {showShimmer ? (
-        <ActivityShimmerOverlay>
-          <LiveActivityContent
-            label={label}
-            iconName={iconName}
-            iconNode={iconNode}
-            toolIcon={toolIcon}
-            animateIcon={animated}
-            highlighted
-          />
-        </ActivityShimmerOverlay>
-      ) : null}
-    </div>
-  );
-}
-
-function LiveActivityContent({
-  label,
-  iconName,
-  iconNode,
-  toolIcon,
-  failed = false,
-  announceFailure = false,
-  active = false,
-  animateIcon = false,
-  highlighted = false,
-}: {
-  label: ReactNode;
-  iconName: WorkEntryIconName | undefined;
-  iconNode?: ReactNode;
-  toolIcon?: ToolActivityIcon | undefined;
-  failed?: boolean;
-  announceFailure?: boolean;
-  active?: boolean;
-  animateIcon?: boolean;
-  highlighted?: boolean;
 }) {
   const gt = useGT();
+  const live = active && !failed;
   const showTrailingFailureMark =
     failed && iconName !== undefined && !toolIconAcceptsTint(toolIcon);
 
   return (
-    <WorkLogRow
-      icon={
-        iconName ? (
-          <span
-            className={cn(
-              "flex size-4 items-center justify-center",
-              failed ? failedToolIconClassName : "text-primary",
-            )}
-            role={announceFailure ? "img" : undefined}
-            aria-label={announceFailure ? gt`Tool call failed` : undefined}
-          >
-            {iconNode ? (
-              <span className={cn("flex", !highlighted && "opacity-70")}>{iconNode}</span>
-            ) : (
-              <ToolActivityIconView
-                icon={toolIcon}
-                fallbackName={iconName}
-                className="block size-4 shrink-0"
-                muted={!highlighted && !animateIcon}
-                animated={animateIcon}
-                observeVisibility={false}
-              />
-            )}
+    <div
+      ref={live ? observeVisibleAnimation : undefined}
+      className="min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
+    >
+      <WorkLogRow
+        icon={
+          iconName ? (
+            <span
+              className={cn(
+                "flex size-4.5 items-center justify-center",
+                failed ? failedToolIconClassName : "text-primary",
+              )}
+              role={failed ? "img" : undefined}
+              aria-label={failed ? gt`Tool call failed` : undefined}
+            >
+              {iconNode ?? (
+                <ToolActivityIconView
+                  icon={toolIcon}
+                  fallbackName={iconName}
+                  className="block size-4.5 shrink-0"
+                  muted={!live}
+                />
+              )}
+            </span>
+          ) : null
+        }
+        label={
+          <span className={cn("block truncate", live && "live-tool-shine relative")}>
+            {label}
+            {live ? (
+              <ActivityShimmerOverlay className="truncate">{label}</ActivityShimmerOverlay>
+            ) : null}
           </span>
-        ) : null
-      }
-      label={
-        <span
-          className={cn(
-            "block truncate",
-            highlighted && "text-foreground",
-            active && "live-tool-shine",
-          )}
-        >
-          {label}
-        </span>
-      }
-      trailing={
-        showTrailingFailureMark ? (
-          <WorkActivityIcon name="x" className={cn("size-3 shrink-0", failedToolIconClassName)} />
-        ) : null
-      }
-    />
+        }
+        trailing={
+          showTrailingFailureMark ? (
+            <WorkActivityIcon
+              name="x"
+              className={cn("size-3.5 shrink-0", failedToolIconClassName)}
+            />
+          ) : null
+        }
+      />
+    </div>
   );
 }
 
@@ -652,11 +597,11 @@ export function LiveWorkEntryTimelineRow({
       {thoughtLine ? (
         <WorkLogRow
           icon={
-            <span className="flex size-4 items-center justify-center text-primary">
+            <span className="flex size-4.5 items-center justify-center text-primary">
               <ToolActivityIconView
                 icon={undefined}
                 fallbackName="brain"
-                className="block size-4 shrink-0"
+                className="block size-4.5 shrink-0"
                 muted
               />
             </span>
@@ -753,7 +698,7 @@ function WorkGroupHeader(props: {
         <ToolActivityIconView
           icon={props.toolIcon}
           fallbackName={props.iconName}
-          className="size-4 shrink-0 text-primary"
+          className="size-4.5 shrink-0 text-primary"
           muted
         />
       }

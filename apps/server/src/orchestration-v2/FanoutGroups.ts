@@ -15,11 +15,46 @@ import * as Option from "effect/Option";
 
 const isFanoutError = Schema.is(FanoutError);
 const failure = (detail: string) => new FanoutError({ detail });
+const encodeActiveTargetsJson = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Array(Schema.Struct({ threadId: Schema.String, runId: Schema.String })),
+  ),
+);
 const isVerification = (command: string) =>
   !/[;&|\n]/.test(command) &&
   /^(?:(?:npm|pnpm|yarn|bun|vp)\s+(?:run\s+)?(?:test(?:[:\s]|$)|typecheck\b|lint\b)|(?:cargo|go|dotnet)\s+test\b|(?:python\s+-m\s+)?pytest\b|(?:npx\s+)?(?:vitest|jest)\b)/i.test(
     command.trim(),
   );
+
+interface VerificationCommandRow {
+  readonly itemId: string;
+  readonly command: string;
+  readonly exitCode: number;
+  readonly revision: string;
+}
+
+// Commands arrive newest-first; surface the highest-ordinal failure not later passed by the same command.
+function selectVerification(
+  commands: ReadonlyArray<VerificationCommandRow>,
+): VerificationCommandRow | null {
+  const seen = new Set<string>();
+  let latestPass: VerificationCommandRow | null = null;
+  for (const item of commands) {
+    if (typeof item.command !== "string" || !isVerification(item.command)) continue;
+    const key = item.command.trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const result: VerificationCommandRow = {
+      itemId: item.itemId,
+      command: item.command,
+      exitCode: item.exitCode,
+      revision: item.revision,
+    };
+    if (item.exitCode !== 0) return result;
+    if (latestPass === null) latestPass = result;
+  }
+  return latestPass;
+}
 
 /** Captures checkout HEADs before setup scripts or the first agent turn can move them. */
 export const recordFanoutBases = Effect.fn("FanoutGroups.recordBases")(function* <E>(
@@ -145,65 +180,86 @@ export function makeFanoutGroups<E>(
         NodeSqliteClient.readOnly,
       );
       const basesByThread = Map.groupBy(bases, (entry) => entry.thread_id);
-      const members = yield* Effect.forEach(
+      const memberShells = yield* Effect.forEach(
         records,
         (row) =>
           Effect.gen(function* () {
             const id = ThreadId.make(row.thread_id);
             const shell = row.created && row.deleted_at === null ? yield* getShell(id) : null;
-            const run = shell?.latestRunId;
-            const stats = run
-              ? yield* sql<{ n: number }>`SELECT COUNT(DISTINCT json_extract(f.value,'$.path')) AS n
-        FROM orchestration_v2_projection_checkpoints c LEFT JOIN json_each(c.payload_json,'$.files') f
-        WHERE c.thread_id=${id} AND c.run_id=${run} AND c.status='ready' HAVING COUNT(c.checkpoint_id)>0`.pipe(
-                  NodeSqliteClient.readOnly,
-                )
-              : [];
-            const commands = run
-              ? yield* sql<{
-                  itemId: string;
-                  command: string;
-                  exitCode: number;
-                  revision: string;
-                }>`SELECT turn_item_id AS itemId, updated_at AS revision,
-        substr(json_extract(payload_json,'$.input'),1,2048) AS command, json_extract(payload_json,'$.exitCode') AS exitCode
-        FROM orchestration_v2_projection_turn_items WHERE thread_id=${id} AND run_id=${run} AND type='command_execution'
-        AND json_type(payload_json,'$.exitCode')='integer' AND length(json_extract(payload_json,'$.input'))<=2048 ORDER BY ordinal DESC LIMIT 64`.pipe(
-                  NodeSqliteClient.readOnly,
-                )
-              : [];
-            return {
-              threadId: id,
-              available: !!shell,
-              pendingSubagents:
-                shell?.pendingBackgroundTasks?.filter((task) => task.kind === "subagent").length ??
-                0,
-              pendingBackground: shell?.pendingBackgroundTasks?.length ?? 0,
-              needsResponse:
-                !!shell?.pendingRuntimeRequest && shell.pendingRuntimeRequest.blocking !== false,
-              runId: run ?? null,
-              model: row.model,
-              baseCommit: row.base_commit,
-              repositories: (basesByThread.get(row.thread_id) ?? []).map((r) => ({
-                path: r.path,
-                commit: r.commit_sha,
-              })),
-              status:
-                shell?.status ??
-                (row.deleted_at ? "deleted" : row.launch_error ? "failed" : "pending"),
-              detail: shell?.lastError ?? (shell ? null : row.launch_error),
-              branch: shell?.branch ?? null,
-              worktree: shell?.worktreePath ?? null,
-              pullRequest: shell?.linkedPullRequest?.url ?? null,
-              changedFiles: stats[0]?.n ?? null,
-              verification:
-                commands.find(
-                  (item) => typeof item.command === "string" && isVerification(item.command),
-                ) ?? null,
-            };
+            return { row, id, shell };
           }),
         { concurrency: 4 },
       );
+      const activeTargets = memberShells.flatMap(({ row, shell }) =>
+        shell?.latestRunId ? [{ threadId: row.thread_id, runId: shell.latestRunId }] : [],
+      );
+      const targetsJson = encodeActiveTargetsJson(activeTargets);
+      const statsRows = activeTargets.length
+        ? yield* sql<{ thread_id: string; n: number }>`
+        WITH targets AS (
+          SELECT json_extract(value, '$.threadId') AS thread_id,
+                 json_extract(value, '$.runId') AS run_id
+          FROM json_each(${targetsJson})
+        )
+        SELECT c.thread_id, COUNT(DISTINCT json_extract(f.value, '$.path')) AS n
+        FROM targets
+        JOIN orchestration_v2_projection_checkpoints c
+          ON c.thread_id = targets.thread_id AND c.run_id = targets.run_id
+        LEFT JOIN json_each(c.payload_json, '$.files') f
+        WHERE c.status = 'ready'
+        GROUP BY c.thread_id, c.run_id
+        HAVING COUNT(c.checkpoint_id) > 0`.pipe(NodeSqliteClient.readOnly)
+        : [];
+      const commandRows = activeTargets.length
+        ? yield* sql<VerificationCommandRow & { readonly thread_id: string }>`
+        WITH targets AS (
+          SELECT json_extract(value, '$.threadId') AS thread_id,
+                 json_extract(value, '$.runId') AS run_id
+          FROM json_each(${targetsJson})
+        )
+        SELECT i.thread_id, i.turn_item_id AS itemId, i.updated_at AS revision,
+               substr(json_extract(i.payload_json, '$.input'), 1, 2048) AS command,
+               json_extract(i.payload_json, '$.exitCode') AS exitCode
+        FROM targets
+        -- Drive one bounded lookup per target. Unary + keeps SQLite on the run index
+        -- even when fewer than 64 commands qualify in a thread with a long history.
+        CROSS JOIN orchestration_v2_projection_turn_items i ON i.rowid IN (
+          SELECT s.rowid FROM orchestration_v2_projection_turn_items s
+          WHERE s.run_id = targets.run_id AND +s.thread_id = targets.thread_id
+            AND s.type = 'command_execution'
+            AND json_type(s.payload_json, '$.exitCode') = 'integer'
+            AND length(json_extract(s.payload_json, '$.input')) <= 2048
+          ORDER BY s.ordinal DESC, s.turn_item_id DESC
+          LIMIT 64
+        )
+        ORDER BY i.thread_id, i.ordinal DESC, i.turn_item_id DESC`.pipe(NodeSqliteClient.readOnly)
+        : [];
+      const changedFilesByThread = new Map(statsRows.map((entry) => [entry.thread_id, entry.n]));
+      const commandsByThread = Map.groupBy(commandRows, (entry) => entry.thread_id);
+      const members = memberShells.map(({ row, id, shell }) => ({
+        threadId: id,
+        available: !!shell,
+        pendingSubagents:
+          shell?.pendingBackgroundTasks?.filter((task) => task.kind === "subagent").length ?? 0,
+        pendingBackground: shell?.pendingBackgroundTasks?.length ?? 0,
+        needsResponse:
+          !!shell?.pendingRuntimeRequest && shell.pendingRuntimeRequest.blocking !== false,
+        runId: shell?.latestRunId ?? null,
+        model: row.model,
+        baseCommit: row.base_commit,
+        repositories: (basesByThread.get(row.thread_id) ?? []).map((r) => ({
+          path: r.path,
+          commit: r.commit_sha,
+        })),
+        status:
+          shell?.status ?? (row.deleted_at ? "deleted" : row.launch_error ? "failed" : "pending"),
+        detail: shell?.lastError ?? (shell ? null : row.launch_error),
+        branch: shell?.branch ?? null,
+        worktree: shell?.worktreePath ?? null,
+        pullRequest: shell?.linkedPullRequest?.url ?? null,
+        changedFiles: changedFilesByThread.get(row.thread_id) ?? null,
+        verification: selectVerification(commandsByThread.get(row.thread_id) ?? []),
+      }));
       return { baseBranch: records[0]!.base_branch, members } satisfies FanoutResults;
     },
     Effect.mapError(() => failure("Could not read the comparison results.")),

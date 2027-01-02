@@ -1,6 +1,9 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as HttpClient from "effect/http/HttpClient";
+import * as Layer from "effect/Layer";
+import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as TanStackSourceApi from "./TanStackSourceApi.ts";
 import * as Credentials from "./TanStackSourceCredentials.ts";
@@ -71,28 +74,29 @@ const RESPONSES: Record<string, unknown> = {
   "/user": { username: "alice" },
 };
 
-const api = TanStackSourceApi.TanStackSourceApi.of({
-  request: (input) =>
-    input.path in RESPONSES
-      ? Effect.succeed(JSON.stringify(RESPONSES[input.path]))
-      : Effect.die(`unexpected ${input.path}`),
-  response: () => Effect.die("unexpected response read"),
-});
-
-const provider = TanStackSourcePullRequestProvider.make.pipe(
-  Effect.provideService(TanStackSourceApi.TanStackSourceApi, api),
-  Effect.provideService(
-    Credentials.TanStackSourceCredentials,
-    Credentials.TanStackSourceCredentials.of({
-      get: () => Effect.die("unexpected credential read"),
-      invalidate: () => Effect.void,
-    }),
-  ),
-  Effect.provideService(
-    HttpClient.HttpClient,
-    HttpClient.make(() => Effect.die("unexpected http request")),
-  ),
+const httpClientLayer = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make((request) => {
+    const url = new URL(request.url);
+    const route = `${url.pathname.slice("/api/v1".length)}${url.search}`;
+    if (!(route in RESPONSES)) return Effect.die(`unexpected ${route}`);
+    return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(RESPONSES[route])));
+  }),
 );
+
+const credentialsLayer = Credentials.layer.pipe(
+  Layer.provide(TestSourceControlHost.layer()),
+  Layer.provide(Layer.succeed(HostProcess.Environment, { SRC_TOKEN: "test-token" })),
+  Layer.provide(Layer.succeed(HostProcess.WorkingDirectory, "/server")),
+);
+
+const providerLayer = Layer.mergeAll(
+  TanStackSourceApi.layer.pipe(Layer.provide(credentialsLayer), Layer.provide(httpClientLayer)),
+  credentialsLayer,
+  httpClientLayer,
+);
+
+const provider = TanStackSourcePullRequestProvider.make.pipe(Effect.provide(providerLayer));
 
 describe("TanStackSourcePullRequestProvider.getChangeRequest", () => {
   // A client without this host's definition percent-encodes the owner's `@`; stored links

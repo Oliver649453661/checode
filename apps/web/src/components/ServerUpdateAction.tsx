@@ -1,12 +1,8 @@
 import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  AuthEnvironmentMaintainScope,
-  type AuthSessionState,
-  sessionGrantsScope,
-} from "@cheche/contracts";
+import { canUpdateServer } from "./serverUpdatePermissions";
+export { canUpdateServer };
 import { managedUpdatesDenial } from "@cheche/client-runtime/contract-labels";
-import type { AsyncResult } from "effect/reactivity";
 import { environmentSession } from "~/state/session";
 import type {
   DesktopUpdateChannel,
@@ -21,6 +17,7 @@ import {
 } from "@cheche/client-runtime/state/server";
 import {
   isAtomCommandInterrupted,
+  runAtomCommand,
   settlePromise,
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
@@ -120,66 +117,99 @@ export type ServerUpdateOutcome =
   | { readonly status: "updated" | "skipped" }
   | { readonly status: "failed"; readonly message: string };
 
+type UpdateServerInvoker = (input: {
+  readonly environmentId: EnvironmentId;
+  readonly input: {
+    readonly targetVersion: string;
+    readonly channel?: DesktopUpdateChannel;
+    readonly targetDatabaseMigration?: number;
+  };
+}) => Promise<
+  | { readonly _tag: "Success"; readonly value: { readonly targetVersion: string } }
+  | { readonly _tag: "Failure"; readonly cause: unknown }
+>;
+
+async function executeServerUpdate(
+  updateServer: UpdateServerInvoker,
+  target: ServerUpdateTarget,
+  { quiet = false }: { readonly quiet?: boolean } = {},
+): Promise<ServerUpdateOutcome> {
+  const { environmentId, serverLabel, selfUpdate, targetVersion } = target;
+  const denial = readUpdatesDenial(environmentId);
+  if (denial !== undefined) {
+    if (!quiet) {
+      toastManager.add({
+        type: "error",
+        title: m(msg`${{ serverLabel }} not updated`),
+        description: denial,
+      });
+    }
+    return { status: "failed", message: denial };
+  }
+  if (
+    !canUpdateServer(appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId))) ||
+    pendingUpdateEnvironmentIds.has(environmentId)
+  )
+    return { status: "skipped" };
+  pendingUpdateEnvironmentIds.add(environmentId);
+  const result = await updateServer({
+    environmentId,
+    input: {
+      targetVersion,
+      ...(target.channel === undefined ? {} : { channel: target.channel }),
+      ...(target.targetDatabaseMigration === undefined
+        ? {}
+        : { targetDatabaseMigration: target.targetDatabaseMigration }),
+    },
+  });
+  pendingUpdateEnvironmentIds.delete(environmentId);
+  if (result._tag === "Failure") {
+    if (isAtomCommandInterrupted(result as Parameters<typeof isAtomCommandInterrupted>[0])) {
+      return { status: "skipped" };
+    }
+    const message = updateFailureMessage(
+      squashAtomCommandFailure(result as Parameters<typeof squashAtomCommandFailure>[0]),
+    );
+    if (!quiet) {
+      toastManager.add({
+        type: "error",
+        title: m(msg`${{ serverLabel }} update failed`),
+        description: message,
+      });
+    }
+    return { status: "failed", message };
+  }
+  if (!quiet) {
+    toastManager.add({
+      type: "success",
+      title: m(msg`${{ serverLabel }} updated`),
+      description:
+        selfUpdate === "desktop-managed"
+          ? m(msg`Desktop app relaunched on ${{ version: result.value.targetVersion }}.`)
+          : m(msg`Reconnected on che@${{ version: result.value.targetVersion }}.`),
+    });
+  }
+  return { status: "updated" };
+}
+
+export function runServerUpdate(
+  target: ServerUpdateTarget,
+  options?: { readonly quiet?: boolean },
+): Promise<ServerUpdateOutcome> {
+  return executeServerUpdate(
+    (args) => runAtomCommand(appAtomRegistry, serverEnvironment.updateServer, args),
+    target,
+    options,
+  );
+}
+
 /** Toasts its success or failure unless `quiet`; never rejects. */
 export function useServerUpdate() {
   const updateServer = useAtomCommand(serverEnvironment.updateServer, { reportFailure: false });
-  return async (
+  return (
     target: ServerUpdateTarget,
-    { quiet = false }: { readonly quiet?: boolean } = {},
-  ): Promise<ServerUpdateOutcome> => {
-    const { environmentId, serverLabel, selfUpdate, targetVersion } = target;
-    const denial = readUpdatesDenial(environmentId);
-    if (denial !== undefined) {
-      if (!quiet) {
-        toastManager.add({
-          type: "error",
-          title: m(msg`${{ serverLabel }} not updated`),
-          description: denial,
-        });
-      }
-      return { status: "failed", message: denial };
-    }
-    if (
-      !canUpdateServer(appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId))) ||
-      pendingUpdateEnvironmentIds.has(environmentId)
-    )
-      return { status: "skipped" };
-    pendingUpdateEnvironmentIds.add(environmentId);
-    const result = await updateServer({
-      environmentId,
-      input: {
-        targetVersion,
-        ...(target.channel === undefined ? {} : { channel: target.channel }),
-        ...(target.targetDatabaseMigration === undefined
-          ? {}
-          : { targetDatabaseMigration: target.targetDatabaseMigration }),
-      },
-    });
-    pendingUpdateEnvironmentIds.delete(environmentId);
-    if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) return { status: "skipped" };
-      const message = updateFailureMessage(squashAtomCommandFailure(result));
-      if (!quiet) {
-        toastManager.add({
-          type: "error",
-          title: m(msg`${{ serverLabel }} update failed`),
-          description: message,
-        });
-      }
-      return { status: "failed", message };
-    }
-    if (!quiet) {
-      toastManager.add({
-        type: "success",
-        title: m(msg`${{ serverLabel }} updated`),
-        description:
-          selfUpdate === "desktop-managed"
-            ? m(msg`Desktop app relaunched on ${{ version: result.value.targetVersion }}.`)
-            : m(msg`Reconnected on che@${{ version: result.value.targetVersion }}.`),
-      });
-    }
-    return { status: "updated" };
-  };
+    options: { readonly quiet?: boolean } = {},
+  ): Promise<ServerUpdateOutcome> => executeServerUpdate(updateServer, target, options);
 }
 
 export function ServerUpdatesAction({
@@ -238,13 +268,6 @@ export function ServerUpdatesAction({
       {label ?? gt`Update all`}
     </Button>
   );
-}
-
-export function canUpdateServer(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
-): boolean {
-  if (result._tag !== "Success" || !result.value.authenticated) return false;
-  return sessionGrantsScope(result.value, AuthEnvironmentMaintainScope);
 }
 
 export function ServerUpdateProgress({

@@ -37,26 +37,33 @@ const layer = PreviewManager.layer.pipe(
 );
 
 it.layer(layer)("PreviewManager", (it) => {
-  it.effect("opens a session and emits opened with normalized URL", () =>
-    Effect.gen(function* () {
-      const threadId = freshThreadId();
-      const manager = yield* PreviewManager.PreviewManager;
-      const collector = yield* collectEvents;
-
-      const snapshot = yield* manager.open({ threadId, url: "localhost:5173" });
-      expect(snapshot.tabId.startsWith("tab_")).toBe(true);
-      expect(snapshot.navStatus._tag).toBe("Loading");
-      if (snapshot.navStatus._tag === "Loading") {
-        expect(snapshot.navStatus.url).toBe("http://localhost:5173/");
-      }
-
-      const events = yield* collector.drain;
-      expect(events).toHaveLength(1);
-      expect(events[0]?.type).toBe("opened");
-      if (events[0]?.type === "opened") {
-        expect(events[0].tabId).toBe(snapshot.tabId);
-      }
-    }),
+  it.effect(
+    "uses the host default only for implicit server profiles and preserves explicit partitions",
+    () =>
+      Effect.gen(function* () {
+        const manager = yield* PreviewManager.PreviewManager;
+        const threadId = freshThreadId();
+        const hostDefaultProfile = { id: "company", name: "Company", kind: "persistent" } as const;
+        const fallback = { threadId, profileId: "client", preferHostDefault: true } as const;
+        const implicit = yield* manager.open({
+          ...fallback,
+          hostDefaultProfile,
+          runtime: "server",
+        });
+        expect(implicit).toMatchObject({ profileId: "company", profileLabel: "Company" });
+        const explicit = yield* manager.open({
+          threadId,
+          runtime: "server",
+          hostDefaultProfile,
+          profileId: "incognito",
+        });
+        expect(explicit.profileId).toBe("incognito");
+        expect(explicit).not.toHaveProperty("profileLabel");
+        expect(
+          (yield* manager.open({ ...fallback, runtime: "desktop", hostDefaultProfile })).profileId,
+        ).toBe("client");
+        expect((yield* manager.open({ ...fallback, runtime: "server" })).profileId).toBe("client");
+      }),
   );
 
   it.effect("reissues presentation requests without replaying them on navigation", () =>
@@ -92,32 +99,38 @@ it.layer(layer)("PreviewManager", (it) => {
     }),
   );
 
-  it.effect("orders list snapshots and events with one monotonic revision", () =>
-    Effect.gen(function* () {
-      const threadId = freshThreadId();
-      const manager = yield* PreviewManager.PreviewManager;
-      const collector = yield* collectEvents;
-      const before = yield* manager.list({ threadId });
+  it.effect(
+    "orders list snapshots and events with one monotonic revision and normalizes URLs",
+    () =>
+      Effect.gen(function* () {
+        const threadId = freshThreadId();
+        const manager = yield* PreviewManager.PreviewManager;
+        const collector = yield* collectEvents;
+        const before = yield* manager.list({ threadId });
 
-      const opened = yield* manager.open({ threadId, url: "http://localhost:5173" });
-      yield* manager.reportStatus({
-        threadId,
-        tabId: opened.tabId,
-        navStatus: { _tag: "Success", url: "http://localhost:5173/ready", title: "Ready" },
-        canGoBack: true,
-        canGoForward: false,
-      });
+        const opened = yield* manager.open({ threadId, url: "localhost:5173" });
+        expect(opened.tabId.startsWith("tab_")).toBe(true);
+        expect(opened.navStatus).toMatchObject({ _tag: "Loading", url: "http://localhost:5173/" });
+        yield* manager.reportStatus({
+          threadId,
+          tabId: opened.tabId,
+          navStatus: { _tag: "Success", url: "http://localhost:5173/ready", title: "Ready" },
+          canGoBack: true,
+          canGoForward: false,
+        });
 
-      const events = yield* collector.drain;
-      const listed = yield* manager.list({ threadId });
-      expect(events).toHaveLength(2);
-      expect(events[0]!.serverEpoch).toBe(listed.serverEpoch);
-      expect(events[1]!.serverEpoch).toBe(listed.serverEpoch);
-      expect(events[0]!.revision).toBeGreaterThan(before.revision);
-      expect(events[1]!.revision).toBeGreaterThan(events[0]!.revision);
-      expect(listed.revision).toBe(events[1]!.revision);
-      expect(listed.sessions).toHaveLength(1);
-    }),
+        const events = yield* collector.drain;
+        const listed = yield* manager.list({ threadId });
+        expect(events).toHaveLength(2);
+        expect(events[0]?.type).toBe("opened");
+        expect(events[0]?.tabId).toBe(opened.tabId);
+        expect(events[0]!.serverEpoch).toBe(listed.serverEpoch);
+        expect(events[1]!.serverEpoch).toBe(listed.serverEpoch);
+        expect(events[0]!.revision).toBeGreaterThan(before.revision);
+        expect(events[1]!.revision).toBeGreaterThan(events[0]!.revision);
+        expect(listed.revision).toBe(events[1]!.revision);
+        expect(listed.sessions).toHaveLength(1);
+      }),
   );
 
   it.effect("resizes a tab and preserves its viewport across navigation reports", () =>
@@ -174,7 +187,11 @@ it.layer(layer)("PreviewManager", (it) => {
         expect(yield* manager.list({ threadId })).toEqual(before);
         expect(yield* collector.drain).toEqual([]);
 
-        yield* manager.reportStatus({ ...input, serverControlled: true });
+        const details = {
+          httpStatus: 403,
+          authNotice: { kind: "http-auth-error", profileId: "work", profileLabel: "Work" },
+        } as const;
+        yield* manager.reportStatus({ ...input, serverControlled: true, ...details });
         expect((yield* manager.list({ threadId })).sessions[0]).toMatchObject({
           navStatus: input.navStatus,
           canGoBack: true,
@@ -184,8 +201,16 @@ it.layer(layer)("PreviewManager", (it) => {
         expect(events).toHaveLength(1);
         expect(events[0]).toMatchObject({
           type: "navigated",
-          snapshot: { navStatus: input.navStatus },
+          snapshot: { navStatus: input.navStatus, ...details },
         });
+        yield* manager.reportStatus({
+          ...input,
+          serverControlled: true,
+          navStatus: { _tag: "Loading", url: "https://example.test/new", title: "" },
+        });
+        const current = (yield* manager.list({ threadId })).sessions[0];
+        expect(current).not.toHaveProperty("httpStatus");
+        expect(current).not.toHaveProperty("authNotice");
       }),
   );
 

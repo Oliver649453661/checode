@@ -139,3 +139,15 @@ export function useEnvironmentMachines() {
 export function useConnectedEnvironmentIds() {
   return useAtomValue(environmentSummaries.connectedEnvironmentIdsAtom);
 }
+
+export function useEnvironmentSaved(environmentId: EnvironmentId) {
+  return useAtomValue(environmentCatalog.catalogValueAtom, (catalog) =>
+    catalog.entries.has(environmentId),
+  );
+}
+
+export function useEnvironmentConnected(environmentId: EnvironmentId) {
+  return useAtomValue(environmentSummaries.connectedEnvironmentIdsAtom, (ids) =>
+    ids.includes(environmentId),
+  );
+}

@@ -1,3 +1,5 @@
+import { Atom } from "effect/reactivity";
+import { scopedThreadKey, parseScopedThreadKey } from "@cheche/client-runtime/environment";
 import { msg } from "gt-i18n";
 import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@cheche/contracts";
@@ -17,7 +19,7 @@ import {
  * NewTaskFiles browses it.
  */
 export function useThreadWorkspace(threadRef: ScopedThreadRef) {
-  const thread = useAtomValue(environmentThreadDetails.threadAtom(threadRef));
+  const thread = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef));
   const shell = useAtomValue(environmentThreadShells.threadShellAtom(threadRef));
   const worktreePath = useAtomValue(environmentThreadDetails.worktreePathAtom(threadRef));
   const draftProjectId = useAtomValue(newChatDraftAtom, (draft) =>
@@ -32,4 +34,20 @@ export function useThreadWorkspace(threadRef: ScopedThreadRef) {
     cwd: worktreePath ?? project?.workspaceRoot ?? null,
     projectName: project?.title ?? m(msg("Files")),
   };
+}
+
+// One subscription for all media rows in a thread. Text deltas cannot change the asset root.
+const workspaceRootAtom = Atom.family((key: string) => {
+  const ref = parseScopedThreadKey(key)!;
+  return Atom.make((get) => {
+    const worktree = get(environmentThreadDetails.worktreePathAtom(ref));
+    if (worktree !== null) return worktree;
+    const projectId = get(environmentThreadDetails.quietThreadAtom(ref))?.projection.thread
+      .projectId;
+    return get(projectAtomOrNone(ref.environmentId, projectId))?.workspaceRoot ?? null;
+  }).pipe(Atom.setIdleTTL(0));
+});
+
+export function useThreadWorkspaceRoot(ref: ScopedThreadRef) {
+  return useAtomValue(workspaceRootAtom(scopedThreadKey(ref)));
 }

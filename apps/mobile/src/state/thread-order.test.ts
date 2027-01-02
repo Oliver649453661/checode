@@ -1,36 +1,25 @@
+import { createPendingThreadOrderHold } from "@cheche/client-runtime/state/thread-order-hold";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
 import { EnvironmentId, ThreadId } from "@cheche/contracts";
-import type { Atom } from "effect/reactivity";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { createPendingThreadOrder } from "../features/threads/threadOrder";
 import { makeThreadShellFixture } from "../test-fixtures";
-import { appAtomRegistry } from "./atom-registry";
-import { beginPendingThreadOrder, getPendingThreadOrder } from "./thread-order";
-import { steadyNavigationThreadShellsAtom } from "./threads";
 
-vi.mock("./atom-registry", async () => {
-  const { AtomRegistry } = await import("effect/reactivity");
-  return { appAtomRegistry: AtomRegistry.make() };
+const appAtomRegistry = AtomRegistry.make();
+const shellsAtom = Atom.make<readonly EnvironmentThreadShell[]>([]).pipe(Atom.keepAlive);
+const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, unknown>>(new Map()).pipe(
+  Atom.keepAlive,
+);
+const queuedThreadKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(Atom.keepAlive);
+const { getPendingThreadOrder, beginPendingThreadOrder } = createPendingThreadOrderHold({
+  registry: appAtomRegistry,
+  threadsAtom: shellsAtom,
+  serverConfigsAtom,
+  queuedThreadKeysAtom,
+  label: "mobile:pending-thread-order",
 });
-vi.mock("./threads", async () => {
-  const { Atom } = await import("effect/reactivity");
-  return {
-    steadyNavigationThreadShellsAtom: Atom.make([]).pipe(Atom.keepAlive),
-  };
-});
-vi.mock("./server", async () => {
-  const { Atom } = await import("effect/reactivity");
-  return { environmentServerConfigsAtom: Atom.make(new Map()).pipe(Atom.keepAlive) };
-});
-vi.mock("./use-thread-outbox", async () => {
-  const { Atom } = await import("effect/reactivity");
-  return { queuedThreadKeysAtom: Atom.make(new Set<string>()).pipe(Atom.keepAlive) };
-});
-const shellsAtom = steadyNavigationThreadShellsAtom as Atom.Writable<
-  readonly EnvironmentThreadShell[],
-  readonly EnvironmentThreadShell[]
->;
 
 function fixture() {
   const rows = ["a", "b"].map((id, index) =>

@@ -141,24 +141,22 @@ describe("desktop SSH pairing", () => {
       }),
   );
 
-  it.effect.each(["fetchSshEnvironmentDescriptor"] as const)(
-    "releases the tunnel when interrupted during %s",
-    (operation) =>
-      Effect.gen(function* () {
-        const calls: string[] = [];
-        const bridge = makeBridge(calls);
-        const reached = Promise.withResolvers<void>();
-        vi.spyOn(bridge, operation).mockImplementation(() => {
-          reached.resolve();
-          return new Promise<never>(() => {});
-        });
-        const pending = yield* Effect.forkChild(
-          provisionDesktopSshEnvironment(bridge, TARGET, undefined, true),
-        );
-        yield* Effect.promise(() => reached.promise);
-        yield* Fiber.interrupt(pending);
-        expect(calls.at(-1)).toBe("release:claim");
-      }),
+  it.effect("releases the tunnel when interrupted during fetchSshEnvironmentDescriptor", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const bridge = makeBridge(calls);
+      const reached = Promise.withResolvers<void>();
+      vi.spyOn(bridge, "fetchSshEnvironmentDescriptor").mockImplementation(() => {
+        reached.resolve();
+        return new Promise<never>(() => {});
+      });
+      const pending = yield* Effect.forkChild(
+        provisionDesktopSshEnvironment(bridge, TARGET, undefined, true),
+      );
+      yield* Effect.promise(() => reached.promise);
+      yield* Fiber.interrupt(pending);
+      expect(calls.at(-1)).toBe("release:claim");
+    }),
   );
 
   it.effect("exchanges one setup credential after repeated interrupted provisions", () =>

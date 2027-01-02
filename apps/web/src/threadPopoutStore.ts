@@ -1,5 +1,9 @@
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
-import type { AssistantCitation, ScopedThreadRef } from "@cheche/contracts";
+import type {
+  AssistantCitation,
+  DesktopWindowVisibility,
+  ScopedThreadRef,
+} from "@cheche/contracts";
 import { isMacPlatform } from "@cheche/shared/keybindings";
 import { create } from "zustand";
 
@@ -87,9 +91,37 @@ export function threadPopoutWindow(threadRef: ScopedThreadRef): Window | undefin
   return findThreadPopout(threadRef)?.window;
 }
 
+/** Reads Electron main-process visibility/minimized state when exposed by the desktop preload. */
+export function readDesktopWindowVisibility(): DesktopWindowVisibility | null {
+  if (typeof window === "undefined") return null;
+  const getWindowVisibility = window.desktopBridge?.getWindowVisibility;
+  if (typeof getWindowVisibility !== "function") return null;
+  try {
+    return getWindowVisibility();
+  } catch {
+    return null;
+  }
+}
+
+function isPopoutVisibleAndFocused(
+  popout: ThreadPopout,
+  readVisibility: () => DesktopWindowVisibility | null = readDesktopWindowVisibility,
+): boolean {
+  if (popout.window.closed) return false;
+  const doc = popout.window.document;
+  if (doc.visibilityState !== "visible" || !doc.hasFocus()) return false;
+  // On Windows, a minimized Electron pop-out can keep reporting hasFocus() === true.
+  const visibility = readVisibility();
+  if (visibility !== null && !visibility.visibleThreadPopoutNames.includes(popout.name)) {
+    return false;
+  }
+  return true;
+}
+
 /** Whether the user is looking at the thread in its own window. */
 export function isThreadPopoutFocused(threadRef: ScopedThreadRef): boolean {
-  return findThreadPopout(threadRef)?.window.document.hasFocus() ?? false;
+  const popout = findThreadPopout(threadRef);
+  return popout !== undefined && isPopoutVisibleAndFocused(popout);
 }
 
 /** Shows a quote of the thread in its own window. */
@@ -104,9 +136,16 @@ export function showThreadPopoutCitation(
 
 /** The pop-out that has the keyboard, if one does. */
 export function focusedThreadPopout(): ThreadPopout | undefined {
-  return useThreadPopoutStore
-    .getState()
-    .popouts.find((popout) => popout.window.document.hasFocus());
+  const { popouts } = useThreadPopoutStore.getState();
+  if (popouts.length === 0) return undefined;
+  let cachedVisibility: DesktopWindowVisibility | null | undefined;
+  const readVisibility = () => {
+    if (cachedVisibility === undefined) {
+      cachedVisibility = readDesktopWindowVisibility();
+    }
+    return cachedVisibility;
+  };
+  return popouts.find((popout) => isPopoutVisibleAndFocused(popout, readVisibility));
 }
 
 /**

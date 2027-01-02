@@ -133,39 +133,48 @@ interface SerializedAccount {
   readonly records: readonly SerializedRecord[];
 }
 
-export function encodeCursorAccountCaches(caches: ReadonlyMap<string, CursorAccountCache>): string {
-  const strings: string[] = [];
-  const indexes = new Map<string, number>();
-  const intern = (value: string) => {
-    let index = indexes.get(value);
-    if (index === undefined) {
-      index = strings.length;
-      strings.push(value);
-      indexes.set(value, index);
-    }
-    return index;
-  };
-  const accounts: Record<string, SerializedAccount> = {};
-  for (const [credentialKey, cache] of caches) {
-    accounts[credentialKey] = {
-      accountKey: cache.accountKey,
-      sinceMs: cache.sinceMs,
-      untilMs: cache.untilMs,
-      fetchedAtMs: cache.fetchedAtMs,
-      records: cache.records.map((record) => [
-        record.timestampMs,
-        intern(record.model),
-        intern(record.sessionId),
-        record.totals.uncachedInputTokens,
-        record.totals.cachedInputTokens,
-        record.totals.cacheCreationTokens,
-        record.totals.outputTokens,
-        record.reportedCostUsd,
-        record.dedupeKey,
-      ]),
+/** Yields JSON chunks per account so large caches stream to disk without a monolithic string allocation. */
+export function encodeCursorAccountCachesChunks(
+  caches: ReadonlyMap<string, CursorAccountCache>,
+): Iterable<string> {
+  // Snapshot synchronously so concurrent refreshes cannot mutate caches mid-write.
+  const entries = [...caches];
+  return (function* () {
+    const strings: string[] = [];
+    const indexes = new Map<string, number>();
+    const intern = (value: string) => {
+      let index = indexes.get(value);
+      if (index === undefined) indexes.set(value, (index = strings.push(value) - 1));
+      return index;
     };
-  }
-  return JSON.stringify({ version: CURSOR_ACCOUNT_CACHE_VERSION, strings, accounts });
+    yield '{"accounts":{';
+    for (let i = 0; i < entries.length; i++) {
+      const [credentialKey, cache] = entries[i]!;
+      const serialized: SerializedAccount = {
+        accountKey: cache.accountKey,
+        sinceMs: cache.sinceMs,
+        untilMs: cache.untilMs,
+        fetchedAtMs: cache.fetchedAtMs,
+        records: cache.records.map((record) => [
+          record.timestampMs,
+          intern(record.model),
+          intern(record.sessionId),
+          record.totals.uncachedInputTokens,
+          record.totals.cachedInputTokens,
+          record.totals.cacheCreationTokens,
+          record.totals.outputTokens,
+          record.reportedCostUsd,
+          record.dedupeKey,
+        ]),
+      };
+      yield `${i === 0 ? "" : ","}${JSON.stringify(credentialKey)}:${JSON.stringify(serialized)}`;
+    }
+    yield `},"version":${CURSOR_ACCOUNT_CACHE_VERSION},"strings":${JSON.stringify(strings)}}`;
+  })();
+}
+
+export function encodeCursorAccountCaches(caches: ReadonlyMap<string, CursorAccountCache>): string {
+  return [...encodeCursorAccountCachesChunks(caches)].join("");
 }
 
 const isFiniteNumber = (value: unknown): value is number =>

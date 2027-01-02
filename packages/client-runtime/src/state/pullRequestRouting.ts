@@ -41,6 +41,8 @@ const reads = new Set<string>([
   WS_METHODS.pullRequestsPreview,
   WS_METHODS.pullRequestsChecks,
   WS_METHODS.pullRequestsActivity,
+  WS_METHODS.pullRequestsArtifacts,
+  WS_METHODS.pullRequestsCheckLogs,
   WS_METHODS.pullRequestsThreadComments,
   WS_METHODS.pullRequestsDiffFileContents,
   WS_METHODS.pullRequestsFilesViewed,
@@ -62,6 +64,7 @@ const writes = new Set<string>([
   WS_METHODS.pullRequestsSetThreadResolution,
   WS_METHODS.pullRequestsRequestReviewers,
   WS_METHODS.pullRequestsSetLabels,
+  WS_METHODS.pullRequestsRerunChecks,
 ]);
 const isRef = Schema.is(PullRequestRef);
 const hasState = Schema.is(
@@ -456,6 +459,7 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
           // An older server would discard expectedAccountId. Verify it implements the guard first.
           const alternateProbe = request(WS_METHODS.pullRequestsRoutingIdentity, {
             host: identity.host,
+            repository: ref.repository,
           }).pipe(
             Effect.timeout("2 seconds"),
             Effect.catchCause((cause) =>

@@ -34,7 +34,6 @@ import {
 } from "~/state/query";
 
 import {
-  buildFixFindingsHandoff,
   buildResolveConflictsPrompt,
   classifyPullRequestChecks,
   describePullRequestChecks,
@@ -43,6 +42,7 @@ import {
   allowedPullRequestMergeMethods,
   resolveThreadPanelPullRequestAction,
 } from "../pullRequest/pullRequestDetail.logic";
+import { buildFixFindingsHandoff } from "../pullRequest/pullRequestDetailMarkdown.logic";
 import { PullRequestChecksPopover } from "../pullRequest/PullRequestChecksPopover";
 import {
   pullRequestChecksState,

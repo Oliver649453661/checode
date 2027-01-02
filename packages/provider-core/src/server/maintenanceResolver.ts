@@ -14,11 +14,11 @@ import {
   type ServerProviderVersionAdvisory,
 } from "@cheche/contracts";
 import { compareSemverVersions, satisfiesSemverRange } from "@cheche/shared/semver";
+import { stripAppImageRuntimeEnv } from "@cheche/shared/appImageRuntimeEnv";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { causeErrorTag } from "@cheche/shared/observability";
 import { resolveCommandPath, resolveSpawnCommand } from "@cheche/shared/shell";
 import * as Cache from "effect/Cache";
-import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -36,6 +36,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import { mergeEnvironmentVariables, readEnvironmentValue } from "./instanceEnvironment.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
@@ -49,24 +50,7 @@ const PROVIDER_UPDATE_ACTION_TOAST_MESSAGE = "Install the update now or review p
 
 const MAINTENANCE_CAPABILITIES_CACHE_TTL = Duration.hours(1);
 
-const compactEnv = (input: Record<string, Option.Option<string>>): NodeJS.ProcessEnv =>
-  Object.fromEntries(
-    Object.entries(input).flatMap(([key, value]) =>
-      Option.match(value, {
-        onNone: () => [],
-        onSome: (resolved) => [[key, resolved]],
-      }),
-    ),
-  );
-
-const CommandLookupEnvConfig = Config.all({
-  PATH: Config.String("PATH").pipe(Config.option),
-  Path: Config.String("Path").pipe(Config.option),
-  path: Config.String("path").pipe(Config.option),
-  PATHEXT: Config.String("PATHEXT").pipe(Config.option),
-}).pipe(Config.map(compactEnv));
-
-const readCommandLookupEnv = CommandLookupEnvConfig.pipe(Effect.orElseSucceed(() => ({})));
+const readCommandLookupEnv = HostProcess.Environment;
 
 export interface ProviderMaintenanceResolutionContext {
   readonly binaryPath: string;
@@ -260,23 +244,28 @@ function isYarnGlobalCommandPath(commandPath: string): boolean {
  * Paths mise owns. npm globals under mise's own Node belong to npm, which proves their prefix.
  * A command wrapper is a symlink to the `mise` binary, which dispatches on argv[0].
  */
-function isMiseCommandPath(commandPath: string, env: NodeJS.ProcessEnv): boolean {
+function isMiseCommandPath(
+  commandPath: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
   const normalized = normalizeCommandPath(commandPath);
   const dir = (root: string | undefined, ...segments: ReadonlyArray<string>) =>
     root ? [normalizeCommandPath(root).replace(/\/+$/, ""), ...segments].join("/") : undefined;
+  const read = (name: string) => readEnvironmentValue(env, name, platform);
   // `MISE_DATA_DIR` and friends move mise's layout off its usual `/mise/` paths.
   const installRoots = [
-    dir(env.MISE_DATA_DIR, "installs"),
-    dir(env.MISE_DATA_DIR, "i"),
-    dir(env.MISE_SYSTEM_DATA_DIR, "installs"),
-    dir(env.MISE_INSTALLS_DIR),
-    dir(env.MISE_INSTALL_STORE_DIR),
-    dir(env.MISE_SYSTEM_INSTALLS_DIR),
+    dir(read("MISE_DATA_DIR"), "installs"),
+    dir(read("MISE_DATA_DIR"), "i"),
+    dir(read("MISE_SYSTEM_DATA_DIR"), "installs"),
+    dir(read("MISE_INSTALLS_DIR")),
+    dir(read("MISE_INSTALL_STORE_DIR")),
+    dir(read("MISE_SYSTEM_INSTALLS_DIR")),
   ];
   const otherRoots = [
-    dir(env.MISE_DATA_DIR, "shims"),
-    dir(env.MISE_DATA_DIR, "command-wrappers"),
-    dir(env.MISE_SYSTEM_DATA_DIR, "shims"),
+    dir(read("MISE_DATA_DIR"), "shims"),
+    dir(read("MISE_DATA_DIR"), "command-wrappers"),
+    dir(read("MISE_SYSTEM_DATA_DIR"), "shims"),
   ];
   const under = (root: string | undefined) =>
     root !== undefined && normalized.startsWith(`${root}/`);
@@ -311,10 +300,14 @@ const CHOCOLATEY_CLAUDE_PACKAGE_ID = "claude-code";
 // Chocolatey's executable shim is not a symlink, so realpath cannot prove its owner.
 const chocolateyClaudeCommandPath = /\/chocolatey\/(?:bin|lib\/claude-code\/tools)\/claude\.exe$/;
 
-function isChocolateyClaudeCommandPath(commandPath: string, env: NodeJS.ProcessEnv): boolean {
+function isChocolateyClaudeCommandPath(
+  commandPath: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
   const normalized = normalizeCommandPath(commandPath);
   if (chocolateyClaudeCommandPath.test(normalized)) return true;
-  const root = nonEmptyString(env.ChocolateyInstall);
+  const root = nonEmptyString(readEnvironmentValue(env, "ChocolateyInstall", platform));
   if (!root) return false;
   const prefix = normalizeCommandPath(root.replace(/[\\/]+$/, ""));
   return (
@@ -483,8 +476,9 @@ const resolvePnpmGlobalLatestVersion = Effect.fn("resolvePnpmGlobalLatestVersion
   env: NodeJS.ProcessEnv,
 ) {
   // Match the updater's pnpm and environment.
+  const platform = yield* HostProcess.Platform;
   const pnpmPath = yield* resolveCommandPath("pnpm", {
-    env: { ...(yield* HostProcess.Environment), ...env },
+    env: mergeEnvironmentVariables(yield* HostProcess.Environment, env, platform),
   });
   if (!pnpmPath) return null;
   // Silent reporting keeps project package-manager warnings out of the JSON.
@@ -512,7 +506,8 @@ const resolvePnpmGlobalLatestVersion = Effect.fn("resolvePnpmGlobalLatestVersion
 // Provider packages npm may own. Naming all of them costs one npm start, about a second on
 // Windows, the same as naming one, so providers sharing a global prefix share a run.
 const npmProviderPackageNames = new Set<string>();
-const NPM_IGNORED_VARIABLE = /^(?:CLAUDE|ELECTRON_RUN_AS_NODE$)/i;
+const PACKAGE_MANAGER_IGNORED_VARIABLE =
+  /^(?:CLAUDE|CODEX_|OPENCODE|PI_|MUSE_|FX_|KIRO_|CURSOR_|GROK_|AGY_|ANTIGRAVITY_|GEMINI_|CHECODE_|CHE_|ELECTRON_RUN_AS_NODE$|TMP$|TEMP$|TMPDIR$|NPM_CONFIG_CACHE$|FORCE_COLOR$|NO_COLOR$|TERM$|COLORTERM$)/i;
 type NpmGlobalLatestVersions = ReadonlyMap<string, string | null>;
 const npmGlobalLatestVersionRuns = new Map<
   string,
@@ -577,13 +572,12 @@ const resolveNpmGlobalLatestVersion = Effect.fn("resolveNpmGlobalLatestVersion")
   env: NodeJS.ProcessEnv,
 ): Effect.fn.Return<string | null, never, ProviderMaintenanceResolverServices> {
   // Match the updater's npm and environment.
+  const platform = yield* HostProcess.Platform;
   const npmPath = yield* resolveCommandPath("npm", {
-    env: { ...(yield* HostProcess.Environment), ...env },
+    env: mergeEnvironmentVariables(yield* HostProcess.Environment, env, platform),
   });
   if (!npmPath) return null;
-  // Claude's driver sets its own variables and drops ELECTRON_RUN_AS_NODE; npm reads neither.
-  const npmEnv = Object.entries(env).filter(([name]) => !NPM_IGNORED_VARIABLE.test(name));
-  const key = [npmPath, npmPrefix, environmentCacheKey(Object.fromEntries(npmEnv))].join("\0");
+  const key = [npmPath, npmPrefix, environmentCacheKey(env, platform)].join("\0");
   const versions = yield* Effect.acquireUseRelease(
     Effect.sync(() => {
       const running = npmGlobalLatestVersionRuns.get(key);
@@ -677,15 +671,17 @@ const resolveBunGlobalLatestVersion = Effect.fn("resolveBunGlobalLatestVersion")
   env: NodeJS.ProcessEnv,
 ) {
   // Match the updater's bun and environment.
+  const platform = yield* HostProcess.Platform;
   const bunPath = yield* resolveCommandPath("bun", {
-    env: { ...(yield* HostProcess.Environment), ...env },
+    env: mergeEnvironmentVariables(yield* HostProcess.Environment, env, platform),
   });
   if (!bunPath) return null;
   // FORCE_COLOR=1 draws the table with box characters and splits versions with ANSI codes.
-  const outdated = yield* runProbe(bunPath, ["outdated", "-g", packageName], {
-    ...env,
-    FORCE_COLOR: "0",
-  });
+  const outdated = yield* runProbe(
+    bunPath,
+    ["outdated", "-g", packageName],
+    mergeEnvironmentVariables(env, { FORCE_COLOR: "0" }, platform),
+  );
   // A missing row reads the same whether bun is current or its registry failed, so npm decides.
   return outdated ? parseBunOutdatedLatestVersion(outdated, packageName) : null;
 });
@@ -730,7 +726,9 @@ export const resolveMiseProviderMaintenance = Effect.fn("resolveMiseProviderMain
     const isShim = isMiseExecutablePath(context.realCommandPath);
     const looksMise =
       isShim ||
-      commandPaths.some((commandPath) => isMiseCommandPath(commandPath, context.env)) ||
+      commandPaths.some((commandPath) =>
+        isMiseCommandPath(commandPath, context.env, context.platform),
+      ) ||
       (yield* isMiseWrapperScript(context));
     const manual = (installPath: string) =>
       makeManualOnlyProviderMaintenanceCapabilities({ ...owner, installPath });
@@ -822,9 +820,12 @@ export const resolveMiseProviderMaintenance = Effect.fn("resolveMiseProviderMain
     });
     return {
       ...capabilities,
-      latestVersionCacheKey: ["mise", misePath, miseTool, environmentCacheKey(context.env)].join(
-        "\0",
-      ),
+      latestVersionCacheKey: [
+        "mise",
+        misePath,
+        miseTool,
+        environmentCacheKey(context.env, context.platform),
+      ].join("\0"),
     };
   },
 );
@@ -843,12 +844,14 @@ const followVitePlusSystemFirstShim = Effect.fn("followVitePlusSystemFirstShim")
   const shimDir = path.dirname(context.resolvedCommandPath);
   const dataDir = path.dirname(shimDir);
   // Without VP_HOME, the XDG layout keeps shims in `~/.local/share/vite-plus` and config in `$XDG_CONFIG_HOME/vite-plus`.
-  const home = context.env.VP_HOME
+  const vpHome = readEnvironmentValue(context.env, "VP_HOME", context.platform);
+  const home = vpHome
     ? undefined
     : /^(.*)\/\.local\/share\/vite-plus$/.exec(dataDir.replaceAll("\\", "/"))?.[1];
+  const xdgConfigHome = readEnvironmentValue(context.env, "XDG_CONFIG_HOME", context.platform);
   const configPaths = [
     ...(home !== undefined
-      ? [path.join(context.env.XDG_CONFIG_HOME || path.join(home, ".config"), "vite-plus")]
+      ? [path.join(xdgConfigHome || path.join(home, ".config"), "vite-plus")]
       : []),
     dataDir,
   ].map((dir) => path.join(dir, "config.json"));
@@ -915,7 +918,9 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
   if (
     definition.provider === "claudeAgent" &&
     context.platform === "win32" &&
-    commandPaths.some((commandPath) => isChocolateyClaudeCommandPath(commandPath, context.env))
+    commandPaths.some((commandPath) =>
+      isChocolateyClaudeCommandPath(commandPath, context.env, context.platform),
+    )
   ) {
     const services = yield* Effect.context<ProviderMaintenanceResolverServices>();
     return makeManualOnlyProviderMaintenanceCapabilities({
@@ -1006,7 +1011,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       latestVersionCacheKey: [
         "vite-plus-global",
         packageName,
-        environmentCacheKey(context.env),
+        environmentCacheKey(context.env, context.platform),
       ].join("\0"),
     };
   }
@@ -1099,7 +1104,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
         "npm-global",
         normalizeCommandPath(npmPrefix),
         packageName,
-        environmentCacheKey(context.env),
+        environmentCacheKey(context.env, context.platform),
       ].join("\0"),
     };
   }
@@ -1174,7 +1179,7 @@ export const resolveHomebrewProviderMaintenance = Effect.fn("resolveHomebrewProv
 );
 
 /** The command's text when it is small enough to be a wrapper script, else "". */
-const readWrapperScript = Effect.fn("readWrapperScript")(function* (commandPath: string) {
+export const readWrapperScript = Effect.fn("readWrapperScript")(function* (commandPath: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const size = yield* fileSystem.stat(commandPath).pipe(
     Effect.map((info) => Number(info.size)),
@@ -1311,12 +1316,17 @@ const decodeNpmViewVersion = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Union([Schema.String, Schema.Tuple([Schema.String])])),
 );
 
-function environmentCacheKey(env: NodeJS.ProcessEnv): string {
-  return NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify(Object.entries(env).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
-    )
-    .digest("hex");
+function environmentCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  const normalized = new Map<string, string>();
+  const windows = platform === "win32";
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || PACKAGE_MANAGER_IGNORED_VARIABLE.test(name)) continue;
+    normalized.set(windows ? name.toUpperCase() : name, value);
+  }
+  const entries = Array.from(normalized.entries()).toSorted(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  return NodeCrypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
 const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup")(function* (
@@ -1327,7 +1337,12 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
   if (!packageName || capabilities.latestVersion !== undefined) {
     return capabilities;
   }
-  const env = { ...(yield* HostProcess.Environment), ...capabilities.update?.env };
+  const platform = yield* HostProcess.Platform;
+  const env = mergeEnvironmentVariables(
+    yield* HostProcess.Environment,
+    capabilities.update?.env,
+    platform,
+  );
   const npmPath = yield* resolveCommandPath("npm", { env });
   if (!npmPath) return capabilities;
   const services = yield* Effect.context<ProviderMaintenanceResolverServices>();
@@ -1336,12 +1351,19 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
   // leaves it there. A cache only Che writes to can drop that directory without touching another
   // npm run's files, and lasting across lookups lets npm revalidate instead of re-downloading.
   const cacheDir = npmCacheDir && path.join(npmCacheDir, encodeURIComponent(packageName));
+  const lookupEnv = cacheDir
+    ? mergeEnvironmentVariables(
+        env,
+        platform === "win32" ? { NPM_CONFIG_CACHE: cacheDir } : { npm_config_cache: cacheDir },
+        platform,
+      )
+    : env;
   const lookup = Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     return yield* runProbe(
       npmPath,
       ["view", "--global", "--json", `${packageName}@latest`, "version"],
-      cacheDir ? { ...env, npm_config_cache: cacheDir } : env,
+      lookupEnv,
       [0],
       NPM_REGISTRY_PROBE_TIMEOUT,
     ).pipe(
@@ -1376,7 +1398,7 @@ const withConfiguredNpmVersionLookup = Effect.fn("withConfiguredNpmVersionLookup
       "configured-npm",
       npmPath,
       packageName,
-      environmentCacheKey(env),
+      environmentCacheKey(env, platform),
       installerLatestVersionKey(capabilities) ?? "",
     ].join("\0"),
     lookupLatestVersion: capabilities.lookupLatestVersion
@@ -1420,13 +1442,33 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
     if (!realCommandPath) {
       return yield* resolver.resolve(null);
     }
-    return yield* resolver.resolve({
+    const platform = yield* HostProcess.Platform;
+    const resolved = yield* resolver.resolve({
       binaryPath,
       resolvedCommandPath,
       realCommandPath,
       env,
-      platform: yield* HostProcess.Platform,
+      platform,
     });
+    const update = resolved.update;
+    // The updater runs in the server's environment, which can lack the package manager that
+    // installed the provider.
+    const canRunUpdate =
+      update === null ||
+      (yield* resolveCommandPath(update.executable, {
+        env: mergeEnvironmentVariables(
+          stripAppImageRuntimeEnv(yield* HostProcess.Environment),
+          update.env,
+          platform,
+        ),
+      })) !== null;
+    return canRunUpdate
+      ? resolved
+      : makeManualOnlyProviderMaintenanceCapabilities({
+          provider: resolved.provider,
+          packageName: resolved.packageName,
+          installPath: realCommandPath,
+        });
   },
   (effect, _resolver, options) =>
     Effect.flatMap(effect, (capabilities) =>

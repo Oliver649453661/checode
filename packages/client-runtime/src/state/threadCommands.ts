@@ -11,9 +11,17 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@cheche/contracts";
 
+import { msg } from "gt-i18n";
+import { translatableMessage } from "../errors/translatable.ts";
+import {
+  EnvironmentRpcUnavailableError,
+  isLostTransportCause,
+  requestGuarded,
+} from "../rpc/client.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import {
   type EnvironmentShellState,
+  type ShellCommandReceipt,
   type EnvironmentShellStatus,
   shellCommandHistoryInvalidated,
 } from "./shell.ts";
@@ -47,6 +55,7 @@ import {
   promoteQueuedRun,
   reorderQueuedRun,
   resumeThreadQueue,
+  resendAfterSocketLoss,
   retryWorkspacePreparation,
   linkThreadPullRequest,
   linkThreadIssue,
@@ -281,7 +290,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     delete: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:delete",
-      execute: deleteThread,
+      execute: withShellReceipt(deleteThread),
       scheduler,
       concurrency,
     }),
@@ -299,7 +308,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     archive: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:archive",
-      execute: archiveThread,
+      execute: withShellReceipt(archiveThread),
       scheduler,
       concurrency,
     }),
@@ -371,7 +380,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     markUnread: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:mark-unread",
-      execute: markThreadUnread,
+      execute: withShellReceipt(markThreadUnread),
       scheduler,
       concurrency,
     }),
@@ -434,7 +443,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     setGroup: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-group",
-      execute: setThreadGroup,
+      execute: withShellReceipt(setThreadGroup),
       scheduler,
       concurrency,
     }),
@@ -486,6 +495,12 @@ export function createThreadEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    forkLatest: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:fork-latest",
+      tag: WS_METHODS.threadForkLatest,
+      scheduler,
+      concurrency,
+    }),
     forkFromRun: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:fork-from-run",
       execute: forkThreadFromRun,
@@ -517,6 +532,14 @@ export function createThreadEnvironmentAtoms<R, E>(
     resumeThreadQueue: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:resume-queue",
       execute: resumeThreadQueue,
+      scheduler,
+      concurrency,
+    }),
+    sendAllQueued: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:send-all-queued",
+      tag: WS_METHODS.threadSendAllQueued,
+      execute: (input) =>
+        resendAfterSocketLoss(requestGuarded(WS_METHODS.threadSendAllQueued, input)),
       scheduler,
       concurrency,
     }),
@@ -621,6 +644,38 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
   });
   const optimistic = createOptimisticThreadLifecycle(triage.snapshotAtom, commandHistoryAtom);
+  // A lost transport interrupts the request. Report why the optimistic row was rolled back.
+  function early<Input extends { readonly threadId: ThreadId }, CE>(
+    command: AtomCommand<
+      { readonly environmentId: EnvironmentId; readonly input: Input },
+      ShellCommandReceipt,
+      CE
+    >,
+    apply: (
+      thread: OrchestrationV2ThreadShell,
+      input: Input,
+      now: DateTime.Utc,
+      accepted: boolean,
+    ) => OrchestrationV2ThreadShell,
+  ) {
+    const { label, run } = optimistic.wrap(command, apply);
+    return {
+      label,
+      run: (registry: AtomRegistry.AtomRegistry, target: Parameters<typeof run>[1]) =>
+        run(registry, target).pipe(
+          Effect.catchCauseIf(
+            (cause) => isLostTransportCause(cause),
+            () =>
+              Effect.fail(
+                new EnvironmentRpcUnavailableError({
+                  environmentId: target.environmentId,
+                  ...translatableMessage(msg("The connection dropped before this finished.")),
+                }),
+              ),
+          ),
+        ),
+    };
+  }
   const settle = optimistic.wrap(commands.settle, (thread, _input, now, accepted) =>
     applySettle(thread, now, accepted),
   );
@@ -682,6 +737,26 @@ export function createThreadEnvironmentAtoms<R, E>(
     snapshotAtom: optimistic.snapshotAtom,
     pendingThreadIdsAtom: optimistic.pendingThreadIdsAtom,
     pendingSyncAtom: triage.pendingSyncAtom,
+    markUnread: early(commands.markUnread, (thread, _input, now) =>
+      thread.lastVisitedAt === undefined || thread.latestRunCompletedAt == null
+        ? thread
+        : {
+            ...thread,
+            lastVisitedAt: DateTime.subtract(thread.latestRunCompletedAt, { milliseconds: 1 }),
+            ...(thread.snoozedUntil != null &&
+            DateTime.isLessThanOrEqualTo(thread.snoozedUntil, now)
+              ? { snoozedUntil: null, snoozedAt: null }
+              : {}),
+          },
+    ),
+    setGroup: early(commands.setGroup, (thread, input) => ({ ...thread, group: input.group })),
+    archive: early(commands.archive, (thread, _input, now, accepted) =>
+      !accepted && (thread.runningSubagentCount ?? 0) > 0 ? thread : { ...thread, archivedAt: now },
+    ),
+    // Hide the row without closing its open thread until the server accepts the delete.
+    delete: early(commands.delete, (thread, input, now) =>
+      input.onlyIfUnused ? thread : { ...thread, archivedAt: now },
+    ),
     // Queued inside the optimistic update, so it stays shown until the queued entry replaces it.
     settle: optimistic.wrap(
       triage.queueWhenOffline(commands.settle, () => ({ type: "settle" as const })),

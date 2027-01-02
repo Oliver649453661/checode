@@ -40,8 +40,8 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const m = useMessages();
   const target = route.params;
   const threadRef = scopeThreadRef(target.environmentId, target.threadId);
-  const thread = useAtomValue(environmentThreadShells.threadShellAtom(threadRef));
-  const detail = useAtomValue(environmentThreadDetails.threadAtom(threadRef));
+  const thread = useAtomValue(environmentThreadShells.quietThreadShellAtom(threadRef));
+  const detail = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef));
   const pendingTasks = thread?.pendingBackgroundTasks ?? [];
   const turnItems = detail?.projection.turnItems ?? [];
   const presentation = presentPendingBackgroundWork(pendingTasks, m);

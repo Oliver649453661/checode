@@ -244,7 +244,7 @@ const environmentLinkCommand = Command.make("link", {
   ),
 }).pipe(
   Command.withDescription(
-    "Link another CheCode environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked.",
+    "Link another CheCode environment, or refresh its pairing at the same address with a new code. Revoke access there under Authorized clients in Settings → Sharing & access.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {

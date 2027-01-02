@@ -1,3 +1,5 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,6 +23,7 @@ const DETAIL_RESPONSE = JSON.stringify({
       planningStatuses: null,
       issue: {
         __typename: "Issue",
+        issueDependenciesSummary: { blockedBy: 0 },
         viewerCanSetStatus: true,
         status: null,
         number: 42,
@@ -52,8 +55,8 @@ const DETAIL_RESPONSE = JSON.stringify({
                 {
                   content: "THUMBS_UP",
                   viewerHasReacted: true,
-                  reactors: {
-                    totalCount: 2,
+                  reactors: { totalCount: 2 },
+                  named: {
                     nodes: [
                       { __typename: "User", login: "julius" },
                       { __typename: "User", login: "theo" },
@@ -63,7 +66,8 @@ const DETAIL_RESPONSE = JSON.stringify({
                 {
                   content: "EYES",
                   viewerHasReacted: false,
-                  reactors: { totalCount: 0, nodes: [] },
+                  reactors: { totalCount: 0 },
+                  named: { nodes: [] },
                 },
               ],
             },
@@ -149,28 +153,40 @@ const decodeVariables = Schema.decodeUnknownSync(
   ),
 );
 
-function transport(httpClient: HttpClient.HttpClient) {
+function transport(
+  httpClient: HttpClient.HttpClient,
+  onRepository?: (scope: string | null | undefined) => void,
+) {
+  const http = Layer.succeed(HttpClient.HttpClient, httpClient);
   return GitHubRest.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         GitHubQuota.layer,
         SourceControlRateLimit.layer,
-        Layer.mock(GitHubCredentials.GitHubCredentials)({
-          saved: () => Effect.succeedNone,
-          get: (host) =>
-            Effect.succeed({
-              host,
-              token: Redacted.make("test-token"),
-              source: "gh" as const,
-              fingerprint: "test",
-            }),
-        }),
-        Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-          enabled: false,
-          token: () => Effect.succeedNone,
-          invalidate: () => Effect.void,
-        }),
-        Layer.succeed(HttpClient.HttpClient, httpClient),
+        Layer.succeed(
+          GitHubCredentials.GitHubCredentials,
+          GitHubCredentials.GitHubCredentials.of({
+            saved: () => Effect.succeedNone,
+            get: (host, repository) =>
+              Effect.sync(() => {
+                onRepository?.(repository);
+                return {
+                  host,
+                  token: Redacted.make("test-token"),
+                  source: "gh" as const,
+                  fingerprint: repository ?? "test",
+                };
+              }),
+            fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+            invalidate: () => Effect.void,
+          }),
+        ),
+        GitHubAppSignIn.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(TestSourceControlHost.layer(), FeatureFlags.layerTest(), http),
+          ),
+        ),
+        http,
       ),
     ),
   );
@@ -238,15 +254,49 @@ const decodeBody = Schema.decodeUnknownSync(
 );
 
 describe("GitHubIssueTracker", () => {
+  it.effect("looks up the cache scope and viewer using the same repository account", () =>
+    Effect.gen(function* () {
+      const selected: Array<string | null | undefined> = [];
+      const http = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(JSON.stringify({ data: { viewer: { login: "work" } } }), {
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+        ),
+      );
+      const api = yield* GitHubIssueTracker.make.pipe(
+        Effect.provide(transport(http, (repo) => selected.push(repo))),
+      );
+      const host = "github.com";
+      const scope = "acme/web";
+      expect(yield* api.credentialScope({ host, repository: scope })).toBe(scope);
+      expect(yield* api.getViewer({ cwd: "/w", host, scope })).toBe("work");
+      expect(selected).toEqual([scope, scope]);
+    }),
+  );
   it.effect("reads only the fields needed to link a GitHub issue and rejects missing issues", () =>
     Effect.gen(function* () {
       const requests: unknown[] = [];
       const target = { cwd: "/w", host: "github.com", scope: "acme/web", key: "42" };
       const url = "https://github.com/acme/web/issues/42";
       const found = yield* tracker((input) => requests.push(input), {
-        issue: { number: 42, title: "Fixture issue", url },
+        issue: {
+          number: 42,
+          title: "Fixture issue",
+          url,
+          state: "OPEN",
+          issueDependenciesSummary: { blockedBy: 2 },
+          labels: { nodes: [{ name: "bug", color: "ef2233" }] },
+        },
       });
       expect(yield* found.getIssueLink(target)).toEqual({
+        kind: "issue",
+        openBlockerCount: 2,
+        blocked: true,
+        labels: [{ name: "bug", color: "ef2233" }],
         displayKey: "#42",
         title: "Fixture issue",
         url,
@@ -480,6 +530,7 @@ describe("GitHubIssueTracker", () => {
           if (operation === "IssueDetailWithStatus") {
             fixture.data.repository.planningStatuses = planningStatuses;
             Object.assign(fixture.data.repository.issue, {
+              issueDependenciesSummary: { blockedBy: 2 },
               viewerCanSetStatus: false,
               status: planningStatuses.nodes[1],
             });
@@ -526,6 +577,7 @@ describe("GitHubIssueTracker", () => {
         { category: "closed", name: "Done", closeReason: "completed" },
         { category: "closed", name: "Duplicate", closeReason: "duplicate" },
       ]);
+      expect(issue).toMatchObject({ blocked: true, openBlockerCount: 2 });
       expect(issue.viewerPermissions.setState).toBe(false);
 
       yield* api.setState({ ...target, state: "Backlog" });
@@ -828,6 +880,8 @@ body:
       ]);
       expect(issue).toMatchObject({
         key: "42",
+        blocked: false,
+        openBlockerCount: 0,
         displayKey: "#42",
         title: "Composer loses focus",
         body: "Typing in the composer drops focus after a paste.",

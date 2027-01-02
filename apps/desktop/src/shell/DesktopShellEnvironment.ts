@@ -1,4 +1,5 @@
 import { DesktopShellEnvironmentSnapshot, ShellEnvironmentPatch } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   applyShellEnvironment,
   buildEnvironmentCaptureCommand,
@@ -6,9 +7,14 @@ import {
   listLoginShellCandidates,
   mergePathValues,
   readUserLoginShell,
+  readWindowsRegistryEnvironment,
+  readWindowsRegistryPath,
+  resolveCommandPath,
   setWindowsPath,
   windowsEnvironmentValueCommand,
+  WindowsPathRegistry,
 } from "@cheche/shared/shell";
+import { windowsPowerShellPath } from "@cheche/shared/windowsSystem";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -34,18 +40,20 @@ type EnvironmentPatch = Record<string, string>;
 interface ProbeBudget {
   readonly timeout: Duration.Duration;
   // Spent on candidates until one times out; the rest get `timeout`.
-  readonly slowTimeout?: Duration.Duration;
+  readonly slowTimeout?: Duration.Duration | undefined;
   readonly terminateGrace: Duration.Duration;
 }
 
 interface ShellEnvironmentConfig {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
+  readonly homeDirectory: string;
   readonly budget: ProbeBudget;
 }
 
 interface WindowsProbeOptions {
   readonly loadProfile: boolean;
+  readonly candidates?: ReadonlyArray<string>;
 }
 
 const DesktopShellEnvironmentProbe = Schema.Literals([
@@ -96,6 +104,8 @@ export class DesktopShellEnvironment extends Context.Service<
     readonly awaitUserShellDiscovery: Effect.Effect<boolean>;
     /** Whether discovery has settled (the user's shell answered or retries ran out), without waiting. */
     readonly discoveryFinished: Effect.Effect<boolean>;
+    /** Waits until discovery has settled (the user's shell answered or retries ran out). */
+    readonly awaitDiscoveryFinished: Effect.Effect<void>;
     readonly updates: Stream.Stream<DesktopShellEnvironmentSnapshot>;
   }
 >()("@cheche/desktop/shell/DesktopShellEnvironment") {}
@@ -287,6 +297,7 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
   readonly timeout: Duration.Duration;
   readonly terminateGrace?: Duration.Duration;
   readonly shell?: boolean;
+  readonly optional?: boolean;
 }): Effect.fn.Return<
   string,
   DesktopShellEnvironmentCommandError | DesktopShellEnvironmentCommandTimeoutError,
@@ -312,6 +323,10 @@ const runCommandOutput = Effect.fn("desktop.shellEnvironment.runCommandOutput")(
       });
     }),
   ).pipe(
+    Effect.catchIf(
+      (cause) => input.optional === true && cause.reason._tag === "NotFound",
+      () => Effect.succeed(["", 0] as const),
+    ),
     Effect.mapError(
       (cause) =>
         new DesktopShellEnvironmentCommandError({
@@ -409,6 +424,128 @@ const readLaunchctlPath = (env: NodeJS.ProcessEnv) =>
     timeout: LAUNCHCTL_TIMEOUT,
   }).pipe(orEmptyOnFailure, Effect.map(trimNonEmpty));
 
+const WINDOWS_PWSH_PROFILE_RELATIVE_PATHS = [
+  "PowerShell\\Microsoft.PowerShell_profile.ps1",
+  "PowerShell\\profile.ps1",
+] as const;
+
+const WINDOWS_POWERSHELL_5_PROFILE_RELATIVE_PATHS = [
+  "WindowsPowerShell\\Microsoft.PowerShell_profile.ps1",
+  "WindowsPowerShell\\profile.ps1",
+] as const;
+
+const detectWindowsPowerShellProfiles = Effect.fnUntraced(function* (
+  env: NodeJS.ProcessEnv,
+  homeDirectory: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const userRoots = [
+    ...Option.toArray(trimNonEmpty(env.USERPROFILE ?? homeDirectory)),
+    ...Option.toArray(trimNonEmpty(env.OneDrive ?? env.ONEDRIVE)),
+  ];
+  const pwshPaths = new Set<string>();
+  const powershellPaths = new Set<string>();
+  for (const root of userRoots) {
+    const trimmedRoot = root.replace(/[\\/]+$/u, "");
+    for (const relativePath of WINDOWS_PWSH_PROFILE_RELATIVE_PATHS) {
+      pwshPaths.add(`${trimmedRoot}\\Documents\\${relativePath}`);
+    }
+    for (const relativePath of WINDOWS_POWERSHELL_5_PROFILE_RELATIVE_PATHS) {
+      powershellPaths.add(`${trimmedRoot}\\Documents\\${relativePath}`);
+    }
+  }
+  const systemRoot = Option.getOrUndefined(trimNonEmpty(env.SystemRoot ?? env.SYSTEMROOT));
+  if (systemRoot) {
+    const trimmed = systemRoot.replace(/[\\/]+$/u, "");
+    powershellPaths.add(`${trimmed}\\System32\\WindowsPowerShell\\v1.0\\profile.ps1`);
+    powershellPaths.add(
+      `${trimmed}\\System32\\WindowsPowerShell\\v1.0\\Microsoft.PowerShell_profile.ps1`,
+    );
+  }
+  const programFiles = Option.getOrUndefined(trimNonEmpty(env.ProgramFiles ?? env.PROGRAMFILES));
+  if (programFiles) {
+    const trimmed = programFiles.replace(/[\\/]+$/u, "");
+    pwshPaths.add(`${trimmed}\\PowerShell\\7\\profile.ps1`);
+    pwshPaths.add(`${trimmed}\\PowerShell\\7\\Microsoft.PowerShell_profile.ps1`);
+  }
+  const allPaths = [...pwshPaths, ...powershellPaths];
+  const existing = yield* Effect.forEach(
+    allPaths,
+    (candidate) => fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false)),
+    { concurrency: "unbounded" },
+  );
+  const pwshCount = pwshPaths.size;
+  let pwsh = false;
+  for (let i = 0; i < pwshCount; i += 1) {
+    if (existing[i]) {
+      pwsh = true;
+      break;
+    }
+  }
+  let powershell = false;
+  for (let i = pwshCount; i < existing.length; i += 1) {
+    if (existing[i]) {
+      powershell = true;
+      break;
+    }
+  }
+  return { pwsh, powershell };
+});
+
+const resolveWindowsShellCandidates = Effect.fnUntraced(function* (
+  env: NodeJS.ProcessEnv,
+  requestedCandidates: ReadonlyArray<string>,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const resolvedEntries = yield* Effect.forEach(
+    requestedCandidates,
+    (candidate) =>
+      resolveCommandPath(candidate, { env }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+      ),
+    { concurrency: "unbounded" },
+  );
+  const resolved: string[] = [];
+  for (let i = 0; i < requestedCandidates.length; i += 1) {
+    const found = resolvedEntries[i];
+    if (found !== null && found !== undefined) {
+      resolved.push(found);
+      continue;
+    }
+    if (
+      requestedCandidates[i] === "powershell.exe" &&
+      Option.isSome(trimNonEmpty(env.SystemRoot ?? env.SYSTEMROOT))
+    ) {
+      const systemPowerShell = windowsPowerShellPath(env);
+      if (yield* fileSystem.exists(systemPowerShell).pipe(Effect.orElseSucceed(() => false))) {
+        resolved.push(systemPowerShell);
+      }
+    }
+  }
+  return resolved.length > 0 ? resolved : requestedCandidates;
+});
+
+const applyWindowsProfileVariables = (
+  targetEnv: NodeJS.ProcessEnv,
+  mergedPath: Option.Option<string>,
+  profile: Partial<Record<string, string>>,
+) => {
+  if (Option.isSome(mergedPath)) {
+    setWindowsPath(targetEnv, mergedPath.value);
+  }
+  if (!targetEnv.FNM_DIR && profile.FNM_DIR) {
+    targetEnv.FNM_DIR = profile.FNM_DIR;
+  }
+  if (!targetEnv.FNM_MULTISHELL_PATH && profile.FNM_MULTISHELL_PATH) {
+    targetEnv.FNM_MULTISHELL_PATH = profile.FNM_MULTISHELL_PATH;
+  }
+  for (const name of ["CHECODE_TELEMETRY_ENABLED", "DO_NOT_TRACK"] as const) {
+    if (!targetEnv[name] && profile[name]) {
+      targetEnv[name] = profile[name];
+    }
+  }
+};
+
 const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEnvironment")(
   function* (
     names: ReadonlyArray<string>,
@@ -416,12 +553,30 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
     env: NodeJS.ProcessEnv,
     budget: ProbeBudget,
   ): Effect.fn.Return<
-    { readonly environment: EnvironmentPatch; readonly fromFallback: boolean },
+    {
+      readonly environment: EnvironmentPatch;
+      readonly fromFallback: boolean;
+      readonly timedOut: boolean;
+    },
     never,
-    ChildProcessSpawner.ChildProcessSpawner
+    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
   > {
-    if (names.length === 0) return { environment: {}, fromFallback: false };
+    if (names.length === 0) {
+      return { environment: {}, fromFallback: false, timedOut: false };
+    }
+    if (!options.loadProfile && names.length === 1 && names[0] === "PATH") {
+      const PATH = yield* readWindowsRegistryPath(env);
+      if (PATH !== undefined) {
+        return { environment: { PATH }, fromFallback: false, timedOut: false };
+      }
+    }
 
+    const requestedCandidates = options.candidates ?? WINDOWS_SHELL_CANDIDATES;
+    const candidates =
+      options.loadProfile &&
+      ((yield* WindowsPathRegistry) !== undefined || env.USERPROFILE !== undefined)
+        ? yield* resolveWindowsShellCandidates(env, requestedCandidates)
+        : requestedCandidates;
     const args = [
       "-NoLogo",
       ...(options.loadProfile ? ([] as const) : (["-NoProfile"] as const)),
@@ -430,11 +585,11 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
       captureWindowsEnvironmentCommand(names),
     ];
 
-    // A missing pwsh fails fast. One that timed out or failed is installed, so a later shell's
-    // answer is only a fallback until pwsh itself answers.
+    // Resolving candidates on PATH skips missing pwsh without ENOENT; if an installed pwsh
+    // fails or times out, a later shell's answer stays marked as fallback until pwsh answers.
     let fromFallback = false;
     let waitedForSlowShell = false;
-    for (const command of WINDOWS_SHELL_CANDIDATES) {
+    for (const command of candidates) {
       const timeout = waitedForSlowShell ? budget.timeout : (budget.slowTimeout ?? budget.timeout);
       const output = yield* runCommandOutput({
         probe: options.loadProfile ? "powershell-profile" : "powershell-no-profile",
@@ -443,6 +598,8 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
         env,
         timeout,
         terminateGrace: budget.terminateGrace,
+        // Windows ships powershell.exe; PowerShell 7 is a separate install.
+        optional: command === "pwsh.exe",
       }).pipe(
         Effect.catchTags({
           DesktopShellEnvironmentCommandError: (error) => {
@@ -458,51 +615,75 @@ const readWindowsEnvironment = Effect.fn("desktop.shellEnvironment.readWindowsEn
       );
       const environment = extractEnvironment(output, names);
       if (Object.keys(environment).length > 0) {
-        return { environment, fromFallback };
+        return { environment, fromFallback, timedOut: waitedForSlowShell };
       }
     }
 
-    return { environment: {}, fromFallback };
+    return { environment: {}, fromFallback, timedOut: waitedForSlowShell };
   },
 );
 
 const installWindowsEnvironment = Effect.fn("desktop.shellEnvironment.installWindowsEnvironment")(
   function* (
     config: ShellEnvironmentConfig,
-  ): Effect.fn.Return<ShellDiscovery, never, ChildProcessSpawner.ChildProcessSpawner> {
-    const [{ environment: noProfile }, { environment: profile, fromFallback }] = yield* Effect.all(
-      [
-        readWindowsEnvironment(["PATH"], { loadProfile: false }, config.env, config.budget),
-        readWindowsEnvironment(
+  ): Effect.fn.Return<
+    ShellDiscovery,
+    never,
+    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+  > {
+    const knownCliPath = trimNonEmpty(knownWindowsCliDirs(config.env).join(";"));
+    const registryReader = yield* WindowsPathRegistry;
+    let profileCandidates: ReadonlyArray<string> | undefined;
+    if (registryReader?.readVariables !== undefined) {
+      const profiles = yield* detectWindowsPowerShellProfiles(config.env, config.homeDirectory);
+      if (!profiles.pwsh && !profiles.powershell) {
+        const registryEnvironment = yield* readWindowsRegistryEnvironment(
           WINDOWS_PROFILE_ENV_NAMES,
-          { loadProfile: true },
           config.env,
-          config.budget,
-        ),
-      ],
-      { concurrency: 2 },
+        );
+        if (registryEnvironment !== undefined) {
+          const mergedRegistryPath = mergePaths("win32", [
+            trimNonEmpty(registryEnvironment.PATH),
+            knownCliPath,
+            readEnvPath(config.env),
+          ]);
+          applyWindowsProfileVariables(config.env, mergedRegistryPath, registryEnvironment);
+          const prepared = Boolean(registryEnvironment.PATH);
+          return { prepared, fromUserShell: prepared };
+        }
+      } else if (profiles.powershell && !profiles.pwsh) {
+        profileCandidates = ["powershell.exe"];
+      }
+    }
+
+    const { environment: noProfile, timedOut: noProfileTimedOut } = yield* readWindowsEnvironment(
+      ["PATH"],
+      { loadProfile: false },
+      config.env,
+      { ...config.budget, slowTimeout: undefined },
+    );
+    const probePath = mergePaths("win32", [
+      trimNonEmpty(noProfile.PATH),
+      knownCliPath,
+      readEnvPath(config.env),
+    ]);
+    const probeEnv: NodeJS.ProcessEnv = { ...config.env };
+    if (Option.isSome(probePath)) {
+      setWindowsPath(probeEnv, probePath.value);
+    }
+    const { environment: profile, fromFallback } = yield* readWindowsEnvironment(
+      WINDOWS_PROFILE_ENV_NAMES,
+      { loadProfile: true, ...(profileCandidates ? { candidates: profileCandidates } : {}) },
+      probeEnv,
+      noProfileTimedOut ? { ...config.budget, slowTimeout: undefined } : config.budget,
     );
     const mergedPath = mergePaths("win32", [
       trimNonEmpty(profile.PATH),
-      trimNonEmpty(knownWindowsCliDirs(config.env).join(";")),
+      knownCliPath,
       trimNonEmpty(noProfile.PATH),
       readEnvPath(config.env),
     ]);
-
-    if (Option.isSome(mergedPath)) {
-      setWindowsPath(config.env, mergedPath.value);
-    }
-    if (!config.env.FNM_DIR && profile.FNM_DIR) {
-      config.env.FNM_DIR = profile.FNM_DIR;
-    }
-    if (!config.env.FNM_MULTISHELL_PATH && profile.FNM_MULTISHELL_PATH) {
-      config.env.FNM_MULTISHELL_PATH = profile.FNM_MULTISHELL_PATH;
-    }
-    for (const name of ["CHECODE_TELEMETRY_ENABLED", "DO_NOT_TRACK"] as const) {
-      if (!config.env[name] && profile[name]) {
-        config.env[name] = profile[name];
-      }
-    }
+    applyWindowsProfileVariables(config.env, mergedPath, profile);
     const prepared = Boolean(noProfile.PATH && profile.PATH);
     return { prepared, fromUserShell: prepared && !fromFallback };
   },
@@ -678,7 +859,7 @@ const installShellEnvironment = (
 ): Effect.Effect<
   ShellDiscovery,
   never,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > => {
   if (config.platform === "win32") {
     return installWindowsEnvironment(config);
@@ -729,6 +910,7 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const windowsPath = yield* WindowsPathRegistry;
   const scope = yield* Scope.Scope;
   const env = process.env;
   const isLinuxAppImage =
@@ -782,6 +964,10 @@ export const make = Effect.gen(function* () {
   const awaitsUserShell = environment.platform === "win32" || listUserShells(inherited).length > 0;
   const settled = ({ prepared, fromUserShell }: ShellDiscovery) =>
     fromUserShell || (prepared && !awaitsUserShell);
+  const readPatchValue = (source: NodeJS.ProcessEnv, name: string) =>
+    name === "PATH" && environment.platform === "win32"
+      ? Option.getOrNull(readEnvPath(source))
+      : (source[name] ?? null);
   const probe = Effect.fn("desktop.shellEnvironment.refresh")(
     function* (budget: ProbeBudget) {
       // Refresh from the inherited baseline so removed cached paths and values do not survive.
@@ -789,13 +975,17 @@ export const make = Effect.gen(function* () {
       const discovery = yield* installShellEnvironment({
         env: fresh,
         platform: environment.platform,
+        homeDirectory: environment.homeDirectory,
         budget,
       });
       const { prepared } = discovery;
       const final = settled(discovery);
       stripAppImagePaths(fresh);
       const patch: ShellEnvironmentPatch = Object.fromEntries(
-        Object.keys(ShellEnvironmentPatch.fields).map((name) => [name, fresh[name] ?? null]),
+        Object.keys(ShellEnvironmentPatch.fields).map((name) => [
+          name,
+          readPatchValue(fresh, name),
+        ]),
       );
       const kept = final ? Option.none() : yield* Ref.get(trusted);
       if (final) yield* Ref.set(trusted, Option.some({ patch, pathTrusted: true }));
@@ -839,9 +1029,14 @@ export const make = Effect.gen(function* () {
             environment: cached,
             ...marker,
           });
+          const tempPath = `${cachePath}.tmp`;
           yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-          yield* fileSystem.writeFileString(cachePath + ".tmp", encoded, { mode: 0o600 });
-          yield* fileSystem.rename(cachePath + ".tmp", cachePath);
+          yield* fileSystem
+            .writeFileString(tempPath, encoded, { mode: 0o600 })
+            .pipe(
+              Effect.andThen(fileSystem.rename(tempPath, cachePath)),
+              Effect.ensuring(fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)),
+            );
         });
         yield* persist.pipe(
           Effect.catch(() => Effect.logWarning("Could not cache shell environment")),
@@ -850,7 +1045,9 @@ export const make = Effect.gen(function* () {
       return discovery;
     },
     Effect.provideService(FileSystem.FileSystem, fileSystem),
+    Effect.provideService(Path.Path, path),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(WindowsPathRegistry, windowsPath),
   );
   const refresh = probe(STARTUP_PROBE).pipe(
     Effect.onExit((exit) => Deferred.done(discovered, exit)),
@@ -897,7 +1094,10 @@ export const make = Effect.gen(function* () {
         }
         applyShellEnvironment(baseline, cached, environment.platform);
         const restored: ShellEnvironmentPatch = Object.fromEntries(
-          Object.keys(ShellEnvironmentPatch.fields).map((name) => [name, baseline[name] ?? null]),
+          Object.keys(ShellEnvironmentPatch.fields).map((name) => [
+            name,
+            readPatchValue(baseline, name),
+          ]),
         );
         if (!cache.value.fromFallback) {
           // An older unmarked cache may hold a fallback shell's PATH, which a later fallback
@@ -932,6 +1132,7 @@ export const make = Effect.gen(function* () {
       Effect.map(({ fromUserShell }) => fromUserShell),
     ),
     discoveryFinished: Deferred.isDone(settledDiscovery),
+    awaitDiscoveryFinished: Deferred.await(settledDiscovery),
     updates,
   });
 });

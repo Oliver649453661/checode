@@ -4,13 +4,15 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 
+import { VcsProcessExitError } from "@cheche/contracts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
 
+const { processOutput } = TestSourceControlHost;
 const mockedRun = vi.fn<SourceControlHost.SourceControlHost["Service"]["process"]["run"]>();
 const layer = it.layer(
   GitLabCli.layer.pipe(
@@ -19,21 +21,35 @@ const layer = it.layer(
   ),
 );
 
-function processOutput(stdout: string): SourceControlHost.SourceControlProcessOutput {
-  return {
-    exitCode: ChildProcessSpawner.ExitCode(0),
-    stdout,
-    stderr: "",
-    stdoutTruncated: false,
-    stderrTruncated: false,
-  };
-}
-
 afterEach(() => {
   mockedRun.mockReset();
 });
 
 layer("GitLabCli.layer", (it) => {
+  it.effect("keeps only the HTTP status for a failed glab API request", () =>
+    Effect.gen(function* () {
+      mockedRun.mockImplementationOnce((input) => {
+        input.classifyFailure?.("glab: Internal Server Error (HTTP 500) sensitive diagnostics");
+        return Effect.fail(
+          new VcsProcessExitError({
+            operation: input.operation,
+            cwd: input.cwd,
+            command: "glab",
+            exitCode: 1,
+            detail: "Command failed.",
+            failureKind: "command-failed",
+          }),
+        );
+      });
+      const glab = yield* GitLabCli.GitLabCli;
+      const failure = yield* Effect.flip(
+        glab.execute({ cwd: "/repo", args: ["api", "projects/1"] }),
+      );
+      expect(failure).toMatchObject({ _tag: "GitLabCliCommandError", httpStatus: 500 });
+      expect(failure.message).not.toContain("sensitive");
+    }),
+  );
+
   it.effect("parses merge request view output", () =>
     Effect.gen(function* () {
       mockedRun.mockReturnValueOnce(
@@ -62,7 +78,7 @@ layer("GitLabCli.layer", (it) => {
         const glab = yield* GitLabCli.GitLabCli;
         return yield* glab.getMergeRequest({
           cwd: "/repo",
-          reference: "42",
+          reference: " !42 ",
         });
       });
 
@@ -88,6 +104,11 @@ layer("GitLabCli.layer", (it) => {
         }),
       );
       const classifyFailure = mockedRun.mock.calls.at(-1)?.[0].classifyFailure;
+      assert.strictEqual(classifyFailure?.("glab: HTTP 404"), "not-found");
+      assert.strictEqual(
+        classifyFailure?.("Get /projects/team404/merge_requests/404: connection refused"),
+        null,
+      );
       assert.strictEqual(
         classifyFailure?.(
           "x gitlab.example.test has not been authenticated with glab. Run `glab auth login`",
@@ -326,6 +347,11 @@ layer("GitLabCli.layer", (it) => {
   it.effect.each([
     { remote: "git@gitlab.com:group/project.git", reference: "42", withheld: {} },
     {
+      remote: "https://gitlab.com:8443/group/project.git",
+      reference: "42",
+      withheld: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
+    },
+    {
       remote: "https://gitlab.example.com/group/project.git",
       reference: "42",
       withheld: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
@@ -359,5 +385,78 @@ layer("GitLabCli.layer", (it) => {
 
         assert.deepStrictEqual(environments, [withheld]);
       }),
+  );
+
+  it.effect.each([
+    { remote: "https://gitlab.example.com:8443/group/project.git", withheld: {} },
+    {
+      remote: "https://gitlab.example.com:9443/group/project.git",
+      withheld: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
+    },
+    {
+      remote: "https://gitlab.example.com/group/project.git",
+      withheld: { GITLAB_TOKEN: "", GITLAB_ACCESS_TOKEN: "", OAUTH_TOKEN: "" },
+    },
+    // SCP/SSH remotes carry no HTTP port, so matching hostname keeps the configured host token.
+    { remote: "git@gitlab.example.com:group/project.git", withheld: {} },
+  ])(
+    "matches port on HTTP(S) remotes and hostname on SSH remotes for ported GITLAB_HOST ($remote)",
+    ({ remote, withheld }) =>
+      Effect.gen(function* () {
+        const environments: Array<unknown> = [];
+        const glab = yield* GitLabCli.make.pipe(
+          Effect.provide(
+            TestSourceControlHost.layer({
+              process: {
+                run: (input) => {
+                  if (input.command === "git")
+                    return Effect.succeed(processOutput(`origin\t${remote} (fetch)\n`));
+                  environments.push(input.env);
+                  return Effect.succeed(processOutput("{}"));
+                },
+              },
+            }),
+          ),
+          Effect.provideService(HostProcess.Environment, {
+            GITLAB_HOST: "https://gitlab.example.com:8443",
+            GITLAB_TOKEN: "ported-host-token",
+          }),
+        );
+        yield* glab.checkoutMergeRequest({ cwd: "/repo", reference: "42" });
+
+        assert.deepStrictEqual(environments, [withheld]);
+      }),
+  );
+
+  it.effect("caches git remote lookups per checkout for 30 seconds", () =>
+    Effect.gen(function* () {
+      let gitRemoteCalls = 0;
+      const glab = yield* GitLabCli.make.pipe(
+        Effect.provide(
+          TestSourceControlHost.layer({
+            process: {
+              run: (input) => {
+                if (input.command === "git") {
+                  gitRemoteCalls += 1;
+                  return Effect.succeed(
+                    processOutput("origin\thttps://gitlab.com/group/project.git (fetch)\n"),
+                  );
+                }
+                return Effect.succeed(processOutput("{}"));
+              },
+            },
+          }),
+        ),
+        Effect.provideService(HostProcess.Environment, { GITLAB_TOKEN: "default-host-token" }),
+      );
+
+      yield* glab.checkoutMergeRequest({ cwd: "/repo", reference: "42" });
+      yield* glab.checkoutMergeRequest({ cwd: "/repo", reference: "43" });
+      assert.strictEqual(gitRemoteCalls, 1);
+
+      yield* TestClock.adjust("31 seconds");
+      yield* glab.checkoutMergeRequest({ cwd: "/repo", reference: "44" });
+      assert.strictEqual(gitRemoteCalls, 2);
+    }),
   );
 });

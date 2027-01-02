@@ -1,9 +1,12 @@
 import {
   type ChatAttachment,
+  type CommandId,
+  type ThreadId,
+  type ThreadSendAllQueuedInput,
   isCompactionCommandMessage,
-  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderCapabilities,
 } from "@cheche/contracts";
+import { modelSelectionsEqual } from "@cheche/shared/model";
 import { isSlashCommand } from "@cheche/shared/composerTrigger";
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -18,10 +21,14 @@ type ProviderSession = Projection["providerSessions"][number];
 
 const ACTIVE_RUN_STATUSES = new Set<Run["status"]>(["preparing", "starting", "running", "waiting"]);
 const MERGE_BACK_RUN_STATUSES = new Set<Run["status"]>(["waiting", "completed"]);
-const MERGE_BACK_BLOCKING_RUN_STATUSES = new Set<Run["status"]>([
-  "preparing",
-  "starting",
-  "running",
+const PROVIDER_WORKING_RUN_STATUSES = new Set<Run["status"]>(["preparing", "starting", "running"]);
+/** The server forks only from a run in one of these; `waiting` is provider-finished. */
+const FORKABLE_RUN_STATUSES = new Set<Run["status"]>([
+  "waiting",
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
 ]);
 
 export interface QueuedThreadRun {
@@ -45,6 +52,7 @@ export interface ThreadQueueWorkflowState {
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
   readonly canSendNow: boolean;
+  readonly canSendAllQueued?: boolean;
 }
 
 export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
@@ -69,9 +77,26 @@ export function resolveLatestMergeBackRun(projection: Projection): Run | null {
   const hasNewerActiveRun = projection.runs.some(
     (run) =>
       run.ordinal > latestProviderFinishedRun.ordinal &&
-      MERGE_BACK_BLOCKING_RUN_STATUSES.has(run.status),
+      PROVIDER_WORKING_RUN_STATUSES.has(run.status),
   );
   return hasNewerActiveRun ? null : latestProviderFinishedRun;
+}
+
+/** A fork was merged into this thread and the next message sent here will deliver its context. */
+export function hasPendingMergeBack(
+  threadId: ThreadId | undefined,
+  contextTransfers: Projection["contextTransfers"] | undefined,
+): boolean {
+  return (
+    contextTransfers?.some(
+      (transfer) =>
+        transfer.type === "merge_back" &&
+        transfer.status === "pending" &&
+        transfer.targetThreadId === threadId &&
+        // The server records an error on a transfer the next message cannot deliver.
+        transfer.error === null,
+    ) ?? false
+  );
 }
 
 function resolveThreadProviderSession(
@@ -297,6 +322,30 @@ export function deriveThreadQueueWorkflowState(
     activeRun,
     queuedRuns,
     isHeld: heldRun !== undefined,
+    canSendAllQueued:
+      heldRun === undefined &&
+      hasSteerableProviderTurn &&
+      capabilities?.supportsActiveSteering === true &&
+      !promoteSkipsCompaction &&
+      activeRun !== null &&
+      projection.thread.archivedAt == null &&
+      projection.thread.deletedAt == null &&
+      queuedRuns.length >= 2 &&
+      modelSelectionsEqual(projection.thread.modelSelection, activeRun.modelSelection) &&
+      queuedRuns.every(
+        ({ run, message, stopBlocksPromotion, attachments }) =>
+          !stopBlocksPromotion &&
+          message?.createdBy === "user" &&
+          message.scheduledTaskId === undefined &&
+          !message.context?.guest &&
+          !isSlashCommand(message) &&
+          !run.freshContext &&
+          !run.outputSchema &&
+          !run.steerWhenReadyRunId &&
+          (attachments.length === 0 || capabilities.activeSteeringAcceptsAttachments !== false) &&
+          (message.followsThreadSelection ||
+            modelSelectionsEqual(run.modelSelection, activeRun.modelSelection)),
+      ),
     ...(heldRun?.queueHoldReason ? { holdReason: heldRun.queueHoldReason } : {}),
     canSendNow:
       activeRun === null &&
@@ -308,6 +357,21 @@ export function deriveThreadQueueWorkflowState(
         (capabilities === undefined || canSteer)) ||
       (hasSteerableProviderTurn && canSteer),
     promoteSkipsCompaction,
+  };
+}
+
+/** A batch steers one running turn. A paused queue or a message needing its own turn stays intact. */
+export function sendAllQueuedInput(
+  workflow: ThreadQueueWorkflowState | null | undefined,
+  commandId: CommandId,
+): ThreadSendAllQueuedInput | null {
+  const target = workflow?.activeRun;
+  if (!target || !workflow.canSendAllQueued) return null;
+  return {
+    commandId,
+    threadId: target.threadId,
+    targetRunId: target.id,
+    queuedRunIds: workflow.queuedRuns.map(({ run }) => run.id),
   };
 }
 
@@ -349,8 +413,16 @@ export function queuedRunMoves(
   ] as const;
 }
 
+export function threadAgentIsWorking(projection: Pick<Projection, "runs">): boolean {
+  return projection.runs.some((run) => PROVIDER_WORKING_RUN_STATUSES.has(run.status));
+}
+
+export function canForkFromRun(run: Pick<Run, "status">): boolean {
+  return FORKABLE_RUN_STATUSES.has(run.status);
+}
+
 export function canForkProjectedAssistantItem(input: {
-  readonly projectedItem: OrchestrationV2ProjectedTurnItem;
+  readonly projectedItem: Projection["visibleTurnItems"][number];
   readonly capabilities?: OrchestrationV2ProviderCapabilities | undefined;
 }): boolean {
   const item = input.projectedItem.item;

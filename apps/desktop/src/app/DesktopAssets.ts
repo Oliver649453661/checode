@@ -9,7 +9,6 @@ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 export interface DesktopIconPaths {
   readonly ico: Option.Option<string>;
-  readonly icns: Option.Option<string>;
   readonly png: Option.Option<string>;
 }
 
@@ -79,7 +78,7 @@ function resolveSourceTreeIconPath(
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
   ext: keyof DesktopIconPaths,
 ): string | undefined {
-  if (environment.isPackaged || ext === "icns") return undefined;
+  if (environment.isPackaged) return undefined;
   const brand = environment.isDevelopment ? "dev" : "prod";
   const fileNames = sourceTreeIconFileNames[brand];
   const fileName =
@@ -133,15 +132,11 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<
     FileSystem.FileSystem | DesktopEnvironment.DesktopEnvironment
   >();
-  const [ico, icns, png] = yield* Effect.all(
-    [
-      environment.platform === "win32" ? resolveIconPath("ico") : Effect.succeedNone,
-      Effect.succeedNone,
-      environment.platform !== "win32" ? resolveIconPath("png") : Effect.succeedNone,
-    ] as const,
-    { concurrency: "unbounded" },
-  );
-  const iconPaths = { ico, icns, png } satisfies DesktopIconPaths;
+  const ico =
+    environment.platform === "win32" ? yield* resolveIconPath("ico") : Option.none<string>();
+  const png =
+    environment.platform !== "win32" ? yield* resolveIconPath("png") : Option.none<string>();
+  const iconPaths = { ico, png } satisfies DesktopIconPaths;
 
   const resolveTrayIconPath = yield* Effect.cached(
     Effect.gen(function* () {

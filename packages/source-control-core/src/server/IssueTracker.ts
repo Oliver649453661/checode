@@ -14,6 +14,7 @@ import type {
   IssueCreateResult,
   IssueEvent,
   IssueInvolvement,
+  IssueLinkMetadata,
   IssueListSort,
   IssueLinkedPullRequest,
   IssueListState,
@@ -74,7 +75,8 @@ export interface IssueTarget extends IssueScopeTarget {
 
 /** An issue as the tracker sees it, before the service attaches project context. */
 export type TrackerIssueSummary = Omit<IssueSummary, "tracker" | "host" | "scope">;
-export type TrackerIssueLink = Pick<TrackerIssueSummary, "title" | "url" | "displayKey">;
+export type TrackerIssueLink = Pick<TrackerIssueSummary, "title" | "url" | "displayKey"> &
+  IssueLinkMetadata;
 
 export interface TrackerIssuePage {
   readonly items: ReadonlyArray<TrackerIssueSummary>;
@@ -115,6 +117,7 @@ export interface IssueTrackerApi {
   readonly getViewer: (input: {
     readonly cwd: string;
     readonly host: string;
+    readonly scope?: string;
   }) => Effect.Effect<string, IssueTrackerError>;
 
   readonly listIssues: (

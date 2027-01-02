@@ -21,6 +21,7 @@ import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
   resolveProviderInstanceEnabled,
+  resolveBackgroundCompactionEnabled,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceId,
@@ -48,6 +49,9 @@ import { DraftInput } from "../ui/draft-input";
 import { SecretSourceInput, type SecretSource } from "./SecretSourceInput";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { providerBackgroundCompactionUpdate } from "@cheche/client-runtime/state/server";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { disallowedProviderMessage, isManagedDriverAllowed } from "@cheche/contracts";
@@ -71,6 +75,7 @@ import { UsageAccessReads } from "../usage/UsageAccessReads";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { backgroundCompactionOverride } from "./ProviderSettingsPanel.logic";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import {
   type CustomModelSave,
@@ -746,6 +751,75 @@ interface ProjectOverrideControl {
   readonly onReset: () => void;
 }
 
+function ProviderCompactionSetting({
+  environmentId,
+  instanceId,
+  instance,
+  readOnly,
+  managed,
+  onUpdate,
+}: Pick<ProviderInstanceCardProps, "instanceId" | "instance" | "readOnly" | "onUpdate"> & {
+  environmentId: EnvironmentId;
+  managed: string | undefined;
+}) {
+  const gt = useGT();
+  const settings = useEnvironmentSettings(environmentId);
+  const [pending, setPending] = useState(false);
+  const overridden = backgroundCompactionOverride(instance.config) !== undefined;
+  const enabled = resolveBackgroundCompactionEnabled(settings, instanceId);
+  const inheritLabel = settings.backgroundCompactionEnabled
+    ? gt`Use environment default (on)`
+    : gt`Use environment default (off)`;
+  const value = overridden ? (enabled ? "on" : "off") : "inherit";
+  const change = async (next: string | null) => {
+    if (!next || next === value || pending || readOnly || managed) return;
+    const update = providerBackgroundCompactionUpdate(
+      instanceId,
+      instance,
+      next === "inherit" ? null : next === "on",
+    );
+    if (update?.providerInstanceMutation?.operation !== "upsert") {
+      toastManager.add({
+        type: "error",
+        title: gt`This provider configuration cannot be updated.`,
+      });
+      return;
+    }
+    setPending(true);
+    await onUpdate(update.providerInstanceMutation.instance);
+    setPending(false);
+  };
+  return (
+    <SettingsRow
+      title={gt`Background compaction`}
+      managed={managed}
+      description={gt`Pre-generated summaries count toward usage even if you never use them.`}
+      control={
+        <Select
+          value={value}
+          disabled={readOnly || pending}
+          onValueChange={(next) => void change(next)}
+        >
+          <SelectTrigger size="sm" aria-label={gt`Background compaction for this provider`}>
+            <SelectValue>
+              {value === "inherit" ? inheritLabel : enabled ? gt`On` : gt`Off`}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            <SelectItem value="inherit">{inheritLabel}</SelectItem>
+            <SelectItem value="on">
+              <T>On</T>
+            </SelectItem>
+            <SelectItem value="off">
+              <T>Off</T>
+            </SelectItem>
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
 interface ProviderInstanceCardProps {
   readonly instanceId: ProviderInstanceId;
   readonly instance: ProviderInstanceConfig;
@@ -1362,7 +1436,9 @@ export function ProviderInstanceCard({
       {urlAuthAction && onAcceptUrlAuth ? (
         <div className="grid max-w-xl gap-1.5 pt-1 text-xs">
           <p>{urlAuthAction.message}</p>
-          <code className="break-all text-2xs">{urlAuthAction.url}</code>
+          <code data-broadcast-private className="break-all text-2xs">
+            {urlAuthAction.url}
+          </code>
           <Button
             render={
               <a
@@ -1390,7 +1466,6 @@ export function ProviderInstanceCard({
       definition={driverOption}
       value={instance.config}
       idPrefix={`provider-instance-${instanceId}`}
-      variant="settings"
       onChange={updateConfig}
       managed={instanceLocks && { keys: instanceLocks.configKeys, reason: instanceLocks.reason }}
       environmentId={environmentId}
@@ -1447,6 +1522,20 @@ export function ProviderInstanceCard({
             </div>
           }
         />
+        {environmentId && ["codex", "claudeAgent", "opencode", "pi"].includes(instance.driver) ? (
+          <ProviderCompactionSetting
+            environmentId={environmentId}
+            instanceId={instanceId}
+            instance={instance}
+            readOnly={readOnly}
+            managed={
+              instanceLocks?.configKeys.has("backgroundCompactionEnabled")
+                ? instanceLocks.reason
+                : undefined
+            }
+            onUpdate={onUpdate}
+          />
+        ) : null}
         {readsUsage ? (
           <SettingsRow
             title={gt`Usage access`}

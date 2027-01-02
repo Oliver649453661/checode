@@ -1,52 +1,150 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Builds the stored zip Azure returns from the blobs route.
+import * as NodeFS from "node:fs";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { VcsProcessExitError } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import type { PullRequestCheck, PullRequestCheckStatus } from "@cheche/contracts";
 
+import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsPullRequestCli from "./AzureDevOpsPullRequestCli.ts";
 import { make, MAX_DIFF_SPAWNS } from "./AzureDevOpsPullRequestProvider.ts";
 import { MAX_DIFF_SLICE_BYTES } from "./azureDevOpsDiff.ts";
-import type { AzureDevOpsChangeEntry } from "./azureDevOpsPullRequestJson.ts";
 
+const output = TestSourceControlHost.processOutput;
 const ITERATION = { id: 3, headCommit: "head", mergeBaseCommit: "base" };
 
-const PULL_REQUEST = {
-  number: 7,
+const PULL_REQUEST_JSON = {
+  pullRequestId: 7,
   title: "Pull request 7",
-  url: "https://dev.azure.com/acme/web/_git/web/pullrequest/7",
-  author: null,
-  headBranch: "feat/page",
-  baseBranch: "main",
-  state: "open" as const,
+  status: "active",
   isDraft: false,
-  mergeability: "mergeable" as const,
-  createdAt: "2026-07-01T00:00:00Z",
-  updatedAt: "2026-07-02T00:00:00Z",
-  closedAt: null,
-  body: "",
-  reviewRequestLogins: [],
-  reviewers: [],
-  labels: [],
-  location: { project: "acme", repository: "web" },
-  autoMergeEnabled: false,
+  mergeStatus: "succeeded",
+  sourceRefName: "refs/heads/feat/page",
+  targetRefName: "refs/heads/main",
+  creationDate: "2026-07-01T00:00:00Z",
+  url: "https://dev.azure.com/acme/acme/_apis/git/repositories/web/pullRequests/7",
+  repository: { name: "web", project: { name: "acme" } },
+  _links: { web: { href: "https://dev.azure.com/acme/web/_git/web/pullrequest/7" } },
 };
 
-function change(
+function makeChangeEntry(
   path: string,
-  changeKind: AzureDevOpsChangeEntry["changeKind"] = "change",
-): AzureDevOpsChangeEntry {
-  return { path, oldPath: path, changeKind, objectId: "8f80", originalObjectId: "0ca4" };
+  options: {
+    readonly changeType?: string;
+    readonly objectId?: string | null;
+    readonly originalObjectId?: string | null;
+  } = {},
+) {
+  return {
+    changeType: options.changeType ?? "edit",
+    item: {
+      path: `/${path}`,
+      ...(options.objectId === null ? {} : { objectId: options.objectId ?? "8f80" }),
+      ...(options.originalObjectId === null
+        ? {}
+        : { originalObjectId: options.originalObjectId ?? "0ca4" }),
+    },
+  };
 }
 
-/** A batch that returns nothing, so every file takes the per-file read. */
-const NO_BLOBS = { readBlobs: () => Effect.succeed(new Map()) };
+function storedZip(
+  entries: ReadonlyArray<{ readonly name: string; readonly data: string }>,
+): Buffer {
+  const parts: Buffer[] = [];
+  const directory: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name);
+    const body = Buffer.from(entry.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(body.length, 22);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt32LE(body.length, 20);
+    central.writeUInt32LE(body.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    parts.push(local, name, body);
+    directory.push(central, name);
+    offset += local.length + name.length + body.length;
+  }
+  const centralDirectory = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralDirectory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, centralDirectory, end]);
+}
+
+function queryParam(args: ReadonlyArray<string>, name: string): string | undefined {
+  const prefix = `${name}=`;
+  const entry = args.find((arg) => arg.startsWith(prefix));
+  return entry === undefined ? undefined : decodeURIComponent(entry.slice(prefix.length));
+}
+
+function flagValue(args: ReadonlyArray<string>, flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+function makeAzLayer(run: SourceControlHost.SourceControlHost["Service"]["process"]["run"]) {
+  const support = Layer.mergeAll(
+    TestSourceControlHost.layer({
+      process: {
+        run: (input) => (input.command === "git" ? Effect.succeed(output("")) : run(input)),
+      },
+    }),
+    NodeServices.layer,
+    Layer.succeed(HostProcess.Platform, "linux"),
+  );
+  return AzureDevOpsPullRequestCli.layer.pipe(
+    Layer.provide(AzureDevOpsCli.layer),
+    Layer.provide(support),
+  );
+}
 
 function side(prefix: string, lines: number, width: number): string {
   const pad = "z".repeat(width);
   return `${Array.from({ length: lines }, (_, line) => `${prefix} ${line} ${pad}`).join("\n")}\n`;
 }
+
+function jsonOutput(value: unknown) {
+  return Effect.succeed(output(JSON.stringify(value)));
+}
+
+function exitFailure(input: SourceControlHost.SourceControlProcessInput, detail: string) {
+  return Effect.fail(
+    new VcsProcessExitError({
+      operation: input.operation,
+      command: input.command,
+      cwd: input.cwd,
+      exitCode: 1,
+      detail,
+    }),
+  );
+}
+
+const iterationResponse = {
+  value: [
+    {
+      id: ITERATION.id,
+      sourceRefCommit: { commitId: ITERATION.headCommit },
+      commonRefCommit: { commitId: ITERATION.mergeBaseCommit },
+    },
+  ],
+};
 
 const readSlice = (input: {
   readonly paths: ReadonlyArray<string>;
@@ -60,46 +158,45 @@ const readSlice = (input: {
     const reads: string[] = [];
     const refused = new Set(input.refused ?? []);
     const created = new Set(input.created ?? []);
-    let inFlight = 0;
-    let peakInFlight = 0;
-
     const provider = yield* make.pipe(
       Effect.provide(
-        Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-          ...NO_BLOBS,
-          getPullRequest: () => Effect.succeed(PULL_REQUEST),
-          listIterations: () => Effect.succeed([ITERATION]),
-          listIterationChanges: () =>
-            Effect.succeed({
-              changes: input.paths.map((path) =>
-                change(path, created.has(path) ? "new" : "change"),
+        makeAzLayer((proc) => {
+          const resource = flagValue(proc.args, "--resource");
+          if (proc.args[0] === "repos" && proc.args[2] === "show") {
+            return jsonOutput(PULL_REQUEST_JSON);
+          }
+          if (resource === "pullRequestIterations") return jsonOutput(iterationResponse);
+          if (resource === "pullRequestIterationChanges") {
+            return jsonOutput({
+              changeEntries: input.paths.map((path) =>
+                makeChangeEntry(path, { changeType: created.has(path) ? "add" : "edit" }),
               ),
-              truncated: false,
-            }),
-          readItemContent: (item) =>
-            Effect.gen(function* () {
-              reads.push(item.path);
-              inFlight += 1;
-              peakInFlight = Math.max(peakInFlight, inFlight);
-              // Yield like a subprocess to exercise concurrency.
-              const answersAfter = input.paths.length - input.paths.indexOf(item.path);
+            });
+          }
+          if (resource === "items") {
+            const path = (queryParam(proc.args, "path") ?? "").replace(/^\//u, "");
+            const commit = queryParam(proc.args, "versionDescriptor.version");
+            reads.push(path);
+            return Effect.gen(function* () {
+              // Yield like a subprocess to exercise concurrency ordering.
+              const answersAfter = input.paths.length - input.paths.indexOf(path);
               for (let turn = 0; turn < answersAfter; turn += 1) yield* Effect.yieldNow;
-              inFlight -= 1;
-              if (refused.has(item.path)) {
-                return yield* new AzureDevOpsPullRequestCli.AzureDevOpsPullRequestReadError({
-                  command: "az",
-                  cwd: "/w",
-                  operation: "readItemContent",
-                  cause: "refused",
-                });
+              if (refused.has(path)) return yield* exitFailure(proc, "refused");
+              const isOldSide = commit !== ITERATION.headCommit;
+              if (isOldSide && created.has(path)) {
+                return output(
+                  JSON.stringify({ content: "", contentMetadata: { isBinary: false } }),
+                );
               }
-              const isOldSide = item.commit !== ITERATION.headCommit;
-              if (isOldSide && created.has(item.path)) return { contents: "", isBinary: false };
-              return {
-                contents: side(isOldSide ? "old" : "new", input.lines, input.width),
-                isBinary: false,
-              };
-            }),
+              return output(
+                JSON.stringify({
+                  content: side(isOldSide ? "old" : "new", input.lines, input.width),
+                  contentMetadata: { isBinary: false },
+                }),
+              );
+            });
+          }
+          return exitFailure(proc, `unexpected ${proc.args.join(" ")}`);
         }),
       ),
     );
@@ -111,7 +208,7 @@ const readSlice = (input: {
       number: 7,
       ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
     });
-    return { slice, reads, peakInFlight };
+    return { slice, reads };
   });
 
 function patchedPaths(patch: string): ReadonlyArray<string> {
@@ -129,20 +226,24 @@ describe("getChangeRequest", () => {
         const release = yield* Deferred.make<void>();
         const provider = yield* make.pipe(
           Effect.provide(
-            Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-              getPullRequest: () =>
-                Effect.sync(() => {
-                  reads += 1;
-                }).pipe(Effect.andThen(Deferred.await(release)), Effect.as(PULL_REQUEST)),
-              listIterations: () => Effect.succeed([ITERATION]),
-              listIterationChanges: () =>
-                Effect.succeed({ changes: [change("a.ts")], truncated: false }),
-              readItemContent: () =>
-                Effect.succeed({ contents: side("new", 2, 4), isBinary: false }),
-              ...NO_BLOBS,
-              listPolicyChecks: () => Effect.succeed([]),
-              listLabels: () => Effect.succeed([]),
-              listThreads: () => Effect.succeed([]),
+            makeAzLayer((proc) => {
+              if (proc.args[0] === "repos" && proc.args[2] === "show") {
+                reads += 1;
+                return Deferred.await(release).pipe(Effect.andThen(jsonOutput(PULL_REQUEST_JSON)));
+              }
+              if (proc.args[0] === "repos" && proc.args[2] === "policy") return jsonOutput([]);
+              const resource = flagValue(proc.args, "--resource");
+              if (resource === "pullRequestIterations") return jsonOutput(iterationResponse);
+              if (resource === "pullRequestIterationChanges") {
+                return jsonOutput({ changeEntries: [makeChangeEntry("a.ts")] });
+              }
+              if (resource === "items") {
+                return jsonOutput({
+                  content: side("new", 2, 4),
+                  contentMetadata: { isBinary: false },
+                });
+              }
+              return jsonOutput({ value: [] });
             }),
           ),
         );
@@ -172,52 +273,54 @@ describe("policy checks", () => {
     host: "dev.azure.com",
     number: 7,
   };
-  const check = (status: PullRequestCheckStatus): PullRequestCheck => ({
-    name: "PR validation",
+  const BUILD_TYPE = "0609b952-1397-4640-95ec-e00a01b2c241";
+  const evaluation = (status: string) => ({
     status,
-    description: null,
-    url: null,
-    required: true,
-  });
-  const readFailure = new AzureDevOpsPullRequestCli.AzureDevOpsPullRequestReadError({
-    command: "az",
-    cwd: "/w",
-    operation: "listPolicyChecks",
-    cause: "unavailable",
+    context: { buildId: 1 },
+    configuration: {
+      url: "https://dev.azure.com/acme/proj/_apis/policy/configurations/54",
+      isBlocking: true,
+      type: { id: BUILD_TYPE, displayName: "Build" },
+      settings: { displayName: "PR validation" },
+    },
   });
 
   const provide = (
-    listPolicyChecks: AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli["Service"]["listPolicyChecks"],
-    pullRequest = PULL_REQUEST,
+    onPolicy: (
+      proc: SourceControlHost.SourceControlProcessInput,
+    ) => Effect.Effect<SourceControlHost.SourceControlProcessOutput, VcsProcessExitError>,
   ) =>
     make.pipe(
       Effect.provide(
-        Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-          getPullRequest: () => Effect.succeed(pullRequest),
-          listIterations: () => Effect.succeed([ITERATION]),
-          listIterationChanges: () => Effect.succeed({ changes: [], truncated: false }),
-          listPolicyChecks,
-          listLabels: () => Effect.succeed([]),
+        makeAzLayer((proc) => {
+          if (proc.args[0] === "repos" && proc.args[2] === "show") {
+            return jsonOutput(PULL_REQUEST_JSON);
+          }
+          if (proc.args[0] === "repos" && proc.args[2] === "policy") return onPolicy(proc);
+          const resource = flagValue(proc.args, "--resource");
+          if (resource === "pullRequestIterations") return jsonOutput(iterationResponse);
+          if (resource === "pullRequestIterationChanges") return jsonOutput({ changeEntries: [] });
+          return jsonOutput({ value: [] });
         }),
       ),
     );
 
   it.effect("keeps the detail readable when the policies are not", () =>
     Effect.gen(function* () {
-      const provider = yield* provide(() => Effect.fail(readFailure));
+      const provider = yield* provide((proc) => exitFailure(proc, "unavailable"));
       const detail = yield* provider.getChangeRequest(REPOSITORY);
       expect(detail.checks).toEqual([]);
     }),
   );
 
-  it.effect.each([{ statuses: ["pending", "failure"], expected: "failing" }] as const)(
-    "summarizes $statuses as $expected",
-    ({ statuses, expected }) =>
-      Effect.gen(function* () {
-        const provider = yield* provide(() => Effect.succeed(statuses.map(check)));
-        const summary = yield* provider.getChangeRequestSummary!(REPOSITORY);
-        expect(summary.checksState).toBe(expected);
-      }),
+  it.effect("summarizes pending and failure checks as failing", () =>
+    Effect.gen(function* () {
+      const provider = yield* provide(() =>
+        jsonOutput([evaluation("running"), evaluation("rejected")]),
+      );
+      const summary = yield* provider.getChangeRequestSummary!(REPOSITORY);
+      expect(summary.checksState).toBe("failing");
+    }),
   );
 });
 
@@ -230,22 +333,29 @@ describe("getDiff reads", () => {
 
       const provider = yield* make.pipe(
         Effect.provide(
-          Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-            ...NO_BLOBS,
-            getPullRequest: () => Effect.succeed(PULL_REQUEST),
-            listIterations: () => Effect.succeed([ITERATION]),
-            listIterationChanges: () =>
-              Effect.succeed({ changes: paths.map((path) => change(path)), truncated: false }),
-            readItemContent: () =>
-              Effect.gen(function* () {
-                inFlight += 1;
-                peakInFlight = Math.max(peakInFlight, inFlight);
-                // Yield like a subprocess to exercise concurrency.
-                yield* Effect.yieldNow;
-                yield* Effect.yieldNow;
-                inFlight -= 1;
-                return { contents: side("new", 2, 4), isBinary: false };
-              }),
+          makeAzLayer((proc) => {
+            if (proc.args[0] === "repos" && proc.args[2] === "show") {
+              return jsonOutput(PULL_REQUEST_JSON);
+            }
+            const resource = flagValue(proc.args, "--resource");
+            if (resource === "pullRequestIterations") return jsonOutput(iterationResponse);
+            if (resource === "pullRequestIterationChanges") {
+              return jsonOutput({ changeEntries: paths.map((path) => makeChangeEntry(path)) });
+            }
+            return Effect.gen(function* () {
+              inFlight += 1;
+              peakInFlight = Math.max(peakInFlight, inFlight);
+              // Yield like a subprocess to exercise concurrency.
+              yield* Effect.yieldNow;
+              yield* Effect.yieldNow;
+              inFlight -= 1;
+              return output(
+                JSON.stringify({
+                  content: side("new", 2, 4),
+                  contentMetadata: { isBinary: false },
+                }),
+              );
+            });
           }),
         ),
       );
@@ -261,49 +371,70 @@ describe("getDiff reads", () => {
 
   it.effect("reads a slice's files in one blob batch, and per file only what it missed", () =>
     Effect.gen(function* () {
+      const id = (digit: string) => digit.repeat(40);
+      const aOld = id("1");
+      const aNew = id("2");
+      const bOld = id("3");
+      const bNew = id("4");
+      const cOld = id("5");
+      const cNew = id("6");
+      const goneOld = id("7");
+      const addedNew = id("8");
       const paths = ["a.ts", "b.ts", "c.ts", "gone.ts", "added.ts"];
-      const changes = [
-        ...["a.ts", "b.ts", "c.ts"].map((path) => ({
-          ...change(path),
-          objectId: `${path.toUpperCase()}-NEW`,
-          originalObjectId: `${path.toUpperCase()}-OLD`,
-        })),
-        { ...change("gone.ts", "deleted"), objectId: null, originalObjectId: "GONE-OLD" },
-        { ...change("added.ts", "new"), objectId: "ADDED-NEW", originalObjectId: null },
+      const changeEntries = [
+        makeChangeEntry("a.ts", { objectId: aNew, originalObjectId: aOld }),
+        makeChangeEntry("b.ts", { objectId: bNew, originalObjectId: bOld }),
+        makeChangeEntry("c.ts", { objectId: cNew, originalObjectId: cOld }),
+        makeChangeEntry("gone.ts", {
+          changeType: "delete",
+          objectId: null,
+          originalObjectId: goneOld,
+        }),
+        makeChangeEntry("added.ts", {
+          changeType: "add",
+          objectId: addedNew,
+          originalObjectId: null,
+        }),
       ];
+      const newIds = new Set([aNew, bNew, cNew, addedNew]);
       const batches: ReadonlyArray<string>[] = [];
       const reads: string[] = [];
 
       const provider = yield* make.pipe(
         Effect.provide(
-          Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-            getPullRequest: () => Effect.succeed(PULL_REQUEST),
-            listIterations: () => Effect.succeed([ITERATION]),
-            listIterationChanges: () => Effect.succeed({ changes, truncated: false }),
-            readBlobs: (input) =>
-              Effect.sync(() => {
-                batches.push(input.objectIds);
-                // Azure left one side of b.ts out, as it does for a file only it can decode.
-                return new Map(
-                  input.objectIds
-                    .filter((id) => id !== "B.TS-OLD")
-                    .map((id) => [
-                      id.toLowerCase(),
-                      {
-                        contents: side(id.endsWith("NEW") ? "new" : "old", 2, 4),
-                        isBinary: false,
-                      },
-                    ]),
-                );
-              }),
-            readItemContent: (item) =>
-              Effect.sync(() => {
-                reads.push(`${item.commit}:${item.path}`);
-                return {
-                  contents: side(item.commit === ITERATION.headCommit ? "new" : "old", 2, 4),
-                  isBinary: false,
-                };
-              }),
+          makeAzLayer((proc) => {
+            if (proc.args[0] === "repos" && proc.args[2] === "show") {
+              return jsonOutput(PULL_REQUEST_JSON);
+            }
+            const resource = flagValue(proc.args, "--resource");
+            if (resource === "pullRequestIterations") return jsonOutput(iterationResponse);
+            if (resource === "pullRequestIterationChanges") return jsonOutput({ changeEntries });
+            if (resource === "blobs") {
+              const ids = JSON.parse(
+                NodeFS.readFileSync(flagValue(proc.args, "--in-file")!, "utf8"),
+              ) as string[];
+              batches.push(ids);
+              // Azure left one side of b.ts out, as it does for a file only it can decode.
+              NodeFS.writeFileSync(
+                flagValue(proc.args, "--out-file")!,
+                storedZip(
+                  ids
+                    .filter((blobId) => blobId !== bOld)
+                    .map((blobId) => ({
+                      name: blobId.toLowerCase(),
+                      data: side(newIds.has(blobId) ? "new" : "old", 2, 4),
+                    })),
+                ),
+              );
+              return Effect.succeed(output(""));
+            }
+            const path = (queryParam(proc.args, "path") ?? "").replace(/^\//u, "");
+            const commit = queryParam(proc.args, "versionDescriptor.version");
+            reads.push(`${commit}:${path}`);
+            return jsonOutput({
+              content: side(commit === ITERATION.headCommit ? "new" : "old", 2, 4),
+              contentMetadata: { isBinary: false },
+            });
           }),
         ),
       );
@@ -317,18 +448,7 @@ describe("getDiff reads", () => {
 
       expect(patchedPaths(slice.patch)).toEqual(paths);
       expect(slice.patch.match(/^@@ /gmu)).toHaveLength(paths.length);
-      expect(batches).toEqual([
-        [
-          "A.TS-OLD",
-          "A.TS-NEW",
-          "B.TS-OLD",
-          "B.TS-NEW",
-          "C.TS-OLD",
-          "C.TS-NEW",
-          "GONE-OLD",
-          "ADDED-NEW",
-        ],
-      ]);
+      expect(batches).toEqual([[aOld, aNew, bOld, bNew, cOld, cNew, goneOld, addedNew]]);
       expect(reads.toSorted()).toEqual(["base:b.ts", "head:b.ts"]);
     }),
   );
@@ -341,20 +461,24 @@ describe("getDiff reads", () => {
 
       const provider = yield* make.pipe(
         Effect.provide(
-          Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({
-            ...NO_BLOBS,
-            getPullRequest: () => Effect.succeed(PULL_REQUEST),
-            listIterations: () => Effect.sync(() => ((iterationReads += 1), [ITERATION])),
-            listIterationChanges: () =>
-              Effect.sync(() => {
-                changeReads += 1;
-                return { changes: paths.map((path) => change(path)), truncated: false };
-              }),
-            readItemContent: (item) =>
-              Effect.succeed({
-                contents: side(item.commit === ITERATION.headCommit ? "new" : "old", 100, 900),
-                isBinary: false,
-              }),
+          makeAzLayer((proc) => {
+            if (proc.args[0] === "repos" && proc.args[2] === "show") {
+              return jsonOutput(PULL_REQUEST_JSON);
+            }
+            const resource = flagValue(proc.args, "--resource");
+            if (resource === "pullRequestIterations") {
+              iterationReads += 1;
+              return jsonOutput(iterationResponse);
+            }
+            if (resource === "pullRequestIterationChanges") {
+              changeReads += 1;
+              return jsonOutput({ changeEntries: paths.map((path) => makeChangeEntry(path)) });
+            }
+            const commit = queryParam(proc.args, "versionDescriptor.version");
+            return jsonOutput({
+              content: side(commit === ITERATION.headCommit ? "new" : "old", 100, 900),
+              contentMetadata: { isBinary: false },
+            });
           }),
         ),
       );

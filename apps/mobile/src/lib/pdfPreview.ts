@@ -1,4 +1,4 @@
-import { downloadAttachmentForPreview } from "./attachmentDownload";
+import { downloadAttachmentForPreview, FileResponseMismatchError } from "./attachmentDownload";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 
@@ -28,13 +28,32 @@ export function pdfLinkUrl(href: string, sourceUri: string): string | null {
 export async function preparePdfPreview(uri: string, signal: AbortSignal) {
   if (signal.aborted) return null;
   const source = uri.split("#", 1)[0]!;
-  const cached = /^(file|content):/.test(source)
-    ? { uri: source, dispose: () => {} }
-    : await downloadAttachmentForPreview({
-        url: source,
-        attachment: { name: "preview.pdf", mimeType: "application/pdf" },
-        signal,
-      });
+  let cached: { readonly uri: string; readonly dispose: () => void } | null;
+  if (source.startsWith("file:")) {
+    cached = { uri: source, dispose: () => {} };
+  } else if (source.startsWith("content:")) {
+    // Non-seekable Android content providers can fail random-access reads in react-native-pdf-jsi; copy to cache first.
+    const { File, Paths } = await import("expo-file-system");
+    const destination = new File(
+      Paths.cache,
+      `pdf-preview-${Date.now()}-${Math.random().toString(36).slice(2)}.pdf`,
+    );
+    new File(source).copy(destination);
+    cached = {
+      uri: destination.uri,
+      dispose: () => {
+        try {
+          destination.delete();
+        } catch {}
+      },
+    };
+  } else {
+    cached = await downloadAttachmentForPreview({
+      url: source,
+      attachment: { name: "preview.pdf", mimeType: "application/pdf" },
+      signal,
+    });
+  }
   if (cached === null) return null;
   try {
     const { File, FileMode } = await import("expo-file-system");
@@ -42,9 +61,9 @@ export async function preparePdfPreview(uri: string, signal: AbortSignal) {
     try {
       const header = await handle.readBytes(5);
       if (String.fromCharCode(...header) !== "%PDF-") {
-        throw new Error(
-          m(msg("The server did not return a PDF. Check the connection and try again.")),
-        );
+        throw new FileResponseMismatchError({
+          message: m(msg("The server did not return a PDF. Check the connection and try again.")),
+        });
       }
     } finally {
       handle.close();

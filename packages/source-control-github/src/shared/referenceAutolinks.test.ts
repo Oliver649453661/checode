@@ -23,10 +23,12 @@ describe("gitHubReferenceAutolinks", () => {
     ]);
   });
 
-  it("leaves URLs, escapes, emails, words and plain numbers alone", () => {
-    expect(linked("https://example.com/#123 user@example.com \\#123 1234567 issue#x a#1b")).toEqual(
-      [],
-    );
+  it("leaves URLs, escapes, emails, decorators, package scopes, words and plain numbers alone", () => {
+    expect(
+      linked(
+        String.raw`https://example.com/#123 user@example.com renovate[bot]@users.noreply.github.com @pytest.mark.skip @angular/* \#123 1234567 issue#x a#1b`,
+      ),
+    ).toEqual([]);
   });
 
   it("scans long runs of periods and dashes in linear time", () => {

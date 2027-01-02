@@ -135,7 +135,7 @@ const ProjectCloneTool = Tool.make("che_project_clone", {
 const ThreadLaunchTool = Tool.make("che_thread_launch", {
   ...shared,
   description:
-    "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `che_thread_read` or `che_thread_wait`. Mention it with its `link`.",
+    "Top-level thread. Inherits project, model and modes. Outside threads pass `projectId` or `scratch`. Reuse `clientRequestId` for retries or `che_thread_list`. Follow via `che_thread_read` or `che_thread_wait`. Cite `link`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -143,6 +143,11 @@ const ThreadLaunchTool = Tool.make("che_thread_launch", {
       Schema.Boolean.annotate({
         description:
           "No project: a new Scratch folder. Not with `projectId` or `workspaceStrategy`.",
+      }),
+    ),
+    reviewPullRequest: Schema.optional(
+      Schema.String.annotate({
+        description: "PR URL. Review settles on merge.",
       }),
     ),
     title: TrimmedNonEmptyString,
@@ -214,6 +219,7 @@ const ThreadImportTool = Tool.make("che_thread_import", {
     ThreadImportService.ThreadImportService,
     ProviderRegistry.ProviderRegistry,
     HandoffImport.HandoffImport,
+    ManagedProjectFolders.ManagedProjectFolders,
     GitVcsDriver.GitVcsDriver,
     FileSystem.FileSystem,
   ],

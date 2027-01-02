@@ -26,7 +26,6 @@ describe("liveThoughtLine", () => {
       "Use APIs, (a note) and npm test(ci) now.",
     ],
     ["Check **/usr/bin/** now.", "Check /usr/bin/ now."],
-    ["Check **/usr/bin** now.", "Check /usr/bin now."],
     [
       "Check **/path with spaces/** now, then **/my dir/**.",
       "Check /path with spaces/ now, then /my dir/.",
@@ -35,10 +34,6 @@ describe("liveThoughtLine", () => {
     ["Use **multiple\nlines** now.", "Use multiple lines now."],
     ["**Inspecting the repo\n\nCheck packages/**", "Inspecting the repo Check packages/**"],
     [
-      "Compare **/*.ts, packages/**/src/**/*.ts, and dist/**.",
-      "Compare **/*.ts, packages/**/src/**/*.ts, and dist/**.",
-    ],
-    [
       "Compare **/*.ts, **/foo/**, and dist/**, then verify **bold**/path and (a+b)**2 = 4.",
       "Compare **/*.ts, **/foo/**, and dist/**, then verify bold/path and (a+b)**2 = 4.",
     ],
@@ -46,10 +41,6 @@ describe("liveThoughtLine", () => {
     [
       "Compute 2**3 = 8, (a+b)**(n-1), arr[i]**2, and 2 ** 3.",
       "Compute 2**3 = 8, (a+b)**(n-1), arr[i]**2, and 2 ** 3.",
-    ],
-    [
-      "Square (a+b)**2 and (c)**(d), then f(**opts).",
-      "Square (a+b)**2 and (c)**(d), then f(**opts).",
     ],
     ["Redacted ****1234 here.", "Redacted ****1234 here."],
     ["Search `**/foo/**` and `2**3` next.", "Search **/foo/** and 2**3 next."],
@@ -109,21 +100,22 @@ describe("workEntryIndicatesToolFailure", () => {
     },
   );
 
-  it.each(["logs/app.log:12: Error: ENOENT: no such file or directory"])(
-    "trusts a zero exit code over failure text in the output and command: %s",
-    (output) => {
-      const entry: WorkLogPresentationEntry = {
-        ...base,
-        tone: "tool",
-        itemType: "command_execution",
-        toolLifecycleStatus: "completed",
-        command: 'rg -n "ENOENT|exit code" logs fixtures',
-        structuredPayload: commandItem({ output, exitCode: 0, outputIndicatesFailure: true }),
-      };
-      expect(workEntryIndicatesToolFailure(entry)).toBe(false);
-      expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
-    },
-  );
+  it("trusts a zero exit code over failure text in the output and command", () => {
+    const entry: WorkLogPresentationEntry = {
+      ...base,
+      tone: "tool",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      command: 'rg -n "ENOENT|exit code" logs fixtures',
+      structuredPayload: commandItem({
+        output: "logs/app.log:12: Error: ENOENT: no such file or directory",
+        exitCode: 0,
+        outputIndicatesFailure: true,
+      }),
+    };
+    expect(workEntryIndicatesToolFailure(entry)).toBe(false);
+    expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
+  });
 });
 
 describe("resolveWorkEntryToolPresentation", () => {

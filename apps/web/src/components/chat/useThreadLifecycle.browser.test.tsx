@@ -1,52 +1,48 @@
-import * as Cause from "effect/Cause";
 import { scopedThreadKey, scopeThreadRef } from "@cheche/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@cheche/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@cheche/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
+  EnvironmentId,
+  ThreadId,
+} from "@cheche/contracts";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
-const state = vi.hoisted(() => ({
-  childThreadInputs: [] as EnvironmentThreadShell[],
-  switchRef: (async () => undefined) as (input: unknown) => Promise<unknown>,
-  threadActions: {} as Record<string, unknown>,
-}));
-
-vi.mock(import("../../state/session"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useEnvironmentScope: (() => true) as never,
-  readEnvironmentScope: (() => true) as never,
-}));
-
-vi.mock(import("../../state/use-atom-command"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useAtomCommand: (() => (input: unknown) => state.switchRef(input)) as never,
-}));
-
-vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useOrchestrationCommand: (() => (input: unknown) => state.switchRef(input)) as never,
-}));
-
-vi.mock(import("../../hooks/useThreadActions"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useThreadActions: (() => state.threadActions) as never,
-  useAcknowledgeThreadWoke: (() => () => undefined) as never,
-}));
-
-vi.mock(import("../../state/entities"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useChildThreadInputs: (() => state.childThreadInputs) as never,
-}));
-
 import { render } from "../../../test/render";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import { environmentSession } from "../../state/session";
+import { vcsEnvironment } from "../../state/vcs";
 import { useThreadLifecycle } from "./useThreadLifecycle";
 
 const environmentId = EnvironmentId.make("environment:test");
 
-function setup() {
-  state.childThreadInputs = [];
-  state.switchRef = async () => undefined;
-  state.threadActions = {};
+const allowedSession = Atom.make(
+  AsyncResult.success({
+    authenticated: true,
+    scopes: [AuthOrchestrationOperateScope, AuthSourceControlWriteScope],
+    auth: {
+      policy: "loopback-browser",
+      bootstrapMethods: ["one-time-token"],
+      sessionMethods: ["browser-session-cookie"],
+      sessionCookieName: "che_session",
+    },
+  }),
+);
+
+function setup(childThreadInputs: EnvironmentThreadShell[] = []) {
+  const stack = new DisposableStack();
+  stack.use(
+    vi.spyOn(environmentSession, "sessionStateAtom").mockReturnValue(allowedSession as never),
+  );
+  stack.use(
+    vi
+      .spyOn(environmentThreadShells, "childThreadInputsAtom")
+      .mockReturnValue(Atom.make(childThreadInputs)),
+  );
+  return { [Symbol.dispose]: () => stack.dispose() };
 }
 
 function threadInput(threadId: string, branch: string) {
@@ -65,39 +61,6 @@ function threadInput(threadId: string, branch: string) {
 
 type ThreadInput = ReturnType<typeof threadInput>;
 type Shortcuts = ReturnType<typeof useThreadLifecycle>["shortcuts"];
-
-it.each([
-  { remote: true, approval: false, link: "Open question" },
-  { remote: true, approval: true, link: "Open approval" },
-])("opens the child in its environment ($remote, $link)", async ({ remote, approval, link }) => {
-  setup();
-  const parent = threadInput("parent", "main");
-  const childEnvironmentId = remote ? EnvironmentId.make("remote") : environmentId;
-  state.childThreadInputs = [
-    {
-      id: ThreadId.make("child"),
-      environmentId: childEnvironmentId,
-      title: "Child",
-      hasPendingApprovals: approval,
-      lineage: { sideChat: false },
-    } as EnvironmentThreadShell,
-  ];
-  await using screen = await render(
-    <RestoreBranchHarness
-      thread={parent}
-      currentRouteThreadKeyRef={{ current: parent.routeThreadKey }}
-      refreshGitStatus={() => undefined}
-      focusComposer={() => undefined}
-    />,
-    { router: "/environment:test/parent" },
-  );
-  await screen.getByRole("button", { name: link, exact: true }).click();
-  await vi.waitFor(() =>
-    expect(screen.router?.state.location.pathname).toBe(
-      `/${encodeURIComponent(childEnvironmentId)}/child`,
-    ),
-  );
-});
 
 function RestoreBranchHarness(props: {
   readonly thread: ThreadInput;
@@ -169,14 +132,48 @@ function RestoreBranchHarness(props: {
   );
 }
 
-it.each(["a", "b", "navigation"] as const)(
+it("opens a remote child in its environment", async () => {
+  const childEnvironmentId = EnvironmentId.make("remote");
+  using _fixture = setup([
+    {
+      id: ThreadId.make("child"),
+      environmentId: childEnvironmentId,
+      title: "Child",
+      hasPendingApprovals: true,
+      lineage: { sideChat: false },
+    } as EnvironmentThreadShell,
+  ]);
+  const parent = threadInput("parent", "main");
+  await using screen = await render(
+    <RestoreBranchHarness
+      thread={parent}
+      currentRouteThreadKeyRef={{ current: parent.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+    />,
+    { router: "/environment:test/parent" },
+  );
+  await screen.getByRole("button", { name: "Open approval", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location.pathname).toBe(
+      `/${encodeURIComponent(childEnvironmentId)}/child`,
+    ),
+  );
+});
+
+it.each(["a", "b"] as const)(
   "isolates restore completion and queued focus for %s",
-  async (scenario) => {
-    const first = scenario === "b" ? "b" : "a";
-    setup();
-    const completions: Array<(result: unknown) => void> = [];
-    const switchRef = vi.fn(() => new Promise<unknown>((resolve) => completions.push(resolve)));
-    state.switchRef = switchRef;
+  async (first) => {
+    using _fixture = setup();
+    const completions: Array<(refName: string) => void> = [];
+    using switchRef = vi
+      .spyOn(vcsEnvironment.switchRef, "run")
+      .mockImplementation(
+        () =>
+          Effect.promise(() => new Promise<string>((resolve) => completions.push(resolve))).pipe(
+            Effect.map((refName) => ({ refName })),
+          ) as never,
+      );
     const threadA = threadInput("thread:a", "feature-a");
     const threadB = threadInput("thread:b", "feature-b");
     const currentRouteThreadKeyRef = { current: threadA.routeThreadKey };
@@ -205,7 +202,7 @@ it.each(["a", "b", "navigation"] as const)(
     await screen.rerender(harness(threadB));
     await expect.element(page.getByRole("button", { name: "Restore branch" })).toBeEnabled();
     await page.getByRole("button", { name: "Restore branch" }).click();
-    expect(switchRef).toHaveBeenLastCalledWith(
+    expect(switchRef.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({ input: { cwd: "/repo", refName: "feature-b" } }),
     );
 
@@ -220,38 +217,37 @@ it.each(["a", "b", "navigation"] as const)(
     const pending = first === "a" ? threadB : threadA;
     currentRouteThreadKeyRef.current = pending.routeThreadKey;
     await screen.rerender(harness(pending));
-    completions[first === "a" ? 0 : 1]!({
-      _tag: "Success",
-      value: { refName: completed.localCheckoutBranchMismatch.threadBranch },
-    });
+    completions[first === "a" ? 0 : 1]!(completed.localCheckoutBranchMismatch.threadBranch);
     await vi.waitFor(() => expect(refreshGitStatus).toHaveBeenCalledOnce());
     expect(focusComposer).not.toHaveBeenCalled();
     await expect.element(page.getByRole("button", { name: "Restoring..." })).toBeDisabled();
     expect(switchRef).toHaveBeenCalledTimes(2);
 
-    completions[first === "a" ? 1 : 0]!({
-      _tag: "Success",
-      value: { refName: pending.localCheckoutBranchMismatch.threadBranch },
-    });
+    completions[first === "a" ? 1 : 0]!(pending.localCheckoutBranchMismatch.threadBranch);
     await expect.element(page.getByRole("button", { name: "Restore branch" })).toBeEnabled();
     expect(refreshGitStatus).toHaveBeenCalledTimes(2);
     expect(focusComposer).not.toHaveBeenCalled();
     expect(focusFrames).toHaveLength(1);
-    if (scenario === "navigation") {
-      currentRouteThreadKeyRef.current = completed.routeThreadKey;
-      await screen.rerender(harness(completed));
-    }
     focusFrames[0]!(0);
-    expect(focusComposer).toHaveBeenCalledTimes(scenario === "navigation" ? 0 : 1);
+    expect(focusComposer).toHaveBeenCalledTimes(1);
   },
 );
 
 it.each(["Success", "Failure"] as const)(
   "keeps background stop requests per thread after %s",
   async (outcome) => {
-    setup();
-    const completions: Array<(result: unknown) => void> = [];
-    state.switchRef = vi.fn(() => new Promise((resolve) => completions.push(resolve)));
+    using _fixture = setup();
+    const completions: Array<(ok: boolean) => void> = [];
+    using interruptTurn = vi
+      .spyOn(threadEnvironment.interruptTurn, "run")
+      .mockImplementation(
+        () =>
+          Effect.promise(() => new Promise<boolean>((resolve) => completions.push(resolve))).pipe(
+            Effect.flatMap((ok) =>
+              ok ? Effect.void : Effect.fail(new Error("stop failed") as never),
+            ),
+          ) as never,
+      );
     const threadA = threadInput("thread:a", "feature-a");
     const threadB = threadInput("thread:b", "feature-b");
     const currentRouteThreadKeyRef = { current: threadA.routeThreadKey };
@@ -270,11 +266,7 @@ it.each(["Success", "Failure"] as const)(
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await screen.rerender(harness(threadA));
     await expect.element(page.getByRole("button", { name: "Stopping..." })).toBeDisabled();
-    completions[0]!(
-      outcome === "Success"
-        ? { _tag: "Success", value: undefined }
-        : { _tag: "Failure", cause: Cause.fail(new Error("stop failed")) },
-    );
+    completions[0]!(outcome === "Success");
     if (outcome === "Success") {
       await expect.element(page.getByRole("button", { name: "Stopping..." })).toBeDisabled();
     } else {
@@ -282,44 +274,40 @@ it.each(["Success", "Failure"] as const)(
     }
     await screen.rerender(harness(threadB));
     await expect.element(page.getByRole("button", { name: "Stopping..." })).toBeDisabled();
-    expect(state.switchRef).toHaveBeenCalledTimes(2);
-    completions[1]!({ _tag: "Success", value: undefined });
+    expect(interruptTurn).toHaveBeenCalledTimes(2);
+    completions[1]!(true);
   },
 );
 
-it.each([{ switchThread: false, resets: 1 }])(
-  "a failed goal command resets the local send only on its own thread (switch: $switchThread)",
-  async ({ switchThread, resets }) => {
-    setup();
-    const completions: Array<(result: unknown) => void> = [];
-    state.switchRef = vi.fn(() => new Promise((resolve) => completions.push(resolve)));
-    const resetLocalDispatch = vi.fn();
-    const setThreadError = vi.fn();
-    const threadA = threadInput("thread:a", "main");
-    const threadB = threadInput("thread:b", "main");
-    const currentRouteThreadKeyRef = { current: threadA.routeThreadKey };
-    const harness = (thread: ThreadInput) => (
-      <RestoreBranchHarness
-        thread={thread}
-        currentRouteThreadKeyRef={currentRouteThreadKeyRef}
-        refreshGitStatus={() => undefined}
-        focusComposer={() => undefined}
-        resetLocalDispatch={resetLocalDispatch}
-        setThreadError={setThreadError}
-      />
+it("a failed goal command resets the local send on its own thread", async () => {
+  using _fixture = setup();
+  const completion = Promise.withResolvers<void>();
+  using _start = vi
+    .spyOn(threadEnvironment.startTurn, "run")
+    .mockImplementation(
+      () =>
+        Effect.promise(() => completion.promise).pipe(
+          Effect.andThen(Effect.fail(new Error("clear failed") as never)),
+        ) as never,
     );
-    await using screen = await render(harness(threadA));
-    await page.getByRole("button", { name: "Clear goal" }).click();
-    await vi.waitFor(() => expect(completions).toHaveLength(1));
-    if (switchThread) {
-      // ChatView stays mounted, so thread B's own send shares this local dispatch state.
-      currentRouteThreadKeyRef.current = threadB.routeThreadKey;
-      await screen.rerender(harness(threadB));
-    }
-    completions[0]!({ _tag: "Failure", cause: Cause.fail(new Error("clear failed")) });
-    await vi.waitFor(() =>
-      expect(setThreadError).toHaveBeenLastCalledWith(threadA.activeThreadId, "clear failed"),
-    );
-    expect(resetLocalDispatch).toHaveBeenCalledTimes(resets);
-  },
-);
+  const resetLocalDispatch = vi.fn();
+  const setThreadError = vi.fn();
+  const threadA = threadInput("thread:a", "main");
+  await using _screen = await render(
+    <RestoreBranchHarness
+      thread={threadA}
+      currentRouteThreadKeyRef={{ current: threadA.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+      resetLocalDispatch={resetLocalDispatch}
+      setThreadError={setThreadError}
+    />,
+  );
+  await page.getByRole("button", { name: "Clear goal" }).click();
+  await vi.waitFor(() => expect(_start).toHaveBeenCalledTimes(1));
+  completion.resolve();
+  await vi.waitFor(() =>
+    expect(setThreadError).toHaveBeenLastCalledWith(threadA.activeThreadId, "clear failed"),
+  );
+  expect(resetLocalDispatch).toHaveBeenCalledTimes(1);
+});

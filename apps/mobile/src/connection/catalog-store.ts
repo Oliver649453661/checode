@@ -15,7 +15,7 @@ import { m } from "../i18n/messages";
 import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 import { migrateLegacyConnectionCatalog } from "./migration";
 
-export const CONNECTION_CATALOG_KEY = "checode.connection-catalog.v1";
+export const CONNECTION_CATALOG_KEY = MobileSecureStorage.CONNECTION_CATALOG_KEY;
 export const LEGACY_CONNECTIONS_KEY = "checode.connections";
 
 const CATALOG_ERROR_MESSAGES = {
@@ -33,10 +33,18 @@ const CATALOG_ERROR_MESSAGES = {
     msg`Could not migrate the local connection catalog: ${{ cause }}`,
 };
 
+function safeCatalogCause(operation: keyof typeof CATALOG_ERROR_MESSAGES, cause: unknown): string {
+  // Never interpolate raw Schema parse trees for catalog payloads, which can quote credentials.
+  if (operation === "decode" || operation === "encode") {
+    return cause instanceof Error ? cause.name : "SchemaError";
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 function catalogError(operation: keyof typeof CATALOG_ERROR_MESSAGES, cause: unknown) {
   return new ConnectionTransientError({
     reason: "remote-unavailable",
-    detail: m(CATALOG_ERROR_MESSAGES[operation]({ cause: String(cause) })),
+    detail: m(CATALOG_ERROR_MESSAGES[operation]({ cause: safeCatalogCause(operation, cause) })),
   });
 }
 

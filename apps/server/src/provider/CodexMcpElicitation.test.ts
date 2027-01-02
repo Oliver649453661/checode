@@ -12,10 +12,7 @@ describe("Codex MCP elicitation approvals", () => {
     serverName: "computer-use",
     threadId: "provider-thread-1",
     turnId: "turn-1",
-    _meta: {
-      app_name: "Safari",
-      persist: ["session", "always"],
-    },
+    _meta: { app_name: "Safari", persist: ["session", "always"] },
     requestedSchema: {
       type: "object",
       properties: {
@@ -45,23 +42,17 @@ describe("Codex MCP elicitation approvals", () => {
     });
   });
 
-  it("returns the accepted form option to Codex", () => {
+  // regression: #8058 show Codex app access approval prompts
+  it("maps once, session, and persistent approval decisions onto MCP responses", () => {
     NodeAssert.deepStrictEqual(toMcpElicitationResponse(request, "accept"), {
       action: "accept",
       content: { approval: "once" },
     });
-  });
-
-  it("returns session-scoped approval in the MCP response", () => {
     NodeAssert.deepStrictEqual(toMcpElicitationResponse(request, "acceptForSession"), {
       action: "accept",
       _meta: { persist: "session" },
       content: { approval: "session" },
     });
-  });
-
-  // regression: #8058 show Codex app access approval prompts
-  it("returns persistent approval in the MCP response", () => {
     NodeAssert.deepStrictEqual(toMcpElicitationResponse(request, "acceptAlways"), {
       action: "accept",
       _meta: { persist: "always" },
@@ -69,35 +60,22 @@ describe("Codex MCP elicitation approvals", () => {
     });
   });
 
-  it("declines required form fields that an approval prompt cannot collect", () => {
-    const inputRequest = {
-      ...request,
-      requestedSchema: {
-        type: "object",
-        properties: {
-          email: { type: "string", format: "email" },
+  it("cancels required form fields it cannot collect and URL elicitations it cannot open", () => {
+    NodeAssert.deepStrictEqual(
+      toMcpElicitationResponse(
+        {
+          ...request,
+          requestedSchema: {
+            type: "object",
+            properties: { email: { type: "string", format: "email" } },
+            required: ["email"],
+          },
         },
-        required: ["email"],
-      },
-    } satisfies EffectCodexSchema.McpServerElicitationRequestParams;
-
-    NodeAssert.deepStrictEqual(toMcpElicitationResponse(inputRequest, "accept"), {
-      action: "cancel",
-    });
-  });
-
-  it("does not approve URL elicitations without opening their requested URL", () => {
-    const urlRequest = {
-      mode: "url",
-      message: "Finish signing in to continue.",
-      serverName: "computer-use",
-      threadId: "provider-thread-1",
-      turnId: "turn-1",
-      elicitationId: "sign-in-1",
-      url: "https://example.com/authorize",
-    } satisfies EffectCodexSchema.McpServerElicitationRequestParams;
-
-    NodeAssert.deepStrictEqual(toMcpElicitationResponse(urlRequest, "accept"), {
+        "accept",
+      ),
+      { action: "cancel" },
+    );
+    NodeAssert.deepStrictEqual(toMcpElicitationResponse({ mode: "url" }, "accept"), {
       action: "cancel",
     });
   });

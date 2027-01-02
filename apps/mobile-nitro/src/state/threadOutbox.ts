@@ -32,7 +32,11 @@ import { msg } from "gt-i18n";
 
 import { m as mNow } from "../i18n/messages.ts";
 import { chePlatform } from "../platform/native.ts";
-import { discardAttachmentFiles, uploadAttachmentsForSend } from "./composerAttachments.ts";
+import {
+  discardAttachmentFiles,
+  unsentAttachmentsAtom,
+  uploadAttachmentsForSend,
+} from "./composerAttachments.ts";
 import { environmentShell } from "./environments.ts";
 import { alert } from "../ui/uikit.ts";
 import { appAtomRegistry } from "./registry.ts";
@@ -143,16 +147,19 @@ export function readEnvironmentReady(environmentId: EnvironmentId): boolean {
   return appAtomRegistry.get(environmentReadyAtom(environmentId));
 }
 
+/** The chats whose message and uploads may go out: neither refused nor held. */
+const sendableChatsAtom = Atom.make((get) => {
+  const held = get(heldAtom);
+  return get(threadOutboxAtom).filter(
+    (chat) => chat.failure === undefined && held[chat.messageId] !== true,
+  );
+});
+
 /** The chats the outbox is sending now; the list shows them as launching threads. */
 export const launchingChatsAtom = Atom.make((get) => {
   const retrying = get(retryingAtom);
-  const held = get(heldAtom);
-  return get(threadOutboxAtom).filter(
-    (chat) =>
-      chat.failure === undefined &&
-      retrying[chat.messageId] !== true &&
-      held[chat.messageId] !== true &&
-      get(environmentReadyAtom(chat.environmentId)),
+  return get(sendableChatsAtom).filter(
+    (chat) => retrying[chat.messageId] !== true && get(environmentReadyAtom(chat.environmentId)),
   );
 }).pipe(Atom.withLabel("nitro:thread-outbox:sending"));
 
@@ -214,10 +221,30 @@ function publishOutbox(chats: ReadonlyArray<QueuedNewChat>) {
 
 function setOutbox(chats: ReadonlyArray<QueuedNewChat>): Promise<void> {
   publishOutbox(chats);
-  writes = writes
-    .catch(() => undefined)
-    .then(() => chePlatform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats })));
-  return writes;
+  const write = writes.then(() =>
+    chePlatform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats: readOutbox() })),
+  );
+  writes = write.catch(() => undefined);
+  return write;
+}
+
+/** Persists `chat` before publishing so a failed disk write never leaves it live or draining. */
+function enqueueOutbox(chat: QueuedNewChat): Promise<{ readonly queued: boolean }> {
+  const write = writes.then(async () => {
+    const next = [...readOutbox(), chat];
+    await chePlatform().writeCacheFile(OUTBOX_FILE, encodeFile({ chats: next }));
+    const queued = !readEnvironmentReady(chat.environmentId);
+    const latest = readOutbox();
+    publishOutbox(
+      latest.some((entry) => entry.messageId === chat.messageId) ? latest : [...latest, chat],
+    );
+    return { queued };
+  });
+  writes = write.then(
+    () => undefined,
+    () => undefined,
+  );
+  return write;
 }
 
 const readOutbox = () => appAtomRegistry.get(threadOutboxAtom);
@@ -232,7 +259,21 @@ function replaceChat(messageId: MessageId, change: (chat: QueuedNewChat) => Queu
 }
 
 const attempts = new Map<MessageId, number>();
+const retryTimers = new Map<MessageId, ReturnType<typeof setTimeout>>();
 const inFlight = new Set<MessageId>();
+
+function clearRetryTimer(messageId: MessageId) {
+  const existing = retryTimers.get(messageId);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    retryTimers.delete(messageId);
+  }
+}
+
+function clearRetry(messageId: MessageId) {
+  clearRetryTimer(messageId);
+  toggle(retryingAtom, messageId, false);
+}
 
 /**
  * A delivered chat's first message, shown on its thread until the server's projection lists it,
@@ -285,6 +326,7 @@ function pruneDelivered() {
 
 function finish(chat: QueuedNewChat) {
   attempts.delete(chat.messageId);
+  clearRetry(chat.messageId);
   discardAttachmentFiles(chat.attachments);
   const { environmentId, threadId, messageId, text, createdAt, attachments } = chat;
   appAtomRegistry.set(deliveredChatsAtom, [
@@ -300,17 +342,45 @@ function finish(chat: QueuedNewChat) {
 }
 
 function scheduleRetry(chat: QueuedNewChat) {
+  clearRetryTimer(chat.messageId);
   const attempt = (attempts.get(chat.messageId) ?? 0) + 1;
   attempts.set(chat.messageId, attempt);
   toggle(retryingAtom, chat.messageId, true);
-  setTimeout(() => toggle(retryingAtom, chat.messageId, false), threadOutboxRetryDelayMs(attempt));
+  const timer = setTimeout(() => {
+    if (retryTimers.get(chat.messageId) !== timer) return;
+    retryTimers.delete(chat.messageId);
+    toggle(retryingAtom, chat.messageId, false);
+  }, threadOutboxRetryDelayMs(attempt));
+  retryTimers.set(chat.messageId, timer);
 }
 
 /** A refused chat stays listed as Unsent for Retry or Delete; the alert says why it stopped. */
 function fail(chat: QueuedNewChat, message: string) {
   attempts.delete(chat.messageId);
+  clearRetry(chat.messageId);
   alert(mNow(msg("Could not start thread")), message);
   return replaceChat(chat.messageId, (current) => ({ ...current, failure: message }));
+}
+
+const TRANSIENT_UPLOAD_MESSAGE =
+  /\((?:408|429|5\d\d)\)\.?$|\bHTTP (?:408|429|5\d\d)\b|\b(?:network|offline|timed? out|connection|fetch failed|ECONN\w*|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket)\b/i;
+
+function isTransientUploadFailure(
+  uploaded: {
+    readonly message: string;
+    readonly retryable?: boolean;
+    readonly cause?: unknown;
+  },
+  environmentId: EnvironmentId,
+): boolean {
+  if (!readEnvironmentReady(environmentId)) return true;
+  if (uploaded.retryable === true) return true;
+  if (uploaded.retryable === false) return false;
+  if (uploaded.cause !== undefined && shouldRetryThreadOutboxDelivery(uploaded.cause)) return true;
+  return (
+    shouldRetryThreadOutboxDelivery(uploaded.message) ||
+    TRANSIENT_UPLOAD_MESSAGE.test(uploaded.message)
+  );
 }
 
 const randomHex = (byteLength: number) =>
@@ -332,10 +402,16 @@ async function deliver(chat: QueuedNewChat) {
       await finish(chat);
       return;
     }
-    const uploaded = await uploadAttachmentsForSend(chat.environmentId, chat.attachments);
+    let uploaded: Awaited<ReturnType<typeof uploadAttachmentsForSend>>;
+    try {
+      uploaded = await uploadAttachmentsForSend(chat.environmentId, chat.attachments);
+    } catch (cause) {
+      await retryOrFail(chat, Cause.fail(cause), mNow(msg("An attachment could not upload.")));
+      return;
+    }
     if (uploaded._tag === "Failed") {
-      if (readEnvironmentReady(chat.environmentId)) await fail(chat, uploaded.message);
-      else scheduleRetry(chat);
+      if (isTransientUploadFailure(uploaded, chat.environmentId)) scheduleRetry(chat);
+      else await fail(chat, uploaded.message);
       return;
     }
     const workspace = await pullRequestWorkspace(chat);
@@ -462,43 +538,59 @@ function drain(sending: ReadonlyArray<QueuedNewChat>) {
   }
 }
 
-let started: Promise<void> | undefined;
+let started: Promise<boolean> | undefined;
 
-/** Reads the saved outbox and sends whatever can go. Call once at app start. */
-export function startThreadOutbox(): Promise<void> {
+/**
+ * Reads the saved outbox and sends whatever can go. Call once at app start. A failed read
+ * resolves false and is retried by the next send, so the saved file is never overwritten unread.
+ */
+export function startThreadOutbox(): Promise<boolean> {
   started ??= chePlatform()
     .readCacheFile(OUTBOX_FILE)
-    .catch(() => undefined)
-    .then((raw) => {
-      const saved = raw === undefined ? Option.none() : decodeFile(raw);
-      // One unreadable chat drops only itself.
-      const chats = Option.isSome(saved) ? saved.value.chats.filter(isQueuedNewChat) : [];
-      if (chats.length > 0) {
-        const outbox = readOutbox();
-        const ids = new Set(outbox.map((chat) => chat.messageId));
-        const restored = chats.filter((chat) => !ids.has(chat.messageId));
-        if (restored.length > 0) publishOutbox([...outbox, ...restored]);
-      }
-      appAtomRegistry.subscribe(launchingChatsAtom, drain, { immediate: true });
-    });
+    .then(
+      (raw) => {
+        const saved = raw === undefined ? Option.none() : decodeFile(raw);
+        // One unreadable chat drops only itself.
+        const chats = Option.isSome(saved) ? saved.value.chats.filter(isQueuedNewChat) : [];
+        if (chats.length > 0) {
+          const outbox = readOutbox();
+          const ids = new Set(outbox.map((chat) => chat.messageId));
+          const restored = chats.filter((chat) => !ids.has(chat.messageId));
+          if (restored.length > 0) publishOutbox([...outbox, ...restored]);
+        }
+        appAtomRegistry.subscribe(
+          sendableChatsAtom,
+          (chats) => appAtomRegistry.set(unsentAttachmentsAtom, chats),
+          { immediate: true },
+        );
+        appAtomRegistry.subscribe(launchingChatsAtom, drain, { immediate: true });
+        return true;
+      },
+      () => {
+        started = undefined;
+        return false;
+      },
+    );
   return started;
 }
 
 /**
  * Saves the chat and resolves once it is on disk, as apps/mobile's outbox does: the outbox sends
  * it from there, so the caller never waits on the server. `queued` when its environment is not
- * ready, so it lists as Unsent rather than starting now.
+ * ready, so it lists as Unsent rather than starting now. Null when the saved outbox could not be
+ * read: nothing was queued, so the caller keeps the draft.
  */
-export async function enqueueNewChat(chat: QueuedNewChat): Promise<{ readonly queued: boolean }> {
-  await startThreadOutbox();
-  const queued = !readEnvironmentReady(chat.environmentId);
-  await setOutbox([...readOutbox(), chat]);
-  return { queued };
+export async function enqueueNewChat(
+  chat: QueuedNewChat,
+): Promise<{ readonly queued: boolean } | null> {
+  if (!(await startThreadOutbox())) return null;
+  return enqueueOutbox(chat);
 }
 
 /** Sends a refused chat again. */
 export function retryQueuedChat(messageId: MessageId): Promise<void> {
   attempts.delete(messageId);
+  clearRetry(messageId);
   return replaceChat(messageId, ({ failure: _failure, ...chat }) => chat);
 }
 
@@ -514,6 +606,7 @@ export async function removeQueuedChat(messageId: MessageId): Promise<boolean> {
   const chat = readOutbox().find((entry) => entry.messageId === messageId);
   if (chat === undefined) return true;
   attempts.delete(messageId);
+  clearRetry(messageId);
   await replaceChat(messageId, () => null);
   discardAttachmentFiles(chat.attachments);
   return true;

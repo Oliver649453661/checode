@@ -5,7 +5,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import * as RpcSession from "../rpc/session.ts";
-import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
@@ -16,12 +16,23 @@ import {
   type PreparedConnection,
 } from "./model.ts";
 
+const ENVIRONMENT = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
+
+const bearerTarget = (connectionId: string) =>
+  new BearerConnectionTarget({ ...ENVIRONMENT, connectionId });
+
+const reply = (delay: number, answer: ConnectionDriver.RouteCheck = "answered") =>
+  Effect.sleep(delay).pipe(Effect.as(answer));
+const failure = (detail: string) =>
+  Effect.fail(new ConnectionTransientError({ reason: "transport", detail }));
+
+const fakeConnection = (target: BearerConnectionTarget) => ({
+  prepared: { target } as PreparedConnection,
+  session: {} as RpcSession.RpcSession,
+});
+
 const sshTarget = (connectionId: string) =>
-  new SshConnectionTarget({
-    environmentId: EnvironmentId.make("environment-1"),
-    label: "Test environment",
-    connectionId,
-  });
+  new SshConnectionTarget({ ...ENVIRONMENT, connectionId });
 
 const ENTRY: ConnectionCatalogEntry = {
   target: sshTarget("ssh-first"),
@@ -47,11 +58,7 @@ describe("ConnectionDriver", () => {
           ),
         (route) => {
           attempted.push(route.target.label);
-          return route.target === ENTRY.target
-            ? Effect.fail(refused)
-            : Effect.fail(
-                new ConnectionTransientError({ reason: "transport", detail: "Timed out." }),
-              );
+          return route.target === ENTRY.target ? Effect.fail(refused) : failure("Timed out.");
         },
       ).pipe(Effect.scoped, Effect.flip);
 
@@ -63,13 +70,9 @@ describe("ConnectionDriver", () => {
 
   it.effect("connects over a late-answering route without waiting for still-silent routes", () =>
     Effect.gen(function* () {
-      const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
-      const dead = new BearerConnectionTarget({ ...environment, connectionId: "dead-tailnet" });
-      const slow = new BearerConnectionTarget({ ...environment, connectionId: "slow-lan" });
-      const connection = {
-        prepared: { target: slow } as PreparedConnection,
-        session: {} as RpcSession.RpcSession,
-      };
+      const dead = bearerTarget("dead-tailnet");
+      const slow = bearerTarget("slow-lan");
+      const connection = fakeConnection(slow);
       let deadCheckInterrupted = false;
       const attempted: Array<string> = [];
 
@@ -82,15 +85,14 @@ describe("ConnectionDriver", () => {
         },
         (route) =>
           route.target === dead
-            ? Effect.sleep("2500 millis").pipe(
-                Effect.as<ConnectionDriver.RouteCheck>("silent"),
+            ? reply(2500, "silent").pipe(
                 Effect.onInterrupt(() =>
                   Effect.sync(() => {
                     deadCheckInterrupted = true;
                   }),
                 ),
               )
-            : Effect.sleep("600 millis").pipe(Effect.as<ConnectionDriver.RouteCheck>("answered")),
+            : reply(600),
         (route) => {
           attempted.push(route.target === dead ? "dead-tailnet" : "slow-lan");
           return Effect.succeed(connection);
@@ -115,24 +117,11 @@ describe("ConnectionDriver", () => {
     "uses $routeOrder order when preferred routes answer after the head start",
     ({ routeOrder, expected }) =>
       Effect.gen(function* () {
-        const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
-        const firstLate = new BearerConnectionTarget({
-          ...environment,
-          connectionId: "first-late",
-        });
-        const secondLate = new BearerConnectionTarget({
-          ...environment,
-          connectionId: "second-late",
-        });
-        const stillSilent = new BearerConnectionTarget({
-          ...environment,
-          connectionId: "still-silent",
-        });
-        const relay = new RelayConnectionTarget(environment);
-        const connection = {
-          prepared: { target: secondLate } as PreparedConnection,
-          session: {} as RpcSession.RpcSession,
-        };
+        const firstLate = bearerTarget("first-late");
+        const secondLate = bearerTarget("second-late");
+        const stillSilent = bearerTarget("still-silent");
+        const relay = new RelayConnectionTarget(ENVIRONMENT);
+        const connection = fakeConnection(secondLate);
         const attempted: Array<string> = [];
 
         const fiber = yield* ConnectionDriver.connectOverRoutes(
@@ -146,43 +135,19 @@ describe("ConnectionDriver", () => {
               { target: relay, profile: Option.none() },
             ],
           },
-          (route) => {
-            if (route.target === relay)
-              return Effect.succeed<ConnectionDriver.RouteCheck>("unchecked");
-            if (route.target === firstLate)
-              return Effect.sleep("600 millis").pipe(
-                Effect.as<ConnectionDriver.RouteCheck>("answered"),
-              );
-            if (route.target === secondLate)
-              return Effect.sleep("550 millis").pipe(
-                Effect.as<ConnectionDriver.RouteCheck>("answered"),
-              );
-            return Effect.sleep("2500 millis").pipe(
-              Effect.as<ConnectionDriver.RouteCheck>("silent"),
-            );
+          ({ target }) => {
+            if (target === relay) return Effect.succeed<ConnectionDriver.RouteCheck>("unchecked");
+            if (target === stillSilent) return reply(2500, "silent");
+            return reply(target === firstLate ? 600 : 550);
           },
-          (route) => {
-            if (route.target === relay) {
+          ({ target }) => {
+            if (target === relay) {
               attempted.push("relay");
-              return Effect.sleep("300 millis").pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new ConnectionTransientError({
-                      reason: "transport",
-                      detail: "Relay unavailable.",
-                    }),
-                  ),
-                ),
-              );
+              return Effect.delay(failure("Relay unavailable."), 300);
             }
-            if (route.target === firstLate) {
+            if (target === firstLate) {
               attempted.push("first-late");
-              return Effect.fail(
-                new ConnectionTransientError({
-                  reason: "transport",
-                  detail: "First route failed.",
-                }),
-              );
+              return failure("First route failed.");
             }
             attempted.push("second-late");
             return Effect.succeed(connection);
@@ -200,10 +165,46 @@ describe("ConnectionDriver", () => {
       }),
   );
 
+  it.effect.each([
+    { lanMs: 127, expected: "lan", ready: 127 },
+    { lanMs: 2500, expected: "tailnet", ready: 140 },
+  ])(
+    "gives a LAN answering after $lanMs ms one grace period on mobile",
+    ({ lanMs, expected, ready }) =>
+      Effect.gen(function* () {
+        const route = (connectionId: string, host: string) => ({
+          target: bearerTarget(connectionId),
+          profile: Option.some(
+            new BearerConnectionProfile({
+              ...ENVIRONMENT,
+              connectionId,
+              httpBaseUrl: "http://" + host,
+              wsBaseUrl: "ws://" + host,
+            }),
+          ),
+        });
+        const lan = route("lan", "192.168.0.2");
+        const vpn = route("tailnet", "computer.example.ts.net");
+        const fiber = yield* ConnectionDriver.connectOverRoutes(
+          { ...lan, enabled: true, alternateRoutes: [vpn] },
+          ({ target }) => reply(target === lan.target ? lanMs : 40),
+          ({ target }) =>
+            Effect.succeed(fakeConnection(target === lan.target ? lan.target : vpn.target)),
+          "mobile",
+        ).pipe(Effect.scoped, Effect.forkChild);
+        yield* TestClock.adjust(ready - 1);
+        expect(fiber.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust(1);
+        const exit = fiber.pollUnsafe();
+        expect(exit && Exit.isSuccess(exit) && exit.value.prepared.target).toEqual(
+          bearerTarget(expected),
+        );
+      }),
+  );
+
   describe("publish-only relay", () => {
-    const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
     const relay = {
-      target: new RelayConnectionTarget(environment),
+      target: new RelayConnectionTarget(ENVIRONMENT),
       profile: Option.none(),
       failure: new ConnectionBlockedError({
         reason: "permission",
@@ -213,7 +214,7 @@ describe("ConnectionDriver", () => {
       }),
     };
     const unreachable = {
-      target: new BearerConnectionTarget({ ...environment, connectionId: "unreachable" }),
+      target: bearerTarget("unreachable"),
       profile: Option.none(),
       failure: new ConnectionTransientError({
         reason: "transport",
@@ -257,11 +258,8 @@ describe("ConnectionDriver", () => {
 
     it.effect("still tries a later silent direct route after the first one fails", () =>
       Effect.gen(function* () {
-        const usable = new BearerConnectionTarget({ ...environment, connectionId: "usable" });
-        const connection = {
-          prepared: { target: usable } as PreparedConnection,
-          session: {} as RpcSession.RpcSession,
-        };
+        const usable = bearerTarget("usable");
+        const connection = fakeConnection(usable);
         const lease = yield* ConnectionDriver.connectOverRoutes(
           {
             target: unreachable.target,

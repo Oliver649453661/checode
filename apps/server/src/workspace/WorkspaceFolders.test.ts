@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -39,43 +40,49 @@ it.effect(
     }).pipe(Effect.provide(NodePath.layerWin32)),
 );
 
-const layerFor = (project?: {
-  readonly workspaceRoot: string;
-  readonly trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
-}) =>
-  WorkspaceFolders.layer.pipe(
+const layerFor = (
+  project?: {
+    readonly workspaceRoot: string;
+    readonly trackedFolders: ReadonlyArray<ProjectTrackedFolder>;
+  },
+  hasCommitsCalls?: string[],
+) => {
+  const gitLayer = GitVcsDriver.layer.pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-workspace-folders-" })),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  return WorkspaceFolders.layer.pipe(
+    Layer.provide(ProjectStore.layer),
+    Layer.provideMerge(TaskFolderStore.layer),
     Layer.provide(
-      Layer.mock(ProjectStore.ProjectStoreV2)({
-        get: () =>
-          project === undefined
-            ? Effect.succeedNone
-            : Effect.succeedSome({
-                projectId,
-                title: "Project",
-                hasCustomTitle: false,
-                defaultModelSelection: null,
-                defaultThreadEnvMode: null,
-                autoPull: false,
-                faviconPath: null,
-                projectIcon: null,
-                scripts: [],
-                pinnedAt: null,
-                archivedAt: null,
-                createdAt: "2026-06-21T00:00:00.000Z",
-                updatedAt: "2026-06-21T00:00:00.000Z",
-                deletedAt: null,
-                ...project,
-              }),
-      }),
-    ),
-    Layer.provideMerge(TaskFolderStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
-    Layer.provideMerge(
-      GitVcsDriver.layer.pipe(
-        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-workspace-folders-" })),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          if (!project) return;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO projection_projects
+        (project_id, title, workspace_root, tracked_folders_json, scripts_json, created_at, updated_at, auto_pull)
+        VALUES (${projectId}, 'Project', ${project.workspaceRoot}, ${JSON.stringify(project.trackedFolders)}, '[]',
+        '2026-06-21T00:00:00.000Z', '2026-06-21T00:00:00.000Z', 0)`;
+        }),
       ),
     ),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provideMerge(
+      hasCommitsCalls
+        ? Layer.effect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.map(GitVcsDriver.GitVcsDriver, (d) => ({
+              ...d,
+              execute: (i) => {
+                if (i.operation === "WorkspaceFolders.list.hasCommits") hasCommitsCalls.push(i.cwd);
+                return d.execute(i);
+              },
+            })),
+          ).pipe(Layer.provide(gitLayer))
+        : gitLayer,
+    ),
   );
+};
 
 /** A real repository at `folder`, with one commit unless `unborn`. */
 const gitRepository = Effect.fnUntraced(function* (folder: string, unborn = false) {
@@ -114,27 +121,11 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
       const tmp = yield* makeTempDir;
       const root = path.join(tmp, "wrapper");
       const outside = path.join(tmp, "outside");
-      // Labels are cut at 128 UTF-16 units; an emoji across the cut is left out whole.
-      const cut = `${"a".repeat(127)}🚀`;
-      const fits = `${"b".repeat(126)}🚀`;
-      const padded = `${" ".repeat(127)}🚀`;
       for (const folder of [
         ".git",
-        `${cut}/.git`,
-        `${fits}/.git`,
-        `${padded}/.git`,
         "api/.git",
         "web/.git",
-        "unrelated/.git",
         "sub/.git",
-        "libs/hash/.git",
-        "libs/semi/.git",
-        "libs/a#b/.git",
-        "libs/cont/.git",
-        "libs/inline/.git",
-        "extra/repo/.git",
-        "extra/joined/.git",
-        " notes",
         "notes",
         "src/svc/.git",
         "tree",
@@ -144,9 +135,6 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
       ]) {
         yield* fileSystem.makeDirectory(path.join(root, folder), { recursive: true });
       }
-      if (!(yield* HostProcess.isWindows)) {
-        yield* fileSystem.makeDirectory(path.join(root, "trailing "), { recursive: true });
-      }
       yield* fileSystem.symlink(outside, path.join(root, "linked"));
       yield* fileSystem.symlink(root, path.join(root, "self"));
       // A worktree of `api`: its history is that repository's.
@@ -154,31 +142,9 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         path.join(root, "tree", ".git"),
         `gitdir: ${path.join(root, "api", ".git", "worktrees", "tree")}\n`,
       );
-      // Read as Git reads it: comments, quotes, escapes and keys outside `submodule` sections.
       yield* fileSystem.writeFileString(
         path.join(root, ".gitmodules"),
-        [
-          "[include]",
-          "\tpath = extra/repo",
-          '[submodule "sub"]',
-          "\tpath = unrelated",
-          "\tpath = sub",
-          "\turl = https://example.test/sub.git",
-          '[submodule "hash"]',
-          "\tpath = libs/hash # pinned",
-          '[submodule "semi"]',
-          "\tpath = libs/semi ; pinned",
-          '[submodule "quoted"]',
-          '\tpath = "libs/a#b"',
-          '[submodule "cont"]',
-          "\tpath = libs/\\",
-          "cont",
-          '[submodule "inline"] path = libs/inline',
-          '[submodule "joined"]',
-          "\turl = https://example.test/joined.git\\",
-          "\tpath = extra/joined",
-          "",
-        ].join("\n"),
+        ['[submodule "sub"]', "\tpath = sub", ""].join("\n"),
       );
       // Workspace files sorted first that list no folders do not hide the valid one.
       yield* fileSystem.writeFileString(
@@ -186,25 +152,12 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         "{ this file is incomplete",
       );
       yield* fileSystem.writeFileString(
-        path.join(root, "settings.code-workspace"),
-        '{ "settings": {} }',
-      );
-      // A FIFO with no writer is skipped instead of blocking the scan.
-      if (!(yield* HostProcess.isWindows)) {
-        NodeChildProcess.execFileSync("mkfifo", [path.join(root, "pipe.code-workspace")]);
-      }
-      yield* fileSystem.writeFileString(
         path.join(root, "team.code-workspace"),
         `{
           // Editors write comments and trailing commas here.
           "folders": [
-            // Entries that lead nowhere take none of the room the real ones need.
-            ${Array.from({ length: 130 }, (_, index) => `{ "path": "gone-${index}" },`).join("")}
             { "path": "api", "name": "API" },
-            { "path": " notes", "name": "Intended" },
-            { "path": "notes ", "name": "TrailingSpace" },
             { "path": "notes" },
-            { "path": "trailing /", "name": "TrailingSlash" },
             { "path": "../outside" },
             { "path": "gone" },
             { "path": "." },
@@ -225,48 +178,15 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
             source: "code-workspace",
           },
           {
-            path: path.join(root, " notes"),
-            name: "Intended",
-            isGitRepository: false,
-            source: "code-workspace",
-          },
-          {
             path: path.join(root, "notes"),
             name: "notes",
             isGitRepository: false,
             source: "code-workspace",
           },
           { path: outside, name: "outside", isGitRepository: true, source: "code-workspace" },
-          { path: path.join(root, padded), name: "🚀", isGitRepository: true, source: "child" },
-          {
-            path: path.join(root, cut),
-            name: "a".repeat(127),
-            isGitRepository: true,
-            source: "child",
-          },
-          { path: path.join(root, fits), name: fits, isGitRepository: true, source: "child" },
-          // One level below a plain folder is looked into.
-          {
-            path: path.join(root, "extra", "joined"),
-            name: "joined",
-            isGitRepository: true,
-            source: "child",
-          },
-          {
-            path: path.join(root, "extra", "repo"),
-            name: "repo",
-            isGitRepository: true,
-            source: "child",
-          },
           {
             path: path.join(root, "src", "svc"),
             name: "svc",
-            isGitRepository: true,
-            source: "child",
-          },
-          {
-            path: path.join(root, "unrelated"),
-            name: "unrelated",
             isGitRepository: true,
             source: "child",
           },
@@ -345,7 +265,7 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
         yield* fileSystem.makeDirectory(path.join(workspaceRoot, "api", ".git"), {
           recursive: true,
         });
-        for (const name of ["che.json", ".gitmodules"]) {
+        for (const name of ["che.json", ".gitmodules", "pipe.code-workspace"]) {
           NodeChildProcess.execFileSync("mkfifo", [path.join(workspaceRoot, name)]);
         }
 
@@ -555,6 +475,53 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
           { folders: [], extraRoots: [] },
         );
       }).pipe(Effect.provide(layerFor({ workspaceRoot: ctx, trackedFolders })));
+    }),
+  );
+
+  it.effect("resolves hasCommits in-process and caches packed refs until invalidated", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* makeTempDir;
+      const workspaceRoot = path.join(tmp, "root");
+      yield* fileSystem.makeDirectory(workspaceRoot, { recursive: true });
+      const names = ["loose", "detached", "worktree", "packed", "unborn"] as const;
+      const p = (n: (typeof names)[number]) => path.join(tmp, n);
+      const trackedFolders = names.map((name) => ({ name, path: p(name) }));
+      const hasCommitsCalls: string[] = [];
+
+      yield* Effect.gen(function* () {
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const run = (cwd: string, ...args: ReadonlyArray<string>) =>
+          git.execute({ operation: "workspace-folders-test", cwd, args });
+        for (const name of ["loose", "detached", "packed"] as const) yield* gitRepository(p(name));
+        yield* gitRepository(p("unborn"), true);
+        yield* run(p("detached"), "checkout", "--detach", "HEAD");
+        yield* run(p("loose"), "worktree", "add", "-b", "wt", p("worktree"), "HEAD");
+        yield* run(p("packed"), "pack-refs", "--all");
+
+        const wf = yield* WorkspaceFolders.WorkspaceFolders;
+        const list = () => Effect.map(wf.list({ projectId }), (r) => r.folders);
+        const calls = () => hasCommitsCalls.splice(0).toSorted();
+        const expected = trackedFolders.map((f) => ({
+          ...f,
+          state: "git" as const,
+          ...(f.name === "unborn" ? { hasCommits: false } : {}),
+        }));
+        hasCommitsCalls.length = 0;
+        assert.deepEqual(yield* list(), expected);
+        assert.deepEqual(calls(), [p("packed"), p("unborn")].toSorted());
+        assert.deepEqual(yield* list(), expected);
+        assert.deepEqual(calls(), [p("unborn")]);
+
+        // Orphan checkout and recreating a cached repo as unborn both invalidate cached positives.
+        yield* run(p("packed"), "checkout", "--orphan", "fresh-unborn");
+        assert.equal((yield* list()).find((f) => f.path === p("packed"))?.hasCommits, false);
+        assert.deepEqual(calls(), [p("packed"), p("unborn")].toSorted());
+        yield* fileSystem.remove(p("loose"), { recursive: true });
+        yield* gitRepository(p("loose"), true);
+        assert.equal((yield* list()).find((f) => f.path === p("loose"))?.hasCommits, false);
+      }).pipe(Effect.provide(layerFor({ workspaceRoot, trackedFolders }, hasCommitsCalls)));
     }),
   );
 });

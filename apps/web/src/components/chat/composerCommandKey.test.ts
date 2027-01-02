@@ -122,15 +122,12 @@ describe.each([false, true])("prompt suggestion keys (rich text: %s)", (richText
 });
 
 describe.each([false, true])("composer list keys (rich text: %s)", (richText) => {
-  it.each([{ prompt: "1. item", key: "Enter", shift: true }])(
-    "edits lists only in rich text for $key on $prompt",
-    ({ prompt, key, shift }) => {
-      const { onKey, applyPromptReplacement, submitComposer } = setup(prompt, richText);
-      onKey(key, keyEvent(key, shift));
-      expect(applyPromptReplacement).toHaveBeenCalledTimes(richText ? 1 : 0);
-      expect(submitComposer).not.toHaveBeenCalled();
-    },
-  );
+  it("edits lists only in rich text for Shift+Enter on ordered list item", () => {
+    const { onKey, applyPromptReplacement, submitComposer } = setup("1. item", richText);
+    onKey("Enter", keyEvent("Enter", true));
+    expect(applyPromptReplacement).toHaveBeenCalledTimes(richText ? 1 : 0);
+    expect(submitComposer).not.toHaveBeenCalled();
+  });
 });
 
 describe("composer menu arrows", () => {

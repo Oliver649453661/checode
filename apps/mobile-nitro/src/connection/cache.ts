@@ -3,6 +3,7 @@ import {
   Persistence,
   decodeOrDiscardOrchestrationCache,
   decodeStoredThreadSnapshot,
+  makeServerConfigReuse,
   makeStoredShellSnapshotEncoder,
   makeStoredThreadSnapshotEncoder,
   makeThreadCacheWriteOrder,
@@ -16,7 +17,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { chePlatform } from "../platform/native.ts";
+import * as Base64 from "effect/encoding/Base64";
+import * as Hex from "effect/encoding/Hex";
+import * as Result from "effect/Result";
+import { createImageStore } from "./imageStore.ts";
+import { chePlatform, toArrayBuffer } from "../platform/native.ts";
 import { isListScrolling, waitForScrollIdle } from "../ui/uikit.ts";
 import { createEnvironmentQueryStore } from "./queryCache.ts";
 
@@ -101,6 +106,22 @@ const sharedQueryStore = createEnvironmentQueryStore({
 
 export const queryStoreLayer = Layer.succeed(EnvironmentQueryStore, sharedQueryStore.store);
 
+export const imageStore = createImageStore({
+  readFile: async (path) =>
+    toArrayBuffer(
+      Result.getOrThrow(Base64.decode((await chePlatform().readCacheFile(path)) ?? "")),
+    ),
+  writeFile: (path, bytes) =>
+    chePlatform().writeCacheFile(path, Base64.encode(new Uint8Array(bytes))),
+  storedSize: (bytes) => 4 * Math.ceil(bytes / 3),
+  removeFiles: (path) => chePlatform().removeCacheFiles(path),
+  filesSize: (path) => chePlatform().cacheFilesSize(path),
+  fileName: (key) =>
+    Hex.encode(
+      new Uint8Array(chePlatform().digest("SHA-256", toArrayBuffer(new TextEncoder().encode(key)))),
+    ),
+});
+
 /** Bytes the environment's cached files take on disk; 0 when it has none or the read fails. */
 export const environmentCacheSize = (environmentId: EnvironmentId): Promise<number> =>
   chePlatform()
@@ -150,6 +171,7 @@ export const layer = Layer.sync(Persistence.EnvironmentCacheStore, () => {
     rowsPerChunk: 8,
     yieldToHost: yieldToScrollIdle,
   });
+  const serverConfigReuse = makeServerConfigReuse();
   const encodeStoredServerConfig = makeStoredServerConfigEncoder();
   const encodeThread = makeStoredThreadSnapshotEncoder({ format: "compact" });
   const threadWriteOrder = makeThreadCacheWriteOrder();
@@ -203,22 +225,32 @@ export const layer = Layer.sync(Persistence.EnvironmentCacheStore, () => {
       // A thread now too large to keep must not reopen from an older copy.
       yield* Option.match(encoded, {
         onNone: () => remove(path, "save-thread"),
-        onSome: (payload) => write(path, payload, "save-thread"),
+        onSome: (payload) =>
+          Effect.tryPromise({
+            try: () => chePlatform().writeCompressedCacheFile(path, payload),
+            catch: persistenceError("save-thread"),
+          }),
       });
     }),
     removeThread: Effect.fn("NitroCache.removeThread")((environmentId, threadId) => {
       threadWriteOrder.removeThread(environmentId, threadId);
       return remove(paths.thread(environmentId, threadId), "remove-thread");
     }),
-    loadServerConfig: Effect.fn("NitroCache.loadServerConfig")((environmentId) =>
-      loadRecord({
-        path: paths.serverConfig(environmentId),
-        operation: "load-server-config",
-        decode: decodeStoredServerConfig,
-        select: (stored) =>
-          stored.environmentId === environmentId ? Option.some(stored.config) : Option.none(),
-      }),
-    ),
+    loadServerConfig: Effect.fn("NitroCache.loadServerConfig")(function* (environmentId) {
+      const path = paths.serverConfig(environmentId);
+      const raw = yield* read(path, "load-server-config");
+      if (raw === undefined) return Option.none();
+      return yield* decodeOrDiscardOrchestrationCache(
+        serverConfigReuse.load(environmentId, raw, (text) =>
+          decodeStoredServerConfig(text).pipe(
+            Effect.map((stored) =>
+              stored.environmentId === environmentId ? Option.some(stored.config) : Option.none(),
+            ),
+          ),
+        ),
+        remove(path, "load-server-config"),
+      );
+    }),
     saveServerConfig: Effect.fn("NitroCache.saveServerConfig")(function* (environmentId, config) {
       yield* waitUntilScrollIdle;
       const encoded = yield* encodeStoredServerConfig({
@@ -226,6 +258,7 @@ export const layer = Layer.sync(Persistence.EnvironmentCacheStore, () => {
         environmentId,
         config,
       }).pipe(Effect.mapError(persistenceError("save-server-config")));
+      serverConfigReuse.forget(environmentId);
       yield* write(paths.serverConfig(environmentId), encoded, "save-server-config");
     }),
     // The trial has no git UI, so refs are never cached.
@@ -233,9 +266,12 @@ export const layer = Layer.sync(Persistence.EnvironmentCacheStore, () => {
     saveVcsRefs: Effect.fn("NitroCache.saveVcsRefs")(() => Effect.void),
     removeVcsRefs: Effect.fn("NitroCache.removeVcsRefs")(() => Effect.void),
     clearVcsRefs: Effect.fn("NitroCache.clearVcsRefs")(() => Effect.void),
-    clear: Effect.fn("NitroCache.clear")((environmentId) => {
+    clear: Effect.fn("NitroCache.clear")(function* (environmentId) {
+      threadWriteOrder.clearEnvironment(environmentId);
+      serverConfigReuse.forget(environmentId);
       sharedQueryStore.clearEnvironment(environmentId);
-      return remove(paths.environment(environmentId), "clear-environment");
+      yield* Effect.promise(() => imageStore.clearEnvironment(environmentId));
+      yield* remove(paths.environment(environmentId), "clear-environment");
     }),
   });
 });

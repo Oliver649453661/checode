@@ -4,7 +4,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { canonicalizePullRequestUrl, definition, parsePullRequestUrl } from "./definition.ts";
 
 describe("GitCafe change request URLs", () => {
-  it.each(["git.cafe"])("normalizes links for storage on %s", (host) => {
+  it("normalizes links for storage on git.cafe", () => {
+    const host = "git.cafe";
     for (const repository of ["web", "pull", "pulls"]) {
       for (const route of ["pull", "pulls"]) {
         const url = `https://${host}/Acme/${repository}/${route}/42/files?w=1#diff`;
@@ -77,5 +78,23 @@ describe("GitCafe issue URLs", () => {
     ]) {
       expect(definition.parseIssueUrl(new URL(url)), url).toBeNull();
     }
+  });
+});
+
+describe("GitCafe repository page URLs", () => {
+  const repositoryUrl = (url: string) => definition.repositoryUrlFromPage?.(new URL(url)) ?? null;
+
+  it("reads repository URLs from commits, releases and list pages but not reserved paths", () => {
+    for (const [pageUrl, expected] of [
+      ["https://git.cafe/cheche/che/commits/main", "https://git.cafe/cheche/che"],
+      ["https://git.cafe/cheche/che/releases", "https://git.cafe/cheche/che"],
+      [
+        "https://alice:tok@staging.git.cafe:8443/cheche/che/pulls/?state=open#top",
+        "https://alice:tok@staging.git.cafe:8443/cheche/che",
+      ],
+    ] as const) {
+      expect(repositoryUrl(pageUrl), pageUrl).toBe(expected);
+    }
+    expect(repositoryUrl("https://git.cafe/SETTINGS/tokens/releases")).toBeNull();
   });
 });

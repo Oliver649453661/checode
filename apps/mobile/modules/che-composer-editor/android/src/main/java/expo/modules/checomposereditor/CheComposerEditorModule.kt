@@ -1,5 +1,6 @@
 package expo.modules.checomposereditor
 
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import android.content.ClipData
@@ -87,7 +88,7 @@ class CheComposerEditorModule : Module() {
 
     AsyncFunction("writeContextClipboard") { text: String, fragment: String ->
       CheComposerClipboard.write(requireNotNull(appContext.reactContext), text, fragment)
-    }
+    }.runOnQueue(Queues.MAIN)
 
     View(CheComposerEditorView::class) {
       Prop("controlledDocumentJson") { view: CheComposerEditorView, documentJson: String ->

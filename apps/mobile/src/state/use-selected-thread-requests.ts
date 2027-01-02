@@ -14,6 +14,8 @@ import {
 } from "./question-attachment-preparation";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import {
+  getComposerDraftSnapshot,
+  setComposerDraftText,
   clearComposerDraft,
   composerDraftsAtom,
   questionAttachmentDraftsAtom,
@@ -59,6 +61,11 @@ import { readEnvironmentScope } from "./session";
 
 const EMPTY_PENDING_REQUESTS: PendingThreadRequests = { approvals: [], userInputs: [] };
 
+function appendUnsentAnswers(key: string, answers: readonly string[]) {
+  const existing = getComposerDraftSnapshot(key).text.trimEnd();
+  setComposerDraftText(key, [existing, ...answers].filter(Boolean).join("\n\n"));
+}
+
 const userInputDraftsByRequestKeyAtom = Atom.make<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >({}).pipe(Atom.keepAlive, Atom.withLabel("mobile:user-input-drafts"));
@@ -71,23 +78,20 @@ function seededDraft(
   return seedUserInputDraftAnswers([question], drafts ?? {})[question.id];
 }
 
+/** Returns the typed answer text the option replaced, "" when none. */
 function setUserInputDraftOption(
   requestKey: string,
   question: ThreadUserInputQuestion,
   value: string,
-): void {
+): string {
   const current = appAtomRegistry.get(userInputDraftsByRequestKeyAtom);
+  const draft = seededDraft(current[requestKey], question);
+  const next = togglePendingUserInputOptionSelection(question, draft, value);
   appAtomRegistry.set(userInputDraftsByRequestKeyAtom, {
     ...current,
-    [requestKey]: {
-      ...current[requestKey],
-      [question.id]: togglePendingUserInputOptionSelection(
-        question,
-        seededDraft(current[requestKey], question),
-        value,
-      ),
-    },
+    [requestKey]: { ...current[requestKey], [question.id]: next },
   });
+  return next.customAnswer === draft?.customAnswer ? "" : (draft?.customAnswer?.trim() ?? "");
 }
 
 function setUserInputDraftCustomAnswer(
@@ -117,6 +121,12 @@ function pruneResolvedRequestDrafts(
   unansweredRequestIds: ReadonlyArray<RuntimeRequestId> = [],
 ): void {
   const drafts = appAtomRegistry.get(userInputDraftsByRequestKeyAtom);
+  const answers = unansweredRequestIds.flatMap((id) =>
+    Object.values(drafts[userInputDraftKey(environmentId, threadId, id)] ?? {})
+      .map((draft) => draft.customAnswer?.trim() ?? "")
+      .filter(Boolean),
+  );
+  if (answers.length) appendUnsentAnswers(scopedThreadKey(environmentId, threadId), answers);
   const prunedDrafts = pruneResolvedUserInputDrafts(
     drafts,
     environmentId,
@@ -148,7 +158,7 @@ function pruneResolvedRequestDrafts(
 }
 
 /**
- * Stop cancels an open question and a provider timeout expires it; neither sent
+ * A question closed by Stop, a provider timeout or a dismissal never sent
  * its attachments, so they move to the thread's own draft before pruning.
  */
 function returnUnsentAttachmentsToThreadDraft(
@@ -324,7 +334,12 @@ export function useSelectedThreadRequests() {
         return;
       }
     }
-    setUserInputDraftOption(requestKey, question, value);
+    // The typed text is the user's own words: keep it in the thread's draft, not nowhere.
+    const displaced = setUserInputDraftOption(requestKey, question, value);
+    if (displaced) {
+      const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
+      appendUnsentAnswers(threadKey, [displaced]);
+    }
   };
 
   const onChangeUserInputCustomAnswer = (
@@ -482,19 +497,13 @@ export function useSelectedThreadRequests() {
     setRespondingUserInputId((current) =>
       current === activePendingUserInput.requestId ? null : current,
     );
-    if (result._tag === "Success") {
-      collectAnsweredRequestDrafts(
-        selectedThreadShell.environmentId,
-        selectedThreadShell.id,
-        activePendingUserInput.requestId,
-      );
-    }
     return result;
   };
 
   return {
     activePendingApproval,
     activePendingApprovals,
+    pendingInputCount: activePendingUserInputs.length,
     activePendingUserInput,
     activePendingUserInputDrafts,
     activePendingUserInputAnswers,

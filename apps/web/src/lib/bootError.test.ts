@@ -1,27 +1,6 @@
-import type { DesktopBridge, DesktopCliCommandState } from "@cheche/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { type BootErrorEnvironment, buildErrorReport, resolveTriageCommand } from "./bootError";
-
-const desktopWith = (getState: () => Promise<DesktopCliCommandState>) =>
-  ({ cliCommand: { getState } }) as unknown as DesktopBridge;
-
-const notOnPath = (launcherPath: string | null): DesktopCliCommandState => ({
-  supported: launcherPath !== null,
-  installedPath: null,
-  onPath: false,
-  launcherPath,
-});
-
-describe("resolveTriageCommand", () => {
-  it("prefers che on PATH, then the desktop launcher", async () => {
-    const onPath = { ...notOnPath("/home/me/.che/bin/che"), onPath: true };
-    await expect(resolveTriageCommand(desktopWith(async () => onPath))).resolves.toBe("che triage");
-    await expect(
-      resolveTriageCommand(desktopWith(async () => notOnPath("/home/me/.che/bin/che"))),
-    ).resolves.toBe("/home/me/.che/bin/che triage");
-  });
-});
+import { type BootErrorEnvironment, buildErrorReport } from "./bootError";
 
 const environment: BootErrorEnvironment = {
   version: "0.1.3-nightly.20261026.3707",

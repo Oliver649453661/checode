@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@cheche/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -10,7 +11,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@cheche/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,10 +19,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
-import { openDelegatedCompletion } from "./NotificationMailbox.ts";
+import { openDelegatedCompletion, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -51,6 +53,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
 ) {}
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlError);
+let steerDeliverySeq = 0;
 
 export interface ProviderTurnControlServiceV2Shape {
   readonly interrupt: (input: {
@@ -127,16 +130,20 @@ export const layer: Layer.Layer<
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
 
-    const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
-      readonly threadId: ThreadId;
-      readonly providerSessionId: ProviderSessionId;
-      readonly replacementProviderSessionId?: ProviderSessionId;
-      readonly providerThreadId: ProviderThreadId;
-      readonly providerTurnId: ProviderTurnId;
-      readonly operation: "interrupt" | "restart" | "steer";
-      readonly messageId?: MessageId;
-    }) {
-      const context = yield* projections.getProviderControlContext(input.threadId, input);
+    const load = Effect.fn("ProviderTurnControlService.load")(function* (
+      input: {
+        readonly threadId: ThreadId;
+        readonly providerSessionId: ProviderSessionId;
+        readonly replacementProviderSessionId?: ProviderSessionId;
+        readonly providerThreadId: ProviderThreadId;
+        readonly providerTurnId: ProviderTurnId;
+        readonly operation: "interrupt" | "restart" | "steer";
+        readonly messageId?: MessageId;
+      },
+      existing?: ProjectionStore.ProjectionProviderControlContext,
+    ) {
+      const context =
+        existing ?? (yield* projections.getProviderControlContext(input.threadId, input));
       const { providerThread, providerTurn } = context;
       const targetsRecordedSession = providerThread?.providerSessionId === input.providerSessionId;
       const targetsCommittedReplacement =
@@ -165,6 +172,8 @@ export const layer: Layer.Layer<
         : { ...providerThread, providerSessionId: input.providerSessionId };
       const continuingRun =
         input.operation === "steer" &&
+        providerTurn.status !== "interrupted" &&
+        providerTurn.status !== "cancelled" &&
         context.run?.status === "running" &&
         context.run.activeAttemptId === providerTurn.runAttemptId;
       if (providerTurn.status !== "running" && !continuingRun) {
@@ -437,10 +446,46 @@ export const layer: Layer.Layer<
             )
               return;
           }
-          const loaded = yield* load({ ...input, operation: "steer" });
+          const item =
+            context.message?.createdBy === "user"
+              ? yield* projections.getTurnItem({
+                  threadId: input.threadId,
+                  itemId: IdAllocator.derive.userTurnItem({ messageId: input.messageId }),
+                })
+              : null;
+          // Recovery may have moved the message to another run before this effect was claimed.
+          if (
+            item?.type === "user_message" &&
+            (item.providerTurnId !== input.providerTurnId || item.status === "cancelled")
+          )
+            return;
+          const pending =
+            item?.type === "user_message" &&
+            (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&
+            item.status === "pending"
+              ? item
+              : null;
+          if (
+            pending?.runId &&
+            (yield* projections.hasRunInterruptRequest(input.threadId, pending.runId))
+          )
+            return;
+          const loaded = yield* load({ ...input, operation: "steer" }, context).pipe(
+            Effect.mapError((cause) =>
+              pending === null
+                ? cause
+                : new ProviderTurnControlError({
+                    threadId: input.threadId,
+                    operation: "steer",
+                    providerTurnId: input.providerTurnId,
+                    steerDeclined: true,
+                    cause,
+                  }),
+            ),
+          );
           if (Option.isNone(loaded.session)) return;
-          const { message, run } = loaded.context;
-          if (message === undefined || run === undefined) {
+          const { message: storedMessage, run } = loaded.context;
+          if (storedMessage === undefined || run === undefined) {
             return yield* new ProviderTurnControlError({
               threadId: input.threadId,
               operation: "steer",
@@ -448,11 +493,13 @@ export const layer: Layer.Layer<
               cause: "The persisted steering message or target run is missing.",
             });
           }
+          const session = loaded.session.value;
+          const message = withMessageReferences(storedMessage, session, false);
           const appContext = yield* McpAppModelContext.forProvider(
             mcpAppModelContext,
             input.threadId,
           );
-          yield* loaded.session.value
+          const result = yield* session
             .steerTurn({
               threadId: input.threadId,
               runId: run.id,
@@ -498,6 +545,25 @@ export const layer: Layer.Layer<
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
+                  if (
+                    session.isSteerReadConfirmed?.(input.providerTurnId, input.messageId) === true
+                  ) {
+                    return { delivery: "pending" as const };
+                  }
+                  const latest =
+                    pending === null
+                      ? null
+                      : yield* projections.getTurnItem({
+                          threadId: input.threadId,
+                          itemId: pending.id,
+                        });
+                  if (
+                    latest?.type === "user_message" &&
+                    latest.providerTurnId === input.providerTurnId &&
+                    latest.steerReadConfirmed === true
+                  ) {
+                    return { delivery: "pending" as const };
+                  }
                   const current = yield* projections.getProviderControlContext(
                     input.threadId,
                     input,
@@ -508,11 +574,43 @@ export const layer: Layer.Layer<
                     operation: "steer",
                     providerTurnId: input.providerTurnId,
                     turnCompleted: status === "completed",
+                    steerDeclined:
+                      pending !== null &&
+                      (latest === null ||
+                        (latest.type === "user_message" &&
+                          latest.providerTurnId === input.providerTurnId &&
+                          latest.status !== "cancelled")),
                     cause,
                   });
                 }),
               ),
             );
+          // Codex and Claude return void after offering input and confirm it via steer.updated.
+          const delivery =
+            result?.delivery ??
+            (session.driver === "codex" || session.driver === "claudeAgent"
+              ? "pending"
+              : "delivered");
+          if (pending && delivery === "delivered") {
+            const now = yield* DateTime.now;
+            yield* eventSink.writeIfTurnItemUnchanged({
+              expected: pending,
+              events: [
+                {
+                  id: EventId.make(
+                    `event:steer-delivered:${input.providerTurnId}:${pending.ordinal}:${DateTime.toEpochMillis(now)}:${++steerDeliverySeq}`,
+                  ),
+                  type: "turn-item.updated",
+                  threadId: input.threadId,
+                  runId: run.id,
+                  ...(pending.nodeId === null ? {} : { nodeId: pending.nodeId }),
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...pending, status: "completed", completedAt: now, updatedAt: now },
+                },
+              ],
+            });
+          }
         },
         (effect, input) =>
           effect.pipe(

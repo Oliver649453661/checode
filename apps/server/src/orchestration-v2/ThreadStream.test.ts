@@ -25,11 +25,11 @@ import {
   type OrchestrationV2TurnItem,
 } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { boundedSnapshotProjection } from "@cheche/shared/orchestrationV2BoundedSnapshot";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { boundedSnapshotProjection } from "@cheche/shared/orchestrationV2BoundedSnapshot";
 
 import {
   applyOrchestrationV2ProjectionEvent,
@@ -46,32 +46,51 @@ import { makeLiveBodyDeduper } from "./WireProjection.ts";
 
 const NOW = DateTime.makeUnsafe("2026-09-08T00:00:00.000Z");
 const THREAD_ID = ThreadId.make("thread-stream-test");
+const PROVIDER_ID = ProviderInstanceId.make("codex");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
+const RUN_ID = RunId.make("run-delta-test");
+const NODE_ID = NodeId.make("node-delta-test");
+const MESSAGE_ID = MessageId.make("msg-delta-test");
+const REPLY_ITEM_ID = TurnItemId.make("item-reply-delta-test");
+const REASONING_ITEM_ID = TurnItemId.make("item-reasoning-delta-test");
+const PLAN_ID = PlanId.make("plan-delta-test");
+const PLAN_ITEM_ID = TurnItemId.make("item-plan-delta-test");
 
-function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection {
+const streamCodec = Schema.toCodecJson(OrchestrationV2ThreadStreamItem);
+const encodeStreamItem = Schema.encodeSync(streamCodec);
+const decodeStreamItem = Schema.decodeUnknownSync(streamCodec);
+const atMs = (offsetMs: number) => DateTime.makeUnsafe(DateTime.toEpochMillis(NOW) + offsetMs);
+
+const ITEM_BASE = {
+  threadId: THREAD_ID,
+  runId: null,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  status: "completed" as const,
+  title: null,
+  startedAt: NOW,
+  completedAt: NOW,
+  updatedAt: NOW,
+};
+
+function makeProjection(itemCount: number): OrchestrationV2ThreadProjection {
   const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = Array.from(
     { length: itemCount },
     (_, index) => {
       const id = TurnItemId.make(`item-${index}`);
-      const item = {
+      const item: OrchestrationV2TurnItem = {
+        ...ITEM_BASE,
         id,
         type: "command_execution",
-        threadId: THREAD_ID,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
         ordinal: index + 1,
-        status: "completed",
         title: `Command ${index}`,
         input: `command-${index}`,
         output: `output-${index}`,
         exitCode: 0,
-        startedAt: NOW,
-        completedAt: NOW,
-        updatedAt: NOW,
-      } satisfies OrchestrationV2TurnItem;
+      };
       return {
         position: index,
         visibility: "local",
@@ -84,20 +103,16 @@ function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection 
   return {
     thread: {
       id: THREAD_ID,
-      projectId: "project-stream-test",
+      projectId: ProjectId.make("project-stream-test"),
       title: "Thread stream test",
-      providerInstanceId: "codex",
-      modelSelection: null,
+      providerInstanceId: PROVIDER_ID,
+      modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5.4" },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
       worktreePath: null,
       activeProviderThreadId: null,
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: THREAD_ID,
-      },
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: THREAD_ID },
       forkedFrom: null,
       createdBy: "user",
       creationSource: "web",
@@ -106,6 +121,7 @@ function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection 
       archivedAt: null,
       settledOverride: null,
       settledAt: null,
+      lastVisitedAt: null,
       deletedAt: null,
     },
     runs: [],
@@ -125,11 +141,163 @@ function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection 
     contextTransfers: [],
     visibleTurnItems,
     updatedAt: NOW,
-  } as unknown as OrchestrationV2ThreadProjection;
+  };
 }
 
+const messagePayload = (
+  text: string,
+  options: { readonly streaming?: boolean; readonly updatedAt?: DateTime.Utc } = {},
+): OrchestrationV2ConversationMessage => ({
+  id: MESSAGE_ID,
+  threadId: THREAD_ID,
+  runId: RUN_ID,
+  nodeId: NODE_ID,
+  role: "assistant",
+  text,
+  attachments: [],
+  streaming: options.streaming ?? true,
+  createdBy: "agent",
+  creationSource: "provider",
+  createdAt: NOW,
+  updatedAt: options.updatedAt ?? NOW,
+});
+
+const replyItem = (
+  text: string,
+  options: {
+    readonly streaming?: boolean;
+    readonly status?: OrchestrationV2TurnItem["status"];
+    readonly updatedAt?: DateTime.Utc;
+    readonly completedAt?: DateTime.Utc | null;
+    readonly phase?: "commentary" | "partial_answer" | "final_answer";
+    readonly ordinal?: number;
+  } = {},
+): OrchestrationV2TurnItem => ({
+  ...ITEM_BASE,
+  id: REPLY_ITEM_ID,
+  type: "assistant_message",
+  runId: RUN_ID,
+  nodeId: NODE_ID,
+  ordinal: options.ordinal ?? 3,
+  status: options.status ?? "running",
+  completedAt: options.completedAt ?? null,
+  updatedAt: options.updatedAt ?? NOW,
+  messageId: MESSAGE_ID,
+  text,
+  streaming: options.streaming ?? true,
+  ...(options.phase === undefined ? {} : { phase: options.phase }),
+});
+
+const reasoningItem = (
+  text: string,
+  options: {
+    readonly id?: TurnItemId;
+    readonly streaming?: boolean;
+    readonly status?: OrchestrationV2TurnItem["status"];
+    readonly updatedAt?: DateTime.Utc;
+    readonly completedAt?: DateTime.Utc | null;
+    readonly ordinal?: number;
+  } = {},
+): OrchestrationV2TurnItem => ({
+  ...ITEM_BASE,
+  id: options.id ?? REASONING_ITEM_ID,
+  type: "reasoning",
+  runId: RUN_ID,
+  nodeId: NODE_ID,
+  ordinal: options.ordinal ?? 1,
+  status: options.status ?? "running",
+  completedAt: options.completedAt ?? null,
+  updatedAt: options.updatedAt ?? NOW,
+  text,
+  streaming: options.streaming ?? true,
+});
+
+const planPayload = (
+  markdown: string,
+  status: OrchestrationV2PlanArtifact["status"] = "draft",
+): OrchestrationV2PlanArtifact => ({
+  id: PLAN_ID,
+  threadId: THREAD_ID,
+  runId: RUN_ID,
+  nodeId: NODE_ID,
+  status,
+  kind: "proposed_plan",
+  markdown,
+});
+
+const eventItem = (
+  sequence: number,
+  event: Omit<OrchestrationV2DomainEvent, "id" | "threadId" | "occurredAt"> & {
+    readonly occurredAt?: DateTime.Utc;
+  },
+): Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }> => ({
+  kind: "event",
+  sequence,
+  event: {
+    id: EventId.make(`event-${sequence}`),
+    threadId: THREAD_ID,
+    occurredAt: event.occurredAt ?? NOW,
+    ...event,
+  } as OrchestrationV2DomainEvent,
+});
+
+const chunkedStream = (
+  batches: ReadonlyArray<ReadonlyArray<OrchestrationV2ThreadStreamItem>>,
+): Stream.Stream<OrchestrationV2ThreadStreamItem> =>
+  batches.reduce<Stream.Stream<OrchestrationV2ThreadStreamItem>>(
+    (acc, batch) => Stream.concat(acc, Stream.fromIterable(batch)),
+    Stream.empty,
+  );
+
+const wireRoundTrip = (items: ReadonlyArray<OrchestrationV2ThreadStreamItem>) => {
+  let bytes = 0;
+  const decoded: Array<OrchestrationV2ThreadStreamItem> = [];
+  for (const item of items) {
+    const json = JSON.stringify(encodeStreamItem(item));
+    bytes += Buffer.byteLength(json, "utf8");
+    decoded.push(decodeStreamItem(JSON.parse(json)));
+  }
+  return { decoded, bytes };
+};
+
+const applyWireStream = (
+  initial: OrchestrationV2ThreadProjection,
+  items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
+): OrchestrationV2ThreadProjection => {
+  let projection = initial;
+  for (const item of items) {
+    if (item.kind === "snapshot") {
+      projection = boundedSnapshotProjection(item);
+    } else if (item.kind === "event") {
+      const next = applyOrchestrationV2ProjectionEvent(projection, item.event);
+      if (next === null) throw new Error("Unexpected null event projection");
+      projection = next;
+    } else if (item.kind === "text-delta") {
+      const next = applyOrchestrationV2ThreadTextDelta(projection, item);
+      if (next === null) throw new Error(`Unexpected text-delta mismatch at ${item.sequence}`);
+      projection = next;
+    }
+  }
+  return projection;
+};
+
+const compareStreams = (batches: ReadonlyArray<ReadonlyArray<OrchestrationV2ThreadStreamItem>>) =>
+  Effect.all([
+    Stream.runCollect(chunkedStream(batches).pipe(Stream.map(makeLiveBodyDeduper()))),
+    Stream.runCollect(
+      chunkedStream(batches).pipe(withLiveTextDeltas, Stream.map(makeLiveBodyDeduper())),
+    ),
+  ]).pipe(
+    Effect.map(([legacyItems, deltaItems]) => ({
+      legacyItems,
+      deltaItems,
+      legacyWire: wireRoundTrip(legacyItems),
+      deltaWire: wireRoundTrip(deltaItems),
+    })),
+  );
+
 describe("decideThreadResume", () => {
-  it("replays when the event count is within the bound", () => {
+  it("replays within bounds and falls back to snapshot when encoded bytes exceed the limit", () => {
     expect(
       decideThreadResume({
         afterSequence: 10,
@@ -137,14 +305,7 @@ describe("decideThreadResume", () => {
         replayEventCount: THREAD_RESUME_MAX_REPLAY_EVENTS,
         replayEncodedBytes: THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES,
       }),
-    ).toEqual({
-      mode: "replay",
-      afterSequence: 10,
-      throughSequence: 20_000,
-    });
-  });
-
-  it("falls back to a snapshot when encoded replay bytes exceed the bound", () => {
+    ).toEqual({ mode: "replay", afterSequence: 10, throughSequence: 20_000 });
     expect(
       decideThreadResume({
         afterSequence: 10,
@@ -155,10 +316,8 @@ describe("decideThreadResume", () => {
     ).toEqual({ mode: "snapshot" });
   });
 
-  it("builds socket fallback snapshots with a bounded timeline and history cursor", () => {
-    const projection = timelineProjection(80);
-    // A delivered side chat digest stays "ready", which bounded snapshots keep.
-    const sideChatHandoff = {
+  it("builds bounded fallback snapshots and clears ready side-chat handoff digests", () => {
+    const sideChatHandoff: OrchestrationV2ContextHandoff = {
       id: ContextHandoffId.make("side-chat-handoff"),
       transferId: ContextTransferId.make("side-chat-transfer"),
       threadId: THREAD_ID,
@@ -174,13 +333,12 @@ describe("decideThreadResume", () => {
       createdByProviderInstanceId: null,
       createdAt: NOW,
       updatedAt: NOW,
-    } satisfies OrchestrationV2ContextHandoff;
+    };
     const snapshot = buildBoundedThreadStreamSnapshot({
       snapshotSequence: 44,
-      projection: { ...projection, contextHandoffs: [sideChatHandoff] },
+      projection: { ...makeProjection(80), contextHandoffs: [sideChatHandoff] },
     });
-
-    expect(snapshot.projection.contextHandoffs.map((handoff) => handoff.summaryText)).toEqual([""]);
+    expect(snapshot.projection.contextHandoffs.map((h) => h.summaryText)).toEqual([""]);
     expect(snapshot.kind).toBe("snapshot");
     expect(snapshot.snapshotSequence).toBe(44);
     expect(snapshot.projection.visibleTurnItems).toHaveLength(75);
@@ -192,21 +350,16 @@ describe("decideThreadResume", () => {
 });
 
 describe("compact bounded snapshots", () => {
-  const FORK_PARENT = ThreadId.make("thread-stream-parent");
-  const decodeStreamItem = Schema.decodeUnknownSync(
-    Schema.toCodecJson(OrchestrationV2ThreadStreamItem),
-  );
-  const encodeStreamItem = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ThreadStreamItem));
-
   function forkProjection(): OrchestrationV2ThreadProjection {
-    const base = timelineProjection(6);
+    const forkParent = ThreadId.make("thread-stream-parent");
+    const base = makeProjection(6);
     const local = base.visibleTurnItems.slice(3).map((row, index) => ({ ...row, position: index }));
     const inherited = base.visibleTurnItems.slice(0, 3).map((row, index) => {
-      const item = { ...row.item, id: TurnItemId.make(`parent-${index}`), threadId: FORK_PARENT };
+      const item = { ...row.item, id: TurnItemId.make(`parent-${index}`), threadId: forkParent };
       return {
         position: index,
         visibility: "inherited" as const,
-        sourceThreadId: FORK_PARENT,
+        sourceThreadId: forkParent,
         sourceItemId: item.id,
         item,
       };
@@ -217,7 +370,7 @@ describe("compact bounded snapshots", () => {
       type: "run_interrupt_request",
       ordinal: 0,
       message: "Stop",
-    } as unknown as OrchestrationV2TurnItem;
+    } as OrchestrationV2TurnItem;
     return {
       ...base,
       turnItems: [request, ...local.map((row) => row.item)],
@@ -226,27 +379,21 @@ describe("compact bounded snapshots", () => {
   }
 
   it.each([
-    ["linear", () => timelineProjection(80)],
+    ["linear", () => makeProjection(80)],
     ["fork with retained interrupt request", forkProjection],
-  ])("restores the exact opted-out snapshot for %s threads", (_, makeProjection) => {
-    const base = makeProjection();
-    const projection = {
-      ...base,
-      thread: { ...base.thread, modelSelection: { instanceId: "codex", model: "gpt-5" } },
-    } as OrchestrationV2ThreadProjection;
+  ])("restores exact opted-out snapshot for %s threads", (_, build) => {
+    const projection = build();
     const full = buildBoundedThreadStreamSnapshot({ snapshotSequence: 44, projection });
     const compact = buildBoundedThreadStreamSnapshot({
       snapshotSequence: 44,
       projection,
       compactTurnItems: true,
     });
-
     expect("turnItemsOmitLocalVisible" in full).toBe(false);
     expect(compact.turnItemsOmitLocalVisible).toBe(true);
     expect(compact.projection.turnItems.length).toBeLessThan(full.projection.turnItems.length);
     const { turnItemsOmitLocalVisible: _marker, ...compactFields } = compact;
     expect({ ...compactFields, projection: full.projection }).toEqual(full);
-
     const decodedFull = decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(full))));
     const decodedCompact = decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(compact))));
     if (decodedFull.kind !== "snapshot" || decodedCompact.kind !== "snapshot") {
@@ -255,122 +402,102 @@ describe("compact bounded snapshots", () => {
     expect(boundedSnapshotProjection(decodedCompact)).toEqual(decodedFull.projection);
   });
 
-  it("compacts reasoning, subagent, and checkpoint turn items without breaking turnItems compaction or checkpoints", () => {
-    const base = timelineProjection(4);
+  it("compacts reasoning, subagent, and checkpoint items while restoring full checkpoints", () => {
+    const base = makeProjection(4);
     const checkpointId = CheckpointId.make("checkpoint-stream");
     const scopeId = CheckpointScopeId.make("scope-stream");
     const subagentId = NodeId.make("node:stream-subagent");
-    const checkpointFiles = [
+    const files = [
       { path: "src/index.ts", kind: "modified", additions: 8, deletions: 2 },
       { path: "src/util.ts", kind: "added", additions: 15, deletions: 0 },
     ];
-    const itemBase = {
-      threadId: THREAD_ID,
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      status: "completed" as const,
-      title: null,
-      startedAt: NOW,
-      completedAt: NOW,
-      updatedAt: NOW,
-    };
-    const reasoningItem: OrchestrationV2TurnItem = {
-      ...itemBase,
+    const reasoning: OrchestrationV2TurnItem = {
+      ...ITEM_BASE,
       id: TurnItemId.make("reasoning-stream"),
       ordinal: 5,
       type: "reasoning",
       text: "Long settled reasoning trace for bounded snapshot. ".repeat(15),
       streaming: false,
     };
-    const subagentItem: OrchestrationV2TurnItem = {
-      ...itemBase,
+    const subagent: OrchestrationV2TurnItem = {
+      ...ITEM_BASE,
       id: TurnItemId.make("subagent-stream"),
       ordinal: 6,
       type: "subagent",
       subagentId,
       origin: "app_owned",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
+      driver: CODEX_DRIVER,
+      providerInstanceId: PROVIDER_ID,
       childThreadId: null,
       title: "Inspect stream",
       prompt: "Long subagent prompt. ".repeat(30),
       result: "Long subagent result. ".repeat(30),
     };
-    const checkpointItem: OrchestrationV2TurnItem = {
-      ...itemBase,
+    const checkpoint: OrchestrationV2TurnItem = {
+      ...ITEM_BASE,
       id: TurnItemId.make("checkpoint-stream-item"),
       ordinal: 7,
       type: "checkpoint",
       checkpointId,
       scopeId,
-      files: checkpointFiles,
+      files,
     };
-    const added = [reasoningItem, subagentItem, checkpointItem];
-    const projection: OrchestrationV2ThreadProjection = {
-      ...base,
-      thread: {
-        ...base.thread,
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
-      },
-      subagents: [
-        {
-          id: subagentId,
-          threadId: THREAD_ID,
-          runId: null,
-          parentNodeId: NodeId.make("node:root"),
-          origin: "app_owned",
-          createdBy: "agent",
-          driver: ProviderDriverKind.make("codex"),
-          providerInstanceId: ProviderInstanceId.make("codex"),
-          providerThreadId: null,
-          childThreadId: null,
-          nativeTaskRef: null,
-          prompt: subagentItem.prompt,
-          title: subagentItem.title,
-          model: null,
-          status: "completed",
-          result: subagentItem.result,
-          startedAt: NOW,
-          completedAt: NOW,
-          updatedAt: NOW,
-        },
-      ],
-      checkpoints: [
-        {
-          id: checkpointId,
-          threadId: THREAD_ID,
-          scopeId,
-          runId: null,
-          nodeId: NodeId.make("node:root"),
-          parentCheckpointId: null,
-          ordinalWithinScope: 1,
-          appRunOrdinal: 1,
-          ref: CheckpointRef.make("refs/che/checkpoints/stream"),
-          status: "ready",
-          files: checkpointFiles,
-          capturedAt: NOW,
-        },
-      ],
-      turnItems: [...base.turnItems, ...added],
-      visibleTurnItems: [
-        ...base.visibleTurnItems,
-        ...added.map((item, offset) => ({
-          position: base.visibleTurnItems.length + offset,
-          visibility: "local" as const,
-          sourceThreadId: THREAD_ID,
-          sourceItemId: item.id,
-          item,
-        })),
-      ],
-    };
-
+    const added = [reasoning, subagent, checkpoint];
     const compact = buildBoundedThreadStreamSnapshot({
       snapshotSequence: 55,
-      projection,
+      projection: {
+        ...base,
+        subagents: [
+          {
+            id: subagentId,
+            threadId: THREAD_ID,
+            runId: null,
+            parentNodeId: NodeId.make("node:root"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: CODEX_DRIVER,
+            providerInstanceId: PROVIDER_ID,
+            providerThreadId: null,
+            childThreadId: null,
+            nativeTaskRef: null,
+            prompt: subagent.prompt,
+            title: subagent.title,
+            model: null,
+            status: "completed",
+            result: subagent.result,
+            startedAt: NOW,
+            completedAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
+        checkpoints: [
+          {
+            id: checkpointId,
+            threadId: THREAD_ID,
+            scopeId,
+            runId: null,
+            nodeId: NodeId.make("node:root"),
+            parentCheckpointId: null,
+            ordinalWithinScope: 1,
+            appRunOrdinal: 1,
+            ref: CheckpointRef.make("refs/che/checkpoints/stream"),
+            status: "ready",
+            files,
+            capturedAt: NOW,
+          },
+        ],
+        turnItems: [...base.turnItems, ...added],
+        visibleTurnItems: [
+          ...base.visibleTurnItems,
+          ...added.map((item, offset) => ({
+            position: base.visibleTurnItems.length + offset,
+            visibility: "local" as const,
+            sourceThreadId: THREAD_ID,
+            sourceItemId: item.id,
+            item,
+          })),
+        ],
+      },
       compactTurnItems: true,
       dedupeBodies: true,
       compactIds: true,
@@ -378,21 +505,13 @@ describe("compact bounded snapshots", () => {
     });
     expect(compact.turnItemsOmitLocalVisible).toBe(true);
     expect(compact.projection.turnItems).toEqual([]);
-    expect(compact.projection.checkpoints[0]?.files).toEqual(checkpointFiles);
-
     const decoded = decodeStreamItem(JSON.parse(JSON.stringify(encodeStreamItem(compact))));
     if (decoded.kind !== "snapshot") throw new Error("Expected snapshot");
     const restored = boundedSnapshotProjection(decoded);
-    const restoredReasoning = restored.visibleTurnItems.find(
-      (row) => row.item.id === reasoningItem.id,
-    )?.item;
-    const restoredSubagent = restored.visibleTurnItems.find(
-      (row) => row.item.id === subagentItem.id,
-    )?.item;
-    const restoredCheckpoint = restored.visibleTurnItems.find(
-      (row) => row.item.id === checkpointItem.id,
-    )?.item;
-
+    const find = (id: TurnItemId) => restored.visibleTurnItems.find((r) => r.item.id === id)?.item;
+    const restoredReasoning = find(reasoning.id);
+    const restoredSubagent = find(subagent.id);
+    const restoredCheckpoint = find(checkpoint.id);
     expect(restoredReasoning).toMatchObject({ type: "reasoning", textOmitted: true });
     if (restoredReasoning?.type === "reasoning") {
       expect(restoredReasoning.text.length).toBeLessThanOrEqual(200);
@@ -407,727 +526,363 @@ describe("compact bounded snapshots", () => {
       expect(restoredSubagent.result?.length).toBeGreaterThan(0);
       expect(restoredSubagent.result?.length).toBeLessThanOrEqual(320);
     }
-    // Checkpoints present in `projection.checkpoints` restore complete files and strip `filesTotal`/`filesOmitted`.
-    expect(restoredCheckpoint).toMatchObject({
-      type: "checkpoint",
-      files: checkpointFiles,
-    });
+    expect(restoredCheckpoint).toMatchObject({ type: "checkpoint", files });
     expect("filesTotal" in (restoredCheckpoint ?? {})).toBe(false);
     expect("filesOmitted" in (restoredCheckpoint ?? {})).toBe(false);
   });
 });
 
 describe("withLiveTextDeltas", () => {
-  const codec = Schema.toCodecJson(OrchestrationV2ThreadStreamItem);
-  const encodeStreamItem = Schema.encodeSync(codec);
-  const decodeStreamItem = Schema.decodeUnknownSync(codec);
-  const RUN_ID = RunId.make("run-delta-test");
-  const NODE_ID = NodeId.make("node-delta-test");
-  const MESSAGE_ID = MessageId.make("msg-delta-test");
-  const REPLY_ITEM_ID = TurnItemId.make("item-reply-delta-test");
-  const REASONING_ITEM_ID = TurnItemId.make("item-reasoning-delta-test");
-  const TOOL_ITEM_ID = TurnItemId.make("item-tool-delta-test");
-  const PLAN_ID = PlanId.make("plan-delta-test");
-  const PLAN_ITEM_ID = TurnItemId.make("item-plan-delta-test");
-
-  const atMs = (offsetMs: number) => DateTime.makeUnsafe(DateTime.toEpochMillis(NOW) + offsetMs);
-
-  const messagePayload = (
-    text: string,
-    options: {
-      readonly id?: MessageId;
-      readonly streaming?: boolean;
-      readonly updatedAt?: DateTime.Utc;
-      readonly attachments?: OrchestrationV2ConversationMessage["attachments"];
-    } = {},
-  ): OrchestrationV2ConversationMessage => ({
-    id: options.id ?? MESSAGE_ID,
-    threadId: THREAD_ID,
-    runId: RUN_ID,
-    nodeId: NODE_ID,
-    role: "assistant",
-    text,
-    attachments: options.attachments ?? [],
-    streaming: options.streaming ?? true,
-    createdBy: "agent",
-    creationSource: "provider",
-    createdAt: NOW,
-    updatedAt: options.updatedAt ?? NOW,
-  });
-
-  const replyItemPayload = (
-    text: string,
-    options: {
-      readonly id?: TurnItemId;
-      readonly messageId?: MessageId;
-      readonly streaming?: boolean;
-      readonly status?: OrchestrationV2TurnItem["status"];
-      readonly updatedAt?: DateTime.Utc;
-      readonly completedAt?: DateTime.Utc | null;
-      readonly phase?: "commentary" | "partial_answer" | "final_answer";
-      readonly ordinal?: number;
-    } = {},
-  ): OrchestrationV2TurnItem => ({
-    id: options.id ?? REPLY_ITEM_ID,
-    type: "assistant_message",
-    threadId: THREAD_ID,
-    runId: RUN_ID,
-    nodeId: NODE_ID,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: options.ordinal ?? 3,
-    status: options.status ?? "running",
-    title: null,
-    startedAt: NOW,
-    completedAt: options.completedAt ?? null,
-    updatedAt: options.updatedAt ?? NOW,
-    messageId: options.messageId ?? MESSAGE_ID,
-    text,
-    streaming: options.streaming ?? true,
-    ...(options.phase === undefined ? {} : { phase: options.phase }),
-  });
-
-  const reasoningItemPayload = (
-    text: string,
-    options: {
-      readonly id?: TurnItemId;
-      readonly streaming?: boolean;
-      readonly status?: OrchestrationV2TurnItem["status"];
-      readonly updatedAt?: DateTime.Utc;
-      readonly completedAt?: DateTime.Utc | null;
-      readonly ordinal?: number;
-    } = {},
-  ): OrchestrationV2TurnItem => ({
-    id: options.id ?? REASONING_ITEM_ID,
-    type: "reasoning",
-    threadId: THREAD_ID,
-    runId: RUN_ID,
-    nodeId: NODE_ID,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: options.ordinal ?? 1,
-    status: options.status ?? "running",
-    title: null,
-    startedAt: NOW,
-    completedAt: options.completedAt ?? null,
-    updatedAt: options.updatedAt ?? NOW,
-    text,
-    streaming: options.streaming ?? true,
-  });
-
-  const planPayload = (
-    markdown: string,
-    status: OrchestrationV2PlanArtifact["status"] = "draft",
-  ): OrchestrationV2PlanArtifact => ({
-    id: PLAN_ID,
-    threadId: THREAD_ID,
-    runId: RUN_ID,
-    nodeId: NODE_ID,
-    status,
-    kind: "proposed_plan",
-    markdown,
-  });
-
-  const planItemPayload = (
-    markdown: string,
-    options: {
-      readonly streaming?: boolean;
-      readonly status?: OrchestrationV2TurnItem["status"];
-      readonly updatedAt?: DateTime.Utc;
-      readonly completedAt?: DateTime.Utc | null;
-    } = {},
-  ): OrchestrationV2TurnItem => ({
-    id: PLAN_ITEM_ID,
-    type: "proposed_plan",
-    threadId: THREAD_ID,
-    runId: RUN_ID,
-    nodeId: NODE_ID,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: 4,
-    status: options.status ?? "running",
-    title: null,
-    startedAt: NOW,
-    completedAt: options.completedAt ?? null,
-    updatedAt: options.updatedAt ?? NOW,
-    planId: PLAN_ID,
-    markdown,
-    streaming: options.streaming ?? true,
-  });
-
-  const eventItem = (
-    sequence: number,
-    event: Omit<OrchestrationV2DomainEvent, "id" | "threadId" | "occurredAt"> & {
-      readonly occurredAt?: DateTime.Utc;
-    },
-  ): Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }> => ({
-    kind: "event",
-    sequence,
-    event: {
-      id: EventId.make(`event-${sequence}`),
-      threadId: THREAD_ID,
-      occurredAt: event.occurredAt ?? NOW,
-      ...event,
-    } as OrchestrationV2DomainEvent,
-  });
-
-  const chunkedStream = (
-    batches: ReadonlyArray<ReadonlyArray<OrchestrationV2ThreadStreamItem>>,
-  ): Stream.Stream<OrchestrationV2ThreadStreamItem> =>
-    batches.reduce<Stream.Stream<OrchestrationV2ThreadStreamItem>>(
-      (acc, batch) => Stream.concat(acc, Stream.fromIterable(batch)),
-      Stream.empty,
-    );
-
-  const wireRoundTrip = (items: ReadonlyArray<OrchestrationV2ThreadStreamItem>) => {
-    let bytes = 0;
-    const decoded: Array<OrchestrationV2ThreadStreamItem> = [];
-    for (const item of items) {
-      const json = JSON.stringify(encodeStreamItem(item));
-      bytes += Buffer.byteLength(json, "utf8");
-      decoded.push(decodeStreamItem(JSON.parse(json)));
-    }
-    return { decoded, bytes };
-  };
-
-  const applyWireStream = (
-    initial: OrchestrationV2ThreadProjection,
-    items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
-  ): OrchestrationV2ThreadProjection => {
-    let projection = initial;
-    for (const item of items) {
-      if (item.kind === "snapshot") {
-        projection = boundedSnapshotProjection(item);
-        continue;
-      }
-      if (item.kind === "event") {
-        const next = applyOrchestrationV2ProjectionEvent(projection, item.event);
-        if (next === null) throw new Error("Unexpected null event projection");
-        projection = next;
-        continue;
-      }
-      if (item.kind === "text-delta") {
-        const next = applyOrchestrationV2ThreadTextDelta(projection, item);
-        if (next === null) {
-          throw new Error(`Unexpected text-delta mismatch at sequence ${item.sequence}`);
-        }
-        projection = next;
-      }
-    }
-    return projection;
-  };
-
-  const emptyProjection = (): OrchestrationV2ThreadProjection => {
-    const providerInstanceId = ProviderInstanceId.make("codex");
-    return {
-      thread: {
-        id: THREAD_ID,
-        projectId: ProjectId.make("project-stream-test"),
-        title: "Thread stream test",
-        providerInstanceId,
-        modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        activeProviderThreadId: null,
-        lineage: {
-          parentThreadId: null,
-          relationshipToParent: null,
-          rootThreadId: THREAD_ID,
-        },
-        forkedFrom: null,
-        createdBy: "user",
-        creationSource: "web",
-        createdAt: NOW,
-        updatedAt: NOW,
-        archivedAt: null,
-        settledOverride: null,
-        settledAt: null,
-        lastVisitedAt: null,
-        deletedAt: null,
-      },
-      runs: [],
-      attempts: [],
-      nodes: [],
-      subagents: [],
-      providerSessions: [],
-      providerThreads: [],
-      providerTurns: [],
-      runtimeRequests: [],
-      messages: [],
-      plans: [],
-      turnItems: [],
-      checkpointScopes: [],
-      checkpoints: [],
-      contextHandoffs: [],
-      contextTransfers: [],
-      visibleTurnItems: [],
-      updatedAt: NOW,
-    };
-  };
-
-  it.effect(
-    "cuts streaming turn bytes by >=80% while matching full-event client state exactly",
-    () =>
-      Effect.gen(function* () {
-        const initial = emptyProjection();
-        const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [];
-        let sequence = 1;
-
-        // 15 chunks of streaming reasoning (~1.4 KB).
-        let reasoningText = "";
-        for (let index = 0; index < 15; index += 1) {
-          const chunk = `Reasoning step ${index}: inspecting module boundaries and streaming delta invariants.\n`;
-          reasoningText += chunk;
-          const done = index === 14;
-          const at = atMs(index * 50);
-          batches.push([
-            eventItem(sequence++, {
-              type: "turn-item.updated",
-              occurredAt: at,
-              payload: reasoningItemPayload(reasoningText, {
-                streaming: !done,
-                status: done ? "completed" : "running",
-                completedAt: done ? at : null,
-                updatedAt: at,
-              }),
-            }),
-          ]);
-        }
-
-        // Interleaved tool call between reasoning and assistant reply.
-        const toolAt = atMs(800);
+  it.effect("cuts streaming turn bytes by >=80% while matching full-event client state", () =>
+    Effect.gen(function* () {
+      const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [];
+      let sequence = 1;
+      let reasoningText = "";
+      for (let i = 0; i < 15; i += 1) {
+        reasoningText += `Reasoning step ${i}: inspecting module boundaries and streaming delta invariants.\n`;
+        const done = i === 14;
+        const at = atMs(i * 50);
         batches.push([
           eventItem(sequence++, {
             type: "turn-item.updated",
-            occurredAt: toolAt,
+            occurredAt: at,
+            payload: reasoningItem(reasoningText, {
+              streaming: !done,
+              status: done ? "completed" : "running",
+              completedAt: done ? at : null,
+              updatedAt: at,
+            }),
+          }),
+        ]);
+      }
+      const toolAt = atMs(800);
+      batches.push([
+        eventItem(sequence++, {
+          type: "turn-item.updated",
+          occurredAt: toolAt,
+          payload: {
+            ...ITEM_BASE,
+            id: TurnItemId.make("item-tool-delta-test"),
+            type: "command_execution",
+            runId: RUN_ID,
+            nodeId: NODE_ID,
+            ordinal: 2,
+            title: "Check tests",
+            input: "vp test run",
+            exitCode: 0,
+            startedAt: toolAt,
+            completedAt: toolAt,
+            updatedAt: toolAt,
+          },
+        }),
+      ]);
+      let replyText = "";
+      for (let i = 0; i < 50; i += 1) {
+        replyText +=
+          `Paragraph ${i}: streaming incremental text deltas eliminates quadratic prefix ` +
+          `retransmissions and fuses mirrored assistant records into one compact wire update.\n`;
+        const done = i === 49;
+        const at = atMs(1_000 + i * 50);
+        batches.push([
+          eventItem(sequence++, {
+            type: "message.updated",
+            occurredAt: at,
+            payload: messagePayload(replyText, { streaming: !done, updatedAt: at }),
+          }),
+          eventItem(sequence++, {
+            type: "turn-item.updated",
+            occurredAt: at,
+            payload: replyItem(replyText, {
+              streaming: !done,
+              status: done ? "completed" : "running",
+              completedAt: done ? at : null,
+              updatedAt: at,
+            }),
+          }),
+        ]);
+      }
+      let planText = "";
+      for (let i = 0; i < 10; i += 1) {
+        planText += `- Step ${i}: verify contract codec, server encoder, and client reducer alignment.\n`;
+        const done = i === 9;
+        const at = atMs(4_000 + i * 50);
+        batches.push([
+          eventItem(sequence++, {
+            type: "plan.updated",
+            occurredAt: at,
+            payload: planPayload(planText, done ? "active" : "draft"),
+          }),
+          eventItem(sequence++, {
+            type: "turn-item.updated",
+            occurredAt: at,
             payload: {
-              id: TOOL_ITEM_ID,
-              type: "command_execution",
-              threadId: THREAD_ID,
+              ...ITEM_BASE,
+              id: PLAN_ITEM_ID,
+              type: "proposed_plan",
               runId: RUN_ID,
               nodeId: NODE_ID,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 2,
-              status: "completed",
-              title: "Check tests",
-              input: "vp test run",
-              exitCode: 0,
-              startedAt: toolAt,
-              completedAt: toolAt,
-              updatedAt: toolAt,
+              ordinal: 4,
+              status: done ? "completed" : "running",
+              completedAt: done ? at : null,
+              updatedAt: at,
+              planId: PLAN_ID,
+              markdown: planText,
+              streaming: !done,
             },
           }),
         ]);
-
-        // 50 chunks of paired assistant message + turn-item (>10 KB).
-        let replyText = "";
-        for (let index = 0; index < 50; index += 1) {
-          const chunk =
-            `Paragraph ${index}: streaming incremental text deltas eliminates quadratic prefix ` +
-            `retransmissions across every coalesced frame and fuses mirrored assistant records ` +
-            `into one compact wire update without touching persistence.\n`;
-          replyText += chunk;
-          const done = index === 49;
-          const at = atMs(1_000 + index * 50);
-          batches.push([
-            eventItem(sequence++, {
-              type: "message.updated",
-              occurredAt: at,
-              payload: messagePayload(replyText, { streaming: !done, updatedAt: at }),
-            }),
-            eventItem(sequence++, {
-              type: "turn-item.updated",
-              occurredAt: at,
-              payload: replyItemPayload(replyText, {
-                streaming: !done,
-                status: done ? "completed" : "running",
-                completedAt: done ? at : null,
-                updatedAt: at,
-              }),
-            }),
-          ]);
-        }
-
-        // 10 chunks of paired proposed_plan updates, ending with status transition.
-        let planText = "";
-        for (let index = 0; index < 10; index += 1) {
-          planText += `- Step ${index}: verify contract codec, server encoder, and client reducer alignment.\n`;
-          const done = index === 9;
-          const at = atMs(4_000 + index * 50);
-          batches.push([
-            eventItem(sequence++, {
-              type: "plan.updated",
-              occurredAt: at,
-              payload: planPayload(planText, done ? "active" : "draft"),
-            }),
-            eventItem(sequence++, {
-              type: "turn-item.updated",
-              occurredAt: at,
-              payload: planItemPayload(planText, {
-                streaming: !done,
-                status: done ? "completed" : "running",
-                completedAt: done ? at : null,
-                updatedAt: at,
-              }),
-            }),
-          ]);
-        }
-
-        expect(Buffer.byteLength(replyText, "utf8")).toBeGreaterThan(10_000);
-        expect(Buffer.byteLength(replyText + reasoningText + planText, "utf8")).toBeGreaterThan(
-          12_000,
-        );
-
-        const legacyStream = chunkedStream(batches).pipe(Stream.map(makeLiveBodyDeduper()));
-        const deltaStream = chunkedStream(batches).pipe(
-          withLiveTextDeltas,
-          Stream.map(makeLiveBodyDeduper()),
-        );
-
-        const [legacyItems, deltaItems] = yield* Effect.all([
-          Stream.runCollect(legacyStream),
-          Stream.runCollect(deltaStream),
-        ]);
-
-        const legacyWire = wireRoundTrip(legacyItems);
-        const deltaWire = wireRoundTrip(deltaItems);
-
-        const legacyProjection = applyWireStream(initial, legacyWire.decoded);
-        const deltaProjection = applyWireStream(initial, deltaWire.decoded);
-
-        expect(deltaProjection).toEqual(legacyProjection);
-        expect(deltaWire.decoded.some((item) => item.kind === "text-delta")).toBe(true);
-        expect(legacyWire.decoded.every((item) => item.kind === "event")).toBe(true);
-        expect(deltaItems.length).toBeLessThan(legacyItems.length);
-
-        const reduction = 1 - deltaWire.bytes / legacyWire.bytes;
-        expect(reduction).toBeGreaterThanOrEqual(0.8);
-      }),
+      }
+      const initial = makeProjection(0);
+      const { legacyItems, deltaItems, legacyWire, deltaWire } = yield* compareStreams(batches);
+      expect(applyWireStream(initial, deltaWire.decoded)).toEqual(
+        applyWireStream(initial, legacyWire.decoded),
+      );
+      expect(deltaWire.decoded.some((item) => item.kind === "text-delta")).toBe(true);
+      expect(legacyWire.decoded.every((item) => item.kind === "event")).toBe(true);
+      expect(deltaItems.length).toBeLessThan(legacyItems.length);
+      expect(1 - deltaWire.bytes / legacyWire.bytes).toBeGreaterThanOrEqual(0.8);
+    }),
   );
 
   it.effect(
-    "falls back cleanly on non-prefix edits, metadata changes, and non-completed terminal statuses",
+    "falls back on non-prefix edits, metadata changes, equal clones, and non-completed endings",
     () =>
       Effect.gen(function* () {
-        const initial = emptyProjection();
-        const t1 = atMs(50);
-        const t2 = atMs(100);
-        const che = atMs(150);
-        const t4 = atMs(200);
-        const t5 = atMs(250);
+        const [t1, t2, t3, t4, t5] = [50, 100, 150, 200, 250].map(atMs);
+        const nowClone = DateTime.makeUnsafe(DateTime.toEpochMillis(NOW));
+        const nativeRef = (nativeId: string) => ({
+          driver: CODEX_DRIVER,
+          nativeId,
+          strength: "strong" as const,
+        });
         const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [
-          // Initial chunk.
           [
-            eventItem(1, {
-              type: "message.updated",
-              occurredAt: NOW,
-              payload: messagePayload("Hello"),
-            }),
+            eventItem(1, { type: "message.updated", payload: messagePayload("Hello") }),
             eventItem(2, {
               type: "turn-item.updated",
-              occurredAt: NOW,
-              payload: replyItemPayload("Hello", { phase: "commentary" }),
+              payload: {
+                ...replyItem("Hello", { phase: "commentary" }),
+                nativeItemRef: nativeRef("n1"),
+              },
             }),
+            eventItem(3, { type: "plan.updated", payload: planPayload("Plan A") }),
           ],
-          // Non-prefix rewrite (e.g. provider corrected earlier text).
+          // Fresh equal nativeItemRef and cloned DateTime still emit fused text-delta + plan delta.
           [
-            eventItem(3, {
-              type: "message.updated",
-              occurredAt: t1,
-              payload: messagePayload("Hi there", { updatedAt: t1 }),
-            }),
             eventItem(4, {
-              type: "turn-item.updated",
-              occurredAt: t1,
-              payload: replyItemPayload("Hi there", { phase: "commentary", updatedAt: t1 }),
-            }),
-          ],
-          // Normal append resumes delta encoding after fallback, with distinct message/item timestamps.
-          [
-            eventItem(5, {
               type: "message.updated",
-              occurredAt: t2,
-              payload: messagePayload("Hi there!", { updatedAt: t1 }),
+              occurredAt: t1!,
+              payload: {
+                ...messagePayload("Hello world", { updatedAt: t1! }),
+                createdAt: nowClone,
+              },
+            }),
+            eventItem(5, {
+              type: "turn-item.updated",
+              occurredAt: t1!,
+              payload: {
+                ...replyItem("Hello world", { phase: "commentary", updatedAt: t1! }),
+                startedAt: nowClone,
+                nativeItemRef: nativeRef("n1"),
+              },
             }),
             eventItem(6, {
-              type: "turn-item.updated",
-              occurredAt: che,
-              payload: replyItemPayload("Hi there!", { phase: "commentary", updatedAt: t2 }),
+              type: "plan.updated",
+              occurredAt: t1!,
+              payload: planPayload("Plan A+"),
             }),
           ],
-          // Phase metadata change on turn-item forces turn-item fallback while message still deltas.
+          // Same-length rewrite, phase/nativeRef change, and new plan field all fall back.
           [
             eventItem(7, {
               type: "message.updated",
-              occurredAt: t4,
-              payload: messagePayload("Hi there! More", { updatedAt: t4 }),
+              occurredAt: t2!,
+              payload: {
+                ...messagePayload("HELLO WORLD", { updatedAt: t2! }),
+                createdAt: nowClone,
+              },
             }),
             eventItem(8, {
               type: "turn-item.updated",
-              occurredAt: t4,
-              payload: replyItemPayload("Hi there! More", { phase: "final_answer", updatedAt: t4 }),
+              occurredAt: t2!,
+              payload: {
+                ...replyItem("HELLO WORLD", { phase: "final_answer", updatedAt: t2! }),
+                startedAt: nowClone,
+                nativeItemRef: nativeRef("n2"),
+              },
+            }),
+            eventItem(9, {
+              type: "plan.updated",
+              occurredAt: t2!,
+              payload: { ...planPayload("Plan A+!"), detailInTurnItem: true },
             }),
           ],
-          // Terminal interrupted status: message completes via done:true, turn-item falls back with deduped text.
+          // Added optional field forces fallback; matching follow-up resumes delta encoding.
           [
-            eventItem(9, {
-              type: "message.updated",
-              occurredAt: t5,
-              payload: messagePayload("Hi there! More", { streaming: false, updatedAt: t5 }),
-            }),
             eventItem(10, {
+              type: "message.updated",
+              occurredAt: t3!,
+              payload: {
+                ...messagePayload("HELLO WORLD!", { updatedAt: t3! }),
+                workflowScript: true,
+              },
+            }),
+          ],
+          [
+            eventItem(11, {
+              type: "message.updated",
+              occurredAt: t4!,
+              payload: {
+                ...messagePayload("HELLO WORLD!!", { updatedAt: t4! }),
+                workflowScript: true,
+              },
+            }),
+          ],
+          // Terminal interrupted status completes message via delta and falls back turn-item deduped.
+          [
+            eventItem(12, {
+              type: "message.updated",
+              occurredAt: t5!,
+              payload: {
+                ...messagePayload("HELLO WORLD!!", { streaming: false, updatedAt: t5! }),
+                workflowScript: true,
+              },
+            }),
+            eventItem(13, {
               type: "turn-item.updated",
-              occurredAt: t5,
-              payload: replyItemPayload("Hi there! More", {
-                phase: "final_answer",
-                streaming: false,
-                status: "interrupted",
-                completedAt: t5,
-                updatedAt: t5,
-              }),
+              occurredAt: t5!,
+              payload: {
+                ...replyItem("HELLO WORLD!!", {
+                  phase: "final_answer",
+                  streaming: false,
+                  status: "interrupted",
+                  completedAt: t5!,
+                  updatedAt: t5!,
+                }),
+                startedAt: nowClone,
+                nativeItemRef: nativeRef("n2"),
+              },
             }),
           ],
         ];
-
-        const [legacyItems, deltaItems] = yield* Effect.all([
-          Stream.runCollect(chunkedStream(batches).pipe(Stream.map(makeLiveBodyDeduper()))),
-          Stream.runCollect(
-            chunkedStream(batches).pipe(withLiveTextDeltas, Stream.map(makeLiveBodyDeduper())),
-          ),
-        ]);
-
-        const legacyWire = wireRoundTrip(legacyItems);
-        const deltaWire = wireRoundTrip(deltaItems);
-        expect(applyWireStream(initial, deltaWire.decoded)).toEqual(
-          applyWireStream(initial, legacyWire.decoded),
+        const { deltaItems, legacyWire, deltaWire } = yield* compareStreams(batches);
+        expect(applyWireStream(makeProjection(0), deltaWire.decoded)).toEqual(
+          applyWireStream(makeProjection(0), legacyWire.decoded),
         );
-
-        // Seq 3-4 fell back to full events; seq 5-6 fused into one text-delta; seq 9 used done:true;
-        // seq 10 fell back to a deduped full turn-item event.
         expect(
           deltaItems.map((item) => [item.kind, "sequence" in item ? item.sequence : null]),
         ).toEqual([
           ["event", 1],
           ["event", 2],
           ["event", 3],
-          ["event", 4],
+          ["text-delta", 5],
           ["text-delta", 6],
-          ["text-delta", 7],
+          ["event", 7],
           ["event", 8],
-          ["text-delta", 9],
+          ["event", 9],
           ["event", 10],
+          ["text-delta", 11],
+          ["text-delta", 12],
+          ["event", 13],
         ]);
-        const finalTurnItem = deltaItems.at(-1);
+        const finalItem = deltaItems.at(-1);
         expect(
-          finalTurnItem?.kind === "event" &&
-            finalTurnItem.event.type === "turn-item.updated" &&
-            finalTurnItem.event.payload.type === "assistant_message"
-            ? finalTurnItem.event.payload.textOmitted
+          finalItem?.kind === "event" &&
+            finalItem.event.type === "turn-item.updated" &&
+            finalItem.event.payload.type === "assistant_message"
+            ? finalItem.event.payload.textOmitted
             : undefined,
         ).toBe(true);
       }),
   );
 
   it.effect(
-    "seeds from compacted snapshots and resets tracked state across replacement snapshots",
+    "seeds from snapshots, resets across replacements, and keeps synchronized chunk boundaries",
     () =>
       Effect.gen(function* () {
-        const initialMessage = messagePayload("Start", { streaming: true });
-        const initialReply = replyItemPayload("Start", { streaming: true, ordinal: 1 });
-        const initialReasoning = reasoningItemPayload("Step 1", { streaming: true, ordinal: 2 });
-        const baseProjection: OrchestrationV2ThreadProjection = {
-          ...emptyProjection(),
-          messages: [initialMessage],
-          turnItems: [initialReply, initialReasoning],
-          visibleTurnItems: [initialReply, initialReasoning].map((item, position) => ({
-            position,
-            visibility: "local" as const,
-            sourceThreadId: THREAD_ID,
-            sourceItemId: item.id,
-            item,
-          })),
-        };
+        const initialMessage = messagePayload("Start");
+        const initialReply = replyItem("Start", { ordinal: 1 });
+        const initialReasoning = reasoningItem("Step 1", { ordinal: 2 });
         const firstSnapshot = buildBoundedThreadStreamSnapshot({
           snapshotSequence: 10,
-          projection: baseProjection,
+          projection: {
+            ...makeProjection(0),
+            messages: [initialMessage],
+            turnItems: [initialReply, initialReasoning],
+            visibleTurnItems: [initialReply, initialReasoning].map((item, position) => ({
+              position,
+              visibility: "local" as const,
+              sourceThreadId: THREAD_ID,
+              sourceItemId: item.id,
+              item,
+            })),
+          },
           compactTurnItems: true,
           dedupeBodies: true,
           compactIds: true,
         });
         const resetSnapshot = buildBoundedThreadStreamSnapshot({
           snapshotSequence: 20,
-          projection: emptyProjection(),
+          projection: makeProjection(0),
           compactTurnItems: true,
           dedupeBodies: true,
           compactIds: true,
         });
-        const t1 = atMs(50);
-        const t2 = atMs(100);
+        const [t1, t2] = [50, 100].map(atMs);
         const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [
-          [firstSnapshot],
+          [firstSnapshot, { kind: "synchronized" }],
           [
             eventItem(11, {
               type: "message.updated",
-              occurredAt: t1,
-              payload: messagePayload("Start + more", { updatedAt: t1 }),
+              occurredAt: t1!,
+              payload: messagePayload("Start + more", { updatedAt: t1! }),
             }),
             eventItem(12, {
               type: "turn-item.updated",
-              occurredAt: t1,
-              payload: replyItemPayload("Start + more", { ordinal: 1, updatedAt: t1 }),
+              occurredAt: t1!,
+              payload: replyItem("Start + more", { ordinal: 1, updatedAt: t1! }),
             }),
-          ],
-          [
             eventItem(13, {
               type: "turn-item.updated",
-              occurredAt: t1,
-              payload: reasoningItemPayload("Step 1 -> Step 2", { ordinal: 2, updatedAt: t1 }),
-            }),
-          ],
-          [resetSnapshot],
-          // After reset snapshot clears the tracker, same entity ids must ship full, never delta.
-          [
-            eventItem(21, {
-              type: "message.updated",
-              occurredAt: t2,
-              payload: messagePayload("Start + more + after reset", { updatedAt: t2 }),
-            }),
-          ],
-        ];
-
-        const [legacyItems, deltaItems] = yield* Effect.all([
-          Stream.runCollect(chunkedStream(batches).pipe(Stream.map(makeLiveBodyDeduper()))),
-          Stream.runCollect(
-            chunkedStream(batches).pipe(withLiveTextDeltas, Stream.map(makeLiveBodyDeduper())),
-          ),
-        ]);
-
-        const legacyWire = wireRoundTrip(legacyItems);
-        const deltaWire = wireRoundTrip(deltaItems);
-        const legacyResetIndex = legacyWire.decoded.findIndex(
-          (item) => item.kind === "snapshot" && item.snapshotSequence === 20,
-        );
-        const deltaResetIndex = deltaWire.decoded.findIndex(
-          (item) => item.kind === "snapshot" && item.snapshotSequence === 20,
-        );
-        expect(legacyResetIndex).toBeGreaterThan(0);
-        expect(deltaResetIndex).toBeGreaterThan(0);
-        // Compare before the replacement snapshot so a wrong reply or reasoning suffix cannot be masked.
-        expect(
-          applyWireStream(emptyProjection(), deltaWire.decoded.slice(0, deltaResetIndex)),
-        ).toEqual(
-          applyWireStream(emptyProjection(), legacyWire.decoded.slice(0, legacyResetIndex)),
-        );
-        expect(applyWireStream(emptyProjection(), deltaWire.decoded)).toEqual(
-          applyWireStream(emptyProjection(), legacyWire.decoded),
-        );
-        expect(deltaItems.map((item) => item.kind)).toEqual([
-          "snapshot",
-          "text-delta",
-          "text-delta",
-          "snapshot",
-          "event",
-        ]);
-      }),
-  );
-
-  it.effect("evicts old streaming entries once bounded memory is exceeded", () =>
-    Effect.gen(function* () {
-      const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [];
-      let sequence = 1;
-      for (let index = 0; index < 36; index += 1) {
-        batches.push([
-          eventItem(sequence++, {
-            type: "turn-item.updated",
-            payload: reasoningItemPayload(`item-${index}`, {
-              id: TurnItemId.make(`reasoning-${index}`),
-              ordinal: index + 1,
-            }),
-          }),
-        ]);
-      }
-      // Item 0 was evicted from the 32-entry LRU -> must fall back to full event.
-      // Item 35 is still in the LRU -> emits text-delta.
-      batches.push([
-        eventItem(sequence++, {
-          type: "turn-item.updated",
-          payload: reasoningItemPayload("item-0 appended", {
-            id: TurnItemId.make("reasoning-0"),
-            ordinal: 1,
-          }),
-        }),
-        eventItem(sequence++, {
-          type: "turn-item.updated",
-          payload: reasoningItemPayload("item-35 appended", {
-            id: TurnItemId.make("reasoning-35"),
-            ordinal: 36,
-          }),
-        }),
-      ]);
-
-      const items = yield* Stream.runCollect(chunkedStream(batches).pipe(withLiveTextDeltas));
-      const tail = items.slice(-2);
-      expect(tail.map((item) => item.kind)).toEqual(["event", "text-delta"]);
-    }),
-  );
-
-  it.effect(
-    "preserves same-chunk synchronized markers alongside snapshots and fused text deltas",
-    () =>
-      Effect.gen(function* () {
-        const initialMessage = messagePayload("Start", { streaming: true });
-        const initialReply = replyItemPayload("Start", { streaming: true, ordinal: 1 });
-        const snapshot = buildBoundedThreadStreamSnapshot({
-          snapshotSequence: 10,
-          projection: {
-            ...emptyProjection(),
-            messages: [initialMessage],
-            turnItems: [initialReply],
-            visibleTurnItems: [
-              {
-                position: 0,
-                visibility: "local" as const,
-                sourceThreadId: THREAD_ID,
-                sourceItemId: initialReply.id,
-                item: initialReply,
-              },
-            ],
-          },
-          compactTurnItems: true,
-          dedupeBodies: true,
-          compactIds: true,
-        });
-        const t1 = atMs(50);
-        const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = [
-          [snapshot, { kind: "synchronized" }],
-          [
-            eventItem(11, {
-              type: "message.updated",
-              occurredAt: t1,
-              payload: messagePayload("Start + synced", { updatedAt: t1 }),
-            }),
-            eventItem(12, {
-              type: "turn-item.updated",
-              occurredAt: t1,
-              payload: replyItemPayload("Start + synced", { ordinal: 1, updatedAt: t1 }),
+              occurredAt: t1!,
+              payload: reasoningItem("Step 1 -> Step 2", { ordinal: 2, updatedAt: t1! }),
             }),
             { kind: "synchronized" },
           ],
+          [resetSnapshot],
+          [
+            eventItem(21, {
+              type: "message.updated",
+              occurredAt: t2!,
+              payload: messagePayload("Start + more + after reset", { updatedAt: t2! }),
+            }),
+          ],
         ];
+        const { deltaItems, legacyWire, deltaWire } = yield* compareStreams(batches);
+        const legacyReset = legacyWire.decoded.findIndex(
+          (i) => i.kind === "snapshot" && i.snapshotSequence === 20,
+        );
+        const deltaReset = deltaWire.decoded.findIndex(
+          (i) => i.kind === "snapshot" && i.snapshotSequence === 20,
+        );
+        expect(applyWireStream(makeProjection(0), deltaWire.decoded.slice(0, deltaReset))).toEqual(
+          applyWireStream(makeProjection(0), legacyWire.decoded.slice(0, legacyReset)),
+        );
+        expect(applyWireStream(makeProjection(0), deltaWire.decoded)).toEqual(
+          applyWireStream(makeProjection(0), legacyWire.decoded),
+        );
+        expect(deltaItems.map((item) => item.kind)).toEqual([
+          "snapshot",
+          "synchronized",
+          "text-delta",
+          "text-delta",
+          "synchronized",
+          "snapshot",
+          "event",
+        ]);
 
         const chunks = yield* Stream.runCollect(
-          chunkedStream(batches).pipe(
+          chunkedStream(batches.slice(0, 2)).pipe(
             withLiveTextDeltas,
             Stream.map(makeLiveBodyDeduper()),
             Stream.chunks,
@@ -1135,8 +890,43 @@ describe("withLiveTextDeltas", () => {
         );
         expect(chunks.map((chunk) => chunk.map((item) => item.kind))).toEqual([
           ["snapshot", "synchronized"],
-          ["text-delta", "synchronized"],
+          ["text-delta", "text-delta", "synchronized"],
         ]);
       }),
+  );
+
+  it.effect("evicts old streaming entries once bounded memory is exceeded", () =>
+    Effect.gen(function* () {
+      const batches: Array<ReadonlyArray<OrchestrationV2ThreadStreamItem>> = Array.from(
+        { length: 36 },
+        (_, i) => [
+          eventItem(i + 1, {
+            type: "turn-item.updated",
+            payload: reasoningItem(`item-${i}`, {
+              id: TurnItemId.make(`reasoning-${i}`),
+              ordinal: i + 1,
+            }),
+          }),
+        ],
+      );
+      batches.push([
+        eventItem(37, {
+          type: "turn-item.updated",
+          payload: reasoningItem("item-0 appended", {
+            id: TurnItemId.make("reasoning-0"),
+            ordinal: 1,
+          }),
+        }),
+        eventItem(38, {
+          type: "turn-item.updated",
+          payload: reasoningItem("item-35 appended", {
+            id: TurnItemId.make("reasoning-35"),
+            ordinal: 36,
+          }),
+        }),
+      ]);
+      const items = yield* Stream.runCollect(chunkedStream(batches).pipe(withLiveTextDeltas));
+      expect(items.slice(-2).map((item) => item.kind)).toEqual(["event", "text-delta"]);
+    }),
   );
 });

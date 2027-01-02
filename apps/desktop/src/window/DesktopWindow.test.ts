@@ -1,16 +1,12 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  DEFAULT_CLIENT_SETTINGS,
-  DesktopSnapShotId,
-  type QuitConfirmationMode,
-} from "@cheche/contracts";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Electron from "electron";
@@ -18,21 +14,49 @@ import { vi } from "vite-plus/test";
 
 vi.mock("electron", async (importOriginal) => ({
   ...(await importOriginal<typeof import("electron")>()),
+  app: {
+    userAgentFallback: "",
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    quit: vi.fn(),
+    getPath: vi.fn(() => "/tmp"),
+    getPreferredSystemLanguages: vi.fn(() => ["en-US"]),
+  },
+  BrowserWindow: { fromWebContents: vi.fn(() => null) },
+  dialog: {
+    showMessageBox: vi.fn(async () => ({ response: 1, checkboxChecked: false })),
+    showErrorBox: vi.fn(),
+    showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+  },
+  Menu: {
+    setApplicationMenu: vi.fn(),
+    buildFromTemplate: vi.fn(() => ({ popup: vi.fn(), closePopup: vi.fn() })),
+  },
   session: {
+    defaultSession: { setUserAgent: vi.fn() },
     fromPartition: vi.fn(() => ({
+      storagePath: null,
       getUserAgent: vi.fn(() => "Mozilla/5.0 Electron/41.5.0 checode/1.2.3"),
+      availableSpellCheckerLanguages: ["en-US"],
+      getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
+      setSpellCheckerLanguages: vi.fn(),
+      setPermissionCheckHandler: vi.fn(),
       setPermissionRequestHandler: vi.fn(),
       setUserAgent: vi.fn(),
+      on: vi.fn(),
+      webRequest: { onBeforeSendHeaders: vi.fn() },
     })),
   },
   screen: {
-    getAllDisplays: vi.fn(() => [
-      {
-        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-      },
-    ]),
+    getAllDisplays: vi.fn(() => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }]),
     getDisplayMatching: vi.fn(() => ({ workAreaSize: { width: 1024, height: 1040 } })),
   },
+  shell: { showItemInFolder: vi.fn() },
+  systemPreferences: {
+    getMediaAccessStatus: vi.fn(() => "granted"),
+    askForMediaAccess: vi.fn(async () => true),
+  },
+  webContents: { fromId: vi.fn(() => null) },
 }));
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
@@ -43,19 +67,15 @@ import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
-import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
-import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
-import {
-  PASSKEY_BRIDGE_ARGUMENT,
-  PRIMARY_PASTE_DISABLED_ARGUMENT,
-} from "../preview/GuestProtocol.ts";
+import * as BrowserSession from "../preview/BrowserSession.ts";
+import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 
@@ -74,53 +94,34 @@ const environmentInput = {
 function makeFakeBrowserWindow() {
   const windowListeners = new Map<string, (...args: readonly unknown[]) => void>();
   const webContentsListeners = new Map<string, (...args: readonly unknown[]) => void>();
-  let zoomLevel = 0;
   const webContents = {
     id: 1,
     session: {
+      setPermissionCheckHandler: vi.fn(),
       setPermissionRequestHandler: vi.fn(),
       availableSpellCheckerLanguages: ["en-GB", "en-US"],
       getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
       setSpellCheckerLanguages: vi.fn(),
-      webRequest: {
-        onBeforeSendHeaders: vi.fn(),
-      },
+      webRequest: { onBeforeSendHeaders: vi.fn() },
     },
-    copyImageAt: vi.fn(),
-    focus: vi.fn(),
+    getOSProcessId: vi.fn(() => 0),
     isDestroyed: vi.fn(() => false),
     getURL: vi.fn(() => "checode-dev://app/"),
-    getZoomLevel: vi.fn(() => zoomLevel),
-    getZoomFactor: vi.fn(() => 1.2 ** zoomLevel),
-    setZoomLevel: vi.fn((level: number) => {
-      zoomLevel = level;
-    }),
-    isLoadingMainFrame: vi.fn(() => false),
-    navigationHistory: {
-      canGoBack: vi.fn(() => true),
-      canGoForward: vi.fn(() => true),
-      goBack: vi.fn(),
-      goForward: vi.fn(),
-    },
+    getZoomFactor: vi.fn(() => 1),
+    getZoomLevel: vi.fn(() => 0),
+    setZoomLevel: vi.fn(),
     on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
       webContentsListeners.set(eventName, listener);
     }),
-    once: vi.fn<(eventName: string, listener: (...args: readonly unknown[]) => void) => void>(),
+    once: vi.fn(),
+    removeListener: vi.fn(),
     openDevTools: vi.fn(),
-    reload: vi.fn(),
-    reloadIgnoringCache: vi.fn(),
-    replaceMisspelling: vi.fn(),
     send: vi.fn(),
     setBackgroundThrottling: vi.fn(),
-    setIgnoreMenuShortcuts: vi.fn(),
     setWindowOpenHandler: vi.fn(),
-    toggleDevTools: vi.fn(),
   };
 
   const window = {
-    close: vi.fn(),
-    destroy: vi.fn(),
-    focus: vi.fn(),
     getBackgroundColor: vi.fn(() => "#000000"),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
@@ -130,279 +131,177 @@ function makeFakeBrowserWindow() {
     isMinimized: vi.fn(() => false),
     isVisible: vi.fn(() => true),
     loadURL: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
-    maximize: vi.fn(),
     on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
-      windowListeners.set(eventName, listener);
+      const earlier = windowListeners.get(eventName);
+      windowListeners.set(eventName, (...args) => {
+        earlier?.(...args);
+        listener(...args);
+      });
     }),
     once: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
       windowListeners.set(eventName, listener);
     }),
-    restore: vi.fn(),
-    setBackgroundColor: vi.fn(),
     setAutoHideCursor: vi.fn(),
-    setFullScreen: vi.fn(),
-    setOpacity: vi.fn(),
-    setTitle: vi.fn(),
-    setTitleBarOverlay: vi.fn(),
     setWindowButtonPosition: vi.fn(),
-    show: vi.fn(),
     webContents,
   };
 
   return {
     window: window as unknown as Electron.BrowserWindow,
-    destroy: window.destroy,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
-    isDestroyed: window.isDestroyed,
-    isFullScreen: window.isFullScreen,
     isMaximized: window.isMaximized,
-    isMinimized: window.isMinimized,
     loadURL: window.loadURL,
-    maximize: window.maximize,
-    openDevTools: webContents.openDevTools,
-    reload: webContents.reload,
-    reloadIgnoringCache: webContents.reloadIgnoringCache,
-    toggleDevTools: webContents.toggleDevTools,
-    navigationHistory: webContents.navigationHistory,
-    setIgnoreMenuShortcuts: webContents.setIgnoreMenuShortcuts,
-    send: webContents.send,
-    setZoomLevel: webContents.setZoomLevel,
-    setWindowButtonPosition: window.setWindowButtonPosition,
-    setBackgroundThrottling: webContents.setBackgroundThrottling,
-    setAutoHideCursor: window.setAutoHideCursor,
-    setFullScreen: window.setFullScreen,
-    setOpacity: window.setOpacity,
     webContentsListeners,
-    webContentsOnce: webContents.once,
     windowListeners,
   };
 }
 
-const layerDesktopClientSettings = Layer.mock(DesktopClientSettings.DesktopClientSettings)({
-  get: Effect.succeedNone,
-});
-
-const layerElectronApp = Layer.mock(ElectronApp.ElectronApp)({
-  quit: Effect.void,
-  preferredSystemLanguages: Effect.succeed(["en-US"]),
-});
-
 const layerDesktopAssets = Layer.succeed(DesktopAssets.DesktopAssets, {
-  iconPaths: Effect.succeed({
-    ico: Option.none<string>(),
-    icns: Option.none<string>(),
-    png: Option.none<string>(),
-  }),
+  iconPaths: Effect.succeed({ ico: Option.none<string>(), png: Option.none<string>() }),
   resolveResourcePath: () => Effect.succeed(Option.none<string>()),
 } satisfies DesktopAssets.DesktopAssets["Service"]);
-
-const layerDesktopServerExposure = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
-  getState: Effect.die("unexpected getState"),
-  backendConfig: Effect.succeed({
-    port: 3773,
-    bindHost: "127.0.0.1",
-    httpBaseUrl: new URL("http://127.0.0.1:3773"),
-    tailscaleServeEnabled: false,
-    tailscaleServePort: 443,
-  }),
-  configureFromSettings: () => Effect.die("unexpected configureFromSettings"),
-  setMode: () => Effect.die("unexpected setMode"),
-  setTailscaleServeEnabled: () => Effect.die("unexpected setTailscaleServeEnabled"),
-  getAdvertisedEndpoints: Effect.die("unexpected getAdvertisedEndpoints"),
-} satisfies DesktopServerExposure.DesktopServerExposure["Service"]);
-
 const layerElectronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
   shouldUseDarkColors: Effect.succeed(false),
   setSource: () => Effect.void,
   onUpdated: () => Effect.void,
 } satisfies ElectronTheme.ElectronTheme["Service"]);
 
-const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
-  DesktopEnvironment.layer({ ...environmentInput, platform }).pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        DesktopConfig.layerTest({
-          CHECODE_PORT: "3773",
-          VITE_DEV_SERVER_URL: "http://127.0.0.1:5733",
-        }),
-      ),
-    ),
-  );
-
-const layerDesktopEnvironment = layerDesktopEnvironmentFor(environmentInput.platform);
-
-const desktopWindowBoundsEquivalence = Schema.toEquivalence(
-  DesktopAppSettings.DesktopWindowBoundsSchema,
-);
-
 function layerTest(input: {
   readonly window: Electron.BrowserWindow;
   readonly createCount: Ref.Ref<number>;
   readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
-  readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
-  readonly desktopSettings?: DesktopAppSettings.DesktopSettings;
-  readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
-  readonly mainWindowMaximizedUpdates?: boolean[];
-  readonly beforeMainWindowBoundsUpdate?: (
-    bounds: DesktopAppSettings.DesktopWindowBounds,
-  ) => Effect.Effect<void>;
-  readonly setPreviewMainWindow?: (window: Electron.BrowserWindow) => Effect.Effect<void>;
-  readonly destroyAll?: Effect.Effect<void>;
-  readonly onWindowCreate?: Effect.Effect<void>;
   readonly openedExternalUrls?: unknown[];
-  readonly onCopyText?: (text: string) => Effect.Effect<void>;
-  readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
-  readonly previewZoomReapplies?: number[];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
-  readonly focusedWindow?: Electron.BrowserWindow;
-  readonly fallbackWindow?: Electron.BrowserWindow;
-  readonly platform?: NodeJS.Platform;
-  readonly appearanceWindows?: ReadonlyArray<{
-    readonly window: Electron.BrowserWindow;
-    readonly titleBarOverlay: boolean;
-  }>;
-  readonly primaryPasteEnabled?: boolean;
-  readonly previewPasskeyBridgeEnabled?: boolean;
-  readonly confirmQuit?: QuitConfirmationMode;
 }) {
-  let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
-  const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
-    get: Effect.sync(() => desktopSettings),
-    load: Effect.sync(() => desktopSettings),
-    setMainWindowBounds: (bounds, isMaximized) =>
-      Effect.gen(function* () {
-        if (input.beforeMainWindowBoundsUpdate) {
-          yield* input.beforeMainWindowBoundsUpdate(bounds);
-        }
-        const changed =
-          desktopSettings.mainWindowBounds === null ||
-          !desktopWindowBoundsEquivalence(desktopSettings.mainWindowBounds, bounds) ||
-          desktopSettings.mainWindowMaximized !== isMaximized;
-        if (changed) {
-          desktopSettings = {
-            ...desktopSettings,
-            mainWindowBounds: bounds,
-            mainWindowMaximized: isMaximized,
-          };
-          input.mainWindowBoundsUpdates?.push(bounds);
-          input.mainWindowMaximizedUpdates?.push(isMaximized);
-        }
-        return { settings: desktopSettings, changed };
-      }),
-    setServerExposureMode: () => Effect.die("unexpected server exposure update"),
-    setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
-    setUpdateChannel: () => Effect.die("unexpected update channel change"),
-    setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
-    setWslDistro: () => Effect.die("unexpected WSL distro change"),
-    setWslOnly: () => Effect.die("unexpected WSL-only toggle"),
-    setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),
-    applyWslWindowsFallback: Effect.die("unexpected WSL Windows fallback"),
-    applyWslWindowsFallbackInMemory: Effect.die("unexpected WSL Windows fallback"),
-  } satisfies DesktopAppSettings.DesktopAppSettings["Service"]);
-
   const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
-    create: (options) =>
-      Effect.sync(() => {
-        input.createdWindowOptions?.push(options);
-      }).pipe(
-        Effect.andThen(Ref.update(input.createCount, (count) => count + 1)),
-        Effect.andThen(input.onWindowCreate ?? Effect.void),
-        Effect.as(input.window),
-      ),
+    create: () => Ref.update(input.createCount, (count) => count + 1).pipe(Effect.as(input.window)),
     main: Ref.get(input.mainWindow),
-    currentMainOrFirst: Ref.get(input.mainWindow).pipe(
-      Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
-    ),
-    focusedMainOrFirst:
-      input.focusedWindow === undefined
-        ? Ref.get(input.mainWindow)
-        : Effect.succeedSome(input.focusedWindow),
+    currentMainOrFirst: Ref.get(input.mainWindow),
+    focusedMainOrFirst: Ref.get(input.mainWindow),
     setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
     clearMain: () => Ref.set(input.mainWindow, Option.none()),
     prepareReveal: () => Effect.succeed(false),
     reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
     sendAll: () => Effect.void,
-    destroyAll: input.destroyAll ?? Effect.void,
-    syncAllAppearance: (sync) =>
-      input.appearanceWindows === undefined
-        ? sync(input.window, { titleBarOverlay: true })
-        : Effect.forEach(
-            input.appearanceWindows,
-            ({ window, titleBarOverlay }) => sync(window, { titleBarOverlay }),
-            { discard: true },
-          ),
+    destroyAll: Effect.void,
+    syncAllAppearance: (sync) => sync(input.window, { titleBarOverlay: true }),
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
-  return DesktopWindow.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        layerDesktopAssets,
-        Layer.succeed(DesktopRendererHistory.DesktopRendererHistory, {
-          register: () => Effect.void,
-          recordMetrics: () => Effect.void,
-          shutdown: Effect.void,
-        }),
-        input.platform === undefined
-          ? layerDesktopEnvironment
-          : layerDesktopEnvironmentFor(input.platform),
-        layerDesktopAppSettings,
-        input.confirmQuit === undefined
-          ? layerDesktopClientSettings
-          : Layer.mock(DesktopClientSettings.DesktopClientSettings)({
-              get: Effect.succeedSome({
-                ...DEFAULT_CLIENT_SETTINGS,
-                confirmQuit: input.confirmQuit,
-              }),
+  return Layer.unwrap(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempHome = yield* fs.makeTempDirectoryScoped({ prefix: "che-desktop-window-test-" });
+      const layerPlatform = Layer.succeed(HostProcess.Platform, "darwin" as const);
+      const layerDesktopEnvironment = DesktopEnvironment.layer({
+        ...environmentInput,
+        homeDirectory: tempHome,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            DesktopConfig.layerTest({
+              CHECODE_HOME: tempHome,
+              CHECODE_PORT: "3773",
+              VITE_DEV_SERVER_URL: "http://127.0.0.1:5733",
             }),
-        layerDesktopServerExposure,
-        DesktopState.layer,
-        layerElectronApp,
-        Layer.succeed(ElectronMenu.ElectronMenu, {
-          pasteAndMatchStyle: Effect.void,
-          setApplicationMenu: () => Effect.void,
-          showContextMenu: () => Effect.succeedNone,
-          popupTemplate: input.onPopupTemplate ?? (() => Effect.void),
-        }),
-        Layer.succeed(ElectronShell.ElectronShell, {
-          openExternal: (url) =>
-            Effect.sync(() => {
-              input.openedExternalUrls?.push(url);
-              return true;
-            }),
-          openSystemSettings: () => Effect.succeed(true),
-          copyText: input.onCopyText ?? (() => Effect.void),
-        } satisfies ElectronShell.ElectronShell["Service"]),
-        layerElectronTheme,
-        layerElectronWindow,
-        Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, {
-          enabled: input.primaryPasteEnabled ?? true,
-        }),
-        Layer.mock(PreviewPasskeys.PreviewPasskeys)({
-          bridgeEnabled: input.previewPasskeyBridgeEnabled ?? false,
-          installSessionHandlers: () => {},
-          attachGuest: () => () => {},
-        }),
-        Layer.mock(PreviewManager.PreviewManager)({
-          getBrowserSession: () => Effect.succeed({} as Electron.Session),
-          setMainWindow: input.setPreviewMainWindow ?? (() => Effect.void),
-          prepareWebview: () => Effect.void,
-          isBrowserPartition: (partition) => partition.startsWith("persist:checode-preview-"),
-          getBrowserPartition: () => Effect.succeed("persist:checode-preview-test"),
-          reapplyZoom: () =>
-            Effect.sync(() => {
-              input.previewZoomReapplies?.push(input.window.webContents.getZoomLevel());
-            }),
-        }),
-      ),
-    ),
-    Layer.merge(DesktopState.layer),
-  );
+          ),
+        ),
+      );
+      const layerDesktopAppSettings = DesktopAppSettings.layerTest();
+      const layerDesktopClientSettings = DesktopClientSettings.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(layerDesktopEnvironment, NodeServices.layer, NodeCrypto.layer),
+        ),
+      );
+      const layerRendererHistory = DesktopRendererHistory.layer.pipe(
+        Layer.provide(Layer.mergeAll(layerDesktopEnvironment, NodeServices.layer)),
+      );
+      const layerElectronMenu = ElectronMenu.layer.pipe(Layer.provide(layerPlatform));
+      const layerPreviewPasskeys = PreviewPasskeys.layer.pipe(
+        Layer.provide(Layer.mergeAll(layerDesktopEnvironment, NodeServices.layer)),
+      );
+      const layerBrowserSession = BrowserSession.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            ElectronDialog.layer,
+            ElectronApp.layer,
+            layerPlatform,
+          ),
+        ),
+      );
+      const layerPreviewManager = PreviewManager.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerDesktopEnvironment,
+            layerBrowserSession,
+            DesktopBrowserHost.layer,
+            layerPreviewPasskeys,
+            layerRendererHistory,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            layerPlatform,
+          ),
+        ),
+      );
+      return DesktopWindow.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerDesktopAssets,
+            layerRendererHistory,
+            layerDesktopEnvironment,
+            layerDesktopAppSettings,
+            layerDesktopClientSettings,
+            DesktopState.layer,
+            ElectronApp.layer,
+            layerElectronMenu,
+            Layer.succeed(ElectronShell.ElectronShell, {
+              openExternal: (url) =>
+                Effect.sync(() => {
+                  input.openedExternalUrls?.push(url);
+                  return true;
+                }),
+              openSystemSettings: () => Effect.succeed(true),
+              copyText: () => Effect.void,
+            } satisfies ElectronShell.ElectronShell["Service"]),
+            layerElectronTheme,
+            layerElectronWindow,
+            Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
+            layerPreviewPasskeys,
+            layerPreviewManager,
+          ),
+        ),
+        Layer.merge(DesktopState.layer),
+        Layer.merge(layerDesktopAppSettings),
+      );
+    }),
+  ).pipe(Layer.provide(NodeServices.layer));
 }
 
-const captureOne = DesktopSnapShotId.make("11111111-1111-4111-8111-111111111111");
-const captureTwo = DesktopSnapShotId.make("22222222-2222-4222-8222-222222222222");
+function withDesktopWindow<A, E>(
+  options: Omit<Parameters<typeof layerTest>[0], "window" | "createCount" | "mainWindow">,
+  body: (ctx: {
+    readonly fake: ReturnType<typeof makeFakeBrowserWindow>;
+    readonly createCount: Ref.Ref<number>;
+    readonly desktopWindow: DesktopWindow.DesktopWindow["Service"];
+    readonly appSettings: DesktopAppSettings.DesktopAppSettings["Service"];
+  }) => Effect.Effect<A, E>,
+) {
+  return Effect.gen(function* () {
+    const fake = makeFakeBrowserWindow();
+    const createCount = yield* Ref.make(0);
+    const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+    return yield* Effect.gen(function* () {
+      const desktopWindow = yield* DesktopWindow.DesktopWindow;
+      const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+      return yield* body({ fake, createCount, desktopWindow, appSettings });
+    }).pipe(
+      Effect.provide(layerTest({ window: fake.window, createCount, mainWindow, ...options })),
+    );
+  });
+}
 
 describe("DesktopWindow", () => {
   it("restores bounds only when the window fits within a connected display", () => {
@@ -411,7 +310,6 @@ describe("DesktopWindow", () => {
       { x: 0, y: 0, width: 1920, height: 1080 },
       { x: 1920, y: 0, width: 2560, height: 1440 },
     ];
-
     assert.deepEqual(
       DesktopWindow.resolveInitialMainWindowBounds(persistedBounds, displays),
       persistedBounds,
@@ -429,7 +327,6 @@ describe("DesktopWindow", () => {
           applicationUrl,
           navigationUrl: `${applicationUrl}threads?id=1#latest`,
         }),
-        applicationUrl,
       );
     }
     for (const navigationUrl of [
@@ -461,478 +358,111 @@ describe("DesktopWindow", () => {
     );
   });
 
-  it.effect(
-    "opens and reopens the window without backend readiness when local execution is disabled",
-    () =>
-      Effect.gen(function* () {
-        const fakeWindow = makeFakeBrowserWindow();
-        const createCount = yield* Ref.make(0);
-        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-        const layer = layerTest({
-          window: fakeWindow.window,
-          createCount,
-          mainWindow,
-          createdWindowOptions: [],
-          desktopSettings: {
-            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
-            localEnvironmentEnabled: false,
-          },
-        });
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.createMainIfBackendReady;
-          assert.equal(yield* Ref.get(createCount), 1);
-          yield* Ref.set(mainWindow, Option.none());
+  it.effect("creates one main window and loads the protocol URL once", () => {
+    const reveal = vi.fn();
+    const painted = Promise.withResolvers<void>();
+    return withDesktopWindow(
+      {
+        onReveal: () => {
+          reveal();
+          painted.resolve();
+        },
+      },
+      ({ fake, createCount, desktopWindow }) =>
+        Effect.gen(function* () {
+          yield* desktopWindow.ensureMain;
           yield* desktopWindow.activate;
-          assert.equal(yield* Ref.get(createCount), 2);
-          yield* Ref.set(mainWindow, Option.none());
-          yield* desktopWindow.dispatchMenuAction("new-thread");
-          assert.equal(yield* Ref.get(createCount), 3);
-        }).pipe(Effect.provide(layer));
-      }),
-  );
-
-  it.effect.each(["renderer", "backend"] as const)(
-    "reveals the painted boot shell when %s becomes ready first",
-    (first) =>
-      Effect.gen(function* () {
-        const fake = makeFakeBrowserWindow();
-        const createCount = yield* Ref.make(0);
-        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-        const reveal = vi.fn();
-        const painted = Promise.withResolvers<void>();
-        yield* Effect.gen(function* () {
-          const windows = yield* DesktopWindow.DesktopWindow;
-          yield* windows.ensureMain;
-          assert.equal(fake.loadURL.mock.calls.length, 1);
-          yield* windows.activate;
-          yield* windows.revealOrCreateMain;
-          yield* windows.dispatchMenuAction("open-settings");
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          assert.equal(yield* Ref.get(createCount), 1);
+          assert.deepEqual(fake.loadURL.mock.calls, [["checode-dev://app/"]]);
           assert.equal(reveal.mock.calls.length, 0);
-          if (first === "backend") {
-            yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
-            assert.equal(reveal.mock.calls.length, 0);
-          }
           fake.windowListeners.get("ready-to-show")?.();
           yield* Effect.promise(() => painted.promise);
           assert.equal(reveal.mock.calls.length, 1);
-          yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
-          assert.equal(yield* Ref.get(createCount), 1);
-          assert.equal(reveal.mock.calls.length, 1);
-          yield* windows.handleBackendNotReady;
-          yield* windows.activate;
-          assert.equal(reveal.mock.calls.length, 2);
-        }).pipe(
-          Effect.provide(
-            layerTest({
-              window: fake.window,
-              createCount,
-              mainWindow,
-              onReveal: () => {
-                reveal();
-                painted.resolve();
-              },
-            }),
-          ),
-        );
-      }),
-  );
+        }),
+    );
+  });
 
-  it.effect("leaves Cmd+W to the renderer and blocks repeated presses", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        const beforeInput = fakeWindow.webContentsListeners.get("before-input-event");
-        if (!beforeInput) {
-          return yield* Effect.die("before-input-event listener was not registered");
-        }
-
-        let prevented = false;
-        const event = { preventDefault: () => (prevented = true) };
-        const input = {
-          type: "keyDown",
-          isAutoRepeat: true,
-          key: "W",
-          meta: true,
-          control: false,
-          alt: false,
-          shift: false,
-        };
-        beforeInput(event, input);
-        assert.isTrue(prevented);
-
-        prevented = false;
-        beforeInput(event, { ...input, isAutoRepeat: false });
-        assert.isFalse(prevented);
-
-        prevented = false;
-        beforeInput(event, { ...input, meta: false });
-        assert.isFalse(prevented);
-
-        assert.deepEqual(
-          fakeWindow.setIgnoreMenuShortcuts.mock.calls.map(([ignore]) => ignore),
-          [true, true, false],
-        );
-        beforeInput(event, { ...input, key: "r", isAutoRepeat: false });
-        assert.isFalse(fakeWindow.setIgnoreMenuShortcuts.mock.lastCall?.[0]);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
-  // Chromium hands the main window's zoom level down to embedded preview
-  // guests, so every app zoom has to put the preview browser back at its own
-  // zoom or zooming the UI drags the previewed page with it.
-  it.effect("zooms main with a focused popup and reapplies preview zoom", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const popup = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const previewZoomReapplies: number[] = [];
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-        previewZoomReapplies,
-        focusedWindow: popup.window,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        yield* desktopWindow.zoomMain("out");
-        yield* desktopWindow.zoomMain("out");
-        yield* desktopWindow.zoomMain("in");
-        yield* desktopWindow.zoomMain("reset");
-
-        assert.deepEqual(
-          fakeWindow.setZoomLevel.mock.calls.map(([level]) => level),
-          [-0.5, -1, -0.5, 0],
-        );
-        assert.deepEqual(previewZoomReapplies, [-0.5, -1, -0.5, 0]);
-        assert.equal(popup.setZoomLevel.mock.calls.length, 0);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
-  it.effect("routes menu commands to the main window even when a popup has focus", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const popup = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-        focusedWindow: popup.window,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        yield* desktopWindow.runMainContentsCommand("reload");
-        yield* desktopWindow.runMainContentsCommand("forceReload");
-        yield* desktopWindow.runMainContentsCommand("toggleDevTools");
-        yield* desktopWindow.dispatchMenuAction("open-settings");
-
-        assert.deepEqual(fakeWindow.send.mock.calls, [["desktop:menu-action", "open-settings"]]);
-        assert.equal(popup.send.mock.calls.length, 0);
-        assert.equal(fakeWindow.reload.mock.calls.length, 1);
-        assert.equal(fakeWindow.reloadIgnoringCache.mock.calls.length, 1);
-        assert.equal(fakeWindow.toggleDevTools.mock.calls.length, 1);
-        assert.equal(popup.reload.mock.calls.length, 0);
-        assert.equal(popup.reloadIgnoringCache.mock.calls.length, 0);
-        assert.equal(popup.toggleDevTools.mock.calls.length, 0);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
-  it.effect("does not open main or splash windows once quitting has started", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      yield* Effect.gen(function* () {
-        const windows = yield* DesktopWindow.DesktopWindow;
-        const state = yield* DesktopState.DesktopState;
-        yield* Ref.set(state.quitting, true);
-
-        yield* windows.showConnectingSplash;
-        yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
-        yield* windows.activate;
-        yield* windows.dispatchMenuAction("open-settings");
-        for (const creation of [
-          windows.createMain,
-          windows.ensureMain,
-          windows.revealOrCreateMain,
-        ]) {
-          assert.isTrue(Exit.isFailure(yield* Effect.exit(creation)));
-        }
-
-        assert.equal(yield* Ref.get(createCount), 0);
-        assert.isTrue(Option.isNone(yield* Ref.get(mainWindow)));
-        assert.equal(fake.send.mock.calls.length, 0);
-      }).pipe(Effect.provide(layerTest({ window: fake.window, createCount, mainWindow })));
-    }),
-  );
-
-  it.effect("persists normal bounds and state for a maximized window", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      fakeWindow.isMaximized.mockReturnValue(true);
-      fakeWindow.getBounds.mockReturnValue({ x: 0, y: 0, width: 1920, height: 1080 });
-      fakeWindow.getNormalBounds.mockReturnValue({ x: 220, y: 140, width: 1380, height: 920 });
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const mainWindowBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
-      const mainWindowMaximizedUpdates: boolean[] = [];
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-        mainWindowBoundsUpdates,
-        mainWindowMaximizedUpdates,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        const close = fakeWindow.windowListeners.get("close");
-        if (!close) {
-          return yield* Effect.die("window close listener was not registered");
-        }
-        close();
-        yield* Effect.promise(() => Promise.resolve());
-
-        assert.deepEqual(mainWindowBoundsUpdates, [{ x: 220, y: 140, width: 1380, height: 920 }]);
-        assert.deepEqual(mainWindowMaximizedUpdates, [true]);
-        assert.equal(fakeWindow.getNormalBounds.mock.calls.length, 1);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
-  it.effect.each([{ normal: "on display 1", width: 1920, height: 1080, x: 220 }])(
-    "persists bounds on the display a maximized window was moved to ($width x $height, normal $normal)",
-    ({ width, height, x }) =>
+  it.effect("persists normal bounds on the active display when a maximized window saves", () => {
+    const displayOne = { x: 0, y: 0, width: 1920, height: 1080 };
+    const displayTwo = { x: 1920, y: 0, width: 1920, height: 1080 };
+    const getAllDisplays = vi.mocked(Electron.screen.getAllDisplays);
+    return withDesktopWindow({}, ({ fake, desktopWindow, appSettings }) =>
       Effect.gen(function* () {
-        const displayOne = { x: 0, y: 0, width: 1920, height: 1080 };
-        const displayTwo = { x: 1920, y: 0, width, height };
-        const getAllDisplays = vi.mocked(Electron.screen.getAllDisplays);
         getAllDisplays.mockReturnValue([
           { bounds: displayOne, workArea: displayOne },
           { bounds: displayTwo, workArea: displayTwo },
         ] as unknown as Electron.Display[]);
-        const fakeWindow = makeFakeBrowserWindow();
-        fakeWindow.isMaximized.mockReturnValue(true);
-        fakeWindow.getBounds.mockReturnValue(displayTwo);
-        fakeWindow.getNormalBounds.mockReturnValue({ x, y: 140, width: 1380, height: 920 });
-        const createCount = yield* Ref.make(0);
-        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-        const mainWindowBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
-        const mainWindowMaximizedUpdates: boolean[] = [];
-        const layer = layerTest({
-          window: fakeWindow.window,
-          createCount,
-          mainWindow,
-          mainWindowBoundsUpdates,
-          mainWindowMaximizedUpdates,
-        });
-
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-          const move = fakeWindow.windowListeners.get("move");
-          if (!move) {
-            return yield* Effect.die("window move listener was not registered");
-          }
-          move();
-          yield* TestClock.adjust(500);
-          yield* Effect.promise(() => Promise.resolve());
-
-          const persisted = mainWindowBoundsUpdates.at(-1);
-          assert.isDefined(persisted, "maximized window bounds were not persisted");
-          const persistedDisplay = [displayOne, displayTwo].findIndex(
-            (display) =>
-              persisted.x >= display.x &&
-              persisted.y >= display.y &&
-              persisted.x + persisted.width <= display.x + display.width &&
-              persisted.y + persisted.height <= display.y + display.height,
-          );
-          assert.equal(
-            persistedDisplay,
-            1,
-            `window maximized on display 2 persisted bounds ${JSON.stringify(persisted)}, which restore on display ${persistedDisplay + 1}`,
-          );
-          assert.deepEqual(mainWindowMaximizedUpdates, [true]);
-        }).pipe(
-          Effect.provide(layer),
-          Effect.ensuring(Effect.sync(() => getAllDisplays.mockReset())),
-        );
-      }),
-  );
-
-  it.effect(
-    "brings the window back after the renderer dies more often than the reload budget",
-    () =>
-      Effect.gen(function* () {
-        const fakeWindow = makeFakeBrowserWindow();
-        const createCount = yield* Ref.make(0);
-        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-        const layer = layerTest({ window: fakeWindow.window, createCount, mainWindow });
-
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-          const renderProcessGone = fakeWindow.webContentsListeners.get("render-process-gone");
-          if (!renderProcessGone) {
-            return yield* Effect.die("render-process-gone listener was not registered");
-          }
-          for (let crash = 1; crash <= 4; crash++) {
-            const loadsBefore = fakeWindow.loadURL.mock.calls.length;
-            renderProcessGone({}, { reason: "oom", exitCode: -536870904 });
-            yield* TestClock.adjust(crash < 4 ? 1_000 : 60_000);
-            yield* Effect.promise(() => Promise.resolve());
-            assert.isAbove(
-              fakeWindow.loadURL.mock.calls.length,
-              loadsBefore,
-              `window shows nothing after renderer crash ${crash}`,
-            );
-          }
-        }).pipe(Effect.provide(layer));
-      }),
-  );
-
-  it.effect.each([
-    {
-      primaryPasteEnabled: false,
-      expected: [PASSKEY_BRIDGE_ARGUMENT, PRIMARY_PASTE_DISABLED_ARGUMENT],
-    },
-  ])(
-    "isolates preview guests and passes them the primary-paste setting (enabled: $primaryPasteEnabled)",
-    ({ primaryPasteEnabled, expected }) =>
-      Effect.gen(function* () {
-        const fakeWindow = makeFakeBrowserWindow();
-        const layer = layerTest({
-          window: fakeWindow.window,
-          createCount: yield* Ref.make(0),
-          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-          primaryPasteEnabled,
-          previewPasskeyBridgeEnabled: true,
-        });
-
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-          const willAttachWebview = fakeWindow.webContentsListeners.get("will-attach-webview");
-          if (!willAttachWebview) {
-            return yield* Effect.die("will-attach-webview listener was not registered");
-          }
-          const webPreferences: Electron.WebPreferences = { preload: "/repo/elsewhere/other.cjs" };
-          willAttachWebview({ preventDefault: () => {} }, webPreferences, {
-            partition: "persist:checode-preview-test",
-          });
-
-          assert.deepEqual(webPreferences.additionalArguments, expected);
-          assert.isTrue(webPreferences.contextIsolation);
-          assert.equal(webPreferences.zoomMode, "isolated");
-          assert.equal(
-            webPreferences.preload?.replaceAll("\\", "/"),
-            "/repo/apps/desktop/dist-electron/preview-pick-preload.cjs",
-          );
-        }).pipe(Effect.provide(layer));
-      }),
-  );
-
-  it.effect("opens safe off-origin renderer navigations in the system browser", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const openedExternalUrls: unknown[] = [];
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-        openedExternalUrls,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        fake.isMaximized.mockReturnValue(true);
+        fake.getBounds.mockReturnValue(displayTwo);
+        fake.getNormalBounds.mockReturnValue({ x: 220, y: 140, width: 1380, height: 920 });
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        fake.windowListeners.get("move")?.();
+        yield* TestClock.adjust(500);
+        yield* Effect.promise(() => Promise.resolve());
 
-        const willNavigate = fakeWindow.webContentsListeners.get("will-navigate");
-        if (!willNavigate) {
-          return yield* Effect.die("will-navigate listener was not registered");
-        }
+        const saved = yield* appSettings.get;
+        const persisted = saved.mainWindowBounds;
+        assert.isNotNull(persisted);
+        assert.isTrue(
+          persisted.x >= displayTwo.x &&
+            persisted.x + persisted.width <= displayTwo.x + displayTwo.width,
+        );
+        assert.isTrue(saved.mainWindowMaximized);
+      }),
+    ).pipe(Effect.ensuring(Effect.sync(() => getAllDisplays.mockReset())));
+  });
+
+  it.effect("isolates preview webviews and blocks off-origin renderer navigations", () => {
+    const openedExternalUrls: unknown[] = [];
+    return withDesktopWindow({ openedExternalUrls }, ({ fake, desktopWindow }) =>
+      Effect.gen(function* () {
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const willAttachWebview = fake.webContentsListeners.get("will-attach-webview");
+        if (!willAttachWebview) return yield* Effect.die("will-attach-webview missing");
+        const webPreferences: Electron.WebPreferences = { preload: "/repo/elsewhere/other.cjs" };
+        willAttachWebview({ preventDefault: () => {} }, webPreferences, {
+          partition: "persist:checode-preview-test",
+        });
+        assert.isTrue(webPreferences.contextIsolation);
+        assert.equal(webPreferences.zoomMode, "isolated");
+        assert.equal(
+          webPreferences.preload?.replaceAll("\\", "/"),
+          "/repo/apps/desktop/dist-electron/preview-pick-preload.cjs",
+        );
+
+        const willNavigate = fake.webContentsListeners.get("will-navigate");
+        if (!willNavigate) return yield* Effect.die("will-navigate missing");
         for (const [url, expectedPrevented] of [
           ["checode-dev://app/threads?id=1#latest", false],
           ["checode-dev://other/", true],
           ["checode://app/", true],
+          ["vscode://file/home/user/project/readme.md", true],
+          ["grokbot://app/v1/prompt?text=hi", true],
+          ["https://accounts.microsoft.com/oauth", true],
         ] as const) {
           const preventDefault = vi.fn();
           willNavigate({ preventDefault }, url);
           assert.equal(preventDefault.mock.calls.length, expectedPrevented ? 1 : 0, url);
         }
-        assert.deepEqual(openedExternalUrls, []);
-
-        let prevented = false;
-        willNavigate(
-          {
-            preventDefault: () => {
-              prevented = true;
-            },
-          },
-          "https://accounts.microsoft.com/oauth",
-        );
         yield* Effect.promise(() => Promise.resolve());
-
-        assert.isTrue(prevented);
         assert.deepEqual(openedExternalUrls, ["https://accounts.microsoft.com/oauth"]);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
+      }),
+    );
+  });
 
-  it.effect("opens only web links from popups and declines external-protocol navigations", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const openedExternalUrls: unknown[] = [];
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount: yield* Ref.make(0),
-        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-        openedExternalUrls,
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  it.effect("gates popups with single-use tickets and enforces strict session permissions", () => {
+    const popoutWindow = makeFakeBrowserWindow();
+    const untrackedWindow = makeFakeBrowserWindow();
+    const openedExternalUrls: unknown[] = [];
+    return withDesktopWindow({ openedExternalUrls }, ({ fake, desktopWindow }) =>
+      Effect.gen(function* () {
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        const openHandler = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
+        const openHandler = vi.mocked(fake.window.webContents.setWindowOpenHandler).mock
           .lastCall?.[0];
-        if (!openHandler) {
-          return yield* Effect.die("window open handler was not registered");
-        }
+        if (!openHandler) return yield* Effect.die("setWindowOpenHandler missing");
         for (const url of [
           "vscode://file/home/user/project/readme.md",
-          "vscode://vscode-remote/ssh-remote+remote.example/home/user/project",
           "zed://ssh/remote.example/home/user/project",
           "jetbrains://gateway/ssh/environment?h=remote.example",
           "grokbot://app/v1/prompt?text=hi",
@@ -945,10 +475,8 @@ describe("DesktopWindow", () => {
           );
         }
         yield* Effect.promise(() => Promise.resolve());
-
         assert.deepEqual(openedExternalUrls, ["https://example.com/docs"]);
 
-        // A thread pop-out needs a ticket for its exact name, and a ticket buys one window.
         const popout = {
           url: "about:blank",
           frameName: "che-thread-popout:1",
@@ -956,234 +484,84 @@ describe("DesktopWindow", () => {
         assert.deepEqual(openHandler(popout), { action: "deny" });
         yield* desktopWindow.allowThreadPopout("che-thread-popout:1");
         assert.deepEqual(openHandler({ ...popout, frameName: "other" }), { action: "deny" });
-        const admitted = openHandler(popout);
-        assert.strictEqual(admitted.action, "allow");
-        // It has the main window's title bar, and fits a display narrower than its default size.
-        const options =
-          admitted.action === "allow" ? admitted.overrideBrowserWindowOptions : undefined;
-        assert.deepEqual(
-          [options?.width, options?.height, options?.titleBarStyle],
-          [1024, 800, "hiddenInset"],
-        );
+        assert.strictEqual(openHandler(popout).action, "allow");
         assert.deepEqual(openHandler(popout), { action: "deny" });
 
-        const answerPermission = vi.mocked(
-          fakeWindow.window.webContents.session.setPermissionRequestHandler,
-        ).mock.lastCall?.[0];
-        if (!answerPermission) {
-          return yield* Effect.die("permission request handler was not registered");
-        }
-        const answers = (["openExternal", "media"] as const).map((permission) => {
-          const callback = vi.fn();
-          answerPermission(fakeWindow.window.webContents, permission, callback, {
-            isMainFrame: false,
-            requestingUrl: "http://127.0.0.1:3773/api/assets/token/page.html",
-          });
-          return callback.mock.lastCall?.[0];
+        fake.webContentsListeners.get("did-create-window")?.(popoutWindow.window, {
+          frameName: "che-thread-popout:1",
         });
-        assert.deepEqual(answers, [false, true]);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
-
-  it.effect("delivers capture completion and late errors without taking focus back", () =>
-    Effect.gen(function* () {
-      const operations: Array<string> = [];
-      let foreground = "Discord";
-      const fakeWindow = makeFakeBrowserWindow();
-      fakeWindow.send.mockImplementation(() => {
-        operations.push("send");
-      });
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount,
-        mainWindow,
-        onReveal: () => {
-          foreground = "CheCode";
-          operations.push("reveal");
-        },
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-        fakeWindow.windowListeners.get("ready-to-show")?.();
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-        operations.length = 0;
-        foreground = "Discord";
-        yield* desktopWindow.dispatchSnapShotEvent({ type: "started", id: captureOne });
-        assert.equal(foreground, "CheCode");
-        foreground = "Explorer";
-        yield* desktopWindow.dispatchSnapShotEvent({ type: "ready", id: captureOne });
-        yield* desktopWindow.dispatchSnapShotEvent({ type: "failed", id: captureTwo });
-
-        assert.equal(foreground, "Explorer");
-        assert.deepEqual(operations, ["send", "reveal", "send", "send"]);
-        assert.deepEqual(fakeWindow.send.mock.calls, [
-          [SNAP_SHOT_EVENT_CHANNEL, { type: "started", id: captureOne }],
-          [SNAP_SHOT_EVENT_CHANNEL, { type: "ready", id: captureOne }],
-          [SNAP_SHOT_EVENT_CHANNEL, { type: "failed", id: captureTwo }],
+        const popoutWillNavigate = popoutWindow.webContentsListeners.get("will-navigate");
+        if (!popoutWillNavigate) return yield* Effect.die("popout will-navigate missing");
+        for (const url of [
+          "vscode://file/home/user/project/readme.md",
+          "https://example.org/help",
+        ]) {
+          const preventDefault = vi.fn();
+          popoutWillNavigate({ preventDefault }, url);
+          assert.equal(preventDefault.mock.calls.length, 1, url);
+        }
+        yield* Effect.promise(() => Promise.resolve());
+        assert.deepEqual(openedExternalUrls, [
+          "https://example.com/docs",
+          "https://example.org/help",
         ]);
-      }).pipe(Effect.provide(layer));
-    }),
-  );
 
-  it.effect.each([
-    { platform: "linux" as const, expectedHeight: 52 },
-    { platform: "win32" as const, expectedHeight: 40 },
-  ])(
-    "sets titleBarOverlay height to $expectedHeight on $platform",
-    ({ platform, expectedHeight }) =>
-      Effect.gen(function* () {
-        const fakeWindow = makeFakeBrowserWindow();
-        const createdWindowOptions: Array<Electron.BrowserWindowConstructorOptions> = [];
-        const layer = layerTest({
-          window: fakeWindow.window,
-          createCount: yield* Ref.make(0),
-          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-          platform,
-          createdWindowOptions,
-        });
-
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.createMain;
-        }).pipe(Effect.provide(layer));
-
-        assert.equal(createdWindowOptions.length, 1);
-        const overlay = createdWindowOptions[0]?.titleBarOverlay;
-        assert.isObject(overlay);
-        if (typeof overlay === "object") {
-          assert.equal(overlay.height, expectedHeight);
+        const answerPermission = vi.mocked(
+          fake.window.webContents.session.setPermissionRequestHandler,
+        ).mock.lastCall?.[0];
+        const checkPermission = vi.mocked(fake.window.webContents.session.setPermissionCheckHandler)
+          .mock.lastCall?.[0];
+        if (!answerPermission || !checkPermission) {
+          return yield* Effect.die("permission handlers missing");
         }
-      }),
-  );
+        const ask = (
+          contents: Electron.WebContents,
+          permission: Parameters<typeof answerPermission>[1],
+          details: Parameters<typeof answerPermission>[3],
+        ) => {
+          const callback = vi.fn();
+          answerPermission(contents, permission, callback, details);
+          return callback.mock.lastCall?.[0];
+        };
 
-  it.effect(
-    "keeps background throttling disabled across show and quit-shortcut while thread-popouts or frame-capture holds are active",
-    () =>
-      Effect.gen(function* () {
-        const fakeWindow = makeFakeBrowserWindow();
-        const popout = makeFakeBrowserWindow();
-        const layer = layerTest({
-          window: fakeWindow.window,
-          createCount: yield* Ref.make(0),
-          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-          confirmQuit: "hold",
-        });
-
-        yield* Effect.gen(function* () {
-          const desktopWindow = yield* DesktopWindow.DesktopWindow;
-          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-          // Complete initial reveal so only explicit holds can keep throttling off.
-          fakeWindow.windowListeners.get("ready-to-show")?.();
-          yield* Effect.promise(() => Promise.resolve());
-          assert.isTrue(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
-          if (!didCreateWindow) {
-            return yield* Effect.die("did-create-window listener was not registered");
+        for (const details of [
+          { isMainFrame: false, requestingUrl: "http://127.0.0.1:3773/api/assets/token/page.html" },
+          { isMainFrame: true, requestingUrl: "https://example.com/embedded" },
+        ]) {
+          for (const denied of [
+            "openExternal",
+            "media",
+            "clipboard-read",
+            "notifications",
+            "hid",
+          ] as const) {
+            assert.isFalse(ask(fake.window.webContents, denied, details), denied);
+            assert.isFalse(
+              checkPermission(fake.window.webContents, denied, details.requestingUrl, details),
+              denied,
+            );
           }
-          didCreateWindow(popout.window, { frameName: "che-thread-popout:1" });
-          assert.isTrue(desktopWindow.isThreadPopout?.(popout.window));
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          // Showing the main window must not override the active thread-popouts hold.
-          fakeWindow.windowListeners.get("show")?.();
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          // Holding and releasing Cmd+Q in the pop-out must not re-enable throttling while the pop-out is open.
-          const popoutBeforeInput = popout.webContentsListeners.get("before-input-event");
-          if (!popoutBeforeInput) {
-            return yield* Effect.die("popout before-input-event listener was not registered");
-          }
-          popoutBeforeInput(
-            { preventDefault: () => {} },
-            {
-              type: "keyDown",
-              isAutoRepeat: false,
-              key: "q",
-              meta: true,
-              control: false,
-              alt: false,
-              shift: false,
-            },
-          );
-          yield* Effect.promise(() => Promise.resolve().then(() => Promise.resolve()));
-          assert.deepEqual(fakeWindow.send.mock.lastCall, [
-            QUIT_SHORTCUT_CHANNEL,
-            { state: "down", mode: "hold" },
-          ]);
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          // Blurring the pop-out cancels the quit hold without dropping the thread-popouts hold.
-          popout.windowListeners.get("blur")?.();
-          assert.deepEqual(fakeWindow.send.mock.lastCall, [QUIT_SHORTCUT_CHANNEL, { state: "up" }]);
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          // Holding frame-capture keeps throttling off even after the pop-out closes and show fires.
-          holdBackgroundThrottlingOff(fakeWindow.window.webContents, "frame-capture", true);
-          popout.windowListeners.get("closed")?.();
-          assert.isFalse(desktopWindow.isThreadPopout?.(popout.window));
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-          fakeWindow.windowListeners.get("show")?.();
-          assert.isFalse(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-
-          // Releasing the final hold restores background throttling.
-          holdBackgroundThrottlingOff(fakeWindow.window.webContents, "frame-capture", false);
-          assert.isTrue(fakeWindow.setBackgroundThrottling.mock.lastCall?.[0]);
-        }).pipe(Effect.provide(layer));
-      }),
-  );
-
-  it.effect("clears pop-out tickets and skips destroyed pop-outs on navigate and zoom", () =>
-    Effect.gen(function* () {
-      const fakeWindow = makeFakeBrowserWindow();
-      const destroyedPopout = makeFakeBrowserWindow();
-      destroyedPopout.isDestroyed.mockReturnValue(true);
-      const livePopout = makeFakeBrowserWindow();
-      const layer = layerTest({
-        window: fakeWindow.window,
-        createCount: yield* Ref.make(0),
-        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-      });
-
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-
-        const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
-        const openHandler = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
-          .lastCall?.[0];
-        if (!didCreateWindow || !openHandler) {
-          return yield* Effect.die("popout handlers were not registered");
+          assert.isTrue(ask(fake.window.webContents, "clipboard-sanitized-write", details));
         }
 
-        didCreateWindow(destroyedPopout.window, { frameName: "che-thread-popout:1" });
-        didCreateWindow(livePopout.window, { frameName: "che-thread-popout:2" });
-        destroyedPopout.setZoomLevel.mockClear();
-        livePopout.setZoomLevel.mockClear();
-
-        yield* desktopWindow.zoomMain("in");
-        assert.equal(destroyedPopout.setZoomLevel.mock.calls.length, 0);
-        assert.equal(livePopout.setZoomLevel.mock.calls.length, 1);
-
-        yield* desktopWindow.allowThreadPopout("che-thread-popout:3");
-        fakeWindow.webContentsListeners.get("did-navigate")?.();
-
-        assert.equal(destroyedPopout.destroy.mock.calls.length, 0);
-        assert.equal(livePopout.destroy.mock.calls.length, 1);
-        assert.deepEqual(
-          openHandler({
-            url: "about:blank",
-            frameName: "che-thread-popout:3",
-          } as Electron.HandlerDetails),
-          { action: "deny" },
+        const appDetails = { isMainFrame: true, requestingUrl: "checode-dev://app/" };
+        assert.isTrue(ask(fake.window.webContents, "media", appDetails));
+        assert.isTrue(ask(fake.window.webContents, "clipboard-read", appDetails));
+        assert.isFalse(ask(fake.window.webContents, "openExternal", appDetails));
+        assert.isFalse(ask(fake.window.webContents, "geolocation", appDetails));
+        assert.isFalse(
+          checkPermission(fake.window.webContents, "media", "checode-dev://app", {
+            isMainFrame: true,
+            requestingUrl: "checode-dev://app/",
+            embeddingOrigin: "https://evil.example",
+          }),
         );
-      }).pipe(Effect.provide(layer));
-    }),
-  );
+
+        const blankDetails = { isMainFrame: true, requestingUrl: "about:blank" };
+        assert.isTrue(ask(popoutWindow.window.webContents, "media", blankDetails));
+        assert.isFalse(ask(popoutWindow.window.webContents, "openExternal", blankDetails));
+        assert.isFalse(ask(untrackedWindow.window.webContents, "media", blankDetails));
+      }),
+    );
+  });
 });

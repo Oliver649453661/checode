@@ -53,12 +53,7 @@ function layerSafeStorageFor(available: boolean, key: Ref.Ref<string> | null = n
   } satisfies ElectronSafeStorage.ElectronSafeStorage["Service"]);
 }
 
-function layerFor(
-  baseDir: string,
-  encryptionAvailable = true,
-  key: Ref.Ref<string> | null = null,
-  fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = NodeServices.layer,
-) {
+function layerFor(baseDir: string, encryptionAvailable = true, key: Ref.Ref<string> | null = null) {
   const layerEnvironment = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
     homeDirectory: baseDir,
@@ -74,13 +69,11 @@ function layerFor(
       Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ CHECODE_HOME: baseDir })),
     ),
   );
-  const layerSafeStorage = layerSafeStorageFor(encryptionAvailable, key);
   const layerDependencies = Layer.mergeAll(
     layerEnvironment,
-    layerSafeStorage,
+    layerSafeStorageFor(encryptionAvailable, key),
     NodeServices.layer,
     NodeCrypto.layer,
-    fileSystemLayer,
   );
   const layerSavedEnvironments = DesktopSavedEnvironments.layer.pipe(
     Layer.provideMerge(layerDependencies),
@@ -248,6 +241,22 @@ describe("DesktopConnectionCatalogStore", () => {
     ),
   );
 
+  const savedBackupsHolding = Effect.fn(function* (
+    stateDir: string,
+    contents: string,
+    exclude?: string,
+  ) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const kept: string[] = [];
+    for (const name of yield* fileSystem.readDirectory(stateDir)) {
+      const file = path.join(stateDir, name);
+      if (file === exclude || (yield* fileSystem.stat(file)).type !== "File") continue;
+      if ((yield* fileSystem.readFileString(file)) === contents) kept.push(name);
+    }
+    return kept;
+  });
+
   it.effect("preserves a catalog encrypted with a lost key and starts a fresh one", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
@@ -267,39 +276,14 @@ describe("DesktopConnectionCatalogStore", () => {
 
       const results = yield* Effect.all([store.get, store.get], { concurrency: "unbounded" });
       assert.deepStrictEqual(results, [Option.none(), Option.none()]);
-      const findBackups = Effect.gen(function* () {
-        const backups: Array<string> = [];
-        for (const name of yield* fileSystem.readDirectory(stateDir)) {
-          const entryPath = path.join(stateDir, name);
-          if (
-            entryPath !== catalogPath &&
-            (yield* fileSystem.readFileString(entryPath)) === original
-          ) {
-            backups.push(entryPath);
-          }
-        }
-        return backups;
-      });
-      assert.equal((yield* findBackups).length, 1);
+      assert.equal((yield* savedBackupsHolding(stateDir, original, catalogPath)).length, 1);
 
       const fresh = '{"schemaVersion":1,"targets":[],"profiles":[]}';
       assert.isTrue(yield* store.set(fresh));
       assert.deepStrictEqual(yield* store.get, Option.some(fresh));
-      assert.equal((yield* findBackups).length, 1);
+      assert.equal((yield* savedBackupsHolding(stateDir, original, catalogPath)).length, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
-
-  const savedFilesHolding = Effect.fn(function* (stateDir: string, contents: string) {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const kept: string[] = [];
-    for (const name of yield* fileSystem.readDirectory(stateDir)) {
-      const file = path.join(stateDir, name);
-      if ((yield* fileSystem.stat(file)).type !== "File") continue;
-      if ((yield* fileSystem.readFileString(file)) === contents) kept.push(name);
-    }
-    return kept;
-  });
 
   it.effect("keeps a catalog this build cannot decode when the next save replaces it", () =>
     withStore(
@@ -319,7 +303,7 @@ describe("DesktopConnectionCatalogStore", () => {
         yield* store.get;
         assert.isTrue(yield* store.set(emptyCatalog));
 
-        assert.isNotEmpty(yield* savedFilesHolding(environment.stateDir, original));
+        assert.isNotEmpty(yield* savedBackupsHolding(environment.stateDir, original));
       }),
     ),
   );

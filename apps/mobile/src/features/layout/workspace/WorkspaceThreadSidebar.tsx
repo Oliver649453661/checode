@@ -2,7 +2,12 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@cheche/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@cheche/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  type ScopedProjectRef,
+  type ThreadGroup,
+} from "@cheche/contracts";
 import { useNavigation, useNavigationState } from "@react-navigation/native";
 import { use } from "react";
 
@@ -63,6 +68,16 @@ export function WorkspaceThreadSidebar() {
       selectedThreadKey={selectedThread}
       onOpenSettings={() => openWorkspaceTab("settings")}
       onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
+      onNewThreadInGroup={(group: ThreadGroup, projectRef: ScopedProjectRef) =>
+        selectThreadRoute({
+          draft: {
+            requestId: uuidv4(),
+            environmentId: String(projectRef.environmentId),
+            projectId: String(projectRef.projectId),
+            group,
+          },
+        })
+      }
       onNewThreadInProject={(project: EnvironmentProject) =>
         selectThreadRoute({
           draft: {

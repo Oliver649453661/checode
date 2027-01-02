@@ -54,6 +54,32 @@ describe("Node runtime selection", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("prefers standalone Node on PATH when requested, falling back to host runtime", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      expect(
+        yield* resolveNodeExecutable(
+          "Antigravity sign-in",
+          { PATH: path.dirname(process.execPath) },
+          { preferStandalone: true },
+        ).pipe(
+          Effect.provideService(HostProcess.ExecutablePath, "/Applications/CheCode.app/Electron"),
+          Effect.provideService(HostProcess.IsExecutable, false),
+        ),
+      ).toBe(process.execPath);
+      expect(
+        yield* resolveNodeExecutable(
+          "Antigravity sign-in",
+          { PATH: "" },
+          { preferStandalone: true },
+        ).pipe(
+          Effect.provideService(HostProcess.ExecutablePath, "/Applications/CheCode.app/Electron"),
+          Effect.provideService(HostProcess.IsExecutable, false),
+        ),
+      ).toBe("/Applications/CheCode.app/Electron");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("uses installed Node instead of the standalone Che executable", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;

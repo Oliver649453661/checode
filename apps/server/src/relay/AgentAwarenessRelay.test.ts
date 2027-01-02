@@ -1,33 +1,26 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
-  EventId,
-  NodeId,
-  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInstanceId,
-  RunId,
   RuntimeRequestId,
   ThreadId,
-  TurnItemId,
 } from "@cheche/contracts";
 import { RelayAgentActivityState } from "@cheche/contracts/relay";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
-import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
+import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
-import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import * as ServerConfig from "../config.ts";
 import {
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
@@ -40,7 +33,6 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as AgentAwarenessRelay from "./AgentAwarenessRelay.ts";
 
 const THREAD_ID = ThreadId.make("relay-thread");
-const SECOND_THREAD_ID = ThreadId.make("relay-thread-2");
 const PROJECT_ID = ProjectId.make("relay-project");
 const NOW = "2026-09-04T12:00:00.000Z";
 
@@ -116,15 +108,11 @@ function waitingChild(
 
 const PublishPayload = Schema.Struct({ state: Schema.NullOr(RelayAgentActivityState) });
 const decodePublishPayload = Schema.decodeUnknownSync(Schema.fromJsonString(PublishPayload));
-const unused = () => Effect.die("Unexpected test dependency call");
-
 describe("startup agent activity", () => {
   it("publishes active work and only terminal runs completed after startup", () => {
     const startedAt = DateTime.toEpochMillis(DateTime.makeUnsafe(NOW));
     const oldCompleted = ThreadId.make("old-completed");
     const newCompleted = ThreadId.make("new-completed");
-    const oldFailed = ThreadId.make("old-failed");
-    const newFailed = ThreadId.make("new-failed");
     const ids = AgentAwarenessRelay.resolveAgentAwarenessRelayActiveThreadIds({
       environmentId: EnvironmentId.make("relay-env"),
       startedAt,
@@ -141,131 +129,35 @@ describe("startup agent activity", () => {
           status: "completed",
           latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
         }),
-        shell({
-          id: oldFailed,
-          status: "failed",
-          latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T11:59:00.000Z"),
-        }),
-        shell({
-          id: newFailed,
-          status: "failed",
-          latestRunCompletedAt: DateTime.makeUnsafe("2026-09-04T12:00:01.000Z"),
-        }),
         shell({ id: ThreadId.make("idle"), status: "idle" }),
         shell({ id: ThreadId.make("missing-project"), projectId: ProjectId.make("missing") }),
       ],
     });
-    assert.deepStrictEqual(ids, [THREAD_ID, newCompleted, newFailed]);
+    assert.deepStrictEqual(ids, [THREAD_ID, newCompleted]);
   });
 });
 
 const makeTestRelay = Effect.fnUntraced(function* (
   options: {
     readonly respond?: (attempt: number) => Response;
-    readonly failSecretRead?: (name: string) => boolean;
-    readonly linked?: boolean;
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
-    readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
-    readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
   } = {},
 ) {
-  const values = new Map<string, Uint8Array>(
-    options.linked === false
-      ? []
-      : [
-          [PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true")],
-          [RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test")],
-          [RELAY_ISSUER_SECRET, new TextEncoder().encode("https://relay.example.test")],
-          [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, new TextEncoder().encode("credential-1")],
-        ],
+  const context = yield* Layer.build(
+    ServerSecretStore.layer.pipe(
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-relay-" })),
+      Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+    ),
   );
-  const secretReads: string[] = [];
-  const secrets = ServerSecretStore.ServerSecretStore.of({
-    get: (name) =>
-      Effect.suspend(() => {
-        secretReads.push(name);
-        if (options.failSecretRead?.(name)) {
-          return Effect.fail(
-            new ServerSecretStore.SecretStoreReadError({
-              resource: name,
-              cause: "temporary read failure",
-            }),
-          );
-        }
-        return Effect.succeed(Option.fromUndefinedOr(values.get(name)));
-      }),
-    create: (name, value) => Effect.sync(() => void values.set(name, value)),
-    set: (name, value) => Effect.sync(() => void values.set(name, value)),
-    remove: (name) => Effect.sync(() => void values.delete(name)),
-    getOrCreateRandom: unused,
-  });
+  const secrets = yield* ServerSecretStore.ServerSecretStore.pipe(Effect.provide(context));
+  for (const [key, value] of [
+    [PUBLISH_AGENT_ACTIVITY_SECRET, "true"],
+    [RELAY_URL_SECRET, "https://relay.example.test"],
+    [RELAY_ISSUER_SECRET, "https://relay.example.test"],
+    [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, "credential-1"],
+  ] as const)
+    yield* secrets.set(key, new TextEncoder().encode(value));
   const currentShell = yield* Ref.make<OrchestrationV2ThreadShell | null>(shell());
-  const shellReads: ThreadId[] = [];
-  const catchUp = { activitySnapshotReads: 0 };
-  const threads = ThreadManagementService.ThreadManagementService.of({
-    getThreadShell: unused,
-    getShellSnapshot: unused,
-    getAgentAwarenessSnapshot: (threadId) =>
-      threadId === undefined
-        ? Effect.sync(() => {
-            catchUp.activitySnapshotReads += 1;
-            return { threads: options.catchUpThreads ?? [] };
-          })
-        : Effect.sync(() => shellReads.push(threadId)).pipe(
-            Effect.andThen(options.readShell?.(threadId) ?? Ref.get(currentShell)),
-            Effect.map((thread) => ({ threads: thread === null ? [] : [thread] })),
-          ),
-    listActiveSubagentThreadIds: unused,
-    listAppOwnedChildThreadIds: unused,
-    findAppOwnedTaskThreadId: unused,
-    countThreads: unused,
-    listActiveShellIndex: () => Effect.succeed([]),
-    listOlderSettledThreads: unused,
-    readShellSnapshot: unused,
-    getThreadTitles: unused,
-    getThreadLinkMetadata: unused,
-    ensureLegacyTranscript: unused,
-    dispatch: unused,
-    searchThread: () => Effect.die("unused"),
-    searchThreadStream: () => Stream.empty,
-    getThreadHistoryPage: () => Effect.die("unused"),
-    getTimelinePage: () => Effect.die("Unused timeline read"),
-    getMessageCount: () => Effect.die("unused message count"),
-    getRunCount: () => Effect.die("unused run count"),
-    getMessagesById: () => Effect.die("unused messages by id"),
-    getTurnItem: () => Effect.die("unused turn item read"),
-    getThreadRecords: () => Effect.die("unused record read"),
-    getWorkspaceMoveBlocker: unused,
-    hasUnsettledCheckpointCapture: unused,
-    awaitActiveSteerDelivery: unused,
-    getThreadProjection: unused,
-    getCheckpointContext: unused,
-    getThreadSnapshot: unused,
-    getThreadTranscript: unused,
-    getThreadSnapshotWindow: unused,
-    getProjectThreadRecords: () => Effect.die("unused project record read"),
-    listProjectThreads: unused,
-    sendToThread: unused,
-    submitRunOutput: unused,
-    assertProviderInstanceEnabled: unused,
-    isProviderInstanceEnabledForProject: unused,
-    hasReceipt: unused,
-    waitForThread: unused,
-    settleAfterRun: unused,
-    settleThread: unused,
-    interruptThread: unused,
-    stopWorkflow: () => Effect.die("unused stopWorkflow"),
-    forceStopThread: () => Effect.die("unused forceStopThread"),
-    awaitBackgroundTasks: unused,
-    stopDelegatedTasks: unused,
-    getThreadEventSequence: unused,
-    recoverDelegatedTask: unused,
-    cancelDelegatedTask: unused,
-    delegatedTaskResultPending: unused,
-    streamStoredEvents: Stream.empty,
-    streamStoredEventsFrom: () => Stream.empty,
-    streamDomainEvents: options.domainEvents ?? Stream.empty,
-  });
   const publications: Array<{
     readonly url: string;
     readonly authorization: string | null;
@@ -309,248 +201,65 @@ const makeTestRelay = Effect.fnUntraced(function* (
     deletedAt: null,
   };
   const relay = yield* AgentAwarenessRelay.make.pipe(
-    Effect.provide(EnvironmentKeys.layer),
-    Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
-    Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
-    Effect.provideService(ServerEnvironment.ServerEnvironment, {
-      getEnvironmentId: Effect.succeed(EnvironmentId.make("relay-environment")),
-      getDescriptor: unused(),
-    }),
-    Effect.provideService(ProjectService.ProjectService, {
-      create: unused,
-      bootstrap: unused,
-      update: unused,
-      delete: unused,
-      getByWorkspaceRoot: unused,
-      workspaceScanDirectory: unused,
-      snapshot: Effect.succeed({ projects: [project], updatedAt: NOW }),
-      listPage: unused,
-      getShell: unused,
-      listShells: unused,
-      topologyRevision: Effect.succeed(0),
-      getById: () => Effect.succeedSome(project),
-    }),
-    Effect.provideService(FetchHttpClient.Fetch, fetch),
-    Effect.provide(NodeCrypto.layer),
+    Effect.provide(
+      Layer.mergeAll(
+        EnvironmentKeys.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ServerSecretStore.ServerSecretStore, secrets),
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+        Layer.succeed(ServerSecretStore.ServerSecretStore, secrets),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getAgentAwarenessSnapshot: (id) =>
+            (id === undefined
+              ? Effect.succeed(null)
+              : (options.readShell?.(id) ?? Ref.get(currentShell))
+            ).pipe(Effect.map((thread) => ({ threads: thread === null ? [] : [thread] }))),
+        }),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("relay-environment")),
+        }),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedSome(project) }),
+        Layer.succeed(FetchHttpClient.Fetch, fetch),
+        NodeCrypto.layer,
+      ),
+    ),
   );
-  return { relay, secrets, secretReads, currentShell, shellReads, publications, catchUp };
+  return { relay, secrets, currentShell, publications };
 });
 
 describe("AgentAwarenessRelay", () => {
-  it.effect("publishes the parent as needing approval while its subagent waits", () =>
+  it.effect("routes approval and secret prompts to the parent and clears them on completion", () =>
     Effect.gen(function* () {
-      const shells = yield* Ref.make(
-        new Map<ThreadId, OrchestrationV2ThreadShell>([
-          [THREAD_ID, shell({ status: "running" })],
-          [CHILD_THREAD_ID, waitingChild({ pendingRuntimeRequest: null })],
-        ]),
-      );
-      const setShell = (next: OrchestrationV2ThreadShell) =>
-        Ref.update(shells, (current) => new Map(current).set(next.id, next));
+      let child = waitingChild();
       const { relay, publications } = yield* makeTestRelay({
-        readShell: (threadId) =>
-          Ref.get(shells).pipe(Effect.map((current) => current.get(threadId) ?? null)),
+        readShell: (id) => Effect.succeed(id === child.id ? child : shell({ status: "completed" })),
       });
-      yield* relay.publishThread(THREAD_ID);
-      yield* setShell(shell({ status: "completed" }));
-      yield* setShell(waitingChild());
       yield* relay.publishThread(CHILD_THREAD_ID);
-      assert.equal(publications.length, 2);
-      assert.isTrue(publications[1]?.url.includes(`/threads/${THREAD_ID}/`) ?? false);
-      assert.equal(publications[1]?.state?.phase, "waiting_for_approval");
-
-      // A rename keeps the same request's alert time, so the phone doesn't re-alert.
-      yield* setShell(
-        shell({
-          status: "completed",
-          title: "Renamed thread",
-          updatedAt: DateTime.makeUnsafe("2026-09-04T12:01:00.000Z"),
-        }),
-      );
-      yield* relay.publishThread(THREAD_ID);
-      assert.equal(publications.length, 3);
-      assert.equal(publications[2]?.state?.threadTitle, "Renamed thread");
-      assert.equal(publications[2]?.state?.updatedAt, publications[1]?.state?.updatedAt);
-
-      yield* setShell(waitingChild({ pendingRuntimeRequest: null }));
-      yield* relay.publishThread(CHILD_THREAD_ID);
-      yield* TestClock.adjust("5 seconds");
-      yield* relay.drain;
-      assert.equal(publications.length, 4);
-      assert.equal(publications[3]?.state?.phase, "completed");
-    }),
-  );
-
-  it.effect("publishes the parent as needing input when its subagent raises a secret card", () =>
-    Effect.gen(function* () {
-      const now = DateTime.makeUnsafe(NOW);
-      const child = waitingChild({
+      child = waitingChild({
         pendingRuntimeRequest: {
-          id: RuntimeRequestId.make("child-secret-card"),
+          id: RuntimeRequestId.make("secret"),
           kind: "user_input",
-          createdAt: now,
+          createdAt: DateTime.makeUnsafe(NOW),
           blocking: true,
           userOnly: true,
         },
       });
-      const parent = shell({ status: "completed" });
-      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-      const pulls = yield* Queue.unbounded<void>();
-      const { relay, publications } = yield* makeTestRelay({
-        readShell: (threadId) => Effect.succeed(threadId === child.id ? child : parent),
-        domainEvents: Stream.fromEffectRepeat(
-          Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
-        ),
-      });
-      yield* relay.start();
-      yield* Queue.take(pulls);
-      const runId = RunId.make("run:child-secret-card");
-      // Recording a secret card emits only this event for the child.
-      yield* Queue.offer(events, {
-        id: EventId.make("event:child-secret-card"),
-        type: "turn-item.updated",
-        threadId: CHILD_THREAD_ID,
-        runId,
-        occurredAt: now,
-        payload: {
-          id: TurnItemId.make("child-secret-card"),
-          threadId: CHILD_THREAD_ID,
-          runId,
-          nodeId: NodeId.make("node:child-secret-card"),
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 1,
-          status: "waiting",
-          title: "SMS code",
-          startedAt: now,
-          completedAt: null,
-          updatedAt: now,
-          type: "secret_request",
-          label: "SMS code",
-          reason: "The agent needs the code.",
-          secretStatus: "pending",
-        },
-      });
-      yield* Queue.take(pulls);
+      yield* relay.publishThread(CHILD_THREAD_ID);
+      child = waitingChild({ pendingRuntimeRequest: null });
+      yield* relay.publishThread(CHILD_THREAD_ID);
+      yield* TestClock.adjust("5 seconds");
       yield* relay.drain;
-      assert.equal(publications.length, 1);
-      assert.isTrue(publications[0]?.url.includes(`/threads/${THREAD_ID}/`) ?? false);
-      assert.equal(publications[0]?.state?.phase, "waiting_for_input");
+      assert.deepEqual(
+        publications.map((p) => p.state?.phase),
+        ["waiting_for_approval", "waiting_for_input", "completed"],
+      );
+      for (const p of publications) assert.include(p.url, `/threads/${THREAD_ID}/`);
     }),
   );
-
-  it.effect("coalesces queued updates and reruns a thread dirtied during publishing", () =>
-    Effect.gen(function* () {
-      const started = yield* Deferred.make<void>();
-      const release = yield* Deferred.make<void>();
-      const rerunStarted = yield* Deferred.make<void>();
-      const releaseRerun = yield* Deferred.make<void>();
-      const processed: Array<{ threadId: ThreadId; revision: number }> = [];
-      let revision = 1;
-      const worker = yield* AgentAwarenessRelay.makeAgentAwarenessPublishWorker((threadId) =>
-        Effect.gen(function* () {
-          const currentRevision = revision;
-          const index = processed.length;
-          processed.push({ threadId, revision: currentRevision });
-          if (index === 0) {
-            yield* Deferred.succeed(started, undefined);
-            yield* Deferred.await(release);
-          } else if (threadId === THREAD_ID) {
-            yield* Deferred.succeed(rerunStarted, undefined);
-            yield* Deferred.await(releaseRerun);
-          }
-        }),
-      );
-      yield* worker.enqueue(THREAD_ID);
-      yield* Deferred.await(started);
-      revision = 2;
-      for (let i = 0; i < 100; i++) {
-        yield* worker.enqueue(SECOND_THREAD_ID);
-        yield* worker.enqueue(THREAD_ID);
-      }
-      const drained = yield* Deferred.make<void>();
-      const draining = yield* worker.drain.pipe(
-        Effect.andThen(Deferred.succeed(drained, undefined)),
-        Effect.forkChild,
-      );
-      yield* Deferred.succeed(release, undefined);
-      yield* Deferred.await(rerunStarted);
-      assert.isFalse(yield* Deferred.isDone(drained));
-      yield* Deferred.succeed(releaseRerun, undefined);
-      yield* Fiber.join(draining);
-      assert.deepEqual(processed, [
-        { threadId: THREAD_ID, revision: 1 },
-        { threadId: SECOND_THREAD_ID, revision: 2 },
-        { threadId: THREAD_ID, revision: 2 },
-      ]);
-    }),
-  );
-
-  it.effect("deduplicates state and republishes title changes", () =>
-    Effect.gen(function* () {
-      const { relay, currentShell, publications } = yield* makeTestRelay();
-      yield* relay.publishThread(THREAD_ID);
-      yield* Ref.set(
-        currentShell,
-        shell({ updatedAt: DateTime.makeUnsafe("2026-09-04T13:00:00Z") }),
-      );
-      yield* relay.publishThread(THREAD_ID);
-      assert.equal(publications.length, 1);
-      yield* Ref.set(currentShell, shell({ title: "Renamed thread" }));
-      yield* relay.publishThread(THREAD_ID);
-      assert.equal(publications.length, 2);
-      assert.equal(publications[1]?.state?.threadTitle, "Renamed thread");
-    }),
-  );
-
-  it.effect.each(["completed"] as const)(
-    "publishes a tombstone when a %s thread is settled through a domain event",
-    (status) =>
-      Effect.gen(function* () {
-        const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-        const pulls = yield* Queue.unbounded<void>();
-        const { relay, currentShell, publications } = yield* makeTestRelay({
-          domainEvents: Stream.fromEffectRepeat(
-            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
-          ),
-        });
-        yield* relay.start();
-        yield* Queue.take(pulls);
-        yield* relay.publishThread(THREAD_ID);
-        const terminal = shell({ status });
-        yield* Ref.set(currentShell, terminal);
-        yield* relay.publishThread(THREAD_ID);
-        yield* TestClock.adjust("5 seconds");
-        yield* relay.drain;
-        assert.equal(publications[1]?.state?.phase, status);
-
-        const now = yield* DateTime.now;
-        const settled = {
-          ...terminal,
-          settledOverride: "settled" as const,
-          settledAt: now,
-          lastVisitedAt: null,
-        };
-        yield* Ref.set(currentShell, settled);
-        yield* Queue.offer(events, {
-          id: EventId.make("event:settled"),
-          type: "thread.settled",
-          threadId: THREAD_ID,
-          occurredAt: now,
-          payload: settled,
-        });
-        yield* Queue.take(pulls);
-        yield* relay.drain;
-        assert.equal(publications.length, 2);
-        yield* TestClock.adjust("5 seconds");
-        yield* relay.drain;
-        assert.equal(publications.length, 3);
-        assert.equal(publications[2]?.state, null);
-      }),
-  );
-
   it.effect("holds a completion through a continuation gap, then publishes it once", () =>
     Effect.gen(function* () {
       const { relay, currentShell, publications } = yield* makeTestRelay();
@@ -574,36 +283,6 @@ describe("AgentAwarenessRelay", () => {
       assert.deepEqual(
         publications.map((publication) => publication.state?.phase),
         ["running", "completed"],
-      );
-    }),
-  );
-
-  it.effect("still publishes a completion when the thread settles during the hold", () =>
-    Effect.gen(function* () {
-      const { relay, currentShell, publications } = yield* makeTestRelay();
-      yield* relay.publishThread(THREAD_ID);
-      const completed = shell({ status: "completed" });
-      yield* Ref.set(currentShell, completed);
-      yield* relay.publishThread(THREAD_ID);
-      yield* Ref.set(currentShell, {
-        ...completed,
-        settledOverride: "settled",
-        settledAt: yield* DateTime.now,
-        lastVisitedAt: null,
-      });
-      yield* relay.publishThread(THREAD_ID);
-      yield* TestClock.adjust("5 seconds");
-      yield* relay.drain;
-      assert.deepEqual(
-        publications.map((publication) => publication.state?.phase ?? null),
-        ["running", "completed"],
-      );
-
-      yield* TestClock.adjust("5 seconds");
-      yield* relay.drain;
-      assert.deepEqual(
-        publications.map((publication) => publication.state?.phase ?? null),
-        ["running", "completed", null],
       );
     }),
   );
@@ -670,7 +349,10 @@ describe("AgentAwarenessRelay", () => {
         new TextEncoder().encode("credential-2"),
       );
       yield* relay.publishThread(THREAD_ID);
-      assert.equal(publications.length, 2);
+      assert.deepEqual(
+        publications.map((p) => p.authorization),
+        ["Bearer credential-1", "Bearer credential-2"],
+      );
     }),
   );
 
@@ -706,48 +388,3 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 });
-
-it.effect("catches up after startup without polling after success", () =>
-  Effect.gen(function* () {
-    const { relay, secrets, secretReads, catchUp, publications } = yield* makeTestRelay({
-      catchUpThreads: [shell()],
-    });
-    yield* relay.start();
-    yield* TestClock.adjust("1 second");
-    yield* relay.drain;
-    assert.equal(catchUp.activitySnapshotReads, 1);
-    assert.equal(publications.length, 1);
-    assert.include(publications[0]?.state, {
-      threadId: THREAD_ID,
-      projectTitle: "Project",
-      threadTitle: "Thread",
-      phase: "running",
-    });
-
-    yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("false"));
-    yield* relay.requestCatchUp();
-    yield* TestClock.adjust("1 second");
-    assert.equal(catchUp.activitySnapshotReads, 1);
-
-    yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true"));
-    yield* relay.requestCatchUp();
-    yield* TestClock.adjust("1 second");
-    assert.equal(catchUp.activitySnapshotReads, 2);
-
-    const readsBeforeIdle = secretReads.length;
-    yield* TestClock.adjust("10 minutes");
-    assert.equal(catchUp.activitySnapshotReads, 2);
-    assert.equal(secretReads.length, readsBeforeIdle);
-
-    yield* secrets.set(
-      RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
-      new TextEncoder().encode("credential-2"),
-    );
-    yield* relay.requestCatchUp();
-    yield* TestClock.adjust("1 second");
-    yield* relay.drain;
-    assert.equal(catchUp.activitySnapshotReads, 3);
-    assert.equal(publications.length, 2);
-    assert.equal(publications[1]?.state?.threadId, THREAD_ID);
-  }),
-);

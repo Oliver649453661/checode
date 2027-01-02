@@ -26,8 +26,8 @@ export function buildProfileEnv(
   const p = pathFor(profile.home);
   const overrides = recipe.profileEnv(profile);
   const tmp = overrides["TMP"] ?? profile.tmp;
-  return {
-    ...baseEnv,
+  const isWin = /^[A-Za-z]:[\\/]/.test(profile.home) || profile.home.startsWith("\\\\");
+  const additions: Record<string, string> = {
     ...overrides,
     TMP: tmp,
     TEMP: tmp,
@@ -36,6 +36,14 @@ export function buildProfileEnv(
     XDG_CONFIG_HOME: p.join(profile.home, ".config"),
     XDG_CACHE_HOME: p.join(profile.home, ".cache"),
   };
+  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  if (isWin) {
+    const replaced = new Set(Object.keys(additions).map((key) => key.toUpperCase()));
+    for (const key of Object.keys(next)) {
+      if (replaced.has(key.toUpperCase())) delete next[key];
+    }
+  }
+  return { ...next, ...additions };
 }
 
 export function prepareProfile(runtime: LifecycleRuntime, profile: ProfileDirs): void {

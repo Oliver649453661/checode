@@ -29,6 +29,7 @@ import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 import { formatThreadTitleContext } from "@cheche/provider-core/server/threadTitleContext";
+import { timeoutResponse } from "@cheche/provider-core/server/textGenerationOperations";
 
 export class ThreadTitleRegenerationService extends Context.Service<
   ThreadTitleRegenerationService,
@@ -55,13 +56,71 @@ type Outcome =
   | { readonly status: "failed"; readonly message: string };
 
 const MAX_FAILURE_MESSAGE_LENGTH = 300;
+const MAX_CAUSE_DEPTH = 16;
+// Bounds each title attempt; runners otherwise wait minutes each, wedging title slots.
+const TITLE_ATTEMPT_TIMEOUT = "45 seconds";
 const isTextGenerationError = Schema.is(TextGenerationError);
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
-// An auth, permission or quota refusal fails the same way on every attempt.
-const PROVIDER_REFUSAL = /\b(?:40[13]|forbidden|unauthori[sz]ed|quota|usage limit)\b/iu;
+// Auth, quota, rejected/unknown model, or disabled provider failures repeat identically on retry.
+const NON_RETRYABLE_FAILURE_PATTERN =
+  /\b(?:40[134]|forbidden|unauthori[sz]ed|quota|usage limit|rejected the api key|rejected the credentials|sign in to|not signed in|couldn't find that model|did not accept the model|unknown model id|provider is disabled|provider is off|is off\.\s*turn it on|hooks are disabled|mcp is unavailable|global hooks or mcp configuration|no text generation provider is available)\b/iu;
 
-const isRetryableFailure = (error: unknown) =>
-  !(isTextGenerationError(error) && PROVIDER_REFUSAL.test(error.detail));
+const isNonRetryableHttpStatus = (status: unknown): boolean =>
+  status === 401 || status === 403 || status === 404;
+
+const hasNonRetryableText = (value: unknown): boolean =>
+  typeof value === "string" && NON_RETRYABLE_FAILURE_PATTERN.test(value);
+
+function isRetryableFailure(error: unknown): boolean {
+  let seen: Set<unknown> | undefined;
+  let insideTransport = false;
+  try {
+    for (
+      let depth = 0, current: unknown = error;
+      depth < MAX_CAUSE_DEPTH && current != null;
+      depth++
+    ) {
+      if (depth === 1 && current === error) break;
+      if (depth >= 2 && (seen ??= new Set([error])).has(current)) break;
+      seen?.add(current);
+      if (Cause.isCause(current)) {
+        current = Cause.squash(current);
+        continue;
+      }
+      if (!insideTransport && hasNonRetryableText(current)) return false;
+      if (typeof current !== "object") break;
+      const record = current as Record<string, unknown>;
+      const tag = record._tag;
+      if (
+        tag === "ProviderSetupError" ||
+        tag === "AcpModelSelectionError" ||
+        record.code === -32000 ||
+        record.code === "-32000"
+      ) {
+        return false;
+      }
+      if (!insideTransport) {
+        if (
+          isNonRetryableHttpStatus(record.status) ||
+          isNonRetryableHttpStatus(record.statusCode) ||
+          record.providerErrorName === "ProviderAuthError" ||
+          hasNonRetryableText(record.detail) ||
+          hasNonRetryableText(record.errorMessage) ||
+          hasNonRetryableText(record.message)
+        ) {
+          return false;
+        }
+        // Transient AcpTransportError stays retryable even if its wrapped cause says
+        // "Unknown model ID", unless it wraps deterministic setup/auth errors.
+        if (tag === "AcpTransportError") insideTransport = true;
+      }
+      current = record.cause;
+    }
+  } catch {
+    return true;
+  }
+  return true;
+}
 
 function failureMessage(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
@@ -241,8 +300,12 @@ const make = Effect.gen(function* () {
         ? { status: "unchanged" as const }
         : { status: "renamed" as const, title: result.title };
     }).pipe(
+      timeoutResponse({
+        operation: "generateThreadTitle",
+        responseTimeout: TITLE_ATTEMPT_TIMEOUT,
+      }),
       Effect.retry({
-        times: input.kind.type === "initial" ? 2 : 0,
+        times: input.kind.type === "initial" ? 1 : 0,
         schedule: Schedule.exponential("2 seconds"),
         while: isRetryableFailure,
       }),

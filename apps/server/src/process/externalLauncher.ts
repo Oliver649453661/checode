@@ -17,6 +17,7 @@ import {
 import { resolveEditorCommand } from "@cheche/shared/editor";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { isCommandAvailable, resolveSpawnCommand } from "@cheche/shared/shell";
+import { resolveNativeModule } from "@cheche/shared/windowsProcessAlive";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -406,7 +407,7 @@ function wslUncFallbackPath(target: string, distroName: string): string {
 // wslpath -w is mount-aware, so a drive remapped in /etc/wsl.conf resolves to the
 // real letter and a Linux path resolves to the \\wsl.localhost UNC path. Fall back
 // to the UNC form by hand when wslpath is missing or fails.
-export const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslFileManagerPath")(
+const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslFileManagerPath")(
   function* (
     target: string,
     distroName: string,
@@ -786,6 +787,101 @@ const tryRevealLinuxItem = Effect.fn("externalLauncher.tryRevealLinuxItem")(
   }),
 );
 
+const HKEY_CLASSES_ROOT = -0x80000000;
+const RRF_NOEXPAND = 0x10000000;
+const RRF_RT_STRING = 0x6;
+const EXPLORER_DELEGATE = "{11dbb47c-a525-400b-9e80-a54615a090c0}";
+const EXPLORER_COMMAND = /^\s*"?(?:[^"]*[\\/])?explorer\.exe(?:["\s]|$)/i;
+
+export interface WindowsNativeProbesService {
+  readonly queryProcessSessionId: (pid: number) => number | null;
+  readonly readClassesRootString: (key: string, name: string | null) => Promise<string | undefined>;
+}
+
+function makeWindowsNativeProbes(): WindowsNativeProbesService | null {
+  const koffi = resolveNativeModule<typeof import("koffi")>("koffi", {
+    moduleUrl: import.meta.url,
+  });
+  if (!koffi) return null;
+  try {
+    const querySession = koffi
+      .load("kernel32.dll")
+      .func("__stdcall", "ProcessIdToSessionId", "int", [
+        "uint32",
+        koffi.out(koffi.pointer("uint32")),
+      ]);
+    const getValue = koffi
+      .load("advapi32.dll")
+      .func("__stdcall", "RegGetValueW", "int32", [
+        "intptr_t",
+        "str16",
+        "str16",
+        "uint32",
+        "void *",
+        "void *",
+        "void *",
+      ]);
+    return {
+      queryProcessSessionId: (pid) => {
+        const session = [0];
+        return querySession(pid, session) ? session[0]! : null;
+      },
+      readClassesRootString: async (key, name) => {
+        // A Windows command line is at most 32,767 UTF-16 code units including its terminator.
+        const data = Buffer.alloc(64 * 1024);
+        const bytes = Buffer.alloc(4);
+        bytes.writeUInt32LE(data.length);
+        const code = await new Promise<number>((resolve, reject) => {
+          getValue.async(
+            HKEY_CLASSES_ROOT,
+            key,
+            name,
+            RRF_NOEXPAND | RRF_RT_STRING,
+            null,
+            data,
+            bytes,
+            (error: Error | null, status: number) => (error ? reject(error) : resolve(status)),
+          );
+        });
+        if (code === 2) return undefined;
+        const length = bytes.readUInt32LE();
+        if (
+          code !== 0 ||
+          length < 2 ||
+          length > data.length ||
+          length % 2 !== 0 ||
+          data.readUInt16LE(length - 2) !== 0
+        ) {
+          throw new Error(`RegGetValueW failed for HKCR with status ${code}`);
+        }
+        return data.toString("utf16le", 0, length - 2).trim();
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+const WindowsNativeProbes = Context.Reference<WindowsNativeProbesService | null>(
+  "che/process/externalLauncher/WindowsNativeProbes",
+  { defaultValue: makeWindowsNativeProbes },
+);
+
+const hasStockWindowsShellVerbNative = async (
+  native: WindowsNativeProbesService,
+  folderClass: string,
+) => {
+  const key = `${folderClass}\\shell`;
+  const verb = await native.readClassesRootString(key, null);
+  if (!verb || verb.toLowerCase() === "none") return true;
+  const command = `${key}\\${verb}\\command`;
+  const [handler, delegate] = await Promise.all([
+    native.readClassesRootString(command, null),
+    native.readClassesRootString(command, "DelegateExecute"),
+  ]);
+  return delegate?.toLowerCase() === EXPLORER_DELEGATE || EXPLORER_COMMAND.test(handler ?? "");
+};
+
 const hasStockWindowsShellVerb = Effect.fn("externalLauncher.hasStockWindowsShellVerb")(function* (
   systemRoot: string,
   folderClass: string,
@@ -807,21 +903,48 @@ const hasStockWindowsShellVerb = Effect.fn("externalLauncher.hasStockWindowsShel
   return exitCode === 0 && /REG_SZ[ \t]*(?:none|\(.*\))?[ \t]*$/im.test(stdout);
 }, Effect.scoped);
 
-// Stock Windows answers "none"; any other verb may be a replacement file manager, which only
-// the PowerShell reveal honors. Reading stdout is about 600 ms faster than spawner.string here.
 const stockWindowsFolderClasses = Effect.fn("externalLauncher.stockWindowsFolderClasses")(
-  function* () {
+  function* (native: WindowsNativeProbesService | null) {
     const systemRoot = resolveWindowsRoot(yield* readBrowserLaunchEnv);
     const classes = ["Directory", "Drive", "Folder"];
     const stock = yield* Effect.forEach(
       classes,
-      (folderClass) => hasStockWindowsShellVerb(systemRoot, folderClass),
+      (folderClass) => {
+        const fallback = hasStockWindowsShellVerb(systemRoot, folderClass);
+        return native === null
+          ? fallback
+          : Effect.tryPromise({
+              try: () => hasStockWindowsShellVerbNative(native, folderClass),
+              catch: () => "RegistryReadFailed" as const,
+            }).pipe(Effect.catch(() => fallback));
+      },
       { concurrency: "unbounded" },
     );
     return new Set(classes.filter((_, index) => stock[index]));
   },
   Effect.timeout("2 seconds"),
   Effect.orElseSucceed((): ReadonlySet<string> => new Set()),
+);
+
+const isWindowsServiceSession = Effect.fn("externalLauncher.isWindowsServiceSession")(
+  function* (native: WindowsNativeProbesService | null) {
+    const sessionId = yield* Effect.try({
+      try: () => native?.queryProcessSessionId(process.pid),
+      catch: () => "ProcessSessionProbeFailed" as const,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (sessionId != null) return sessionId === 0;
+    const systemRoot = resolveWindowsRoot(yield* readBrowserLaunchEnv);
+    const output = yield* (yield* ChildProcessSpawner.ChildProcessSpawner).string(
+      ChildProcess.make(
+        `${systemRoot}\\System32\\tasklist.exe`,
+        ["/fi", `PID eq ${process.pid}`, "/fo", "csv", "/nh"],
+        { stdin: "ignore", stderr: "ignore" },
+      ),
+    );
+    return /^"[^"]*","\d+","[^"]*","0"/m.test(output);
+  },
+  Effect.timeout("2 seconds"),
+  Effect.orElseSucceed(() => false),
 );
 
 // Explorer parses /select itself, so it needs the argument verbatim rather than Node's quoting.
@@ -847,6 +970,7 @@ const revealWindowsItem = Effect.fn("externalLauncher.revealWindowsItem")(functi
 const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
   input: LaunchEditorInput,
   stockFolderClasses: Effect.Effect<ReadonlySet<string>>,
+  serviceSession: Effect.Effect<boolean>,
 ) {
   // Clients send `~/` host paths as written, and launches run without a shell to expand them.
   const home = yield* HostProcess.HomeDirectory;
@@ -864,6 +988,15 @@ const launchEditor = Effect.fn("externalLauncher.launchEditor")(function* (
       return;
     }
     if (platform === "win32") {
+      if (yield* serviceSession) {
+        return yield* new ExternalLauncherEditorSpawnError({
+          editor: "file-manager",
+          target: launch.target,
+          command: "explorer.exe",
+          args: [],
+          cause: "Windows session 0 has no interactive desktop.",
+        });
+      }
       // Mirror the PowerShell reveal: Folder plus the class of the folder being opened.
       const stock = yield* stockFolderClasses;
       const path = yield* Path.Path.pipe(Effect.provide(NodePath.layerWin32));
@@ -1062,11 +1195,19 @@ export const make = Effect.gen(function* () {
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
   );
+  const nativeProbes = yield* Effect.cached(Effect.service(WindowsNativeProbes));
   const { read: cachedStockWindowsFolderClasses } = yield* makeStaleWhileRevalidate(
-    stockWindowsFolderClasses().pipe(
+    nativeProbes.pipe(
+      Effect.flatMap(stockWindowsFolderClasses),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     ),
     EDITOR_DISCOVERY_CACHE_TTL,
+  );
+  const serviceSession = yield* Effect.cached(
+    nativeProbes.pipe(
+      Effect.flatMap(isWindowsServiceSession),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    ),
   );
 
   // Forwarders retain the underlying launcher and discovery spans.
@@ -1092,7 +1233,7 @@ export const make = Effect.gen(function* () {
     launchEditor: Effect.fnUntraced(
       function* (input) {
         return yield* provideCommandResolutionServices(
-          launchEditor(input, cachedStockWindowsFolderClasses),
+          launchEditor(input, cachedStockWindowsFolderClasses, serviceSession),
         );
       },
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

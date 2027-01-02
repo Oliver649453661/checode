@@ -14,7 +14,6 @@ import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navi
 import { Text, View } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
-import { useIsFocused } from "../../lib/screenState.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -78,17 +77,19 @@ export function MissingWorkspaceCard(props: {
               })
             }
           />
-          <Button
-            label={m(msg("Continue without project"))}
-            fullWidth
-            onPress={() =>
-              navigation.push("ThreadWorkspace", {
-                environmentId: thread.environmentId,
-                threadId: thread.id,
-                mode: "scratch",
-              })
-            }
-          />
+          {thread.lineage.sideChat !== true ? (
+            <Button
+              label={m(msg("Continue without project"))}
+              fullWidth
+              onPress={() =>
+                navigation.push("ThreadWorkspace", {
+                  environmentId: thread.environmentId,
+                  threadId: thread.id,
+                  mode: "scratch",
+                })
+              }
+            />
+          ) : null}
         </View>
       ) : null}
       <Button
@@ -106,7 +107,6 @@ export function ThreadWorkspaceSheet() {
   const theme = useTheme();
   const m = useMessages();
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
-  const focused = useIsFocused();
   const params = useRoute().params as DetailRoutes["ThreadWorkspace"];
   const { environmentId, threadId, mode } = params;
   const thread = useAtomValue(environmentThreadShells.threadShellAtom({ environmentId, threadId }));
@@ -150,7 +150,7 @@ export function ThreadWorkspaceSheet() {
       );
       return;
     }
-    if (focused) navigation.goBack();
+    if (navigation.isFocused()) navigation.goBack();
   };
 
   return (

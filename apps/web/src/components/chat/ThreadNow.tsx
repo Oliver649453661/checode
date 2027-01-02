@@ -1,10 +1,11 @@
 import { CircleAlertIcon, RefreshCwIcon } from "lucide-react";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 
+import { threadErrorText } from "@cheche/client-runtime/state/threads";
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel, type ThreadSyncPhase } from "../../threadSync";
 import { cn } from "~/lib/utils";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 
 /** A line of thread state for the end of the timeline. */
 export interface ThreadNowItem {
@@ -69,7 +70,15 @@ function ThreadNowLine({
   );
 }
 
-export function ThreadSyncStatus({ phase }: { readonly phase: ThreadSyncPhase }) {
+export function ThreadSyncStatus({
+  phase,
+  loadError,
+}: {
+  readonly phase: ThreadSyncPhase;
+  /** Why the thread has no messages to show; null once any have loaded. */
+  readonly loadError: string | null;
+}) {
+  const gt = useGT();
   const m = useMessages();
   return (
     <div
@@ -78,7 +87,16 @@ export function ThreadSyncStatus({ phase }: { readonly phase: ThreadSyncPhase })
       data-composer-sync-status={phase}
     >
       {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
-      <span className="truncate">{threadSyncLabel(phase, m)}</span>
+      {loadError === null ? (
+        <span className="truncate">{threadSyncLabel(phase, m)}</span>
+      ) : (
+        <span dir="auto" className="min-w-0 wrap-break-word">
+          {gt`Could not load conversation`}{" "}
+          <span className="ms-0.5 text-muted-foreground/60 light:text-muted-foreground/80">
+            {threadErrorText(loadError, m)}
+          </span>
+        </span>
+      )}
     </div>
   );
 }

@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vite-plus/test";
 import { scopeThreadRef } from "@cheche/client-runtime/environment";
 import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@cheche/client-runtime/state/threads";
 import { ThreadId } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import { describe, expect, it } from "vite-plus/test";
 import { makeThreadProjectionFixture } from "./test-fixtures";
 
 import {
@@ -13,6 +13,18 @@ import {
   resolveThreadRouteRenderState,
   resolveThreadRouteTarget,
 } from "./threadRoutes";
+
+const renderState = (
+  overrides: Partial<Parameters<typeof resolveThreadRouteRenderState>[0]> = {},
+) =>
+  resolveThreadRouteRenderState({
+    bootstrapComplete: isThreadRouteSnapshotAuthoritative("live"),
+    serverThreadExists: false,
+    serverThreadDeleted: false,
+    unlistedThreadDetail: EMPTY_ENVIRONMENT_THREAD_STATE,
+    draftThreadExists: false,
+    ...overrides,
+  });
 
 describe("threadRoutes", () => {
   it("matches only the thread's own route pathname", () => {
@@ -45,102 +57,52 @@ describe("threadRoutes", () => {
 
   it("resolves the backing thread while a draft route is being promoted", () => {
     const target = resolveThreadRouteTarget({ draftId: "draft-1" });
+    const promotedTo = scopeThreadRef("env-2" as never, ThreadId.make("server-thread"));
 
     expect(
       resolveActiveThreadRouteRef(target, {
         environmentId: "env-1" as never,
         threadId: ThreadId.make("draft-thread"),
-        promotedTo: scopeThreadRef("env-2" as never, ThreadId.make("server-thread")),
+        promotedTo,
       }),
-    ).toEqual({
-      environmentId: "env-2",
-      threadId: "server-thread",
-    });
-    expect(
-      resolveActiveThreadRouteRef(
-        target,
-        null,
-        scopeThreadRef("env-2" as never, ThreadId.make("server-thread")),
-      ),
-    ).toEqual({ environmentId: "env-2", threadId: "server-thread" });
+    ).toEqual(promotedTo);
+    expect(resolveActiveThreadRouteRef(target, null, promotedTo)).toEqual(promotedTo);
   });
 
-  it.each([
-    { status: "cached", source: "server thread" },
-    { status: "cached", source: "draft" },
-  ] as const)(
-    "keeps available $source visible while the shell is $status",
-    ({ status, source }) => {
+  it.each(["server thread", "draft"] as const)(
+    "keeps available %s visible while the shell is cached",
+    (source) => {
       expect(
-        resolveThreadRouteRenderState({
-          bootstrapComplete: isThreadRouteSnapshotAuthoritative(status),
+        renderState({
+          bootstrapComplete: isThreadRouteSnapshotAuthoritative("cached"),
           serverThreadExists: source === "server thread",
-          serverThreadDeleted: false,
-          unlistedThreadDetail: EMPTY_ENVIRONMENT_THREAD_STATE,
           draftThreadExists: source === "draft",
         }),
       ).toBe("ready");
     },
   );
 
-  it("distinguishes bootstrap loading from a missing thread", () => {
-    expect(
-      resolveThreadRouteRenderState({
-        bootstrapComplete: false,
-        serverThreadExists: false,
-        serverThreadDeleted: false,
-        unlistedThreadDetail: { ...EMPTY_ENVIRONMENT_THREAD_STATE, status: "deleted" },
-        draftThreadExists: false,
-      }),
-    ).toBe("loading");
-    expect(
-      resolveThreadRouteRenderState({
-        bootstrapComplete: true,
-        serverThreadExists: false,
-        serverThreadDeleted: false,
-        unlistedThreadDetail: { ...EMPTY_ENVIRONMENT_THREAD_STATE, status: "deleted" },
-        draftThreadExists: false,
-      }),
-    ).toBe("missing");
+  it("distinguishes bootstrap loading from a missing or unreachable thread", () => {
+    const deleted = { ...EMPTY_ENVIRONMENT_THREAD_STATE, status: "deleted" as const };
+    expect(renderState({ bootstrapComplete: false, unlistedThreadDetail: deleted })).toBe(
+      "loading",
+    );
+    expect(renderState({ unlistedThreadDetail: deleted })).toBe("missing");
     // A link to an environment this app has no connection to never bootstraps.
-    expect(
-      resolveThreadRouteRenderState({
-        bootstrapComplete: false,
-        serverThreadExists: false,
-        serverThreadDeleted: false,
-        unlistedThreadDetail: EMPTY_ENVIRONMENT_THREAD_STATE,
-        draftThreadExists: false,
-        environmentUnreachable: true,
-      }),
-    ).toBe("unreachable");
+    expect(renderState({ bootstrapComplete: false, environmentUnreachable: true })).toBe(
+      "unreachable",
+    );
   });
 
   it("opens an unlisted server thread once its detail arrives, without waiting for the shell", () => {
-    const route = {
-      bootstrapComplete: isThreadRouteSnapshotAuthoritative("live"),
-      serverThreadExists: false,
-      serverThreadDeleted: false,
-      draftThreadExists: false,
-    };
-
+    expect(renderState()).toBe("loading");
     expect(
-      resolveThreadRouteRenderState({
-        ...route,
-        unlistedThreadDetail: EMPTY_ENVIRONMENT_THREAD_STATE,
+      renderState({
+        unlistedThreadDetail: { ...EMPTY_ENVIRONMENT_THREAD_STATE, status: "synchronizing" },
       }),
     ).toBe("loading");
     expect(
-      resolveThreadRouteRenderState({
-        ...route,
-        unlistedThreadDetail: {
-          ...EMPTY_ENVIRONMENT_THREAD_STATE,
-          status: "synchronizing",
-        },
-      }),
-    ).toBe("loading");
-    expect(
-      resolveThreadRouteRenderState({
-        ...route,
+      renderState({
         unlistedThreadDetail: {
           ...EMPTY_ENVIRONMENT_THREAD_STATE,
           error: Option.some("Connection interrupted"),
@@ -148,8 +110,7 @@ describe("threadRoutes", () => {
       }),
     ).toBe("failed");
     expect(
-      resolveThreadRouteRenderState({
-        ...route,
+      renderState({
         unlistedThreadDetail: {
           ...EMPTY_ENVIRONMENT_THREAD_STATE,
           status: "live",
@@ -162,27 +123,10 @@ describe("threadRoutes", () => {
   it.each(["missing", "deleted", "archived"] as const)(
     "redirects an unlisted thread only after detail confirms it is %s",
     (outcome) => {
-      const route = {
-        bootstrapComplete: isThreadRouteSnapshotAuthoritative("live"),
-        serverThreadExists: false,
-        serverThreadDeleted: false,
-        draftThreadExists: false,
-      };
-      expect(
-        resolveThreadRouteRenderState({
-          ...route,
-          unlistedThreadDetail: {
-            ...EMPTY_ENVIRONMENT_THREAD_STATE,
-            status: "synchronizing",
-          },
-        }),
-      ).toBe("loading");
-
       const projection = makeThreadProjectionFixture();
       const removedAt = DateTime.makeUnsafe("2026-01-02T00:00:00Z");
       expect(
-        resolveThreadRouteRenderState({
-          ...route,
+        renderState({
           unlistedThreadDetail:
             outcome === "missing"
               ? { ...EMPTY_ENVIRONMENT_THREAD_STATE, status: "deleted" }
@@ -205,12 +149,10 @@ describe("threadRoutes", () => {
 
   it("waits for the live shell before redirecting a deleted thread", () => {
     expect(
-      resolveThreadRouteRenderState({
+      renderState({
         bootstrapComplete: isThreadRouteSnapshotAuthoritative("cached"),
         serverThreadExists: true,
         serverThreadDeleted: true,
-        unlistedThreadDetail: EMPTY_ENVIRONMENT_THREAD_STATE,
-        draftThreadExists: false,
       }),
     ).toBe("loading");
   });

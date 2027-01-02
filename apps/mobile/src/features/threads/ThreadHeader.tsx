@@ -1,7 +1,11 @@
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, EnvironmentId } from "@cheche/contracts";
-import * as Cause from "effect/Cause";
+import { atomCommandFailureMessage } from "@cheche/client-runtime/state/runtime";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  EnvironmentId,
+} from "@cheche/contracts";
 import { AsyncResult } from "effect/reactivity";
 
 import * as Dialog from "../../components/ui/Dialog";
@@ -23,6 +27,7 @@ import {
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { useThreadMarkdownExport } from "./useThreadMarkdownExport";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -45,9 +50,19 @@ export function ThreadHeader(props: {
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
   const environmentId = EnvironmentId.make(String(props.gitControls.environmentId));
+  const rawThreadId = String(props.gitControls.threadId);
+  const canExportThread =
+    !props.draft && props.gitControls.hasThread !== false && rawThreadId.length > 0;
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
+  const { exporting, exportMarkdown } = useThreadMarkdownExport({
+    environmentId,
+    rawThreadId,
+    title: props.title,
+    enabled: canExportThread && canRead,
+  });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const agentsVisible = props.inspectorMode === "agents" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
@@ -70,6 +85,19 @@ export function ThreadHeader(props: {
       onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
     });
   }
+  if (canExportThread) {
+    actions.push({
+      accessibilityLabel: gt`Export Markdown`,
+      icon: "square.and.arrow.up",
+      overflowOnly: true,
+      separateBackground: false,
+      loading: exporting,
+      disabled: !canRead || exporting,
+      onPress: () => {
+        void exportMarkdown();
+      },
+    });
+  }
   if (props.cwd && serverConfig?.availableEditors.includes("devin")) {
     actions.push({
       accessibilityLabel: gt`Open in ${{ editor: "Devin" }}`,
@@ -85,7 +113,7 @@ export function ThreadHeader(props: {
           input: { cwd: props.cwd, editor: "devin" },
         });
         if (AsyncResult.isFailure(result)) {
-          Dialog.alert(gt`Open in ${{ editor: "Devin" }}`, String(Cause.squash(result.cause)));
+          Dialog.alert(gt`Open in ${{ editor: "Devin" }}`, atomCommandFailureMessage(result, m));
         }
       },
     });

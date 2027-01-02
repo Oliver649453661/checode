@@ -28,107 +28,83 @@ function overrideHostConfigContent(value: string) {
   };
 }
 
+const startWithCapturedEnv = (options: {
+  readonly prefix: string;
+  readonly receivedName: string;
+  readonly envVar: string;
+  readonly port: number;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly beforeStart?: () => () => void;
+}) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: options.prefix });
+    const windows = path.sep === "\\";
+    const binaryPath = path.join(tempDir, windows ? "opencode.cmd" : "opencode");
+    const receivedPath = path.join(tempDir, options.receivedName);
+    yield* fs.writeFileString(
+      binaryPath,
+      [
+        windows ? "@echo off" : "#!/bin/sh",
+        windows
+          ? `> "%~dp0${options.receivedName}" <nul set /p "=%${options.envVar}%"`
+          : `printf %s "$${options.envVar}" > "${receivedPath}"`,
+        `echo "opencode server listening on http://127.0.0.1:${options.port}"`,
+        "",
+      ].join(windows ? "\r\n" : "\n"),
+    );
+    yield* fs.chmod(binaryPath, 0o755);
+
+    const restore = options.beforeStart?.();
+    const server = yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
+      Effect.flatMap((runtime) =>
+        runtime.startOpenCodeServerProcess({
+          binaryPath,
+          directory: tempDir,
+          port: options.port,
+          environment: options.environment,
+          verify: () => Effect.succeed("1.0.0"),
+        }),
+      ),
+      restore ? Effect.ensuring(Effect.sync(restore)) : (effect) => effect,
+      Effect.provide(OpenCodeRuntime.layer.pipe(Layer.provide(OpenCodeServerLedger.layerTest))),
+    );
+    return { server, received: yield* fs.readFileString(receivedPath) };
+  }).pipe(Effect.provide(NodeServices.layer));
+
+const HOST_PATH = process.env.PATH;
+
 describe("startOpenCodeServerProcess", () => {
   it.effect("gives a server started without a configured password a generated one", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-opencode-password-" });
-      const windows = path.sep === "\\";
-      const binaryPath = path.join(tempDir, windows ? "opencode.cmd" : "opencode");
-      const receivedPath = path.join(tempDir, "received");
-      yield* fs.writeFileString(
-        binaryPath,
-        [
-          windows ? "@echo off" : "#!/bin/sh",
-          windows
-            ? '> "%~dp0received" <nul set /p "=%OPENCODE_SERVER_PASSWORD%"'
-            : `printf %s "$OPENCODE_SERVER_PASSWORD" > "${receivedPath}"`,
-          'echo "opencode server listening on http://127.0.0.1:4096"',
-          "",
-        ].join(windows ? "\r\n" : "\n"),
-      );
-      yield* fs.chmod(binaryPath, 0o755);
-
-      const server = yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
-        Effect.flatMap((runtime) =>
-          runtime.startOpenCodeServerProcess({
-            binaryPath,
-            directory: tempDir,
-            port: 4096,
-            environment: { PATH: process.env.PATH, OPENCODE_SERVER_PASSWORD: "" },
-            verify: () => Effect.succeed("1.0.0"),
-          }),
-        ),
-        Effect.provide(
-          OpenCodeRuntime.layer.pipe(
-            Layer.provide(
-              Layer.succeed(
-                OpenCodeServerLedger.OpenCodeServerLedger,
-                OpenCodeServerLedger.OpenCodeServerLedger.of({
-                  track: () => Effect.succeed(Effect.void),
-                }),
-              ),
-            ),
-          ),
-        ),
-      );
+      const { server, received } = yield* startWithCapturedEnv({
+        prefix: "che-opencode-password-",
+        receivedName: "received",
+        envVar: "OPENCODE_SERVER_PASSWORD",
+        port: 4096,
+        environment: { PATH: HOST_PATH, OPENCODE_SERVER_PASSWORD: "" },
+      });
 
       expect(server.serverPassword).toMatch(/^[\w-]{43}$/);
-      expect(yield* fs.readFileString(receivedPath)).toBe(server.serverPassword);
-    }).pipe(Effect.provide(NodeServices.layer)),
+      expect(received).toBe(server.serverPassword);
+    }),
   );
 
   it.effect(
     "does not inherit host OPENCODE_CONFIG_CONTENT when an explicit environment omits it",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-opencode-config-" });
-        const windows = path.sep === "\\";
-        const binaryPath = path.join(tempDir, windows ? "opencode.cmd" : "opencode");
-        const receivedPath = path.join(tempDir, "received-config");
-        yield* fs.writeFileString(
-          binaryPath,
-          [
-            windows ? "@echo off" : "#!/bin/sh",
-            windows
-              ? '> "%~dp0received-config" <nul set /p "=%OPENCODE_CONFIG_CONTENT%"'
-              : `printf %s "$OPENCODE_CONFIG_CONTENT" > "${receivedPath}"`,
-            'echo "opencode server listening on http://127.0.0.1:4097"',
-            "",
-          ].join(windows ? "\r\n" : "\n"),
-        );
-        yield* fs.chmod(binaryPath, 0o755);
+        const { received } = yield* startWithCapturedEnv({
+          prefix: "che-opencode-config-",
+          receivedName: "received-config",
+          envVar: "OPENCODE_CONFIG_CONTENT",
+          port: 4097,
+          environment: { PATH: HOST_PATH },
+          beforeStart: () => overrideHostConfigContent('{"host":"leaked"}'),
+        });
 
-        const restore = overrideHostConfigContent('{"host":"leaked"}');
-        yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
-          Effect.flatMap((runtime) =>
-            runtime.startOpenCodeServerProcess({
-              binaryPath,
-              directory: tempDir,
-              port: 4097,
-              environment: { PATH: process.env.PATH },
-              verify: () => Effect.succeed("1.0.0"),
-            }),
-          ),
-          Effect.ensuring(Effect.sync(restore)),
-          Effect.provide(
-            OpenCodeRuntime.layer.pipe(
-              Layer.provide(
-                Layer.succeed(
-                  OpenCodeServerLedger.OpenCodeServerLedger,
-                  OpenCodeServerLedger.OpenCodeServerLedger.of({
-                    track: () => Effect.succeed(Effect.void),
-                  }),
-                ),
-              ),
-            ),
-          ),
-        );
-
-        expect(yield* fs.readFileString(receivedPath)).toBe("{}");
-      }).pipe(Effect.provide(NodeServices.layer)),
+        expect(received).toBe("{}");
+      }),
   );
 });

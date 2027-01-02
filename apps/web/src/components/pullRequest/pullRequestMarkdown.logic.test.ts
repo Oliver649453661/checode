@@ -9,7 +9,7 @@ import {
   splitPullRequestBody,
 } from "./pullRequestMarkdown.logic";
 
-function links(markdown: string) {
+function links(markdown: string, artifactUrl?: string) {
   const extensions = pullRequestMarkdownExtensions({
     provider: "github",
     url: "https://github.com/team/repo/pull/8",
@@ -19,7 +19,7 @@ function links(markdown: string) {
     breaks: false,
     escapeHtml: false,
     insights: false,
-    extensions,
+    extensions: artifactUrl ? { ...extensions, artifactUrl } : extensions,
   });
   const found: Array<[string, unknown, unknown]> = [];
   const visit = (node: Root | Element) => {
@@ -104,6 +104,13 @@ describe("splitPullRequestBody", () => {
 });
 
 describe("pullRequestMarkdownExtensions", () => {
+  it("resolves relative report links on the host without treating them as local files", () => {
+    const base = "https://github.com/team/repo/pull/8/artifacts/2";
+    expect(links("[next](./4) [notes][n] `[sample](./hidden)`\n\n[n]: #notes", base)).toEqual([
+      ["next", "https://github.com/team/repo/pull/8/artifacts/4", undefined],
+      ["notes", `${base}#notes`, undefined],
+    ]);
+  });
   it("links the host's references in prose and leaves links and code alone", () => {
     expect(links("Fixes #12 in **abcdef1**. [#13](https://example.com) `#14`")).toEqual([
       ["#12", "https://github.com/team/repo/issues/12", "reference"],

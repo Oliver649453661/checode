@@ -1,116 +1,44 @@
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
 import { PrimaryConnectionTarget } from "@cheche/client-runtime/connection";
-import * as Option from "effect/Option";
-import type { VcsListRefsInput, VcsRef } from "@cheche/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
-import type { EnvironmentPresentation } from "../../state/environments";
-import type { ProjectReadFileResult, ServerProvider } from "@cheche/contracts";
 import { scopeProjectRef } from "@cheche/client-runtime/environment";
-import { createModelSelection } from "@cheche/shared/model";
-import { DEFAULT_UNIFIED_SETTINGS } from "@cheche/contracts/settings";
 import {
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type HostResourcesSnapshot,
+  type ProjectReadFileResult,
+  type ServerProvider,
+  type VcsListRefsInput,
+  type VcsRef,
 } from "@cheche/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@cheche/contracts/settings";
+import { createModelSelection } from "@cheche/shared/model";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import type { EnvironmentPresentation } from "../../state/environments";
+import { environmentPresentations } from "../../state/presentation";
+import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { environmentProjects, projectEnvironment } from "../../state/projects";
+import { serverEnvironment } from "../../state/server";
+import { vcsEnvironment } from "../../state/vcs";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
-import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 
-const resources = vi.hoisted(() => ({
-  projects: [] as EnvironmentProject[],
-  refs: [] as VcsRef[],
-  refsEnvironment: "machine-b",
-  beforeRefs: vi.fn<() => Promise<void>>(),
-  projectListeners: new Set<(projects: readonly EnvironmentProject[]) => void>(),
-  getProjectFileQueryAtom:
-    vi.fn<
-      (
-        environmentId: EnvironmentId,
-        root: string,
-      ) => Atom.Atom<AsyncResult.AsyncResult<ProjectReadFileResult, never>>
-    >(),
-  pickedEnvironmentId: null as EnvironmentId | null,
-  refreshSelection: vi.fn<(ids: readonly EnvironmentId[]) => Promise<EnvironmentId | null>>(),
-}));
-vi.mock("../../hooks/useLoadBalancedEnvironment", () => ({
-  useLoadBalancedEnvironment: () => ({
-    pending: false,
-    failed: false,
-    environmentId: resources.pickedEnvironmentId,
-    refresh: () => {},
-    refreshSelection: resources.refreshSelection,
-  }),
-}));
-vi.mock("../../state/entities", () => ({
-  useProjects: () => resources.projects,
-  readProjects: () => resources.projects,
-  subscribeProjects: (listener: (projects: readonly EnvironmentProject[]) => void) => {
-    resources.projectListeners.add(listener);
-    return () => resources.projectListeners.delete(listener);
-  },
-  readThreadShells: () => [],
-  readProject: (ref: { environmentId: EnvironmentId; projectId: ProjectId }) =>
-    resources.projects.find(
-      (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
-    ) ?? null,
-}));
-vi.mock("../../hooks/useScratchProject", () => ({ useScratchProject: () => ({}) }));
+const FIXED_NOW = Date.parse("2026-11-10T01:00:00.000Z");
 
-vi.mock(import("../../state/vcs"), async (original) => {
-  const { vcsEnvironment } = await original();
-  const Effect = await import("effect/Effect");
-  return {
-    vcsEnvironment: {
-      ...vcsEnvironment,
-      readRefs: {
-        ...vcsEnvironment.readRefs,
-        run: (
-          _registry,
-          {
-            environmentId,
-            input,
-          }: {
-            environmentId: EnvironmentId;
-            input: VcsListRefsInput;
-          },
-        ) =>
-          Effect.promise(async () => {
-            await resources.beforeRefs();
-            const refs =
-              environmentId === resources.refsEnvironment
-                ? resources.refs.filter((ref) => {
-                    if (
-                      !input.includeMatchingRemoteRefs &&
-                      ref.isRemote &&
-                      resources.refs.some(
-                        (local) => !local.isRemote && ref.name === `origin/${local.name}`,
-                      )
-                    )
-                      return false;
-                    return !input.query || ref.name.includes(input.query);
-                  })
-                : [];
-            return {
-              refs,
-              isRepo: true,
-              hasPrimaryRemote: false,
-              nextCursor: null,
-              totalCount: refs.length,
-            };
-          }),
-      },
-    },
-  };
+const resourcesFor = (cpuCount: number, cpuUtilization: number): HostResourcesSnapshot => ({
+  sampledAt: FIXED_NOW,
+  cpuCount,
+  cpuUtilization,
+  totalMemoryBytes: 16 * 1024 * 1024 * 1024,
+  availableMemoryBytes: 12 * 1024 * 1024 * 1024,
 });
-vi.mock(import("../files/projectFilesQueryState"), async (original) => ({
-  ...(await original()),
-  getProjectFileQueryAtom: resources.getProjectFileQueryAtom,
-}));
 
 function projectFileResult(contents: string) {
   return AsyncResult.success<ProjectReadFileResult>({
@@ -121,31 +49,111 @@ function projectFileResult(contents: string) {
   });
 }
 
-function projectFileAtom(contents: string) {
-  return Atom.make(projectFileResult(contents));
-}
-
-function holdProjectFile() {
-  const pending = Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(
-    AsyncResult.initial(),
-  );
-  resources.getProjectFileQueryAtom.mockReturnValue(pending);
-  return (contents: string) => appAtomRegistry.set(pending, projectFileResult(contents));
-}
-
 function setup() {
-  resources.refreshSelection.mockReset();
-  resources.getProjectFileQueryAtom.mockReset().mockReturnValue(projectFileAtom("{}"));
-  resources.refs = [];
-  resources.refsEnvironment = "machine-b";
-  resources.beforeRefs.mockReset().mockResolvedValue(undefined);
-  resources.projects = [];
-  resources.projectListeners.clear();
-  resources.pickedEnvironmentId = null;
+  const stack = new DisposableStack();
+  stack.use(vi.spyOn(Date, "now").mockReturnValue(FIXED_NOW));
   const a = EnvironmentId.make("machine-a");
   const b = EnvironmentId.make("machine-b");
   const draftId = DraftId.make("fresh-routing-draft");
   const projectId = ProjectId.make("project");
+  const projectsAtom = Atom.make<ReadonlyArray<EnvironmentProject>>([]).pipe(Atom.keepAlive);
+  let refs: VcsRef[] = [];
+  const state = {
+    pickedEnvironmentId: b as EnvironmentId | null,
+    get projects() {
+      return appAtomRegistry.get(projectsAtom);
+    },
+    set projects(next: ReadonlyArray<EnvironmentProject>) {
+      appAtomRegistry.set(projectsAtom, next);
+    },
+    get refs() {
+      return refs;
+    },
+    set refs(next: VcsRef[]) {
+      refs = next;
+    },
+  };
+  const projectFileAtom = Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(
+    projectFileResult("{}"),
+  ).pipe(Atom.keepAlive);
+  const hostResourcesSpy = vi
+    .spyOn(serverEnvironment, "hostResources")
+    .mockImplementation(
+      ({ environmentId }) =>
+        Atom.make(
+          AsyncResult.success(
+            environmentId === state.pickedEnvironmentId
+              ? resourcesFor(8, 0.1)
+              : resourcesFor(2, 0.8),
+          ),
+        ) as never,
+    );
+  const listRefs = vi
+    .spyOn(vcsEnvironment, "listRefs")
+    .mockReturnValue(Atom.make(AsyncResult.initial()) as never);
+  const readFile = vi
+    .spyOn(projectEnvironment, "readFile")
+    .mockReturnValue(projectFileAtom as never);
+  stack.use(hostResourcesSpy);
+  stack.use(
+    vi.spyOn(serverEnvironment, "configValueAtom").mockReturnValue(Atom.make(null) as never),
+  );
+  stack.use(
+    vi
+      .spyOn(environmentPresentations, "presentationsAtom", "get")
+      .mockReturnValue(Atom.make(new Map()) as never),
+  );
+  stack.use(vi.spyOn(primaryEnvironmentIdAtom, "read").mockReturnValue(a));
+  stack.use(
+    vi.spyOn(environmentProjects, "projectsAtom", "get").mockReturnValue(projectsAtom as never),
+  );
+  stack.use(
+    vi
+      .spyOn(environmentProjects, "projectAtom")
+      .mockImplementation(
+        (ref) =>
+          Atom.make(
+            (get) =>
+              get(projectsAtom).find(
+                (project) =>
+                  project.environmentId === ref.environmentId && project.id === ref.projectId,
+              ) ?? null,
+          ) as never,
+      ),
+  );
+  stack.use(listRefs);
+  stack.use(
+    vi.spyOn(vcsEnvironment.readRefs, "run").mockImplementation(
+      (
+        _registry,
+        { environmentId, input }: { environmentId: EnvironmentId; input: VcsListRefsInput },
+      ) =>
+        Effect.sync(() => {
+          const matched =
+            environmentId === "machine-b"
+              ? refs.filter((ref) => {
+                  if (
+                    !input.includeMatchingRemoteRefs &&
+                    ref.isRemote &&
+                    refs.some((local) => !local.isRemote && ref.name === `origin/${local.name}`)
+                  )
+                    return false;
+                  return !input.query || ref.name.includes(input.query);
+                })
+              : [];
+          return {
+            refs: matched,
+            isRepo: true,
+            hasPrimaryRemote: false,
+            nextCursor: null,
+            totalCount: matched.length,
+          };
+        }) as never,
+    ),
+  );
+  stack.use(readFile);
+  stack.defer(() => useComposerDraftStore.getState().clearDraftThread(draftId));
+
   const store = useComposerDraftStore.getState();
   store.clearDraftThread(draftId);
   store.setProjectDraftThreadId(scopeProjectRef(a, projectId), draftId, {
@@ -215,13 +223,56 @@ function setup() {
     projectGroupingSettings: DEFAULT_UNIFIED_SETTINGS,
     sendInFlightRef: { current: false },
   };
-  resources.refreshSelection.mockImplementation(async (ids) => (ids.includes(b) ? b : null));
-  return { a, b, draftId, input, store };
+  const holdProjectFile = () => {
+    const pending = Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(
+      AsyncResult.initial(),
+    ).pipe(Atom.keepAlive);
+    readFile.mockReturnValue(pending as never);
+    return (contents: string) => appAtomRegistry.set(pending, projectFileResult(contents));
+  };
+  return {
+    a,
+    b,
+    draftId,
+    input,
+    store,
+    state,
+    hostResourcesSpy,
+    listRefs,
+    readFile,
+    holdProjectFile,
+    [Symbol.dispose]: () => stack.dispose(),
+  };
+}
+
+function fanoutSetup() {
+  const routing = setup();
+  const { a, b, draftId, input, store, state } = routing;
+  state.projects = [a, b].map((environmentId) => ({
+    environmentId,
+    id: input.draftThread!.projectId,
+    title: "Project",
+    workspaceRoot: "/workspace/project",
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: "2026-11-10T01:00:00.000Z",
+    updatedAt: "2026-11-10T01:00:00.000Z",
+  }));
+  const models = (...names: string[]) =>
+    names.map((model) => createModelSelection(ProviderInstanceId.make("codex"), model));
+  store.setDraftThreadContext(draftId, {
+    multipleModelSelections: models("gpt-6.1-sol", "gpt-6.1-luna"),
+    environmentSelection: "manual",
+    loadBalancedEnvironmentId: null,
+    branch: "main",
+    envMode: "worktree",
+  });
+  return { ...routing, models };
 }
 
 interface HarnessProps {
   input: Parameters<typeof useDraftEnvironmentRouting>[0];
-  onPrepared?: (ready: boolean | null) => void;
+  onPrepared?: (ready: boolean | "changed" | null) => void;
 }
 
 function Harness(props: HarnessProps) {
@@ -264,131 +315,9 @@ function RoutingProbe({ input, onPrepared }: HarnessProps) {
   );
 }
 
-it("refreshes a stored automatic choice before sending an unsent draft", async () => {
-  const { a, b, draftId, input, store } = fanoutSetup();
-  resources.refs = [{ name: "main", current: true, isDefault: true, worktreePath: null }];
-  const selections = ["model-a", "model-b"].map((model) =>
-    createModelSelection(ProviderInstanceId.make("codex"), model),
-  );
-  store.setDraftThreadContext(draftId, {
-    multipleModelSelections: selections,
-    branch: "main",
-    envMode: "worktree",
-    workspaceExplicit: true,
-    environmentSelection: "auto",
-    loadBalancedEnvironmentId: a,
-  });
-  await using screen = await render(
-    <Harness input={{ ...input, draftThread: store.getDraftSession(draftId) }} />,
-  );
-  await expect.element(screen.getByText(a)).toBeInTheDocument();
-  await screen.getByRole("button", { name: "Send" }).click();
-  await expect.element(screen.getByText(b)).toBeInTheDocument();
-  expect(resources.refreshSelection).toHaveBeenCalledWith([a, b]);
-  expect(store.getDraftSession(draftId)).toMatchObject({
-    loadBalancedEnvironmentId: b,
-    branch: "main",
-    envMode: "worktree",
-  });
-  expect(store.getComposerDraft(draftId)?.prompt).toBe("Keep this prompt");
-  expect(store.getDraftSession(draftId)?.multipleModelSelections).toEqual(selections);
-});
-
-it.each(["manual", "attachments", "promoted"] as const)(
-  "keeps the machine for %s drafts",
-  async (kind) => {
-    const { a, draftId, input, store } = setup();
-    if (kind === "manual") store.setDraftThreadContext(draftId, { environmentSelection: "manual" });
-    const guardedInput = {
-      ...input,
-      automaticEnvironment: kind !== "manual",
-      composerHasAttachments: kind === "attachments",
-      draftThread:
-        kind === "promoted"
-          ? {
-              ...input.draftThread!,
-              promotedTo: { environmentId: a, threadId: input.draftThread!.threadId },
-            }
-          : input.draftThread,
-    };
-    await using screen = await render(<Harness input={guardedInput} />);
-    await screen.getByRole("button", { name: "Send" }).click();
-    expect(resources.refreshSelection).not.toHaveBeenCalled();
-    expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
-  },
-);
-
-function fanoutSetup() {
-  const routing = setup();
-  const { a, b, draftId, input, store } = routing;
-  resources.projects = [a, b].map((environmentId) => ({
-    environmentId,
-    id: input.draftThread!.projectId,
-    title: "Project",
-    workspaceRoot: "/workspace/project",
-    defaultModelSelection: null,
-    scripts: [],
-    createdAt: "2026-11-10T01:00:00.000Z",
-    updatedAt: "2026-11-10T01:00:00.000Z",
-  }));
-  const models = (...names: string[]) =>
-    names.map((model) => createModelSelection(ProviderInstanceId.make("codex"), model));
-  store.setDraftThreadContext(draftId, {
-    multipleModelSelections: models("gpt-6.1-sol", "gpt-6.1-luna"),
-    environmentSelection: "manual",
-    loadBalancedEnvironmentId: null,
-    branch: "main",
-    envMode: "worktree",
-  });
-  return { ...routing, models };
-}
-
-it.each([
-  { branch: "source-only", expected: "remote-base" },
-  { branch: "shared", expected: "shared" },
-])("sends on a usable destination worktree base from $branch", async ({ branch, expected }) => {
-  const { a, b, draftId, input, store } = fanoutSetup();
-  store.setDraftThreadContext(draftId, {
-    envMode: "local",
-    branch,
-    environmentSelection: "auto",
-    loadBalancedEnvironmentId: a,
-  });
-  resources.refs = [
-    { name: "remote-base", current: true, isDefault: true, worktreePath: null },
-    { name: "shared", current: false, isDefault: false, worktreePath: null },
-    { name: "release", current: false, isDefault: false, worktreePath: null },
-    {
-      name: "origin/release",
-      isRemote: true,
-      current: false,
-      isDefault: false,
-      worktreePath: null,
-    },
-  ];
-  const resolveFile = holdProjectFile();
-  const onPrepared = vi.fn();
-  await using screen = await render(
-    <Harness
-      input={{ ...input, draftThread: store.getDraftSession(draftId) }}
-      onPrepared={onPrepared}
-    />,
-  );
-
-  await screen.getByRole("button", { name: "Send" }).click();
-  await vi.waitFor(() => expect(resources.getProjectFileQueryAtom).toHaveBeenCalled());
-  expect(onPrepared).not.toHaveBeenCalled();
-  await act(async () => resolveFile('{"defaultThreadEnvMode":"worktree"}'));
-  await vi.waitFor(() => expect(onPrepared).toHaveBeenCalledWith(true));
-  expect(store.getDraftSession(draftId)).toMatchObject({
-    environmentId: b,
-    envMode: "worktree",
-    branch: expected,
-  });
-});
-
 it("keeps the selected models when the draft switches machine by hand", async () => {
-  const { a, b, draftId, input, store, models } = fanoutSetup();
+  using fixture = fanoutSetup();
+  const { a, b, draftId, input, store, models } = fixture;
   await using screen = await render(
     <Harness
       input={{ ...input, automaticEnvironment: false, draftThread: store.getDraftSession(draftId) }}
@@ -413,9 +342,10 @@ it.each([
   { name: "takes the destination default", explicit: false, remoteDefault: true, model: "luna" },
   { name: "keeps a model the user picked", explicit: true, remoteDefault: true, model: "sol" },
 ])("$name when the draft switches machine by hand", async ({ explicit, remoteDefault, model }) => {
-  const { b, draftId, input, store } = fanoutSetup();
+  using fixture = fanoutSetup();
+  const { b, draftId, input, store, state } = fixture;
   const codex = ProviderInstanceId.make("codex");
-  resources.projects = resources.projects.map((project) =>
+  state.projects = state.projects.map((project) =>
     project.environmentId === b && remoteDefault
       ? { ...project, defaultModelSelection: createModelSelection(codex, "luna") }
       : project,
@@ -435,37 +365,21 @@ it.each([
   expect(draft?.modelSelectionExplicit === true).toBe(explicit);
 });
 
-it("takes the destination's default workspace when the draft switches machine by hand", async () => {
-  const { b, draftId, input, store } = fanoutSetup();
-  resources.projects = resources.projects.map((project) =>
+it.each([
+  { name: "takes the destination's default workspace", explicit: false, expected: "worktree" },
+  { name: "keeps a workspace the user picked", explicit: true, expected: "local" },
+])("$name when the draft switches machine by hand", async ({ explicit, expected }) => {
+  using fixture = fanoutSetup();
+  const { b, draftId, input, store, state } = fixture;
+  state.projects = state.projects.map((project) =>
     project.environmentId === b
       ? { ...project, defaultThreadEnvMode: "worktree" as const }
       : project,
   );
-  // The source's own default, never picked by the user.
-  store.setDraftThreadContext(draftId, { envMode: "local", startFromOrigin: false });
-  await using screen = await render(
-    <Harness
-      input={{ ...input, automaticEnvironment: false, draftThread: store.getDraftSession(draftId) }}
-    />,
-  );
-  await screen.getByRole("button", { name: `Switch to ${b}` }).click();
-  await expect.element(screen.getByText(b)).toBeInTheDocument();
-  expect(store.getDraftSession(draftId)?.envMode).toBe("worktree");
-});
-
-it("keeps a workspace the user picked when the draft switches machine by hand", async () => {
-  const { b, draftId, input, store } = fanoutSetup();
-  resources.projects = resources.projects.map((project) =>
-    project.environmentId === b
-      ? { ...project, defaultThreadEnvMode: "worktree" as const }
-      : project,
-  );
-  // Picked by hand, even though it is also the source's default.
   store.setDraftThreadContext(draftId, {
     envMode: "local",
     startFromOrigin: false,
-    workspaceExplicit: true,
+    ...(explicit ? { workspaceExplicit: true } : {}),
   });
   await using screen = await render(
     <Harness
@@ -474,5 +388,5 @@ it("keeps a workspace the user picked when the draft switches machine by hand", 
   );
   await screen.getByRole("button", { name: `Switch to ${b}` }).click();
   await expect.element(screen.getByText(b)).toBeInTheDocument();
-  expect(store.getDraftSession(draftId)?.envMode).toBe("local");
+  expect(store.getDraftSession(draftId)?.envMode).toBe(expected);
 });

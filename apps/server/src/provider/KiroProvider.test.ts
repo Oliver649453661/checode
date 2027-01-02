@@ -129,34 +129,6 @@ const check = (
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("KiroProvider", () => {
-  // `whoami` outputs recorded from Kiro CLI 2.27.0.
-  it.effect("asks for kiro-cli login when Kiro is signed out", () =>
-    Effect.gen(function* () {
-      const { snapshot } = yield* check({
-        "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
-        "whoami --format json": { stdout: '{"account":null}\n', code: 1 },
-      });
-      assert.equal(snapshot.status, "error");
-      assert.equal(snapshot.version, "2.27.0");
-      assert.equal(snapshot.auth.status, "unauthenticated");
-      assert.include(snapshot.message ?? "", "kiro-cli login");
-    }),
-  );
-
-  it.effect("is ready once Kiro reports a signed-in account", () =>
-    Effect.gen(function* () {
-      const { snapshot } = yield* check({
-        "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
-        "whoami --format json": { stdout: '{"accountType":"ApiKey","email":null}\n', code: 0 },
-      });
-      assert.equal(snapshot.status, "ready");
-      assert.equal(snapshot.auth.status, "authenticated");
-      // The version advisory is what the compatibility check and update UI read.
-      assert.equal(snapshot.versionAdvisory?.currentVersion, "2.27.0");
-      assert.isFalse(snapshot.versionAdvisory?.canUpdate);
-    }),
-  );
-
   // Shape of `kiro-cli chat --list-models --format json` on Kiro CLI 2.27.0, trimmed to three models.
   const KIRO_MODEL_LIST = JSON.stringify({
     models: [
@@ -167,25 +139,27 @@ describe("KiroProvider", () => {
     default_model: "auto",
   });
 
-  it.effect("lists the signed-in account's models with auto as the Kiro default", () =>
+  it.effect("asks for login and skips listing models while signed out", () =>
     Effect.gen(function* () {
-      const { snapshot } = yield* check({
+      const { snapshot, invoked } = yield* check({
         "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
-        "whoami --format json": { stdout: '{"accountType":"SocialGitHub"}\n', code: 0 },
+        "whoami --format json": { stdout: '{"account":null}\n', code: 1 },
         "chat --list-models --format json": { stdout: `${KIRO_MODEL_LIST}\n`, code: 0 },
       });
+      assert.equal(snapshot.status, "error");
+      assert.equal(snapshot.version, "2.27.0");
+      assert.equal(snapshot.auth.status, "unauthenticated");
+      assert.include(snapshot.message ?? "", "kiro-cli login");
+      // Listing while signed out starts a browser login.
+      assert.notInclude(invoked, "chat --list-models --format json");
       assert.deepEqual(
-        snapshot.models.map((model) => [model.slug, model.name, model.isDefault === true]),
-        [
-          ["default", "auto", true],
-          ["claude-sonnet-4.5", "claude-sonnet-4.5", false],
-          ["claude-haiku-4.5", "claude-haiku-4.5", false],
-        ],
+        snapshot.models.map((model) => model.slug),
+        ["default"],
       );
     }),
   );
 
-  it.effect("gives every model, custom ones too, the agent picker Kiro's template lists", () =>
+  it.effect("lists account and custom models with template modes once signed in", () =>
     Effect.gen(function* () {
       const { snapshot } = yield* check(
         {
@@ -211,9 +185,15 @@ describe("KiroProvider", () => {
           settings: { ...settings, customModels: ["my-model"] },
         },
       );
+      assert.equal(snapshot.status, "ready");
+      assert.equal(snapshot.auth.status, "authenticated");
+      assert.equal(snapshot.versionAdvisory?.currentVersion, "2.27.0");
+      assert.isFalse(snapshot.versionAdvisory?.canUpdate);
       assert.deepEqual(
         snapshot.models.map((model) => [
           model.slug,
+          model.name,
+          model.isDefault === true,
           model.capabilities?.optionDescriptors?.flatMap((descriptor) =>
             descriptor.type === "select" && descriptor.id === "mode"
               ? descriptor.options.map((choice) => choice.id)
@@ -221,26 +201,11 @@ describe("KiroProvider", () => {
           ),
         ]),
         [
-          ["default", ["vibe", "reviewer"]],
-          ["claude-sonnet-4.5", ["vibe", "reviewer"]],
-          ["claude-haiku-4.5", ["vibe", "reviewer"]],
-          ["my-model", ["vibe", "reviewer"]],
+          ["default", "auto", true, ["vibe", "reviewer"]],
+          ["claude-sonnet-4.5", "claude-sonnet-4.5", false, ["vibe", "reviewer"]],
+          ["claude-haiku-4.5", "claude-haiku-4.5", false, ["vibe", "reviewer"]],
+          ["my-model", "my-model", false, ["vibe", "reviewer"]],
         ],
-      );
-    }),
-  );
-
-  it.effect("never lists models while signed out, where listing would start a browser login", () =>
-    Effect.gen(function* () {
-      const { snapshot, invoked } = yield* check({
-        "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
-        "whoami --format json": { stdout: '{"account":null}\n', code: 1 },
-        "chat --list-models --format json": { stdout: `${KIRO_MODEL_LIST}\n`, code: 0 },
-      });
-      assert.notInclude(invoked, "chat --list-models --format json");
-      assert.deepEqual(
-        snapshot.models.map((model) => model.slug),
-        ["default"],
       );
     }),
   );

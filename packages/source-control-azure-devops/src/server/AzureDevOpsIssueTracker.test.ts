@@ -1,9 +1,13 @@
-import { describe, expect, it } from "@effect/vitest";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { VcsProcessExitError } from "@cheche/contracts";
+import * as HostProcess from "@cheche/shared/HostProcess";
+import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 
 import * as AzureDevOpsCli from "./AzureDevOpsCli.ts";
 import * as AzureDevOpsIssueTracker from "./AzureDevOpsIssueTracker.ts";
@@ -126,15 +130,27 @@ function answer(args: ReadonlyArray<string>): string {
   throw new Error(`unexpected az invocation ${args.join(" ")}`);
 }
 
+function makeCliLayer(run: SourceControlHost.SourceControlHost["Service"]["process"]["run"]) {
+  const support = Layer.mergeAll(
+    TestSourceControlHost.layer({
+      process: {
+        run: (input) =>
+          input.command === "git"
+            ? Effect.succeed(TestSourceControlHost.processOutput(""))
+            : run(input),
+      },
+    }),
+    NodeServices.layer,
+    Layer.succeed(HostProcess.Platform, "linux"),
+  );
+  return Layer.mergeAll(NodeFileSystem.layer, AzureDevOpsCli.layer.pipe(Layer.provide(support)));
+}
+
 function tracker(onExecute: (args: ReadonlyArray<string>, stdin: string | undefined) => string) {
   return AzureDevOpsIssueTracker.make.pipe(
     Effect.provide(
-      Layer.mergeAll(
-        NodeFileSystem.layer,
-        Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
-          execute: ({ args, stdin }) =>
-            Effect.succeed(TestSourceControlHost.processOutput(onExecute(args, stdin))),
-        }),
+      makeCliLayer(({ args, stdin }) =>
+        Effect.succeed(TestSourceControlHost.processOutput(onExecute(args, stdin))),
       ),
     ),
   );
@@ -247,63 +263,62 @@ describe("AzureDevOpsIssueTracker", () => {
       let workflowUnavailable = false;
       const api = yield* AzureDevOpsIssueTracker.make.pipe(
         Effect.provide(
-          Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
-            execute: ({ args }) => {
-              const resource = args[args.indexOf("--resource") + 1];
-              if (resource === "workitems") {
-                // `az devops invoke` resolves `wit/workitems` to the create route
-                // (`.../workitems/${type}`) and fails before sending anything.
+          makeCliLayer((input) => {
+            const { args } = input;
+            const resource = args[args.indexOf("--resource") + 1];
+            if (resource === "workitems") {
+              // `az devops invoke` resolves `wit/workitems` to the create route
+              // (`.../workitems/${type}`) and fails before sending anything.
+              return Effect.fail(
+                new VcsProcessExitError({
+                  operation: input.operation,
+                  command: input.command,
+                  cwd: input.cwd,
+                  exitCode: 1,
+                  detail: "KeyError: 'type'",
+                }),
+              );
+            }
+            if (resource === "workitemtypes") {
+              typeReads += 1;
+              if (workflowUnavailable) {
                 return Effect.fail(
-                  new AzureDevOpsCli.AzureDevOpsCommandFailedError({
-                    operation: "execute",
-                    command: "az",
-                    cwd: "/w",
-                    argumentCount: args.length,
-                    cause: "KeyError: 'type'",
+                  new VcsProcessExitError({
+                    operation: input.operation,
+                    command: input.command,
+                    cwd: input.cwd,
+                    exitCode: 1,
+                    detail: "workflow metadata unavailable",
                   }),
                 );
               }
-              if (resource === "workitemtypes") {
-                typeReads += 1;
-                if (workflowUnavailable) {
-                  return Effect.fail(
-                    new AzureDevOpsCli.AzureDevOpsCommandFailedError({
-                      operation: "execute",
-                      command: "az",
-                      cwd: "/w",
-                      argumentCount: args.length,
-                      cause: "workflow metadata unavailable",
-                    }),
+              return Effect.succeed(
+                TestSourceControlHost.processOutput(
+                  encode({
+                    value: [{ name: "Bug", states: [{ name: finished, category: "Completed" }] }],
+                  }),
+                ),
+              );
+            }
+            if (resource !== "wiql" && resource !== "workitemsbatch") {
+              return Effect.succeed(TestSourceControlHost.processOutput(answer(args)));
+            }
+            return fs.readFileString(args[args.indexOf("--in-file") + 1]!).pipe(
+              Effect.orDie,
+              Effect.map((body) => {
+                if (resource === "wiql") {
+                  bodies.push(body);
+                  return TestSourceControlHost.processOutput(
+                    encode({ workItems: [{ id: 9 }, { id: 7 }, { id: 3 }] }),
                   );
                 }
-                return Effect.succeed(
-                  TestSourceControlHost.processOutput(
-                    encode({
-                      value: [{ name: "Bug", states: [{ name: finished, category: "Completed" }] }],
-                    }),
-                  ),
+                hydrated.push((JSON.parse(body) as { ids: number[] }).ids.join(","));
+                // The page as REST answers it: an envelope, in an order of its own.
+                return TestSourceControlHost.processOutput(
+                  encode({ count: 2, value: [WORK_ITEM, { ...WORK_ITEM, id: 9 }] }),
                 );
-              }
-              if (resource !== "wiql" && resource !== "workitemsbatch") {
-                return Effect.succeed(TestSourceControlHost.processOutput(answer(args)));
-              }
-              return fs.readFileString(args[args.indexOf("--in-file") + 1]!).pipe(
-                Effect.orDie,
-                Effect.map((body) => {
-                  if (resource === "wiql") {
-                    bodies.push(body);
-                    return TestSourceControlHost.processOutput(
-                      encode({ workItems: [{ id: 9 }, { id: 7 }, { id: 3 }] }),
-                    );
-                  }
-                  hydrated.push((JSON.parse(body) as { ids: number[] }).ids.join(","));
-                  // The page as REST answers it: an envelope, in an order of its own.
-                  return TestSourceControlHost.processOutput(
-                    encode({ count: 2, value: [WORK_ITEM, { ...WORK_ITEM, id: 9 }] }),
-                  );
-                }),
-              );
-            },
+              }),
+            );
           }),
         ),
       );
@@ -461,6 +476,7 @@ describe("AzureDevOpsIssueTracker", () => {
       ]);
     }),
   );
+
   it.effect("lists team members as assignees when az writes isContainer as null", () =>
     Effect.gen(function* () {
       const api = yield* tracker((args) => {

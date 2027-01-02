@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 export interface UnstartedSettleScript {
@@ -53,6 +54,25 @@ const make = Effect.gen(function* () {
     unstarted.map((script) => [script.threadId, DateTime.formatIso(script.settledAt)]),
   );
   const counts = new Map<ThreadId, number>();
+  const locks = new Map<ThreadId, { readonly semaphore: Semaphore.Semaphore; users: number }>();
+  const withThreadLock = <A, E, R>(threadId: ThreadId, effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        let entry = locks.get(threadId);
+        if (entry === undefined) {
+          entry = { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+          locks.set(threadId, entry);
+        }
+        entry.users += 1;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          entry.users -= 1;
+          if (entry.users === 0) locks.delete(threadId);
+        }),
+    );
   return PendingSettleScripts.of({
     has: (threadId) => counts.has(threadId) || queued.has(threadId),
     track: (threadId) => (effect) =>
@@ -69,21 +89,39 @@ const make = Effect.gen(function* () {
     unstarted,
     enqueue: Effect.fn("PendingSettleScripts.enqueue")(function* (threadId, settledAt) {
       const iso = DateTime.formatIso(settledAt);
-      queued.set(threadId, iso);
-      yield* sql`
-        INSERT INTO pending_settle_scripts (thread_id, settled_at)
-        VALUES (${threadId}, ${iso})
-        ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at
-      `.pipe(Effect.ignore({ log: true }));
+      yield* withThreadLock(
+        threadId,
+        Effect.gen(function* () {
+          const current = queued.get(threadId);
+          if (current === undefined || current < iso) queued.set(threadId, iso);
+          yield* sql`
+            INSERT INTO pending_settle_scripts (thread_id, settled_at)
+            VALUES (${threadId}, ${iso})
+            ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at
+            WHERE pending_settle_scripts.settled_at < excluded.settled_at
+          `.pipe(Effect.ignore({ log: true }));
+        }),
+      );
     }),
-    // Only the settlement it was queued for: a later settlement of the thread stays queued.
+    // Only through the settlement it ran for: a later settlement of the thread stays queued.
     settle: Effect.fn("PendingSettleScripts.settle")(function* (threadId, settledAt) {
       const iso = DateTime.formatIso(settledAt);
-      if (queued.get(threadId) === iso) queued.delete(threadId);
-      yield* sql`
-        DELETE FROM pending_settle_scripts
-        WHERE thread_id = ${threadId} AND settled_at = ${iso}
-      `.pipe(Effect.ignore({ log: true }));
+      yield* withThreadLock(
+        threadId,
+        sql`
+          DELETE FROM pending_settle_scripts
+          WHERE thread_id = ${threadId} AND settled_at <= ${iso}
+        `.pipe(
+          // Keep protecting the worktree if the durable dequeue fails.
+          Effect.tap(() =>
+            Effect.sync(() => {
+              const current = queued.get(threadId);
+              if (current !== undefined && current <= iso) queued.delete(threadId);
+            }),
+          ),
+          Effect.ignore({ log: true }),
+        ),
+      );
     }),
   });
 });

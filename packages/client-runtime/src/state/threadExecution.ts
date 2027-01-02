@@ -10,6 +10,8 @@ import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
+  ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE,
+  OrchestrationV2DispatchCommandError,
   PROVIDER_DISPLAY_NAMES,
   type ModelSelection,
   type ProviderDriverKind,
@@ -44,6 +46,7 @@ import {
 import { unsentManualContinuationSource } from "@cheche/shared/orchestrationV2ManualContinuation";
 import { formatDuration } from "@cheche/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 
 import {
   threadRuntimeIsActive,
@@ -924,6 +927,15 @@ export function presentPendingBackgroundWork(
     items,
     waiting,
   };
+}
+
+const isDispatchCommandError = Schema.is(OrchestrationV2DispatchCommandError);
+
+/** Whether the server rejected a command until the thread's background work is stopped. */
+export function isBackgroundWorkRefusal(error: unknown): boolean {
+  return (
+    isDispatchCommandError(error) && error.code === ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE
+  );
 }
 
 function backgroundWorkSingleTitle(kind: BackgroundWorkKind, waiting: boolean, resolve: M): string {

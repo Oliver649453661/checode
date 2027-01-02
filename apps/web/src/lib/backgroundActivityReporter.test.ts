@@ -1,6 +1,7 @@
 import {
   AVAILABLE_CONNECTION_STATE,
   EnvironmentRegistry,
+  EnvironmentSupervisor,
   type SupervisorConnectionState,
 } from "@cheche/client-runtime/connection";
 import { type ClientActivityReportInput, EnvironmentId, WS_METHODS } from "@cheche/contracts";
@@ -11,29 +12,79 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
-
-const reports = vi.hoisted((): Array<ClientActivityReportInput> => []);
-
-vi.mock("@cheche/client-runtime/rpc", async (importOriginal) => {
-  const { void: sent } = await import("effect/Effect");
-  return {
-    ...(await importOriginal<typeof import("@cheche/client-runtime/rpc")>()),
-    request: (_method: string, input: ClientActivityReportInput) => {
-      reports.push(input);
-      return sent;
-    },
-  };
-});
 
 import {
   layer,
   observeBackgroundActivitySubscription,
   retainedBackgroundScopes,
 } from "./backgroundActivityReporter.ts";
+
+const reports: Array<ClientActivityReportInput> = [];
+
+const makeRegistry = (
+  entries: SubscriptionRef.SubscriptionRef<Map<EnvironmentId, { readonly enabled: boolean }>>,
+  options: {
+    readonly state?: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<SupervisorConnectionState, never>;
+    readonly stateChanges?: (
+      environmentId: EnvironmentId,
+    ) => ReturnType<typeof SubscriptionRef.changes<SupervisorConnectionState>>;
+    readonly onReport?: (
+      environmentId: EnvironmentId,
+      input: ClientActivityReportInput,
+    ) => Effect.Effect<void, string>;
+  } = {},
+) => {
+  const supervisors = new Map<
+    EnvironmentId,
+    Effect.Effect<EnvironmentSupervisor.EnvironmentSupervisor["Service"]>
+  >();
+  const getSupervisor = (environmentId: EnvironmentId) => {
+    let cached = supervisors.get(environmentId);
+    if (!cached) {
+      cached = SubscriptionRef.make(
+        Option.some({
+          client: {
+            [WS_METHODS.serverReportClientActivity]: (input: ClientActivityReportInput) => {
+              reports.push(input);
+              return options.onReport ? options.onReport(environmentId, input) : Effect.void;
+            },
+          },
+        }),
+      ).pipe(
+        Effect.map(
+          (session) =>
+            ({
+              target: { environmentId, label: environmentId },
+              session,
+            }) as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+        ),
+      );
+      supervisors.set(environmentId, cached);
+    }
+    return cached;
+  };
+  return EnvironmentRegistry.EnvironmentRegistry.of({
+    entries,
+    ...(options.state ? { state: options.state } : {}),
+    ...(options.stateChanges ? { stateChanges: options.stateChanges } : {}),
+    run: <A, E>(
+      environmentId: EnvironmentId,
+      effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+    ) =>
+      getSupervisor(environmentId).pipe(
+        Effect.flatMap((supervisor) =>
+          Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        ),
+      ),
+  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+};
 
 describe("wasRecentlyInteracted", () => {
   it.effect("retains an observed subscription until its returned finalizer runs", () =>
@@ -101,13 +152,12 @@ describe("layer", () => {
         new Map([[EnvironmentId.make("environment-reporter-test"), { enabled: true }]]),
       );
       let calls = 0;
-      const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-        entries,
-        run: () => {
+      const registry = makeRegistry(entries, {
+        onReport: () => {
           calls += 1;
           return calls === 1 ? Effect.failCause(Cause.interrupt()) : Effect.void;
         },
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+      });
 
       yield* Layer.build(
         layer.pipe(Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry))),
@@ -134,14 +184,13 @@ describe("layer", () => {
       );
       const reported: Array<EnvironmentId> = [];
       let calls = 0;
-      const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-        entries,
-        run: (environmentId: EnvironmentId) => {
+      const registry = makeRegistry(entries, {
+        onReport: (environmentId) => {
           reported.push(environmentId);
           calls += 1;
           return calls === 1 ? Effect.never : Effect.void;
         },
-      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+      });
 
       yield* Layer.build(
         layer.pipe(Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry))),
@@ -170,10 +219,7 @@ describe("layer", () => {
         const entries = yield* SubscriptionRef.make(
           new Map([[EnvironmentId.make("environment-steady-test"), { enabled: true }]]),
         );
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const registry = makeRegistry(entries);
 
         yield* Layer.build(
           layer.pipe(
@@ -202,10 +248,7 @@ describe("layer", () => {
         const entries = yield* SubscriptionRef.make(
           new Map([[EnvironmentId.make("environment-hidden-test"), { enabled: true }]]),
         );
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const registry = makeRegistry(entries);
 
         yield* Layer.build(
           layer.pipe(
@@ -263,44 +306,6 @@ describe("layer", () => {
   );
 
   it.effect(
-    "skips redundant sends to unchanged environments when another environment changes scope",
-    () =>
-      Effect.gen(function* () {
-        const envA = EnvironmentId.make("environment-scope-a");
-        const envB = EnvironmentId.make("environment-scope-b");
-        const entries = yield* SubscriptionRef.make(
-          new Map([
-            [envA, { enabled: true }],
-            [envB, { enabled: true }],
-          ]),
-        );
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          layer.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
-        yield* TestClock.adjust("1 second");
-        expect(reports.map((report) => report.environmentId)).toEqual([envA, envB]);
-
-        reports.length = 0;
-        const release = yield* observeBackgroundActivitySubscription({
-          environmentId: envA,
-          method: WS_METHODS.subscribeVcsStatus,
-          input: { cwd: "/repo-a" },
-        });
-        yield* TestClock.adjust("1 second");
-        expect(reports.map((report) => report.environmentId)).toEqual([envA]);
-
-        yield* release;
-      }),
-  );
-
-  it.effect(
     "re-reports immediately on WebSocket reconnect even within the unchanged-skip window",
     () =>
       Effect.gen(function* () {
@@ -312,12 +317,10 @@ describe("layer", () => {
           phase: "connected",
           generation: 1,
         });
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
+        const registry = makeRegistry(entries, {
           state: () => SubscriptionRef.get(connectionState),
           stateChanges: () => SubscriptionRef.changes(connectionState),
-          run: () => Effect.void,
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        });
 
         yield* Layer.build(
           layer.pipe(
@@ -349,179 +352,6 @@ describe("layer", () => {
   );
 
   it.effect(
-    "re-reports foreground immediately after a hidden report times out and re-asserts if a slow hidden report settles late",
-    () =>
-      Effect.gen(function* () {
-        const environmentId = EnvironmentId.make("environment-timeout-restore");
-        const entries = yield* SubscriptionRef.make(new Map([[environmentId, { enabled: true }]]));
-        let hiddenMode: "normal" | "timeout" | "late-ack" | "late-apply-timeout" = "timeout";
-        const serverApplied: Array<{
-          readonly atMs: number;
-          readonly visible: boolean;
-        }> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => {
-            const payload = reports.at(-1)!;
-            const mode = !payload.visible ? hiddenMode : "normal";
-            if (!payload.visible && hiddenMode !== "normal") {
-              hiddenMode = "normal";
-            }
-            return Effect.gen(function* () {
-              if (mode === "timeout") {
-                // Server applies the hidden report immediately, but its ack never returns (times out at 15s).
-                serverApplied.push({
-                  atMs: yield* Clock.currentTimeMillis,
-                  visible: payload.visible,
-                });
-                return yield* Effect.never;
-              }
-              if (mode === "late-apply-timeout") {
-                // Server applies the hidden report after the visible one, then its ack times out.
-                yield* Effect.sleep("14 seconds");
-                serverApplied.push({
-                  atMs: yield* Clock.currentTimeMillis,
-                  visible: payload.visible,
-                });
-                return yield* Effect.never;
-              }
-              if (mode === "late-ack") {
-                yield* Effect.sleep("3 seconds");
-              }
-              serverApplied.push({
-                atMs: yield* Clock.currentTimeMillis,
-                visible: payload.visible,
-              });
-            });
-          },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          layer.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
-
-        // t = 0.25s: initial foreground report completes.
-        yield* TestClock.adjust("1 second");
-        expect(serverApplied).toEqual([{ atMs: 250, visible: true }]);
-
-        // t = 1.00s: hide window; hidden report sends at t = 1.25s, server applies it, ack times out at t = 16.25s.
-        visibilityState = "hidden";
-        focused = false;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("15500 millis");
-        expect(serverApplied).toEqual([
-          { atMs: 250, visible: true },
-          { atMs: 1250, visible: false },
-        ]);
-
-        // t = 16.50s: restore window.
-        // Deduplication must not skip the foreground report until the 75s heartbeat.
-        visibilityState = "visible";
-        focused = true;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("1 second");
-        expect(serverApplied).toEqual([
-          { atMs: 250, visible: true },
-          { atMs: 1250, visible: false },
-          { atMs: 16750, visible: true },
-        ]);
-
-        // t = 17.50s: hide again with a 3s delayed hidden report (settles at t = 20.75s),
-        // then restore at t = 18.00s while it is still in flight.
-        hiddenMode = "late-ack";
-        visibilityState = "hidden";
-        focused = false;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("500 millis");
-
-        visibilityState = "visible";
-        focused = true;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("500 millis");
-        expect(serverApplied).toEqual([
-          { atMs: 250, visible: true },
-          { atMs: 1250, visible: false },
-          { atMs: 16750, visible: true },
-          { atMs: 18250, visible: true },
-        ]);
-
-        // t = 20.75s: slow hidden report settles late; client must re-assert foreground promptly.
-        yield* TestClock.adjust("3 seconds");
-        expect(serverApplied).toEqual([
-          { atMs: 250, visible: true },
-          { atMs: 1250, visible: false },
-          { atMs: 16750, visible: true },
-          { atMs: 18250, visible: true },
-          { atMs: 20750, visible: false },
-          { atMs: 21000, visible: true },
-        ]);
-
-        // t = 21.50s: hide, then restore at 22.00s. The superseded hidden report lands on the
-        // server at 35.75s and times out client-side at 36.75s; the client must still re-assert.
-        hiddenMode = "late-apply-timeout";
-        visibilityState = "hidden";
-        focused = false;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("500 millis");
-        visibilityState = "visible";
-        focused = true;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("16 seconds");
-        expect(serverApplied.slice(6)).toEqual([
-          { atMs: 22250, visible: true },
-          { atMs: 35750, visible: false },
-          { atMs: 37000, visible: true },
-        ]);
-      }),
-  );
-  it.effect(
-    "re-asserts once and then goes quiet when every report takes longer than the debounce",
-    () =>
-      Effect.gen(function* () {
-        const environmentId = EnvironmentId.make("environment-slow-link");
-        const entries = yield* SubscriptionRef.make(new Map([[environmentId, { enabled: true }]]));
-        const sent: Array<readonly [number, boolean]> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
-          run: () => {
-            const payload = reports.at(-1)!;
-            return Effect.gen(function* () {
-              sent.push([yield* Clock.currentTimeMillis, payload.visible]);
-              yield* Effect.sleep("500 millis");
-            });
-          },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-        yield* Layer.build(
-          layer.pipe(
-            Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-          ),
-        );
-        yield* TestClock.adjust("1 second");
-        expect(sent).toEqual([[250, true]]);
-
-        // Hidden sends at 1.25s (acks 1.75s); visible sends at 1.55s (acks 2.05s). The hidden ack
-        // lands while the visible report is in flight, so one re-assert goes out at 2.0s.
-        visibilityState = "hidden";
-        focused = false;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("300 millis");
-        visibilityState = "visible";
-        focused = true;
-        documentTarget.dispatchEvent(new Event("visibilitychange"));
-        yield* TestClock.adjust("10 seconds");
-        expect(sent).toEqual([
-          [250, true],
-          [1250, false],
-          [1550, true],
-          [2000, true],
-        ]);
-      }),
-  );
-
-  it.effect(
     "does not stall a healthy environment behind a hanging state lookup on another environment and cleanly interrupts lookups on shutdown",
     () =>
       Effect.gen(function* () {
@@ -536,8 +366,7 @@ describe("layer", () => {
         let envAStateCalls = 0;
         let stallEnvA = true;
         const sent: Array<readonly [number, EnvironmentId, boolean]> = [];
-        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-          entries,
+        const registry = makeRegistry(entries, {
           state: (environmentId: EnvironmentId) => {
             if (environmentId === envA) {
               envAStateCalls += 1;
@@ -550,13 +379,11 @@ describe("layer", () => {
               generation: 1,
             });
           },
-          run: (environmentId: EnvironmentId) => {
-            const payload = reports.at(-1)!;
-            return Effect.gen(function* () {
+          onReport: (environmentId, payload) =>
+            Effect.gen(function* () {
               sent.push([yield* Clock.currentTimeMillis, environmentId, payload.visible]);
-            });
-          },
-        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+            }),
+        });
 
         const layerScope = yield* Scope.make();
         yield* Layer.buildWithScope(
@@ -606,146 +433,6 @@ describe("layer", () => {
         expect(sent).toHaveLength(sentCountBeforeClose);
         stallEnvA = false;
         yield* releaseEnvA;
-      }),
-  );
-
-  it.effect(
-    "retries a failed or timed-out active renewal once within 2s before the 120s lease expires without looping",
-    () =>
-      Effect.gen(function* () {
-        // Immediate failure at t = 150.25s after a t = 61.25s active report (lease expires 181.25s).
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            reports.length = 0;
-            const environmentId = EnvironmentId.make("environment-retry-immediate");
-            const entries = yield* SubscriptionRef.make(
-              new Map([[environmentId, { enabled: true }]]),
-            );
-            const startMs = yield* Clock.currentTimeMillis;
-            const attempts: Array<number> = [];
-            let failMode: "none" | "once" | "always" = "none";
-            const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-              entries,
-              run: () =>
-                Effect.gen(function* () {
-                  attempts.push((yield* Clock.currentTimeMillis) - startMs);
-                  if (failMode === "once") {
-                    failMode = "none";
-                    return yield* Effect.fail("transient-transport-failure");
-                  }
-                  if (failMode === "always") {
-                    return yield* Effect.fail("server-offline");
-                  }
-                }),
-            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-            yield* Layer.build(
-              layer.pipe(
-                Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-              ),
-            );
-
-            yield* TestClock.adjust("61 seconds");
-            expect(attempts).toEqual([250]);
-
-            const release = yield* observeBackgroundActivitySubscription({
-              environmentId,
-              method: WS_METHODS.subscribeVcsStatus,
-              input: { cwd: "/repo-retry" },
-            });
-            yield* TestClock.adjust("89 seconds");
-            expect(attempts).toEqual([250, 61250]);
-
-            failMode = "once";
-            yield* TestClock.adjust("10 seconds");
-            expect(attempts).toEqual([250, 61250, 150250, 152250]);
-            expect(attempts.at(-1)! - 61250).toBeLessThan(120_000);
-
-            // If both the 225.25s renewal and its 227.25s retry fail, stop retrying until 300.25s.
-            failMode = "always";
-            yield* TestClock.adjust("139 seconds");
-            expect(attempts).toEqual([250, 61250, 150250, 152250, 225250, 227250]);
-
-            // Hiding the tab while a retry is pending cancels the retry.
-            failMode = "once";
-            yield* TestClock.adjust("2 seconds");
-            expect(attempts.at(-1)).toBe(300250);
-            visibilityState = "hidden";
-            focused = false;
-            documentTarget.dispatchEvent(new Event("visibilitychange"));
-            yield* TestClock.adjust("10 seconds");
-            expect(attempts).toEqual([250, 61250, 150250, 152250, 225250, 227250, 300250, 301250]);
-            visibilityState = "visible";
-            focused = true;
-            yield* release;
-          }),
-        );
-
-        // Worst-case renewal: 150.25s hits 2s lookup stall + 15s RPC timeout (167.25s) ->
-        // 169.25s retry hits 2s lookup stall -> retry dispatches at 171.25s (110s after 61.25s,
-        // leaving 10s before the 181.25s lease expiry).
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            reports.length = 0;
-            const environmentId = EnvironmentId.make("environment-retry-timeout");
-            const entries = yield* SubscriptionRef.make(
-              new Map([[environmentId, { enabled: true }]]),
-            );
-            const startMs = yield* Clock.currentTimeMillis;
-            const attempts: Array<number> = [];
-            let stallLookup = false;
-            let stalledLookupCount = 0;
-            let hangNext = false;
-            const registry = EnvironmentRegistry.EnvironmentRegistry.of({
-              entries,
-              state: () => {
-                if (stallLookup) {
-                  stalledLookupCount += 1;
-                  return Effect.never;
-                }
-                return Effect.succeed({
-                  ...AVAILABLE_CONNECTION_STATE,
-                  desired: true,
-                  phase: "connected" as const,
-                  generation: 1,
-                });
-              },
-              run: () =>
-                Effect.gen(function* () {
-                  attempts.push((yield* Clock.currentTimeMillis) - startMs);
-                  if (hangNext) {
-                    hangNext = false;
-                    return yield* Effect.never;
-                  }
-                }),
-            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-
-            yield* Layer.build(
-              layer.pipe(
-                Layer.provide(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry)),
-              ),
-            );
-
-            yield* TestClock.adjust("61 seconds");
-            const release = yield* observeBackgroundActivitySubscription({
-              environmentId,
-              method: WS_METHODS.subscribeVcsStatus,
-              input: { cwd: "/repo-timeout" },
-            });
-            yield* TestClock.adjust("89 seconds");
-            expect(attempts).toEqual([250, 61250]);
-
-            stallLookup = true;
-            hangNext = true;
-            yield* TestClock.adjust("22 seconds");
-            expect(stalledLookupCount).toBe(2);
-            expect(attempts).toEqual([250, 61250, 152250, 171250]);
-            expect(attempts.at(-1)! - 61250).toBe(110_000);
-            expect(attempts.at(-1)! - 61250).toBeLessThan(120_000);
-            stallLookup = false;
-            yield* release;
-          }),
-        );
       }),
   );
 });

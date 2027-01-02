@@ -9,11 +9,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ChatAttachmentId } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 
+import { extractedTextPath } from "../attachmentPaths.ts";
+import { withAttachmentLease } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
@@ -88,7 +91,8 @@ describe("AttachmentUpload", () => {
         expect(yield* store(claims, bytes)).toEqual({ ok: true });
         expect(yield* store(claims, bytes)).toEqual({ ok: true });
         const path = NodePath.join(config.attachmentsDir, `${issued.attachmentId}.ipynb`);
-        expect(NodeFS.readFileSync(`${path}.txt`, "utf8")).toContain("Violet crates: 19");
+        const sidecar = extractedTextPath(path);
+        expect(NodeFS.readFileSync(sidecar, "utf8")).toContain("Violet crates: 19");
         const replacement = new TextEncoder().encode(
           new TextDecoder().decode(bytes).replace("Violet crates: 19", "Violet crates: 28"),
         );
@@ -97,7 +101,7 @@ describe("AttachmentUpload", () => {
           status: 409,
         });
         expect(NodeFS.readFileSync(path)).toEqual(Buffer.from(bytes));
-        expect(NodeFS.readFileSync(`${path}.txt`, "utf8")).toContain("Violet crates: 19");
+        expect(NodeFS.readFileSync(sidecar, "utf8")).toContain("Violet crates: 19");
         const claimed = yield* claimPendingAttachments({
           threadId: "document-thread",
           attachments: [
@@ -114,9 +118,13 @@ describe("AttachmentUpload", () => {
         expect(NodeFS.readFileSync(claimed.claimedPaths[1]!, "utf8")).toContain(
           "Violet crates: 19",
         );
+        NodeFS.writeFileSync(path + ".txt", "legacy");
+        NodeFS.writeFileSync(path + "-v4.txt", "obsolete");
         yield* deletePendingAttachment(issued.attachmentId);
         expect(NodeFS.existsSync(path)).toBe(false);
-        expect(NodeFS.existsSync(`${path}.txt`)).toBe(false);
+        expect(NodeFS.existsSync(path + ".txt")).toBe(false);
+        expect(NodeFS.existsSync(path + "-v4.txt")).toBe(false);
+        expect(NodeFS.existsSync(sidecar)).toBe(false);
         expect(NodeFS.existsSync(claimed.claimedPaths[1]!)).toBe(true);
         yield* releaseClaimedAttachments(claimed.claimedPaths);
         expect(NodeFS.existsSync(claimed.claimedPaths[1]!)).toBe(false);
@@ -204,6 +212,39 @@ describe("AttachmentUpload", () => {
         status: 400,
       });
       expect(NodeFS.readdirSync(config.attachmentsDir)).toEqual([]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("waits for in-flight text publication before deleting a pending upload", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const id = "pending-00000000-0000-4000-8000-0000000000dd-rtf";
+      const path = NodePath.join(config.attachmentsDir, `${id}.rtf`);
+      const sidecar = extractedTextPath(path);
+      yield* fs.writeFileString(path, String.raw`{\rtf1 Pending}`);
+      yield* fs.writeFileString(sidecar + ".part", "Pending");
+      let removing = false;
+      const deletion = yield* withAttachmentLease(
+        path,
+        Effect.gen(function* () {
+          const fiber = yield* deletePendingAttachment(id).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              remove: (file, options) => {
+                removing = true;
+                return fs.remove(file, options);
+              },
+            }),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          expect(removing).toBe(false);
+          yield* fs.rename(sidecar + ".part", sidecar);
+          return fiber;
+        }),
+      );
+      yield* Fiber.join(deletion);
+      expect(yield* fs.readDirectory(config.attachmentsDir)).toEqual([]);
     }).pipe(Effect.provide(layerTest)),
   );
 

@@ -31,7 +31,7 @@ import {
 } from "../../navigation/splitView.ts";
 import { copyText } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { useAssetUrl } from "../../state/assets.ts";
+import { refreshAssetUrl, useAssetUrl } from "../../state/assets.ts";
 import { useFilesystemReadAccess } from "../../state/filesystem.ts";
 import { formatQueryError } from "../../state/forge.ts";
 import { projectEnvironment } from "../../state/projects.ts";
@@ -67,7 +67,8 @@ import {
 import { SvgFilePreview } from "./SvgFilePreview.tsx";
 import { useThreadWorkspace } from "./threadWorkspace.ts";
 import { VideoFilePreview } from "./VideoFilePreview.tsx";
-import { isZipFile, ZipArchiveView } from "./ZipArchiveView.tsx";
+import { isZipFile } from "./zipFile.ts";
+import { ZipArchiveView } from "./ZipArchiveView.tsx";
 
 const isProjectReadFileError = Schema.is(ProjectReadFileError);
 
@@ -233,10 +234,8 @@ interface FileProps {
 function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
   const theme = useTheme();
   const m = useMessages();
-  const url = useAssetUrl(
-    props.threadRef.environmentId,
-    workspaceAssetResource(props.threadRef, props.cwd, props.path),
-  );
+  const resource = workspaceAssetResource(props.threadRef, props.cwd, props.path);
+  const url = useAssetUrl(props.threadRef.environmentId, resource);
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
       <NavigationBar
@@ -277,7 +276,11 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
       ) : props.view === "epub" ? (
         <EpubFilePreview url={url} name={props.title} />
       ) : props.view === "zip" ? (
-        <ZipArchiveView name={props.title} url={url} />
+        <ZipArchiveView
+          name={props.title}
+          url={url}
+          refresh={() => refreshAssetUrl(props.threadRef.environmentId, resource).catch(() => null)}
+        />
       ) : (
         <ExternalFilePreview
           url={url}

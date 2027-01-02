@@ -145,11 +145,13 @@ const SCAN_LIMIT_MESSAGE = msg(
 export function WelcomePage({
   environmentId,
   onDone,
+  onCancel,
   reviewProjects = false,
   setupInstanceId,
 }: {
   readonly environmentId: EnvironmentId;
   readonly onDone: (projectRef?: ScopedProjectRef) => void | Promise<void>;
+  readonly onCancel?: (() => void) | undefined;
   readonly reviewProjects?: boolean;
   // An agent to start setting up on arrival, such as from a chat banner's Set up button.
   readonly setupInstanceId?: ProviderInstanceId | undefined;
@@ -313,6 +315,13 @@ export function WelcomePage({
         {isElectron ? <WorkspacePageHeader electron /> : null}
         <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
           <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-6 pt-12 pb-8 sm:pt-20">
+            {onCancel ? (
+              <div>
+                <Button variant="ghost" size="sm" disabled={isImporting} onClick={onCancel}>
+                  <T>Back</T>
+                </Button>
+              </div>
+            ) : null}
             <AgentsSection
               environmentId={environmentId}
               label={label}

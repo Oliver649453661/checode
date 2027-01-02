@@ -1,3 +1,4 @@
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
 import { expect, it } from "@effect/vitest";
 import * as Layer from "effect/Layer";
 import * as Effect from "effect/Effect";
@@ -5,112 +6,101 @@ import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
 import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
-import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
 import { runGitHubStackAction as runStackAction } from "./githubStackActions.ts";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 
-const appSignedOut = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-  enabled: false,
-  token: () => Effect.succeedNone,
-  invalidate: () => Effect.void,
-});
-
 type Call = ReadonlyArray<string>;
 type Send = (call: Call, kind: "graphql" | "rest") => Effect.Effect<unknown>;
 
 let gitCalls: Array<ReadonlyArray<string>> = [];
+const fakeHost = TestSourceControlHost.layer({
+  process: {
+    run: (input) =>
+      Effect.sync(() => {
+        gitCalls.push(input.args);
+        const stdout =
+          input.args[0] === "rev-parse" || input.args[0] === "merge-base" ? "new-sha\n" : "";
+        return TestSourceControlHost.processOutput(stdout);
+      }),
+  },
+});
 const fakeGit = Layer.mergeAll(
-  TestSourceControlHost.layer({
-    process: {
-      run: (input) =>
-        Effect.sync(() => {
-          gitCalls.push(input.args);
-          const stdout =
-            input.args[0] === "rev-parse" || input.args[0] === "merge-base" ? "new-sha\n" : "";
-          return {
-            exitCode: ChildProcessSpawner.ExitCode(0),
-            stdout,
-            stderr: "",
-            stdoutTruncated: false,
-            stderrTruncated: false,
-          };
-        }),
-    },
-  }),
+  fakeHost,
   FileSystem.layerNoop({ makeTempDirectoryScoped: () => Effect.succeed("/tmp/scratch") }),
 );
 
-const graphQlHttp = (send: Send) =>
+const apiHttp = (send: Send) =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
-      const sent =
-        request.body._tag === "Uint8Array"
-          ? (JSON.parse(new TextDecoder().decode(request.body.body)) as {
-              readonly query: string;
-              readonly variables: Readonly<Record<string, unknown>>;
-            })
-          : { query: "", variables: {} };
-      const data = yield* send(words(sent.query, sent.variables), "graphql");
+      const url = new URL(request.url);
+      const rawBody =
+        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+      if (url.pathname.endsWith("/graphql")) {
+        const sent = JSON.parse(rawBody) as {
+          readonly query: string;
+          readonly variables: Readonly<Record<string, unknown>>;
+        };
+        const data = yield* send(words(sent.query, sent.variables), "graphql");
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(encodeJson({ data }), { headers: { "content-type": "application/json" } }),
+        );
+      }
+      const parsedBody = rawBody === "" ? undefined : JSON.parse(rawBody);
+      const body = yield* send(words(url.pathname.replace(/^\//, ""), parsedBody), "rest");
       return HttpClientResponse.fromWeb(
         request,
-        new Response(encodeJson({ data }), { headers: { "content-type": "application/json" } }),
+        new Response(encodeJson(body), { headers: { "content-type": "application/json" } }),
       );
     }),
   );
 
-const runGitHubStackAction = (send: Send, input: Parameters<typeof runStackAction>[0]) =>
-  runStackAction(input).pipe(
+const credentials = Layer.succeed(
+  GitHubCredentials.GitHubCredentials,
+  GitHubCredentials.GitHubCredentials.of({
+    get: (host) =>
+      Effect.succeed({
+        host,
+        token: Redacted.make("token"),
+        source: "gh" as const,
+        fingerprint: "fp",
+      }),
+    saved: () => Effect.succeedNone,
+    fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+    invalidate: () => Effect.void,
+  }),
+);
+
+const runGitHubStackAction = (send: Send, input: Parameters<typeof runStackAction>[0]) => {
+  const http = Layer.succeed(HttpClient.HttpClient, apiHttp(send));
+  return runStackAction(input).pipe(
     Effect.provide(
-      Layer.mergeAll(
-        fakeGit,
-        Layer.mock(GitHubRest.GitHubRest)({
-          credential: () => Effect.succeed({ token: Redacted.make("token"), fingerprint: "fp" }),
-          rest: (request) =>
-            send(words(request.path, request.body), "rest").pipe(
-              Effect.map((body) => ({
-                status: 200,
-                headers: {},
-                body: encodeJson(body),
-                truncated: false,
-                invalidUtf8: false,
-              })),
-            ),
-        }),
-        GitHubRequestPolicy.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.succeed(GitHubCredentials.GitHubCredentials, {
-                get: (host) =>
-                  Effect.succeed({
-                    host,
-                    token: Redacted.make("token"),
-                    source: "gh" as const,
-                    fingerprint: "fp",
-                  }),
-                saved: () => Effect.succeedNone,
-                fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
-                invalidate: () => Effect.void,
-              }),
-              GitHubQuota.layer,
-              SourceControlRateLimit.layer,
-              appSignedOut,
-            ),
+      GitHubAppAccess.layer.pipe(
+        Layer.provideMerge(GitHubRest.layer),
+        Layer.provideMerge(
+          GitHubAppSignIn.layer.pipe(
+            Layer.provide(Layer.mergeAll(fakeHost, FeatureFlags.layerTest(), http)),
           ),
         ),
-        Layer.mock(GitHubAppAccess.GitHubAppAccess)({
-          credentialFor: () => Effect.succeed({ token: Redacted.make("token"), fingerprint: "fp" }),
-        }),
-        Layer.succeed(HttpClient.HttpClient, graphQlHttp(send)),
+        Layer.provideMerge(
+          Layer.mergeAll(
+            fakeGit,
+            credentials,
+            http,
+            GitHubQuota.layer,
+            SourceControlRateLimit.layer,
+          ),
+        ),
       ),
     ),
   );
+};
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 

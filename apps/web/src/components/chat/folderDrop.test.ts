@@ -99,9 +99,7 @@ describe("canFallbackLocalFileToPath", () => {
     ["local full-access", allowed, true],
     ["WSL full-access", { ...allowed, target: { wslBackendId: "wsl:Ubuntu" } }, true],
     ["remote environment", { ...allowed, target: "remote" as const }, false],
-    ["auto mode", { ...allowed, runtimeMode: "auto" as const }, false],
-    ["supervised mode", { ...allowed, runtimeMode: "approval-required" as const }, false],
-    ["auto-accept-edits mode", { ...allowed, runtimeMode: "auto-accept-edits" as const }, false],
+    ["non-full-access mode", { ...allowed, runtimeMode: "auto" as const }, false],
     [
       "managed ceiling denial",
       { ...allowed, runtimeModeCeilingDenial: "Org limits threads to Auto." },

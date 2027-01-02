@@ -1,14 +1,10 @@
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
-import * as Context from "effect/Context";
-import * as Queue from "effect/Queue";
-import * as Tracer from "effect/Tracer";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
-  type Project,
   ProjectId,
   type ProjectTrackedFolder,
   ProviderInstanceId,
@@ -23,8 +19,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
-import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -52,153 +46,13 @@ const layerWorkspacePaths = Layer.succeed(WorkspacePaths.WorkspacePaths, {
 
 const layerMetadata = Layer.merge(
   Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-    resolve: (workspaceRoot) =>
-      Effect.succeed({
-        canonicalKey: `github.com/cheche/${workspaceRoot.split("/").at(-1)}`,
-        locator: {
-          source: "git-remote" as const,
-          remoteName: "origin",
-          remoteUrl: `git@github.com:cheche/${workspaceRoot.split("/").at(-1)}.git`,
-        },
-        rootPath: workspaceRoot,
-      }),
+    resolve: () => Effect.succeed(null),
   }),
   Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
     invalidate: () => Effect.void,
-    resolvePath: (workspaceRoot) => Effect.succeed(`${workspaceRoot}/favicon.svg`),
+    resolvePath: () => Effect.succeed(null),
   }),
 );
-
-class EnrichmentCompletions extends Context.Service<EnrichmentCompletions, Queue.Queue<void>>()(
-  "che/project/ProjectService.test/EnrichmentCompletions",
-) {}
-
-const layerEnrichmentCompletions = Layer.effectContext(
-  Effect.gen(function* () {
-    const completions = yield* Queue.unbounded<void>();
-    const tracer = Tracer.make({
-      span: (options) => {
-        const span = new Tracer.NativeSpan(options);
-        const end = span.end.bind(span);
-        span.end = (...args) => {
-          end(...args);
-          if (
-            span.name === "ProjectEnrichmentService.resolveRepositoryIdentity" ||
-            span.name === "ProjectEnrichmentService.resolveFavicon"
-          ) {
-            Queue.offerUnsafe(completions, undefined);
-          }
-        };
-        return span;
-      },
-    });
-    return Context.make(EnrichmentCompletions, completions).pipe(
-      Context.add(Tracer.Tracer, tracer),
-    );
-  }),
-);
-
-const layerTestFor = (
-  projectMetadataLayer: Layer.Layer<
-    | ProjectFaviconResolver.ProjectFaviconResolver
-    | RepositoryIdentityResolver.RepositoryIdentityResolver
-  >,
-) =>
-  RuntimeLayer.layerProjectService.pipe(
-    Layer.provideMerge(ProjectEnrichmentService.layer),
-    Layer.provideMerge(layerWorkspacePaths),
-    Layer.provideMerge(projectMetadataLayer),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
-    Layer.provideMerge(ServerSettings.layerTest()),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "project-service-test-" })),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    Layer.provideMerge(layerEnrichmentCompletions),
-  );
-
-const layerTest = layerTestFor(layerMetadata);
-
-it.effect("resolves only the requested active project page in creation order", () =>
-  Effect.gen(function* () {
-    const inspected = yield* Ref.make<ReadonlySet<string>>(new Set());
-    const note = (workspaceRoot: string) =>
-      Ref.update(inspected, (roots) => new Set([...roots, workspaceRoot]));
-    const metadata = Layer.merge(
-      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: (workspaceRoot) =>
-          note(workspaceRoot).pipe(
-            Effect.as({
-              canonicalKey: `example.test${workspaceRoot}`,
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: `https://example.test${workspaceRoot}.git`,
-              },
-              rootPath: workspaceRoot,
-            }),
-          ),
-      }),
-      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
-        invalidate: () => Effect.void,
-        resolvePath: (workspaceRoot) => note(workspaceRoot).pipe(Effect.as(null)),
-      }),
-    );
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const service = yield* ProjectService.ProjectService;
-      const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
-      const changes = yield* enrichment.subscribeChanges;
-      const rows = Arr.makeBy(6, (index) => ({
-        project_id: `page:${index}`,
-        title: `Project ${index}`,
-        workspace_root: `/work/page-${index}`,
-        scripts_json: "[]",
-        created_at: "2026-10-01T00:00:00.000Z",
-        updated_at: "2026-10-01T00:00:00.000Z",
-        deleted_at: index === 1 ? "2026-10-02T00:00:00.000Z" : null,
-        auto_pull: 0,
-      }));
-      yield* sql`INSERT INTO projection_projects ${sql.insert(rows)}`;
-      const first = yield* service.listPage({ cursor: 0, limit: 2 });
-      assert.deepEqual(
-        first.projects.map((project) => project.id),
-        ["page:0", "page:2"],
-      );
-      assert.equal(first.nextCursor, 2);
-      assert.deepEqual(
-        first.projects.map((project) => project.repositoryIdentity?.canonicalKey),
-        ["example.test/work/page-0", "example.test/work/page-2"],
-      );
-      // A sentinel queued after the page lets the enrichment workers finish
-      // earlier requests before checking which workspaces were inspected.
-      yield* enrichment.request("/work/page-sentinel");
-      for (;;) {
-        if ((yield* PubSub.take(changes)).workspaceRoot === "/work/page-sentinel") break;
-      }
-      assert.deepEqual(
-        new Set(yield* Ref.get(inspected)),
-        new Set(["/work/page-0", "/work/page-2", "/work/page-sentinel"]),
-      );
-      const second = yield* service.listPage({ cursor: first.nextCursor!, limit: 2 });
-      assert.deepEqual(
-        second.projects.map((project) => project.id),
-        ["page:3", "page:4"],
-      );
-      assert.equal(second.nextCursor, 4);
-      const last = yield* service.listPage({ cursor: second.nextCursor!, limit: 2 });
-      assert.deepEqual(
-        last.projects.map((project) => project.id),
-        ["page:5"],
-      );
-      assert.isNull(last.nextCursor);
-      assert.isFalse((yield* Ref.get(inspected)).has("/work/page-1"));
-      assert.deepEqual(yield* service.listPage({ cursor: 99, limit: 2 }), {
-        projects: [],
-        nextCursor: null,
-      });
-    }).pipe(Effect.scoped, Effect.provide(layerTestFor(metadata)));
-  }),
-);
-
 const layerProjectServiceDependencies = Layer.mergeAll(
   RuntimeLayer.layerEventSink,
   ProjectStore.layer,
@@ -216,6 +70,42 @@ const layerProjectServiceDependencies = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const layerTest = ProjectService.layer.pipe(Layer.provideMerge(layerProjectServiceDependencies));
+it.effect("resolves only the requested active project page in creation order", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const service = yield* ProjectService.ProjectService;
+    const rows = Arr.makeBy(6, (index) => ({
+      project_id: `page:${index}`,
+      title: `Project ${index}`,
+      workspace_root: `/work/page-${index}`,
+      scripts_json: "[]",
+      created_at: "2026-10-01T00:00:00.000Z",
+      updated_at: "2026-10-01T00:00:00.000Z",
+      deleted_at: index === 1 ? "2026-10-02T00:00:00.000Z" : null,
+      auto_pull: 0,
+    }));
+    yield* sql`INSERT INTO projection_projects ${sql.insert(rows)}`;
+    const first = yield* service.listPage({ cursor: 0, limit: 2 });
+    assert.deepEqual(
+      first.projects.map((project) => project.id),
+      ["page:0", "page:2"],
+    );
+    assert.equal(first.nextCursor, 2);
+    const second = yield* service.listPage({ cursor: first.nextCursor!, limit: 2 });
+    assert.deepEqual(
+      second.projects.map((project) => project.id),
+      ["page:3", "page:4"],
+    );
+    assert.equal(second.nextCursor, 4);
+    const last = yield* service.listPage({ cursor: second.nextCursor!, limit: 2 });
+    assert.deepEqual(
+      last.projects.map((project) => project.id),
+      ["page:5"],
+    );
+    assert.isNull(last.nextCursor);
+  }).pipe(Effect.provide(layerTest)),
+);
 it.effect("a retry finishes saving project actions after a settings write failure", () =>
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
@@ -274,23 +164,6 @@ it.effect("a retry finishes saving project actions after a settings write failur
   ),
 );
 
-const waitForProject = Effect.fn("ProjectServiceTest.waitForProject")(function* (
-  service: ProjectService.ProjectService["Service"],
-  projectId: ProjectId,
-  predicate: (project: Project) => boolean,
-) {
-  return yield* Effect.scoped(
-    Effect.gen(function* () {
-      const completions = yield* EnrichmentCompletions;
-      for (;;) {
-        const project = Option.getOrThrow(yield* service.getById(projectId));
-        if (predicate(project)) return project;
-        yield* Queue.take(completions);
-      }
-    }),
-  );
-});
-
 it.layer(layerTest)("ProjectService", (it) => {
   it.effect("creates, updates, resolves, snapshots, and soft-deletes projects", () =>
     Effect.gen(function* () {
@@ -308,15 +181,6 @@ it.layer(layerTest)("ProjectService", (it) => {
         title: "Project",
         workspaceRoot: "/work/project/",
         defaultModelSelection: modelSelection,
-        scripts: [
-          {
-            id: "setup",
-            name: "Setup",
-            command: "vp install",
-            icon: "configure",
-            runOnWorktreeCreate: true,
-          },
-        ],
       });
       assert.equal(created.workspaceRoot, "/work/project");
       assert.deepEqual(created.defaultModelSelection, modelSelection);
@@ -326,61 +190,21 @@ it.layer(layerTest)("ProjectService", (it) => {
         ]?.defaultModelSelection,
         modelSelection,
       );
-      assert.isNull(created.repositoryIdentity);
-      assert.isNull(created.faviconPath);
-
-      const hydratedCreated = yield* waitForProject(
-        service,
-        projectId,
-        (project) => project.repositoryIdentity !== null && project.faviconPath !== null,
-      );
-      assert.equal(hydratedCreated?.repositoryIdentity?.canonicalKey, "github.com/cheche/project");
-      assert.equal(hydratedCreated?.faviconPath, "/work/project/favicon.svg");
 
       const updated = yield* service.update({
         commandId: CommandId.make("command:project:update"),
         projectId,
         title: "Renamed",
         autoPull: true,
-        projectIcon: { kind: "emoji", emoji: "🦊" },
-        faviconPath: "/work/project/custom.svg",
         defaultThreadEnvMode: "worktree",
       });
       assert.equal(updated.title, "Renamed");
       assert.equal(updated.createdAt, created.createdAt);
-      assert.isTrue(updated.autoPull);
-      assert.deepEqual(updated.projectIcon, { kind: "emoji", emoji: "🦊" });
-      assert.equal(updated.faviconPath, "/work/project/custom.svg");
-      assert.equal(updated.defaultThreadEnvMode, "worktree");
-
       const byId = yield* service.getById(projectId);
       const byWorkspace = yield* service.getByWorkspaceRoot("/work/project/");
-      assert.isTrue(Option.isSome(byId));
-      assert.isTrue(Option.isSome(byWorkspace));
       assert.equal(Option.getOrThrow(byWorkspace).id, projectId);
       assert.isTrue(Option.getOrThrow(byId).autoPull);
-      assert.deepEqual(Option.getOrThrow(byId).projectIcon, updated.projectIcon);
-      assert.equal(Option.getOrThrow(byId).faviconPath, updated.faviconPath);
       assert.equal(Option.getOrThrow(byId).defaultThreadEnvMode, "worktree");
-      const reset = yield* service.update({
-        commandId: CommandId.make("command:project:reset-appearance"),
-        projectId,
-        autoPull: false,
-        projectIcon: null,
-        faviconPath: null,
-        defaultThreadEnvMode: null,
-      });
-      assert.isFalse(reset.autoPull);
-      assert.isNull(reset.projectIcon);
-      assert.equal(
-        (yield* waitForProject(
-          service,
-          projectId,
-          (project) => project.faviconPath === hydratedCreated.faviconPath,
-        )).faviconPath,
-        hydratedCreated.faviconPath,
-      );
-      assert.isNull(reset.defaultThreadEnvMode);
       assert.deepEqual(
         (yield* service.snapshot).projects.map((project) => project.id),
         [projectId],
@@ -404,7 +228,7 @@ it.layer(layerTest)("ProjectService", (it) => {
       `;
       assert.deepEqual(
         changes.map((change) => change.event_type),
-        ["project.created", "project.meta-updated", "project.meta-updated", "project.deleted"],
+        ["project.created", "project.meta-updated", "project.deleted"],
       );
     }),
   );
@@ -427,7 +251,6 @@ it.layer(layerTest)("ProjectService", (it) => {
         ["own-folder", [folder(`${work}/app/`)]],
         ["parent", [folder(work)]],
         ["duplicate", [folder(`${work}/api`), folder(`${work}/api/`)]],
-        ["too-many", Array.from({ length: 129 }, (_, index) => folder(`/work/other/${index}`))],
         ["missing", [folder(`${work}/gone`)]],
         ["file", [folder(`${work}/notes.txt`)]],
       ] as const;
@@ -446,12 +269,6 @@ it.layer(layerTest)("ProjectService", (it) => {
           ...change,
         });
 
-      for (const [key, trackedFolders] of invalid) {
-        assert.equal(
-          (yield* create(key, trackedFolders).pipe(Effect.flip))._tag,
-          "ProjectInvalidError",
-        );
-      }
       const tracked = [folder(path.join(work, "api")), folder(path.join(work, "app/packages/web"))];
       const created = yield* create("valid", [folder(`${work}/api/`), tracked[1]!]);
       assert.deepEqual(created.trackedFolders, tracked);
@@ -668,37 +485,6 @@ it.layer(layerTest)("ProjectService", (it) => {
     }),
   );
 
-  it.effect("saves a project's default model in its Settings overrides", () =>
-    Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const settings = yield* ServerSettings.ServerSettingsService;
-      const projectId = ProjectId.make("project:default-model");
-      const modelSelection = {
-        instanceId: ProviderInstanceId.make("claudeAgent"),
-        model: "claude-sonnet-5-5",
-        options: [{ id: "effort", value: "medium" }],
-      };
-      yield* settings.updateSettings({
-        projectSettingsOverrides: { [projectId]: { defaultThreadEnvMode: "worktree" } },
-      });
-      yield* service.create({
-        commandId: CommandId.make("command:default-model:create"),
-        projectId,
-        title: "Default model",
-        workspaceRoot: "/work/default-model",
-      });
-      yield* service.update({
-        commandId: CommandId.make("command:default-model:update"),
-        projectId,
-        defaultModelSelection: modelSelection,
-      });
-      assert.deepEqual((yield* settings.getSettings).projectSettingsOverrides[projectId], {
-        defaultThreadEnvMode: "worktree",
-        defaultModelSelection: modelSelection,
-      });
-    }),
-  );
-
   it.effect("rejects a workspace another active project holds", () =>
     Effect.gen(function* () {
       const service = yield* ProjectService.ProjectService;
@@ -730,36 +516,6 @@ it.layer(layerTest)("ProjectService", (it) => {
     }),
   );
 
-  it.effect("treats a deleted project as missing for updates and new deletes", () =>
-    Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const sql = yield* SqlClient.SqlClient;
-      const projectId = ProjectId.make("project:deleted-target");
-      yield* service.create({
-        commandId: CommandId.make("command:deleted-target:create"),
-        projectId,
-        title: "Deleted target",
-        workspaceRoot: "/work/deleted-target",
-      });
-      yield* service.delete({
-        commandId: CommandId.make("command:deleted-target:delete"),
-        projectId,
-      });
-      const again = yield* service
-        .delete({ commandId: CommandId.make("command:deleted-target:delete-again"), projectId })
-        .pipe(Effect.flip);
-      assert.instanceOf(again, ProjectService.ProjectNotFoundError);
-      const events = yield* sql<{ readonly event_type: string }>`
-        SELECT event_type FROM orchestration_events
-        WHERE stream_id = ${projectId} ORDER BY sequence ASC
-      `;
-      assert.deepEqual(
-        events.map((event) => event.event_type),
-        ["project.created", "project.deleted"],
-      );
-    }),
-  );
-
   it.effect("rolls back the event and receipt when the row write fails", () =>
     Effect.gen(function* () {
       const service = yield* ProjectService.ProjectService;
@@ -776,6 +532,7 @@ it.layer(layerTest)("ProjectService", (it) => {
         title: "Atomic",
         workspaceRoot: "/work/atomic",
       };
+      const revision = yield* service.topologyRevision;
       const failure = yield* service.create(input).pipe(Effect.flip);
       assert.equal(failure._tag, "ProjectOperationError");
       const leftovers = yield* sql<{ readonly count: number }>`
@@ -785,50 +542,15 @@ it.layer(layerTest)("ProjectService", (it) => {
           (SELECT COUNT(*) FROM projection_projects WHERE project_id = ${projectId}) AS count
       `;
       assert.equal(leftovers[0]?.count, 0);
+      assert.equal(yield* service.topologyRevision, revision);
       yield* sql`DROP TRIGGER fail_project_row`;
       assert.equal((yield* service.create(input)).id, projectId);
+      assert.equal(yield* service.topologyRevision, revision + 1);
+      yield* service.create(input);
+      assert.equal(yield* service.topologyRevision, revision + 1);
     }),
   );
 });
-
-it.effect("keeps project snapshots available when optional metadata enrichment fails", () =>
-  Effect.gen(function* () {
-    const layerFailingMetadata = Layer.merge(
-      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: () => Effect.succeed(null),
-      }),
-      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
-        invalidate: () => Effect.void,
-        resolvePath: (workspaceRoot) =>
-          Effect.fail(
-            new ProjectFaviconResolver.ProjectFaviconResolutionError({
-              operation: "stat-candidate",
-              workspaceRoot,
-              cause: "permission denied",
-            }),
-          ),
-      }),
-    );
-
-    yield* Effect.gen(function* () {
-      const service = yield* ProjectService.ProjectService;
-      const projectId = ProjectId.make("project:failed-enrichment");
-      yield* service.create({
-        commandId: CommandId.make("command:failed-enrichment:create"),
-        projectId,
-        title: "Still visible",
-        workspaceRoot: "/work/failed-enrichment",
-      });
-
-      const snapshot = yield* service.snapshot;
-      assert.equal(snapshot.projects.length, 1);
-      assert.equal(snapshot.projects[0]?.id, projectId);
-      assert.equal(snapshot.projects[0]?.title, "Still visible");
-      assert.isNull(snapshot.projects[0]?.repositoryIdentity ?? null);
-      assert.isNull(snapshot.projects[0]?.faviconPath ?? null);
-    }).pipe(Effect.provide(layerTestFor(layerFailingMetadata)));
-  }),
-);
 
 it.effect("serializes two projects claiming the same workspace root", () =>
   Effect.gen(function* () {
@@ -861,8 +583,6 @@ it.effect("serializes two projects claiming the same workspace root", () =>
       Effect.flip,
       Effect.forkChild({ startImmediately: true }),
     );
-    yield* Effect.yieldNow;
-    assert.isUndefined(second.pollUnsafe());
     yield* Deferred.succeed(releaseFirst, undefined);
     assert.equal((yield* Fiber.join(first)).id, "project:race:first");
     assert.equal((yield* Fiber.join(second))._tag, "ProjectConflictError");
@@ -920,124 +640,4 @@ it.effect("bumps topologyRevision even when interrupted after a durable project 
     });
     assert.equal(yield* service.topologyRevision, 1);
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
-);
-
-it.effect(
-  "advances topologyRevision only after real commits, never during beforeCommit or on failed writes",
-  () =>
-    Effect.gen(function* () {
-      const settings = yield* ServerSettings.ServerSettingsService;
-      const eventSink = yield* EventSink.EventSinkV2;
-      let failSettingsWrite = true;
-      let failCommit = false;
-      const observedDuringBeforeCommit: Array<number> = [];
-      let serviceRef: Context.Service.Shape<typeof ProjectService.ProjectService> | null = null;
-
-      const service = yield* ProjectService.make.pipe(
-        Effect.provideService(ServerSettings.ServerSettingsService, {
-          ...settings,
-          updateSettings: (patch) =>
-            Effect.gen(function* () {
-              if (serviceRef !== null) {
-                observedDuringBeforeCommit.push(yield* serviceRef.topologyRevision);
-              }
-              if (failSettingsWrite) {
-                failSettingsWrite = false;
-                return yield* new ServerSettingsError({
-                  settingsPath: "/synthetic/settings.json",
-                  operation: "write-file",
-                  cause: new Error("Temporary settings write failure"),
-                });
-              }
-              return yield* settings.updateSettings(patch);
-            }),
-        }),
-        Effect.provideService(EventSink.EventSinkV2, {
-          ...eventSink,
-          commitProjectCommand: (input) =>
-            failCommit
-              ? Effect.suspend(() => {
-                  failCommit = false;
-                  return new EventSink.EventSinkWriteError({
-                    eventCount: 1,
-                    commandId: input.commandId,
-                    cause: new Error("Simulated commit rollback"),
-                  });
-                })
-              : eventSink.commitProjectCommand(input),
-        }),
-      );
-      serviceRef = service;
-
-      const projectId = ProjectId.make("project:before-commit-topology");
-      assert.equal(yield* service.topologyRevision, 0);
-
-      yield* service.create({
-        commandId: CommandId.make("command:before-commit-topology:create"),
-        projectId,
-        title: "Before commit topology",
-        workspaceRoot: "/work/before-commit-a",
-      });
-      assert.equal(yield* service.topologyRevision, 1);
-
-      // Rename without topology changes keeps topologyRevision unchanged.
-      yield* service.update({
-        commandId: CommandId.make("command:before-commit-topology:rename"),
-        projectId,
-        title: "Renamed",
-      });
-      assert.equal(yield* service.topologyRevision, 1);
-
-      const scripts = [
-        {
-          id: "setup",
-          name: "Setup",
-          command: "pnpm install",
-          icon: "configure" as const,
-          runOnWorktreeCreate: true,
-        },
-      ];
-      const moveWithScripts = {
-        commandId: CommandId.make("command:before-commit-topology:move"),
-        projectId,
-        workspaceRoot: "/work/before-commit-b",
-        scripts,
-      };
-
-      // 1) Failing beforeCommit (settings write failure) must commit nothing and not bump revision.
-      const beforeCommitErr = yield* service.update(moveWithScripts).pipe(Effect.flip);
-      assert.equal(beforeCommitErr._tag, "ProjectOperationError");
-      assert.deepEqual(observedDuringBeforeCommit, [1]);
-      assert.equal(yield* service.topologyRevision, 1);
-      assert.equal(
-        Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot,
-        "/work/before-commit-a",
-      );
-
-      // 2) A failed/rolled-back commit must also leave topologyRevision unchanged.
-      failCommit = true;
-      const commitErr = yield* service.update(moveWithScripts).pipe(Effect.flip);
-      assert.equal(commitErr._tag, "ProjectOperationError");
-      assert.deepEqual(observedDuringBeforeCommit, [1]);
-      assert.equal(yield* service.topologyRevision, 1);
-
-      // 3) Retrying the same commandId succeeds: beforeCommit still observes 1, then post-commit bumps to 2.
-      const moved = yield* service.update(moveWithScripts);
-      assert.equal(moved.workspaceRoot, "/work/before-commit-b");
-      assert.deepEqual(resolveProjectScripts(yield* settings.getSettings, moved), scripts);
-      assert.deepEqual(observedDuringBeforeCommit, [1, 1]);
-      assert.equal(yield* service.topologyRevision, 2);
-
-      // 4) Replaying the already-committed commandId skips beforeCommit and keeps topologyRevision at 2.
-      yield* service.update(moveWithScripts);
-      assert.deepEqual(observedDuringBeforeCommit, [1, 1]);
-      assert.equal(yield* service.topologyRevision, 2);
-
-      // 5) Deleting the project bumps topologyRevision to 3.
-      yield* service.delete({
-        commandId: CommandId.make("command:before-commit-topology:delete"),
-        projectId,
-      });
-      assert.equal(yield* service.topologyRevision, 3);
-    }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );

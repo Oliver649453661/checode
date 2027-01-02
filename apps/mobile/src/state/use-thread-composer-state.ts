@@ -1,3 +1,5 @@
+import { orchestrationEnvironment } from "./orchestration";
+import { useEnvironmentQuery } from "./query";
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import * as Effect from "effect/Effect";
@@ -87,6 +89,7 @@ import {
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
 import { appAtomRegistry } from "./atom-registry";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
+import { restoreComposerDraftAfterFailure } from "./recover-failed-thread-draft";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
   composerAttachmentUploadBlockReason,
@@ -98,10 +101,10 @@ import {
   insertComposerDraftContext,
   clearComposerDraft,
   clearComposerDraftContent,
+  flushComposerDrafts,
   composerContextImportsAtom,
   getComposerDraftSnapshot,
   isFreshSessionPending,
-  mergeComposerDraftContent,
   removeComposerDraftAttachment,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
@@ -110,7 +113,10 @@ import {
   useComposerDraftSettings,
 } from "./use-composer-drafts";
 import { isClearComposerCommand, parseSideChatCommand } from "@cheche/shared/composerTrigger";
-import { orchestrationV2WorktreePending } from "@cheche/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  orchestrationV2WorktreePending,
+} from "@cheche/shared/orchestrationV2ThreadError";
 import {
   compactionBlocksSteering,
   resolveComposerDispatchMode,
@@ -312,6 +318,12 @@ export function useThreadComposerState(input: {
   // cannot be an either/or with the loaded messages.
   const pendingCreationMessage = selectedThreadCreation?.message ?? null;
   const [feedCache] = useState(createThreadFeedCache);
+  const pendingAcknowledgments = selectPendingAcknowledgedMessages(acknowledgedMessages, {
+    threadKey: selectedThreadKey,
+    queuedMessages: selectedThreadQueuedMessages,
+    sequence: selectedThreadSequence,
+    projectedMessages: selectedThreadMessages,
+  });
   const selectedThreadFeed = (() => {
     const pendingCreation =
       pendingCreationMessage !== null &&
@@ -325,12 +337,6 @@ export function useThreadComposerState(input: {
       cache: feedCache,
       resolve,
       locale,
-    });
-    const pendingAcknowledgments = selectPendingAcknowledgedMessages(acknowledgedMessages, {
-      threadKey: selectedThreadKey,
-      queuedMessages: selectedThreadQueuedMessages,
-      sequence: selectedThreadSequence,
-      projectedMessages: selectedThreadMessages,
     });
     return appendAcceptedThreadMessages(
       feed,
@@ -490,6 +496,51 @@ export function useThreadComposerState(input: {
           now,
         })
       : null;
+  const latestRun = selectedThread?.latestRun ?? null;
+  const promptSuggestionQuery = useEnvironmentQuery(
+    selectedThread && latestRun && serverConfig?.settings?.promptSuggestionsEnabled === true
+      ? orchestrationEnvironment.v2.promptSuggestion({
+          environmentId: selectedThread.environmentId,
+          input: { threadId: selectedThread.id },
+        })
+      : null,
+  );
+  const promptSuggestion = (() => {
+    const suggestion = promptSuggestionQuery.data;
+    if (
+      !suggestion ||
+      !latestRun ||
+      activeThreadBusy ||
+      runlessWorkActive ||
+      selectedThreadQueueCount > 0 ||
+      pendingAcknowledgments.length > 0 ||
+      isCompacting ||
+      queuedRunEdit !== null ||
+      selectedDraft.freshContext === true
+    )
+      return null;
+    const runs = selectedThreadProjection?.projection.runs ?? [];
+    const announced = announcedRun(latestRun, runs);
+    if (!announced) return null;
+    const kept =
+      announced.status === "rolled_back"
+        ? latestExecutedRun(runs.filter((run) => run.status !== "rolled_back"))
+        : null;
+    const runId = kept?.id ?? announced.runId;
+    // Do not skip a cancelled or rolled-back turn until detail has caught up to the shell.
+    if (
+      runId !== latestRun.runId &&
+      !runs.some(
+        (run) =>
+          run.id === latestRun.runId &&
+          (run.status === "rolled_back" || (run.status === "cancelled" && run.startedAt === null)),
+      )
+    )
+      return null;
+    return (kept?.status ?? announced.status) === "completed" && runId === suggestion.runId
+      ? suggestion.text
+      : null;
+  })();
   const nowMinuteMs = useNowMinuteMs();
   const compactTokens =
     selectedDraft.freshContext === true
@@ -728,8 +779,7 @@ export function useThreadComposerState(input: {
         const fileHolds = attachments
           .filter(isFileBackedComposerAttachment)
           .map(retainComposerAttachmentFileForPreview);
-        clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
-        const started = await settlePromise(async () => {
+        const starting = settlePromise(async () => {
           const prepared = await Effect.runPromise(
             prepareTurnAttachments({
               environmentId: thread.environmentId,
@@ -759,17 +809,19 @@ export function useThreadComposerState(input: {
             },
           );
         });
+        // Only now: the side chat has joined the draft's uploads, so none of them starts over.
+        clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+        const started = await starting;
         if (AsyncResult.isSuccess(started) && started.value) {
           scheduleUnusedComposerAttachmentCleanup(attachments);
         } else {
           // Restore with uncapped append; a capped merge could drop attachments added meanwhile.
           // A failed disk write still leaves the merged draft in memory, and the append saves again.
-          await mergeComposerDraftContent(threadKey, {
+          await restoreComposerDraftAfterFailure(threadKey, {
             text: draft.text,
             context: draft.context,
-            attachments: [],
-          }).catch(() => undefined);
-          appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+            attachments,
+          });
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             Dialog.alert(
@@ -931,16 +983,18 @@ export function useThreadComposerState(input: {
     enqueuePromise.then(
       () => {
         setKeepFullHistory(threadKey, false);
+        // The outbox now holds the message; a kill before the debounced save would bring the draft back.
+        void flushComposerDrafts().catch((error) => {
+          console.warn("[composer-drafts] failed to persist a sent draft", error);
+        });
         scheduleUnusedComposerAttachmentCleanup(attachments);
       },
-      (error: unknown) => {
-        // Restore with uncapped append; capped merge could drop attachments added during the failed write.
-        void mergeComposerDraftContent(threadKey, {
+      async (error: unknown) => {
+        await restoreComposerDraftAfterFailure(threadKey, {
           text,
           context: draft.context,
-          attachments: [],
+          attachments,
         });
-        appendComposerDraftAttachments(threadKey, attachments, { restore: true });
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(
           threadKey,
@@ -1056,6 +1110,7 @@ export function useThreadComposerState(input: {
   };
 
   return {
+    promptSuggestion,
     feedbackSubmissions,
     dismissFeedback,
     selectedThreadFeed,

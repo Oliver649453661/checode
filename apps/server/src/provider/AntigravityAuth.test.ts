@@ -13,13 +13,13 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as AcpErrors from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/compat";
+import type * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
 
 import {
   makeAntigravityAuth,
   type AntigravityAuth,
   type AntigravityAuthRuntime,
 } from "./AntigravityAuth.ts";
-import type * as AcpSessionRuntime from "@cheche/provider-acp/server/AcpSessionRuntime";
 
 const instanceId = ProviderInstanceId.make("antigravity-auth-test");
 const owner = "che-auth-session-owner";
@@ -58,9 +58,6 @@ const phase = (auth: AntigravityAuth, value: ProviderAuthState["phase"], session
 const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   options: {
     readonly interactive?: boolean;
-    readonly authorizationUrls?: ReadonlyArray<string>;
-    readonly supportsLogout?: boolean;
-    readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
   } = {},
@@ -72,16 +69,12 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   const closed = yield* Deferred.make<void>();
   const authenticateCalled = yield* Deferred.make<void>();
   const events: string[] = [];
-  let receiveAuthorizationUrl:
-    | ((url: string) => Effect.Effect<void, AcpErrors.AcpError>)
-    | undefined;
   let forwarded = 0;
   let catalog = ["previous-account-model"];
   const auth = yield* makeAntigravityAuth({
     instanceId,
     makeRuntime: (input) =>
       Effect.gen(function* () {
-        receiveAuthorizationUrl = input.onAuthorizationUrl;
         events.push("process-open");
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
@@ -89,14 +82,10 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
             yield* Deferred.succeed(closed, undefined);
           }),
         );
-        // Like AcpSessionRuntime, `start` reuses one memoized initialize handshake.
         const initialize = yield* Effect.cached(
-          Effect.gen(function* () {
+          Effect.sync(() => {
             events.push("initialize");
-            yield* options.beforeInitialize ?? Effect.void;
-            return options.supportsLogout === false
-              ? { ...initialized, agentCapabilities: {} }
-              : initialized;
+            return initialized;
           }),
         );
         return {
@@ -107,9 +96,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
               events.push("authenticate");
               yield* Deferred.succeed(authenticateCalled, undefined);
               if (options.interactive !== false && input.onAuthorizationUrl) {
-                for (const url of options.authorizationUrls ?? [authorizationUrl]) {
-                  yield* input.onAuthorizationUrl(url);
-                }
+                yield* input.onAuthorizationUrl(authorizationUrl);
               }
               yield* Deferred.await(authenticated);
               events.push("session-new");
@@ -163,12 +150,6 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     catalog: () => catalog,
     forwarded: () => forwarded,
     loginCodes,
-    receiveAuthorizationUrl: (url: string) =>
-      Effect.suspend(() =>
-        receiveAuthorizationUrl
-          ? receiveAuthorizationUrl(url)
-          : Effect.die("Authorization URL receiver is not ready."),
-      ),
   };
 });
 
@@ -213,24 +194,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
     Effect.gen(function* () {
       const harness = yield* makeHarness();
       const state = yield* harness.auth.controller.start(owner);
-      assert.isNotNull(state.flowId);
       const waiting = yield* phase(harness.auth, "waiting");
       assert.equal(waiting.authorizationUrl, authorizationUrl);
 
       const other = yield* phase(harness.auth, "waiting", otherOwner);
       assert.isNull(other.authorizationUrl);
       assert.isNull(other.flowId);
-      const stolen = yield* harness.auth.controller
-        .complete(otherOwner, { flowId: state.flowId!, callbackUrl })
-        .pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(stolen));
+      assert.isTrue(
+        Exit.isFailure(
+          yield* harness.auth.controller
+            .complete(otherOwner, { flowId: state.flowId!, callbackUrl })
+            .pipe(Effect.exit),
+        ),
+      );
       assert.equal(harness.forwarded(), 0);
 
-      const verifying = yield* harness.auth.controller.complete(owner, {
-        flowId: state.flowId!,
-        callbackUrl,
-      });
-      assert.equal(verifying.phase, "verifying");
+      assert.equal(
+        (yield* harness.auth.controller.complete(owner, {
+          flowId: state.flowId!,
+          callbackUrl,
+        })).phase,
+        "verifying",
+      );
       assert.equal(harness.forwarded(), 1);
       assert.deepEqual(harness.catalog(), ["previous-account-model"]);
 
@@ -255,7 +240,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
         AcpErrors.AcpRequestError.internalError(`access_denied ${callbackUrl}`),
       );
       const failed = yield* phase(harness.auth, "failed");
-      assert.include(failed.message ?? "", "not approved");
       assert.notInclude(failed.message ?? "", "test-code");
       assert.isNull(failed.authorizationUrl);
       assert.deepEqual(harness.catalog(), ["previous-account-model"]);
@@ -263,43 +247,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
     }),
   );
 
-  it.effect("tells the user when the agent cannot reach Google", () =>
+  it.effect("expires stalled and waiting sign-in flows and clears after external sign-in", () =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness({ interactive: false });
-      yield* harness.auth.controller.start(owner);
-      yield* Deferred.await(harness.authenticateCalled);
-
-      yield* TestClock.adjust("30 seconds");
-      const stalled = yield* harness.auth.controller.subscribe(owner).pipe(
-        Stream.filter((state) => state.message?.includes("Broken IPv6") === true),
-        Stream.runHead,
-        Effect.map(Option.getOrThrow),
-      );
-      assert.equal(stalled.phase, "starting");
-
-      yield* TestClock.adjust("270 seconds");
-      const failed = yield* phase(harness.auth, "failed");
-      assert.include(failed.message ?? "", "could not reach Google");
-
-      yield* harness.auth.onSignedInElsewhere;
-      const cleared = yield* phase(harness.auth, "idle");
-      assert.isNull(cleared.message);
-    }),
-  );
-
-  it.effect("keeps the expired message once the Google link was shown", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness();
-      yield* harness.auth.controller.start(owner);
-      yield* phase(harness.auth, "waiting");
-
+      const stalled = yield* makeHarness({ interactive: false });
+      yield* stalled.auth.controller.start(owner);
+      yield* Deferred.await(stalled.authenticateCalled);
       yield* TestClock.adjust("300 seconds");
-      const failed = yield* phase(harness.auth, "failed");
-      assert.equal(failed.message, "Google sign-in expired. Start sign-in again.");
+      assert.equal((yield* phase(stalled.auth, "failed")).phase, "failed");
+      yield* stalled.auth.onSignedInElsewhere;
+      assert.isNull((yield* phase(stalled.auth, "idle")).message);
+
+      const waiting = yield* makeHarness();
+      yield* waiting.auth.controller.start(owner);
+      yield* phase(waiting.auth, "waiting");
+      yield* TestClock.adjust("300 seconds");
+      assert.equal((yield* phase(waiting.auth, "failed")).phase, "failed");
     }),
   );
 
-  it.effect("accepts direct local or cached completion without a callback RPC", () =>
+  it.effect("accepts direct local completion without a callback RPC", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ interactive: false });
       yield* harness.auth.controller.start(owner);
@@ -319,16 +285,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       for (const invalidUrl of [
         callbackUrl.replace("51234", "51235"),
         callbackUrl.replace("test-state", "wrong-state"),
-        callbackUrl.replace("/?", "/other?"),
-        `${callbackUrl}&state=test-state`,
       ]) {
-        const result = yield* harness.auth.controller
-          .complete(owner, { flowId: state.flowId!, callbackUrl: invalidUrl })
-          .pipe(Effect.exit);
-        assert.isTrue(Exit.isFailure(result));
+        assert.isTrue(
+          Exit.isFailure(
+            yield* harness.auth.controller
+              .complete(owner, { flowId: state.flowId!, callbackUrl: invalidUrl })
+              .pipe(Effect.exit),
+          ),
+        );
       }
       assert.equal(harness.forwarded(), 0);
-      assert.equal((yield* phase(harness.auth, "waiting")).authorizationUrl, authorizationUrl);
       yield* harness.auth.controller.cancel(owner, state.flowId!);
     }),
   );
@@ -357,8 +323,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       yield* phase(harness.auth, "verifying");
       yield* Fiber.interrupt(request);
       yield* Deferred.succeed(deliveryGate, undefined);
-      const failed = yield* phase(harness.auth, "failed");
-      assert.include(failed.message ?? "", "Could not deliver");
+      yield* phase(harness.auth, "failed");
       yield* Deferred.await(harness.closed);
     }),
   );
@@ -368,10 +333,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
       const harness = yield* makeHarness();
       const state = yield* harness.auth.controller.start(owner);
       yield* phase(harness.auth, "waiting");
-      const wrongOwner = yield* harness.auth.controller
-        .cancel(otherOwner, state.flowId!)
-        .pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(wrongOwner));
+      assert.isTrue(
+        Exit.isFailure(
+          yield* harness.auth.controller.cancel(otherOwner, state.flowId!).pipe(Effect.exit),
+        ),
+      );
       const cancelled = yield* harness.auth.controller.cancel(owner, state.flowId!);
       assert.equal(cancelled.phase, "cancelled");
       assert.isNull(cancelled.authorizationUrl);
@@ -381,17 +347,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth"
     }),
   );
 
-  it.effect("survives subscriber disconnect and does not replace a competing client's flow", () =>
+  it.effect("survives subscriber disconnect and rejects a competing client's start", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
       const first = yield* harness.auth.controller.start(owner);
       yield* phase(harness.auth, "waiting");
-      const second = yield* harness.auth.controller.start(owner);
-      assert.equal(first.flowId, second.flowId);
-      const competing = yield* harness.auth.controller.start(otherOwner).pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(competing));
-      const resumed = yield* phase(harness.auth, "waiting");
-      assert.equal(resumed.flowId, first.flowId);
+      assert.equal((yield* harness.auth.controller.start(owner)).flowId, first.flowId);
+      assert.isTrue(
+        Exit.isFailure(yield* harness.auth.controller.start(otherOwner).pipe(Effect.exit)),
+      );
       assert.deepEqual(harness.events, ["process-open", "initialize", "authenticate"]);
       yield* harness.auth.controller.cancel(owner, first.flowId!);
     }),

@@ -19,8 +19,8 @@ async function loadConfig(variant: string | undefined) {
   return (await import("./app.config.ts")).default;
 }
 
-it.each(["prod"])("rejects APP_VARIANT=%j before selecting production IDs", async (value) => {
-  await expect(loadConfig(value)).rejects.toThrow(
+it("rejects APP_VARIANT='prod' before selecting production IDs", async () => {
+  await expect(loadConfig("prod")).rejects.toThrow(
     "APP_VARIANT must be development, preview, or production.",
   );
 });

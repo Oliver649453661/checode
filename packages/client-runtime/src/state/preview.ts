@@ -91,6 +91,11 @@ export function createPreviewEnvironmentAtoms<R, E>(
       scheduler: lifecycleScheduler,
       concurrency: lifecycleConcurrency,
     }),
+    setDefaultProfile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:preview:set-default-profile",
+      tag: WS_METHODS.previewSetDefaultProfile,
+      concurrency: { mode: "latest", key: ({ environmentId }) => environmentId },
+    }),
     clearProfile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:preview:clear-profile",
       tag: WS_METHODS.previewClearProfile,

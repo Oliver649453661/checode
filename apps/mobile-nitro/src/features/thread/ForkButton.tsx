@@ -1,14 +1,21 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolveV2ItemSupport } from "@cheche/client-runtime/state/item-support";
+import { FORK_UNAVAILABLE } from "@cheche/client-runtime/state/composer-dispatch";
+import { resolveLatestForkTarget } from "@cheche/client-runtime/state/threads";
+import { Atom } from "effect/reactivity";
+import { isCurrentQueuedRunEdit } from "../../state/threadRun.ts";
+import { readEnvironmentScope, useEnvironmentScope } from "../../state/server.ts";
 import { isAtomCommandInterrupted, runAtomCommand } from "@cheche/client-runtime/state/runtime";
 import { canForkProjectedAssistantItem } from "@cheche/client-runtime/state/thread-workflows";
 import {
+  AuthOrchestrationOperateScope,
+  CommandId,
+  type RunId,
   type OrchestrationV2ProjectedTurnItem,
   type ScopedThreadRef,
   ThreadId,
 } from "@cheche/contracts";
 import { msg } from "gt-i18n";
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 
 import { m as mNow } from "../../i18n/messages.ts";
@@ -59,7 +66,10 @@ export const ForkButton = memo(function ForkButton(props: {
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
 }) {
   const theme = useTheme();
-  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const canOperate = useEnvironmentScope(
+    props.threadRef.environmentId,
+    AuthOrchestrationOperateScope,
+  );
   const { projectedItem, threadRef } = props;
   const sourceRef = useMemo(
     () =>
@@ -68,73 +78,24 @@ export const ForkButton = memo(function ForkButton(props: {
         : { environmentId: threadRef.environmentId, threadId: projectedItem.sourceThreadId },
     [threadRef, projectedItem.sourceThreadId],
   );
-  const canFork = useAtomValue(environmentThreadDetails.threadAtom(sourceRef), (scoped) =>
-    canForkProjectedAssistantItem({
-      projectedItem,
-      capabilities:
-        scoped === null
-          ? undefined
-          : resolveV2ItemSupport(scoped.projection, projectedItem.sourceItemId).providerSession
-              ?.capabilities,
-    }),
-  );
-  const [busy, setBusy] = useState(false);
+  const canFork = useAtomValue(environmentThreadDetails.quietThreadAtom(sourceRef), (thread) => {
+    const projection = thread?.projection;
+    const provider = projection?.providerThreads.find(
+      (entry) => entry.id === projectedItem.item.providerThreadId,
+    );
+    const capabilities = projection?.providerSessions.find(
+      (entry) => entry.id === provider?.providerSessionId,
+    )?.capabilities;
+    return canForkProjectedAssistantItem({ projectedItem, capabilities });
+  });
+  const { fork, busy } = useFork(props.threadRef);
   const runId = projectedItem.item.runId;
-  if (!canFork || runId === null) return null;
-
-  const fork = async () => {
-    const { environmentId } = props.threadRef;
-    const targetThreadId = ThreadId.make(randomUUID());
-    const sourceTitle =
-      appAtomRegistry.get(environmentThreadShells.threadShellAtom(props.threadRef))?.title ??
-      mNow(msg("Thread"));
-    const title = mNow(msg`${{ title: sourceTitle }} fork`);
-    setBusy(true);
-    impactHaptic();
-    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.forkFromRun, {
-      environmentId,
-      input: {
-        sourceThreadId: projectedItem.sourceThreadId,
-        targetThreadId,
-        runId,
-        title,
-        creationSource: "mobile",
-      },
-    });
-    if (isAtomCommandInterrupted(result)) {
-      setBusy(false);
-      return;
-    }
-    if (result._tag !== "Success") {
-      setBusy(false);
-      void showAlert(
-        mNow(msg("Could not confirm fork")),
-        mNow(msg("Reconnect and check the thread list before trying again.")),
-      );
-      return;
-    }
-    const ready = await waitForThreadShell({ environmentId, threadId: targetThreadId });
-    setBusy(false);
-    if (!ready) {
-      void showAlert(
-        mNow(msg("Fork created")),
-        mNow(
-          msg(
-            "Its thread data did not reach this client. Reconnect and try opening it from the thread list.",
-          ),
-        ),
-      );
-      return;
-    }
-    // Each thread is its own route here, so losing focus covers switching chats in the split view.
-    if (!navigation.isFocused()) return;
-    navigation.push("Thread", { environmentId, threadId: targetThreadId, title, subtitle: "" });
-  };
+  if (!canOperate || !canFork || runId === null) return null;
 
   return (
     <Pressable
       onPress={() => {
-        if (!busy) void fork();
+        if (!busy) void fork({ sourceThreadId: projectedItem.sourceThreadId, runId });
       }}
       layout={FORK_BUTTON_LAYOUT}
     >
@@ -146,3 +107,116 @@ export const ForkButton = memo(function ForkButton(props: {
     </Pressable>
   );
 });
+
+type LatestCommand = { readonly isCurrent: () => boolean; readonly consume: () => void };
+
+function useFork(threadRef: ScopedThreadRef) {
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const fork = async (target: { sourceThreadId: ThreadId; runId: RunId } | LatestCommand) => {
+    const { environmentId } = threadRef;
+    if (inFlight.current || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+      return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      const targetThreadId = ThreadId.make(randomUUID());
+      const sourceTitle =
+        appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef))?.title ??
+        mNow(msg("Thread"));
+      const title = mNow(msg`${{ title: sourceTitle }} fork`);
+
+      impactHaptic();
+      const common = { targetThreadId, title, creationSource: "mobile" as const };
+      const result =
+        "sourceThreadId" in target
+          ? await runAtomCommand(appAtomRegistry, threadEnvironment.forkFromRun, {
+              environmentId,
+              input: { ...common, ...target },
+            })
+          : await runAtomCommand(appAtomRegistry, threadEnvironment.forkLatest, {
+              environmentId,
+              input: {
+                ...common,
+                commandId: CommandId.make(randomUUID()),
+                threadId: threadRef.threadId,
+              },
+            });
+      if (isAtomCommandInterrupted(result)) {
+        return;
+      }
+      if (result._tag !== "Success") {
+        void showAlert(
+          mNow(msg("Could not confirm fork")),
+          mNow(msg("Reconnect and check the thread list before trying again.")),
+        );
+        return;
+      }
+
+      if ("consume" in target) {
+        if (!navigation.isFocused() || !target.isCurrent()) return;
+        target.consume();
+      }
+      const ready = await waitForThreadShell({ environmentId, threadId: targetThreadId });
+      if (!ready) {
+        void showAlert(
+          mNow(msg("Fork created")),
+          mNow(
+            msg(
+              "Its thread data did not reach this client. Reconnect and try opening it from the thread list.",
+            ),
+          ),
+        );
+        return;
+      }
+      // Each thread is its own route here, so losing focus covers switching chats in the split view.
+      if (!navigation.isFocused()) return;
+      navigation.push("Thread", { environmentId, threadId: targetThreadId, title, subtitle: "" });
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
+  return { fork, busy };
+}
+
+const NO_REQUESTS = Atom.make(null);
+
+export function useForkLatest(threadRef: ScopedThreadRef, enabled: boolean) {
+  const pendingAtom = enabled
+    ? environmentThreadDetails.pendingRequestsAtom(threadRef)
+    : NO_REQUESTS;
+  const blocked = useAtomValue(
+    pendingAtom,
+    (pending) => !!(pending?.approvals.length || pending?.userInputs.length),
+  );
+  const targetAtom = environmentThreadDetails.latestForkTargetAtom(
+    enabled && !blocked ? threadRef : null,
+  );
+  const available = useAtomValue(targetAtom, (target) => target !== null);
+  const navigation = useNavigation();
+  const { fork, busy } = useFork(threadRef);
+  if (!available || busy) return undefined;
+  return async (command: LatestCommand) => {
+    const target = await resolveLatestForkTarget(
+      appAtomRegistry,
+      targetAtom,
+      threadEnvironment.loadEarlierHistory,
+    );
+    const pending = appAtomRegistry.get(pendingAtom);
+    if (
+      !navigation.isFocused() ||
+      !isCurrentQueuedRunEdit(threadRef, null) ||
+      pending?.approvals.length ||
+      pending?.userInputs.length ||
+      !command.isCurrent()
+    )
+      return;
+    if (!target) {
+      void showAlert(mNow(FORK_UNAVAILABLE), "");
+      return;
+    }
+    await fork(command);
+  };
+}

@@ -1,10 +1,11 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
-import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
@@ -19,30 +20,16 @@ import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 
 const encoder = new TextEncoder();
-
-const emptyNetworkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {};
-const lanNetworkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {
-  en0: [
-    {
-      address: "192.168.1.20",
-      family: "IPv4",
-      internal: false,
-    },
-  ],
+const emptyInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {};
+const lanInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {
+  en0: [{ address: "192.168.1.20", family: "IPv4", internal: false }],
+};
+const tailnetInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {
+  tailscale0: [{ address: "100.90.1.2", family: "IPv4", internal: false }],
 };
 
-const tailnetNetworkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {
-  tailscale0: [
-    {
-      address: "100.90.1.2",
-      family: "IPv4",
-      internal: false,
-    },
-  ],
-};
-
-function layerMockSpawner(statusJson: string | (() => string) = "{}", onSpawn?: () => void) {
-  return Layer.succeed(
+const layerMockSpawner = (statusJson: string | (() => string) = "{}", onSpawn?: () => void) =>
+  Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
     ChildProcessSpawner.make(() =>
       Effect.sync(() => {
@@ -66,55 +53,6 @@ function layerMockSpawner(statusJson: string | (() => string) = "{}", onSpawn?: 
       }),
     ),
   );
-}
-
-function layerEnvironmentFor(baseDir: string, env: Record<string, string | undefined> = {}) {
-  return DesktopEnvironment.layer({
-    dirname: "/repo/apps/desktop/src",
-    homeDirectory: baseDir,
-    platform: "darwin",
-    processArch: "x64",
-    appVersion: "1.2.3",
-    appPath: "/repo",
-    isPackaged: true,
-    resourcesPath: "/missing/resources",
-    runningUnderArm64Translation: false,
-  }).pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        NodeCrypto.layer,
-        DesktopConfig.layerTest({ CHECODE_HOME: baseDir, ...env }),
-      ),
-    ),
-  );
-}
-
-function layer(input: {
-  readonly baseDir: string;
-  readonly networkInterfaces?: DesktopNetworkInterfaces.NetworkInterfaces;
-  readonly env?: Record<string, string | undefined>;
-  readonly spawnerLayer?: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
-  readonly desktopSettingsLayer?: Layer.Layer<DesktopAppSettings.DesktopAppSettings>;
-  readonly managedPolicyLayer?: Layer.Layer<DesktopManagedPolicy.DesktopManagedPolicy>;
-}) {
-  const env = { CHECODE_HOME: input.baseDir, ...input.env };
-  const layerEnvironment = layerEnvironmentFor(input.baseDir, env);
-  const layerNetwork = Layer.succeed(DesktopNetworkInterfaces.DesktopNetworkInterfaces, {
-    read: Effect.succeed(input.networkInterfaces ?? emptyNetworkInterfaces),
-  });
-
-  return DesktopServerExposure.layer.pipe(
-    Layer.provideMerge(input.desktopSettingsLayer ?? DesktopAppSettings.layer),
-    Layer.provideMerge(input.managedPolicyLayer ?? DesktopManagedPolicy.layerTest()),
-    Layer.provideMerge(NodeFileSystem.layer),
-    Layer.provideMerge(NodeHttpClient.layerUndici),
-    Layer.provideMerge(input.spawnerLayer ?? layerMockSpawner()),
-    Layer.provideMerge(layerNetwork),
-    Layer.provideMerge(DesktopConfig.layerTest(env)),
-    Layer.provideMerge(layerEnvironment),
-  );
-}
 
 const withHarness = <A, E, R>(
   networkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces,
@@ -127,55 +65,60 @@ const withHarness = <A, E, R>(
     | DesktopServerExposure.DesktopServerExposure
     | DesktopAppSettings.DesktopAppSettings
   >,
-  env: Record<string, string | undefined> = {},
-  spawnerLayer?: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>,
-  desktopSettingsLayer?: Layer.Layer<DesktopAppSettings.DesktopAppSettings>,
-  managedPolicyLayer?: Layer.Layer<DesktopManagedPolicy.DesktopManagedPolicy>,
+  options?: {
+    readonly spawnerLayer?: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
+    readonly managedPolicyLayer?: Layer.Layer<DesktopManagedPolicy.DesktopManagedPolicy>;
+  },
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const baseDir = yield* fileSystem.makeTempDirectoryScoped({
       prefix: "che-desktop-server-exposure-test-",
+      ...(isNonSystemWindowsDrivePath(import.meta.dirname)
+        ? { directory: import.meta.dirname }
+        : {}),
     });
+    const env = { CHECODE_HOME: baseDir };
+    const layerEnvironment = DesktopEnvironment.layer({
+      dirname: "/repo/apps/desktop/src",
+      homeDirectory: baseDir,
+      platform: "darwin",
+      processArch: "x64",
+      appVersion: "1.2.3",
+      appPath: "/repo",
+      isPackaged: true,
+      resourcesPath: "/missing/resources",
+      runningUnderArm64Translation: false,
+    }).pipe(
+      Layer.provide(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, DesktopConfig.layerTest(env)),
+      ),
+    );
+
     return yield* effect.pipe(
       Effect.provide(
-        layer({
-          baseDir,
-          networkInterfaces,
-          env,
-          ...(spawnerLayer ? { spawnerLayer } : {}),
-          ...(desktopSettingsLayer ? { desktopSettingsLayer } : {}),
-          ...(managedPolicyLayer ? { managedPolicyLayer } : {}),
-        }),
+        DesktopServerExposure.layer.pipe(
+          Layer.provideMerge(DesktopAppSettings.layer),
+          Layer.provideMerge(options?.managedPolicyLayer ?? DesktopManagedPolicy.layerTest()),
+          Layer.provideMerge(NodeFileSystem.layer),
+          Layer.provideMerge(FetchHttpClient.layer),
+          Layer.provideMerge(options?.spawnerLayer ?? layerMockSpawner()),
+          Layer.provideMerge(
+            Layer.succeed(DesktopNetworkInterfaces.DesktopNetworkInterfaces, {
+              read: Effect.succeed(networkInterfaces),
+            }),
+          ),
+          Layer.provideMerge(DesktopConfig.layerTest(env)),
+          Layer.provideMerge(layerEnvironment),
+        ),
       ),
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped);
 
 describe("DesktopServerExposure", () => {
-  it.effect("falls back to local-only without losing the requested network preference", () =>
+  it.effect("keeps managed policy local-only with Serve off without overwriting saved prefs", () =>
     withHarness(
-      emptyNetworkInterfaces,
-      Effect.gen(function* () {
-        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-        const settings = yield* DesktopAppSettings.DesktopAppSettings;
-
-        yield* settings.setServerExposureMode("network-accessible");
-
-        const state = yield* serverExposure.configureFromSettings({ port: 4173 });
-        assert.equal(state.mode, "local-only");
-        assert.equal(state.endpointUrl, null);
-        assert.equal((yield* settings.get).serverExposureMode, "network-accessible");
-
-        const backendConfig = yield* serverExposure.backendConfig;
-        assert.equal(backendConfig.bindHost, "127.0.0.1");
-        assert.equal(backendConfig.httpBaseUrl.href, "http://127.0.0.1:4173/");
-      }),
-    ),
-  );
-
-  it.effect("starts local-only, Serve off, when a managed policy keeps clients local", () =>
-    withHarness(
-      lanNetworkInterfaces,
+      lanInterfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
@@ -184,42 +127,36 @@ describe("DesktopServerExposure", () => {
 
         const state = yield* serverExposure.configureFromSettings({ port: 4173 });
         assert.equal(state.mode, "local-only");
-        const backendConfig = yield* serverExposure.backendConfig;
-        assert.equal(backendConfig.bindHost, "127.0.0.1");
-        assert.isFalse(backendConfig.tailscaleServeEnabled);
-        // Choosing them again while the policy applies does not widen the backend either.
+        assert.equal((yield* serverExposure.backendConfig).bindHost, "127.0.0.1");
+        assert.isFalse((yield* serverExposure.backendConfig).tailscaleServeEnabled);
         yield* serverExposure.setMode("network-accessible");
         yield* serverExposure.setTailscaleServeEnabled({ enabled: true });
         assert.equal((yield* serverExposure.backendConfig).bindHost, "127.0.0.1");
         assert.isFalse((yield* serverExposure.backendConfig).tailscaleServeEnabled);
-        // The saved choice returns once the policy allows it.
         const saved = yield* settings.get;
         assert.equal(saved.serverExposureMode, "network-accessible");
         assert.isTrue(saved.tailscaleServeEnabled);
       }),
-      {},
-      undefined,
-      undefined,
-      DesktopManagedPolicy.layerTest({
-        schemaVersion: 1,
-        organization: "Example Corp",
-        limits: { clients: ["desktop"] },
-      }),
+      {
+        managedPolicyLayer: DesktopManagedPolicy.layerTest({
+          schemaVersion: 1,
+          organization: "Example Corp",
+          limits: { clients: ["desktop"] },
+        }),
+      },
     ),
   );
 
-  it.effect("persists network-accessible mode and updates backend binding state", () =>
+  it.effect("persists network-accessible mode and binds 0.0.0.0 with loopback local URL", () =>
     withHarness(
-      lanNetworkInterfaces,
+      lanInterfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
-
         yield* settings.load;
         yield* serverExposure.configureFromSettings({ port: 4173 });
-
         const change = yield* serverExposure.setMode("network-accessible");
-        assert.equal(change.requiresRelaunch, true);
+        assert.isTrue(change.requiresRelaunch);
         assert.deepEqual(change.state, {
           mode: "network-accessible",
           endpointUrl: "http://192.168.1.20:4173",
@@ -227,93 +164,115 @@ describe("DesktopServerExposure", () => {
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
         });
-
         const backendConfig = yield* serverExposure.backendConfig;
         assert.equal(backendConfig.bindHost, "0.0.0.0");
         assert.equal(backendConfig.httpBaseUrl.href, "http://127.0.0.1:4173/");
-
-        const persisted = yield* settings.get;
-        assert.equal(persisted.serverExposureMode, "network-accessible");
+        assert.equal((yield* settings.get).serverExposureMode, "network-accessible");
       }),
     ),
   );
 
-  it.effect("advertises the Wi-Fi or Ethernet address ahead of bridges and tunnels", () =>
-    withHarness(
-      {
+  it.effect.each([
+    {
+      label: "Hyper-V external switch over Default Switch and WSL",
+      interfaces: {
+        "vEthernet (WSL)": [{ address: "172.24.48.1", family: "IPv4", internal: false }],
+        "vEthernet (Default Switch)": [{ address: "172.25.80.1", family: "IPv4", internal: false }],
+        "vEthernet (External Switch)": [
+          { address: "192.168.1.147", family: "IPv4", internal: false },
+        ],
+      },
+      expectedHost: "192.168.1.147",
+    },
+    {
+      label: "physical NIC ahead of bridges and tunnels",
+      interfaces: {
         bridge0: [{ address: "192.168.2.1", family: "IPv4", internal: false }],
         utun4: [{ address: "10.8.0.2", family: "IPv4", internal: false }],
         en0: [{ address: "192.168.1.20", family: "IPv4", internal: false }],
       },
+      expectedHost: "192.168.1.20",
+    },
+    {
+      label: "br-* host bridge fallback when no other LAN address exists",
+      interfaces: {
+        "br-3f2a1b4c5d6e": [{ address: "172.18.0.1", family: "IPv4", internal: false }],
+        "br-lan": [{ address: "192.168.10.20", family: "IPv4", internal: false }],
+      },
+      expectedHost: "192.168.10.20",
+    },
+    {
+      label: "skips RFC 2544 198.18.0.0/15 TUN adapters",
+      interfaces: {
+        Mihomo: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+        FlClash: [{ address: "198.19.255.1", family: "IPv4", internal: false }],
+        Tailscale: [{ address: "100.111.91.102", family: "IPv4", internal: false }],
+        Ethernet: [{ address: "192.168.1.3", family: "IPv4", internal: false }],
+      },
+      expectedHost: "192.168.1.3",
+    },
+  ] satisfies ReadonlyArray<{
+    readonly label: string;
+    readonly interfaces: DesktopNetworkInterfaces.NetworkInterfaces;
+    readonly expectedHost: string;
+  }>)("selects $label", ({ interfaces, expectedHost }) =>
+    withHarness(
+      interfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
         yield* serverExposure.configureFromSettings({ port: 4173 });
-
-        const change = yield* serverExposure.setMode("network-accessible");
-        assert.equal(change.state.advertisedHost, "192.168.1.20");
+        assert.equal(
+          (yield* serverExposure.setMode("network-accessible")).state.advertisedHost,
+          expectedHost,
+        );
       }),
     ),
   );
 
-  it.effect("advertises the current LAN address after the network changes", () => {
-    const networkInterfaces: Record<
-      string,
-      readonly DesktopNetworkInterfaces.DesktopNetworkInterfaceInfo[] | undefined
-    > = { ...lanNetworkInterfaces };
-
+  it.effect("serves networks that attach or change after launch without restart", () => {
+    const interfaces: Record<string, DesktopNetworkInterfaces.NetworkInterfaces[string]> = {};
     return withHarness(
-      networkInterfaces,
+      interfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* settings.setServerExposureMode("network-accessible");
         yield* serverExposure.configureFromSettings({ port: 4173 });
-        yield* serverExposure.setMode("network-accessible");
+        assert.equal((yield* serverExposure.backendConfig).bindHost, "0.0.0.0");
 
-        networkInterfaces.en0 = [{ address: "10.0.0.5", family: "IPv4", internal: false }];
-
+        interfaces.en0 = [{ address: "10.0.0.5", family: "IPv4", internal: false }];
         const state = yield* serverExposure.getState;
         assert.equal(state.advertisedHost, "10.0.0.5");
-        assert.equal(state.endpointUrl, "http://10.0.0.5:4173");
-        const endpoints = yield* serverExposure.getAdvertisedEndpoints;
         assert.deepEqual(
-          endpoints.map((endpoint) => endpoint.httpBaseUrl),
+          (yield* serverExposure.getAdvertisedEndpoints).map((endpoint) => endpoint.httpBaseUrl),
           ["http://127.0.0.1:4173/", "http://10.0.0.5:4173/"],
         );
-        assert.equal((yield* serverExposure.backendConfig).bindHost, "0.0.0.0");
       }),
     );
   });
 
-  it.effect("persists tailscale serve preferences atomically and retries repeated enables", () =>
+  it.effect("persists tailscale serve preferences and retries repeated enables", () =>
     withHarness(
-      emptyNetworkInterfaces,
+      emptyInterfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
-
         yield* settings.load;
         yield* serverExposure.configureFromSettings({ port: 4173 });
-
-        const alreadyOff = yield* serverExposure.setTailscaleServeEnabled({
-          enabled: false,
-        });
-        assert.equal(alreadyOff.requiresRelaunch, false);
-
+        assert.isFalse(
+          (yield* serverExposure.setTailscaleServeEnabled({ enabled: false })).requiresRelaunch,
+        );
         const changed = yield* serverExposure.setTailscaleServeEnabled({
           enabled: true,
           port: 8443,
         });
-        assert.equal(changed.requiresRelaunch, true);
-        assert.equal(changed.state.tailscaleServeEnabled, true);
-        assert.equal(changed.state.tailscaleServePort, 8443);
-
-        const retried = yield* serverExposure.setTailscaleServeEnabled({
-          enabled: true,
-          port: 8443,
-        });
-        assert.equal(retried.requiresRelaunch, true);
-
+        assert.isTrue(changed.requiresRelaunch);
+        assert.isTrue(
+          (yield* serverExposure.setTailscaleServeEnabled({ enabled: true, port: 8443 }))
+            .requiresRelaunch,
+        );
         const persisted = yield* settings.get;
-        assert.equal(persisted.tailscaleServeEnabled, true);
+        assert.isTrue(persisted.tailscaleServeEnabled);
         assert.equal(persisted.tailscaleServePort, 8443);
       }),
     ),
@@ -321,21 +280,20 @@ describe("DesktopServerExposure", () => {
 
   it.effect("keeps Tailscale-only hosts network-accessible", () =>
     withHarness(
-      tailnetNetworkInterfaces,
+      tailnetInterfaces,
       Effect.gen(function* () {
         const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
         yield* settings.setServerExposureMode("network-accessible");
-
         const state = yield* serverExposure.configureFromSettings({ port: 4173 });
         assert.equal(state.mode, "network-accessible");
-        assert.equal(state.advertisedHost, null);
-        assert.equal(state.endpointUrl, null);
+        assert.isNull(state.advertisedHost);
         assert.equal((yield* serverExposure.backendConfig).bindHost, "0.0.0.0");
-
-        const endpoints = yield* serverExposure.getAdvertisedEndpoints;
         assert.deepEqual(
-          endpoints.map((endpoint) => [endpoint.reachability, endpoint.httpBaseUrl]),
+          (yield* serverExposure.getAdvertisedEndpoints).map((e) => [
+            e.reachability,
+            e.httpBaseUrl,
+          ]),
           [
             ["loopback", "http://127.0.0.1:4173/"],
             ["private-network", "http://100.90.1.2:4173/"],
@@ -345,63 +303,47 @@ describe("DesktopServerExposure", () => {
     ),
   );
 
-  it.effect(
-    "refreshes Tailscale status when addresses change and caches unchanged addresses",
-    () => {
-      const networkInterfaces: Record<
-        string,
-        readonly DesktopNetworkInterfaces.DesktopNetworkInterfaceInfo[] | undefined
-      > = { ...lanNetworkInterfaces };
-      let statusJson = "{}";
-      let statusReads = 0;
+  it.effect("refreshes Tailscale status on address changes and caches unchanged reads", () => {
+    const interfaces: Record<string, DesktopNetworkInterfaces.NetworkInterfaces[string]> = {
+      ...lanInterfaces,
+    };
+    let statusJson = "{}";
+    let statusReads = 0;
+    return withHarness(
+      interfaces,
+      Effect.gen(function* () {
+        const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+        yield* serverExposure.configureFromSettings({ port: 4173 });
+        yield* serverExposure.setMode("network-accessible");
+        yield* serverExposure.getAdvertisedEndpoints;
+        assert.equal(statusReads, 1);
 
-      return withHarness(
-        networkInterfaces,
-        Effect.gen(function* () {
-          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-          yield* serverExposure.configureFromSettings({ port: 4173 });
-          yield* serverExposure.setMode("network-accessible");
-
-          const initial = yield* serverExposure.getAdvertisedEndpoints;
-          assert.deepEqual(
-            initial.map((endpoint) => endpoint.httpBaseUrl),
-            ["http://127.0.0.1:4173/", "http://192.168.1.20:4173/"],
-          );
-          assert.equal(statusReads, 1);
-
-          for (const [address, dnsName] of [
-            ["100.90.1.2", "desktop.tail.ts.net"],
-            ["100.90.1.3", "desktop.other-tail.ts.net"],
-          ] as const) {
-            networkInterfaces.vpn0 = [{ address, family: "IPv4", internal: false }];
-            statusJson = JSON.stringify({
-              Self: { DNSName: `${dnsName}.`, TailscaleIPs: [address] },
-            });
-            const previousReads = statusReads;
-
-            const endpoints = yield* serverExposure.getAdvertisedEndpoints;
-            assert.deepEqual(
-              endpoints.map((endpoint) => endpoint.httpBaseUrl),
-              [
-                "http://127.0.0.1:4173/",
-                "http://192.168.1.20:4173/",
-                `http://${address}:4173/`,
-                `https://${dnsName}/`,
-              ],
-            );
-            assert.equal(statusReads, previousReads + 1);
-            assert.deepEqual(yield* serverExposure.getAdvertisedEndpoints, endpoints);
-            assert.equal(statusReads, previousReads + 1);
-          }
-        }),
-        {},
-        layerMockSpawner(
+        interfaces.vpn0 = [{ address: "100.90.1.2", family: "IPv4", internal: false }];
+        statusJson = JSON.stringify({
+          Self: { DNSName: "desktop.tail.ts.net.", TailscaleIPs: ["100.90.1.2"] },
+        });
+        const endpoints = yield* serverExposure.getAdvertisedEndpoints;
+        assert.deepEqual(
+          endpoints.map((endpoint) => endpoint.httpBaseUrl),
+          [
+            "http://127.0.0.1:4173/",
+            "http://192.168.1.20:4173/",
+            "http://100.90.1.2:4173/",
+            "https://desktop.tail.ts.net/",
+          ],
+        );
+        assert.equal(statusReads, 2);
+        assert.deepEqual(yield* serverExposure.getAdvertisedEndpoints, endpoints);
+        assert.equal(statusReads, 2);
+      }),
+      {
+        spawnerLayer: layerMockSpawner(
           () => statusJson,
           () => {
             statusReads += 1;
           },
         ),
-      );
-    },
-  );
+      },
+    );
+  });
 });

@@ -12,7 +12,9 @@ import {
 } from "@cheche/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -71,6 +73,50 @@ function readWindowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefine
   return value && value.length > 0 ? value : undefined;
 }
 
+const appxInFlightByCache = new WeakMap<
+  Map<string, WindowsAppxLocationsCacheEntry>,
+  Map<string, Deferred.Deferred<ReadonlyArray<string>>>
+>();
+
+const coalesceAppxLookup = Effect.fn("CodexExecutable.coalesceAppxLookup")(function* <R>(
+  appxCache: Map<string, WindowsAppxLocationsCacheEntry> | undefined,
+  packageName: string,
+  lookup: () => Effect.Effect<ReadonlyArray<string>, never, R>,
+) {
+  if (appxCache === undefined) return yield* lookup();
+  let inFlight = appxInFlightByCache.get(appxCache);
+  if (inFlight === undefined) {
+    inFlight = new Map();
+    appxInFlightByCache.set(appxCache, inFlight);
+  }
+  const map = inFlight;
+  return yield* Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const existing = map.get(packageName);
+      if (existing !== undefined) return { deferred: existing, owner: false } as const;
+      const deferred = Deferred.makeUnsafe<ReadonlyArray<string>>();
+      map.set(packageName, deferred);
+      return { deferred, owner: true } as const;
+    }),
+    (claim) =>
+      claim.owner
+        ? lookup().pipe(
+            Effect.onExit((exit) =>
+              Deferred.succeed(claim.deferred, Exit.isSuccess(exit) ? exit.value : []).pipe(
+                Effect.asVoid,
+              ),
+            ),
+          )
+        : Deferred.await(claim.deferred),
+    (claim) =>
+      claim.owner
+        ? Effect.sync(() => {
+            if (map.get(packageName) === claim.deferred) map.delete(packageName);
+          })
+        : Effect.void,
+  );
+});
+
 const queryWindowsAppxInstallLocations: WindowsAppxInstallLocationsLookup = (
   packageName,
   environment,
@@ -88,7 +134,7 @@ const queryWindowsAppxInstallLocations: WindowsAppxInstallLocationsLookup = (
     const child = yield* spawner.spawn(
       ChildProcess.make(powershell, ["-NoProfile", "-NonInteractive", "-Command", command], {
         env: environment,
-        extendEnv: true,
+        extendEnv: false,
         shell: false,
       }),
     );
@@ -299,7 +345,7 @@ const runCodexProbeCommand = Effect.fn("CodexExecutable.runProbeCommand")(functi
   const child = yield* spawner.spawn(
     ChildProcess.make(resolved.command, resolved.args, {
       env: environment,
-      extendEnv: true,
+      extendEnv: false,
       shell: resolved.shell,
     }),
   );
@@ -588,24 +634,46 @@ export const resolveLocalCodexExecutable = Effect.fn("CodexExecutable.resolveLoc
     if (programFiles || userHome || localAppData) {
       const nowMs = yield* Clock.currentTimeMillis;
       const cachedAppx = options.appxCache?.get(WINDOWS_CODEX_APPX_NAME);
+      let shouldQueryAppx = true;
       if (cachedAppx !== undefined && cachedAppx.expiresAtMs > nowMs) {
-        const fromCachedMsix = yield* evaluateTier(
-          cachedAppx.locations.map((location) =>
+        if (cachedAppx.locations.length === 0) {
+          shouldQueryAppx = false;
+        } else {
+          const fromCachedMsix = yield* evaluateTier(
+            cachedAppx.locations.map((location) =>
+              NodePath.win32.join(location, "app", "resources", "codex.exe"),
+            ),
+          );
+          if (fromCachedMsix !== null) return fromCachedMsix;
+          const vanished = yield* Effect.forEach(
+            cachedAppx.locations,
+            (location) => fs.exists(location).pipe(Effect.orElseSucceed(() => false)),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.map((exists) => exists.some((present) => !present)));
+          if (vanished) {
+            options.appxCache?.delete(WINDOWS_CODEX_APPX_NAME);
+          } else {
+            shouldQueryAppx = false;
+          }
+        }
+      }
+      if (shouldQueryAppx) {
+        const locations = yield* coalesceAppxLookup(
+          options.appxCache,
+          WINDOWS_CODEX_APPX_NAME,
+          () => lookupAppxLocations(WINDOWS_CODEX_APPX_NAME, environment),
+        );
+        options.appxCache?.set(WINDOWS_CODEX_APPX_NAME, {
+          locations,
+          expiresAtMs: nowMs + WINDOWS_APPX_CACHE_TTL_MS,
+        });
+        const fromMsix = yield* evaluateTier(
+          locations.map((location) =>
             NodePath.win32.join(location, "app", "resources", "codex.exe"),
           ),
         );
-        if (fromCachedMsix !== null) return fromCachedMsix;
-        options.appxCache?.delete(WINDOWS_CODEX_APPX_NAME);
+        if (fromMsix !== null) return fromMsix;
       }
-      const locations = yield* lookupAppxLocations(WINDOWS_CODEX_APPX_NAME, environment);
-      options.appxCache?.set(WINDOWS_CODEX_APPX_NAME, {
-        locations,
-        expiresAtMs: nowMs + WINDOWS_APPX_CACHE_TTL_MS,
-      });
-      const fromMsix = yield* evaluateTier(
-        locations.map((location) => NodePath.win32.join(location, "app", "resources", "codex.exe")),
-      );
-      if (fromMsix !== null) return fromMsix;
     }
 
     // Tier 4: %LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe and bin\codex.exe (highest compatible semver).

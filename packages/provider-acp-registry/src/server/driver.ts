@@ -13,7 +13,6 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 import { createModelCapabilities } from "@cheche/shared/model";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -30,8 +29,11 @@ import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
+import { resolveInAppProviderEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -75,9 +77,10 @@ import {
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
-// Cache only successful authenticated probes so sign-in changes remain visible.
 const PROBE_SUCCESS_TTL_MS = 15 * 60 * 1_000;
 const PROBE_PROVISIONAL_TTL_MS = 30 * 1_000;
+const PROBE_FAILURE_INITIAL_TTL_MS = 60 * 1_000;
+const PROBE_FAILURE_MAX_TTL_MS = 15 * 60 * 1_000;
 const REGISTRY_REFRESH_FAILURE_BACKOFF_MS = 60 * 1_000;
 
 function acpRegistryProbeTtlMs(provider: ServerProvider): number {
@@ -85,8 +88,14 @@ function acpRegistryProbeTtlMs(provider: ServerProvider): number {
   return discoveredModels.length <= 1 ? PROBE_PROVISIONAL_TTL_MS : PROBE_SUCCESS_TTL_MS;
 }
 
+export function acpRegistryFailureBackoffMs(failureCount: number): number {
+  const exponent = Math.max(0, Math.min(10, failureCount - 1));
+  return Math.min(PROBE_FAILURE_MAX_TTL_MS, PROBE_FAILURE_INITIAL_TTL_MS * 2 ** exponent);
+}
+
 interface AcpRegistryEnrichmentCache {
   readonly generation: number;
+  readonly failureCount?: number;
   readonly entry: {
     readonly provider: ServerProvider;
     readonly launchIdentity?: string;
@@ -115,9 +124,11 @@ export function updateAcpRegistryEnrichmentCache(input: {
   readonly now: number;
 }): AcpRegistryEnrichmentCache {
   const { cache, configuration, customModels, now } = input;
-  if (cache.entry === null) {
+  if (cache.entry === null || cache.entry.provider.status !== "ready") {
     // Only a live catalog update advances the epoch; options-only updates must not discard an in-flight probe.
-    return configuration.models.length > 0 ? { ...cache, generation: cache.generation + 1 } : cache;
+    return configuration.models.length > 0
+      ? { generation: cache.generation + 1, failureCount: 0, entry: null }
+      : cache;
   }
   const provider = applyAcpRegistryLiveConfiguration(
     cache.entry.provider,
@@ -644,7 +655,6 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           .pipe(Effect.andThen(runtimeCoordinator.value.clearLiveConfiguration(instanceId))),
       );
     }
-    const random = yield* SecureRandom.SecureRandom;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -661,7 +671,8 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       continuationKey: continuationIdentity.continuationKey,
     };
     const effectiveConfig = { ...config, enabled } satisfies AcpRegistrySettings;
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
+    const processEnvironment = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
       environment,
       hostEnvironment,
     );
@@ -849,7 +860,6 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
-        Effect.provideService(SecureRandom.SecureRandom, random),
       );
       return { provider, modelsFromModelSelect: yield* Ref.get(modelsFromSelectRef) };
     });
@@ -866,11 +876,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     ).pipe(Effect.andThen(clearLearnedModels), Effect.andThen(Ref.set(lastAcceptedCatalog, null)));
     const enrichmentCache = yield* Ref.make<AcpRegistryEnrichmentCache>({
       generation: 0,
+      failureCount: 0,
       entry: null,
     });
     const liveSnapshotSemaphore = yield* Semaphore.make(1);
     const invalidateEnrichmentCache = Ref.update(enrichmentCache, (current) => ({
       generation: current.generation + 1,
+      failureCount: 0,
       entry: null,
     }));
     const enrichProviderCached = Effect.fn("AcpRegistryDriver.enrichProviderCached")(function* (
@@ -899,10 +911,23 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         Option.isSome(currentInspection) && currentInspection.value.status === "ready"
           ? currentInspection.value.version
           : baseSnapshot.version;
+      const localLaunchIdentity =
+        effectiveConfig.source === "local"
+          ? yield* fileSystem.stat(effectiveConfig.commandPath.trim()).pipe(
+              Effect.map(
+                (info) =>
+                  `local:${effectiveConfig.commandPath.trim()}:${Number(info.size)}:${Option.isSome(info.mtime) ? info.mtime.value.getTime() : 0}:${effectiveConfig.commandArgs.join("\0")}`,
+              ),
+              Effect.orElseSucceed(
+                () =>
+                  `local:${effectiveConfig.commandPath.trim()}:${effectiveConfig.commandArgs.join("\0")}`,
+              ),
+            )
+          : undefined;
       const inspectedLaunchIdentity =
         Option.isSome(currentInspection) && currentInspection.value.status === "ready"
           ? currentInspection.value.launchIdentity
-          : undefined;
+          : localLaunchIdentity;
       const now = yield* Clock.currentTimeMillis;
       const cacheState = yield* Ref.get(enrichmentCache);
       const cached = cacheState.entry;
@@ -942,23 +967,29 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         if (effectiveConfig.source === "local" && enriched.status === "ready") {
           yield* Ref.set(reportedLocalVersion, enriched.version);
         }
-        if (enriched.status === "ready") {
-          const completedAt = yield* Clock.currentTimeMillis;
-          yield* Ref.update(enrichmentCache, (current) =>
-            current.generation === cacheState.generation
-              ? {
-                  ...current,
-                  entry: {
-                    provider: enriched,
-                    ...(inspectedLaunchIdentity === undefined
-                      ? {}
-                      : { launchIdentity: inspectedLaunchIdentity }),
-                    expiresAt: completedAt + acpRegistryProbeTtlMs(enriched),
-                  },
-                }
-              : current,
-          );
-        }
+        const completedAt = yield* Clock.currentTimeMillis;
+        yield* Ref.update(enrichmentCache, (current) => {
+          if (current.generation !== cacheState.generation) return current;
+          const failureCount =
+            enriched.status === "ready"
+              ? 0
+              : (runtimeChanged ? 0 : (current.failureCount ?? 0)) + 1;
+          const ttlMs =
+            enriched.status === "ready"
+              ? acpRegistryProbeTtlMs(enriched)
+              : acpRegistryFailureBackoffMs(failureCount);
+          return {
+            ...current,
+            failureCount,
+            entry: {
+              provider: enriched,
+              ...(inspectedLaunchIdentity === undefined
+                ? {}
+                : { launchIdentity: inspectedLaunchIdentity }),
+              expiresAt: completedAt + ttlMs,
+            },
+          };
+        });
       });
       const { provider: enriched, modelsFromModelSelect } = yield* enrichProvider(
         (provider, fromSelect) =>
@@ -996,6 +1027,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       // Inspection may fetch the registry when its disk cache is missing; creation must not wait on that.
       initialSnapshot: () => buildInitialAcpRegistrySnapshot(readinessInput),
       checkProvider,
+      refreshOnInterval: shouldRefreshProviderOnInterval,
       enrichSnapshot: Effect.fn("enrichSnapshot")(function* ({
         snapshot,
         getSnapshot,
@@ -1173,22 +1205,17 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       ),
     );
 
-    const sessionPages = yield* makeAcpRegistrySessionPages.pipe(
-      Effect.provideService(SecureRandom.SecureRandom, random),
-    );
+    const sessionPages = yield* makeAcpRegistrySessionPages;
     const provideAcpManagementServices = <A, E>(
       effect: Effect.Effect<
         A,
         E,
-        | AcpRegistrySupport.AcpRegistryCatalog
-        | ChildProcessSpawner.ChildProcessSpawner
-        | SecureRandom.SecureRandom
+        AcpRegistrySupport.AcpRegistryCatalog | ChildProcessSpawner.ChildProcessSpawner
       >,
     ): Effect.Effect<A, E> => {
       const provided = effect.pipe(
         Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(SecureRandom.SecureRandom, random),
       );
       return Option.isSome(runtimeCoordinator)
         ? provided.pipe(
@@ -1217,7 +1244,6 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     }).pipe(
       Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(SecureRandom.SecureRandom, random),
     );
     const auth = {
       ...controller,
@@ -1348,7 +1374,6 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           }).pipe(
             Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provideService(SecureRandom.SecureRandom, random),
             Effect.tap(() => confirmedAuthentication.set(false)),
             Effect.tap(() =>
               liveSnapshotSemaphore.withPermit(

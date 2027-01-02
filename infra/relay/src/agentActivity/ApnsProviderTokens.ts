@@ -24,6 +24,8 @@ interface CachedProviderToken {
   readonly issuedAtUnixSeconds: number;
 }
 
+const MAX_ISOLATE_TOKEN_CACHE_ENTRIES = 16;
+
 // Deterministic signing plus quantized iat gives isolates identical tokens; cache only to avoid repeated signing.
 const isolateTokenCache = new Map<string, CachedProviderToken>();
 
@@ -42,9 +44,19 @@ const make = () =>
       const cacheKey = apnsProviderTokenCacheKey(input);
       const cached = isolateTokenCache.get(cacheKey);
       if (cached && cached.issuedAtUnixSeconds === issuedAtUnixSeconds) {
+        isolateTokenCache.delete(cacheKey);
+        isolateTokenCache.set(cacheKey, cached);
         return cached.jwt;
       }
       const jwt = yield* makeApnsJwt({ ...input, issuedAtUnixSeconds });
+      if (isolateTokenCache.has(cacheKey)) {
+        isolateTokenCache.delete(cacheKey);
+      } else if (isolateTokenCache.size >= MAX_ISOLATE_TOKEN_CACHE_ENTRIES) {
+        const oldestKey = isolateTokenCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          isolateTokenCache.delete(oldestKey);
+        }
+      }
       isolateTokenCache.set(cacheKey, { jwt, issuedAtUnixSeconds });
       return jwt;
     }),

@@ -1,3 +1,4 @@
+import { createDeferredListUpdate } from "../../ui/deferredListUpdate.ts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   distinctIgnoringCase,
@@ -21,6 +22,8 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
+  useLayoutEffect,
   useState,
 } from "react";
 import { Platform } from "nitro-ui-core";
@@ -31,6 +34,8 @@ import {
   type ListDataSourceConfig,
   type ListItem,
   type ListRenderers,
+  TextInput,
+  type TextInputRef,
   View,
 } from "nitro-ui-renderer";
 
@@ -52,7 +57,7 @@ import {
   ForgeListNotice,
   ForgeListRowSkeleton,
 } from "../forge/ForgeListRow.tsx";
-import { ListMessage } from "../forge/ForgeUI.tsx";
+import { ListMessage, TextButton } from "../forge/ForgeUI.tsx";
 import { SavedViewsChip } from "../forge/SavedViews.tsx";
 import { useForgeListTitle } from "../forge/forgeList.tsx";
 import {
@@ -64,6 +69,7 @@ import {
 import { PullRequestListFilters, usePullRequestListFilters } from "./PullRequestListFilters.tsx";
 import {
   pullRequestRowMenu,
+  openPullRequestReference,
   pullRequestRowsWritableAtom,
   selectPullRequestRowAction,
 } from "./pullRequestListActions.ts";
@@ -175,6 +181,66 @@ const renderers: ListRenderers<Rows> = {
   more: ({ item }) => <MoreRow loading={item.data.loading} error={item.data.error} />,
 };
 
+/** The native toolbar reports edits only. This field also handles Return and an explicit submit. */
+function PullRequestSearch(props: {
+  readonly query: string;
+  readonly onSearch: (text: string) => void;
+  readonly onOpen: (text: string) => boolean;
+}) {
+  const m = useMessages();
+  const theme = useTheme();
+  const input = useRef<TextInputRef>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useLayoutEffect(() => {
+    clearTimeout(timer.current);
+    if (input.current?.text.trim() !== props.query) input.current?.setText(props.query);
+    return () => clearTimeout(timer.current);
+  }, [props.query]);
+  const submit = (text: string) => {
+    clearTimeout(timer.current);
+    input.current?.blur();
+    if (props.onOpen(text)) {
+      input.current?.setText("");
+      props.onSearch("");
+    } else props.onSearch(text.trim());
+  };
+  return (
+    <View layout={{ paddingHorizontal: 16, paddingVertical: 6 }}>
+      <View
+        layout={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12 }}
+        style={{ cornerRadius: 14, background: theme.inputBackground }}
+      >
+        <TextInput
+          ref={input}
+          defaultValue={props.query}
+          multiline
+          placeholder={m(msg("Search or paste a pull request URL"))}
+          layout={{ flex: 1, minWidth: 0, height: 44, paddingVertical: 11 }}
+          onBeforeTextChange={(edit) => {
+            if (!/[\r\n]/.test(edit.proposedText)) return edit.proposedText;
+            if (edit.proposedText.replace(/[\r\n]+/g, "") === edit.text) {
+              // Defer blur and setText until the native edit decision has returned.
+              queueMicrotask(() => {
+                if (input.current?.text === edit.text) submit(edit.text);
+              });
+              return edit.text;
+            }
+            return edit.proposedText.replace(/[\r\n]+/g, " ").trim();
+          }}
+          onTextChanged={({ text }) => {
+            clearTimeout(timer.current);
+            timer.current = setTimeout(() => props.onSearch(text.trim()), 180);
+          }}
+        />
+        <TextButton
+          label={m(msg("Go"))}
+          onPress={() => submit(input.current?.text ?? props.query)}
+        />
+      </View>
+    </View>
+  );
+}
+
 export function PullRequestsScreen() {
   const theme = useTheme();
   const m = useMessages();
@@ -278,7 +344,6 @@ export function PullRequestsScreen() {
     onChange: (next) => {
       const update = applyPullRequestFilterChange(query, controls.filters, next.filters);
       void listControls.setControls(environmentId, { ...next, filters: update.filters });
-      // The native search field keeps its text; the list follows the rewritten query.
       if (update.query !== query) setQuery(update.query);
     },
     authors: shownFacets.authors,
@@ -294,24 +359,31 @@ export function PullRequestsScreen() {
       }),
   });
   const filtersNode = (
-    <PullRequestListFilters
-      filters={filters}
-      savedViewsMenu={
-        <SavedViewsChip
-          key="saved-views"
-          list="pullRequest"
-          matches={pullRequestViewMatches}
-          scope={{ environmentId, controls, query }}
-          suggestedName={
-            controls.involvement === "reviewing" ? m(msg("PRs Requesting My Review")) : ""
-          }
-          onApply={(view) => {
-            void listControls.applyView(view);
-            setQuery(view.query.trim());
-          }}
-        />
-      }
-    />
+    <>
+      <PullRequestSearch
+        query={query}
+        onSearch={setQuery}
+        onOpen={(text) => openPullRequestReference(navigation, text, splitRole)}
+      />
+      <PullRequestListFilters
+        filters={filters}
+        savedViewsMenu={
+          <SavedViewsChip
+            key="saved-views"
+            list="pullRequest"
+            matches={pullRequestViewMatches}
+            scope={{ environmentId, controls, query }}
+            suggestedName={
+              controls.involvement === "reviewing" ? m(msg("PRs Requesting My Review")) : ""
+            }
+            onApply={(view) => {
+              void listControls.applyView(view);
+              setQuery(view.query.trim());
+            }}
+          />
+        }
+      />
+    </>
   );
 
   // Show cached entries immediately even before an environment finishes reconnecting; only show
@@ -366,6 +438,11 @@ export function PullRequestsScreen() {
   );
 
   const [rows] = useState(() => createListDataSource<Rows>({ isContentEqualByType: rowContent }));
+  const [deferRows] = useState(() =>
+    createDeferredListUpdate(waitForScrollIdle, (items: Array<ListItem<Rows>>) =>
+      rows.replaceData(items),
+    ),
+  );
 
   // The native List owns its rows outside React; skip no-op snapshots and defer while scrolling.
   useEffect(() => {
@@ -406,15 +483,7 @@ export function PullRequestsScreen() {
       rows.itemCount !== next.length ||
       next.some((item, index) => !sameListItem(rows.getItem(index), item));
     if (!changed) return;
-    if (rows.itemCount > 0 && isListScrolling()) {
-      let cancelled = false;
-      void waitForScrollIdle().then(() => {
-        if (!cancelled) rows.replaceData(next);
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
+    if (rows.itemCount > 0 && isListScrolling()) return deferRows(next);
     rows.replaceData(next);
   }, [
     emptyMessage,
@@ -423,6 +492,7 @@ export function PullRequestsScreen() {
     list.loadMoreError,
     list.loadingMore,
     notices,
+    deferRows,
     rows,
     selectedPrKey,
   ]);
@@ -465,13 +535,6 @@ export function PullRequestsScreen() {
           <NavigationBar
             title={forgeTitle}
             railCompose
-            search={{
-              debounceMs: 180,
-              placeholder: m(msg`Search, or ${{ example: "author:me label:bug" }}`),
-              onChange: (text) => {
-                setQuery(text.trim());
-              },
-            }}
             {...(Platform.OS === "android"
               ? { filters: { items: filters.more, onSelect: filters.select } }
               : {})}

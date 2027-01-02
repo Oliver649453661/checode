@@ -51,7 +51,10 @@ import * as Stream from "effect/Stream";
 import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
 import * as AssetSigner from "./AssetSigner.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
-import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../attachmentStore.ts";
+import {
+  parseAttachmentFileExtension,
+  resolveAttachmentPathByIdAsync,
+} from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { findThemeBackground } from "../environmentTheme.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -761,10 +764,13 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
     }
     case "attachment": {
       const config = yield* ServerConfig.ServerConfig;
-      const attachmentPath = resolveAttachmentPathById({
-        attachmentsDir: config.attachmentsDir,
-        attachmentId: input.resource.attachmentId,
-      });
+      const { attachmentId } = input.resource;
+      const attachmentPath = yield* Effect.promise(() =>
+        resolveAttachmentPathByIdAsync({
+          attachmentsDir: config.attachmentsDir,
+          attachmentId,
+        }),
+      );
       if (!attachmentPath) {
         return yield* new AssetAttachmentNotFoundError({
           resource: input.resource,
@@ -1046,10 +1052,12 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   if (claims.kind === "attachment") {
     const config = yield* ServerConfig.ServerConfig;
-    const attachmentPath = resolveAttachmentPathById({
-      attachmentsDir: config.attachmentsDir,
-      attachmentId: claims.attachmentId,
-    });
+    const attachmentPath = yield* Effect.promise(() =>
+      resolveAttachmentPathByIdAsync({
+        attachmentsDir: config.attachmentsDir,
+        attachmentId: claims.attachmentId,
+      }),
+    );
     if (!attachmentPath) return null;
     const fileSystem = yield* FileSystem.FileSystem;
     const info = yield* ProjectFaviconResolver.optionOnNotFound(
@@ -1130,7 +1138,10 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     const themesDir = yield* fileSystem
       .realPath(config.environmentThemesDir)
       .pipe(Effect.orElseSucceed(() => null));
-    const background = themesDir === null ? null : findThemeBackground(themesDir, claims.themeId);
+    const background =
+      themesDir === null
+        ? null
+        : yield* Effect.promise(() => findThemeBackground(themesDir, claims.themeId));
     if (background === null) return null;
     const file = yield* openMediaFile(background.path).pipe(
       Effect.tapError((cause) =>

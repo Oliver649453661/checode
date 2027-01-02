@@ -56,11 +56,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isConnectedWithConfig(
-  environment: Pick<ScopedSettingsEnvironment, "connection" | "serverConfig">,
-) {
-  return environment.connection.phase === "connected" && environment.serverConfig !== null;
-}
+import { isConnectedWithConfig } from "~/state/environmentConnection";
 
 /**
  * A server save shown before its environment pushes the new settings back. It applies while in

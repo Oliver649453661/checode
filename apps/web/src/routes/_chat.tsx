@@ -1,5 +1,5 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
@@ -8,12 +8,15 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
+import { preloadChunk, trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
+import { lazyPanel } from "../lib/lazyPanel";
 
 const loadThreadRouteView = () =>
   import("../components/ThreadRouteView").then((module) => ({
     default: module.ThreadRouteView,
   }));
-const LazyThreadRouteView = lazy(loadThreadRouteView);
+const threadPlaceholder = <SidebarInset className="h-dvh" />;
+const LazyThreadRouteView = lazyPanel(loadThreadRouteView, threadPlaceholder);
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
@@ -24,11 +27,11 @@ function ChatRouteLayout() {
         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
       ) : null}
       {shownTarget ? (
-        <Suspense fallback={<SidebarInset className="h-dvh" />}>
+        <Suspense fallback={threadPlaceholder}>
           <LazyThreadRouteView target={shownTarget} background={modalOpen} />
         </Suspense>
       ) : modalOpen ? (
-        <SidebarInset className="h-dvh" />
+        threadPlaceholder
       ) : (
         <Outlet />
       )}
@@ -39,7 +42,7 @@ function ChatRouteLayout() {
 }
 
 export const Route = createFileRoute("/_chat")({
-  beforeLoad: async ({ context, location, params }) => {
+  beforeLoad: async ({ context, location, params, preload }) => {
     if (
       context.authGateState.status !== "authenticated" &&
       context.authGateState.status !== "hosted-static"
@@ -47,7 +50,9 @@ export const Route = createFileRoute("/_chat")({
       throw redirect({ to: "/pair", replace: true });
     }
     if (resolveThreadRouteTarget(params) !== null) {
-      void loadThreadRouteView();
+      // Warm the module without mounting the editor in the sidebar's first render.
+      if (preload) preloadChunk(loadThreadRouteView);
+      else void trackRequiredChunkLoad(loadThreadRouteView).catch(() => undefined);
     }
     return { appModalPage: isAppModalPage(location.pathname) };
   },

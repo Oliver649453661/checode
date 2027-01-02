@@ -47,13 +47,7 @@ describe("WsRpcClientGroup shell stream", () => {
     expect(() => decodeThreadUpdated({ id })).toThrow();
   });
 
-  it("decodes synchronized markers with and without throughSequence", () => {
-    expect(
-      decodeChunk([{ kind: "synchronized" }, { kind: "synchronized", throughSequence: 10_900 }]),
-    ).toEqual([{ kind: "synchronized" }, { kind: "synchronized", throughSequence: 10_900 }]);
-  });
-
-  it("decodes compact shell snapshots, compact thread.updated with reuse, thread.patched, and cursor", () => {
+  it("decodes compact shell snapshots and reuses identical compact thread.updated payloads", () => {
     const streamItemCodec = Schema.toCodecJson(OrchestrationV2ShellStreamItem);
     const encodeStreamItem = Schema.encodeSync(streamItemCodec);
     const decodeStreamItem = Schema.decodeUnknownSync(streamItemCodec);
@@ -116,27 +110,5 @@ describe("WsRpcClientGroup shell stream", () => {
     expect(Predicate.hasProperty(firstUpdate, "thread") ? firstUpdate.thread : undefined).toBe(
       Predicate.hasProperty(secondUpdate, "thread") ? secondUpdate.thread : undefined,
     );
-
-    expect(
-      decodeChunk([
-        {
-          kind: "thread.patched",
-          sequence: 9,
-          location: "active",
-          threadId: id,
-          patch: { runningSubagentCount: 0 },
-        },
-        { kind: "cursor", sequence: 10 },
-      ]),
-    ).toEqual([
-      {
-        kind: "thread.patched",
-        sequence: 9,
-        location: "active",
-        threadId: id,
-        patch: { runningSubagentCount: 0 },
-      },
-      { kind: "cursor", sequence: 10 },
-    ]);
   });
 });

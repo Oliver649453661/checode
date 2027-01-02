@@ -1,13 +1,11 @@
 import { EnvironmentId } from "@cheche/contracts";
-import {
-  type RelayClientDeviceRecord,
-  type RelayClientEnvironmentRecord,
-} from "@cheche/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as TestClock from "effect/testing/TestClock";
+import * as Layer from "effect/Layer";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { AtomRegistry } from "effect/reactivity";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 
 import * as ManagedRelay from "./managedRelay.ts";
@@ -20,69 +18,37 @@ import {
 } from "./managedRelayState.ts";
 
 let registry = AtomRegistry.make();
-
-const environment = {
-  environmentId: EnvironmentId.make("environment-1"),
-  label: "Main environment",
-  endpoint: {
-    httpBaseUrl: "https://environment.example.test",
-    wsBaseUrl: "wss://environment.example.test",
-    providerKind: "cloudflare_tunnel",
-  },
-  linkedAt: "2026-06-01T00:00:00.000Z",
-} satisfies RelayClientEnvironmentRecord;
-
-const device = {
-  deviceId: "device-1",
-  label: "Julius iPhone",
-  platform: "ios",
-  iosMajorVersion: 18,
-  appVersion: null,
-  notifications: {
-    enabled: true,
-    notifyOnApproval: true,
-    notifyOnInput: true,
-    notifyOnCompletion: true,
-    notifyOnFailure: true,
-  },
-  liveActivities: {
-    enabled: true,
-  },
-  updatedAt: "2026-06-01T00:00:00.000Z",
-} satisfies RelayClientDeviceRecord;
+const environmentId = EnvironmentId.make("environment-1");
 
 function resetRegistry() {
   registry.dispose();
   registry = AtomRegistry.make();
 }
 
-function createClient(overrides?: Partial<ManagedRelay.ManagedRelayClient["Service"]>) {
-  return ManagedRelay.ManagedRelayClient.of({
+function relayLayer(onRequest: (url: string) => void) {
+  return ManagedRelay.layer({
     relayUrl: "https://relay.example.test",
-    listEnvironments: () => Effect.succeed([environment]),
-    listDevices: () => Effect.succeed([device]),
-    createEnvironmentLinkChallenge: () => Effect.die("unused"),
-    linkEnvironment: () => Effect.die("unused"),
-    unlinkEnvironment: () => Effect.die("unused"),
-    getTunnelQuota: () => Effect.die("unused"),
-    listHostRequests: () => Effect.die("unused"),
-    approveHostRequest: () => Effect.die("unused"),
-    rejectHostRequest: () => Effect.die("unused"),
-    getEnvironmentStatus: () =>
-      Effect.succeed({
-        environmentId: environment.environmentId,
-        endpoint: environment.endpoint,
-        status: "online",
-        checkedAt: "2026-06-01T00:00:00.000Z",
-      }),
-    connectEnvironment: () => Effect.die("unused"),
-    registerDevice: () => Effect.die("unused"),
-    unregisterDevice: () => Effect.die("unused"),
-    registerLiveActivity: () => Effect.die("unused"),
-    getAgentActivitySnapshot: () => Effect.die("unused"),
-    resetTokenCache: Effect.void,
-    ...overrides,
-  });
+    clientId: "che-mobile",
+  }).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            onRequest(request.url);
+            return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ ok: true })));
+          }),
+        ),
+        Layer.succeed(
+          ManagedRelay.ManagedRelayDpopSigner,
+          ManagedRelay.ManagedRelayDpopSigner.of({
+            thumbprint: Effect.succeed("client-thumbprint"),
+            createProof: (input) => Effect.succeed(`proof:${input.url}`),
+          }),
+        ),
+      ),
+    ),
+  );
 }
 
 function setSession() {
@@ -103,19 +69,16 @@ describe("createManagedRelayQueryManager", () => {
 
   it.effect("rejects deregistration after the account changes", () =>
     Effect.gen(function* () {
-      const unlinkEnvironment = vi.fn(() => Effect.succeed({ ok: true }));
+      const requested: string[] = [];
       setSession();
 
       const error = yield* deregisterManagedRelayEnvironment(registry, {
         accountId: "previous-account",
-        environmentId: environment.environmentId,
-      }).pipe(
-        Effect.provideService(ManagedRelay.ManagedRelayClient, createClient({ unlinkEnvironment })),
-        Effect.flip,
-      );
+        environmentId,
+      }).pipe(Effect.provide(relayLayer((url) => requested.push(url))), Effect.flip);
 
       expect(error).toBeInstanceOf(ManagedRelaySessionError);
-      expect(unlinkEnvironment).not.toHaveBeenCalled();
+      expect(requested).toEqual([]);
     }),
   );
 

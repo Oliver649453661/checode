@@ -14,6 +14,7 @@ import {
   resolvePullRequestAnchorRange,
 } from "@cheche/shared/pullRequestAnchor";
 import { sourceControlClients } from "@cheche/client-runtime/source-control-clients";
+import { textDirection } from "~/textDirection";
 import type {
   CodeViewItem,
   DiffLineAnnotation,
@@ -54,8 +55,7 @@ import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-reac
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 import {
-  createContext,
-  use,
+  memo,
   useContext,
   useEffect,
   useEffectEvent,
@@ -169,9 +169,22 @@ import { TooltipPath } from "../ui/tooltip";
 interface ReviewAnnotationGroup {
   readonly threads: ReadonlyArray<PullRequestReviewThread>;
   readonly pending: ReadonlyArray<PendingReviewComment>;
-  readonly draft: boolean;
+  readonly draft: DraftAnchor | null;
   readonly image?: { readonly url: string; readonly path: string };
   readonly withheld?: { readonly path: string; readonly status: WithheldFileStatus };
+}
+
+/** Carries what a file's header shows, so a review action leaves the other files' items alone. */
+interface ReviewDiffItem extends CodeViewDiffItem<ReviewAnnotationGroup> {
+  readonly viewed: boolean;
+  readonly stale: boolean;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly annotationsVersion: number;
+}
+
+function isReviewDiffItem(item: CodeViewItem<ReviewAnnotationGroup>): item is ReviewDiffItem {
+  return item.type === "diff" && "viewed" in item;
 }
 
 type WithheldFileStatus = "idle" | "loading" | "error" | "empty";
@@ -207,6 +220,7 @@ interface DiffSlice {
   readonly truncated: boolean;
   readonly nextCursor: string | null;
   readonly omittedFileStats: ReadonlyArray<PullRequestOmittedFileStat>;
+  readonly headRevision: string | null;
 }
 
 // Show host counts outside the shadow root; hunk totals are zero when hosts withhold hunks.
@@ -309,30 +323,62 @@ function reviewThreadsByPath(threads: ReadonlyArray<PullRequestReviewThread>) {
   return byPath;
 }
 
-interface FileViewedToggleState {
-  readonly enabled: boolean;
-  readonly isViewed: (path: string) => boolean;
-  readonly isStale: (path: string) => boolean;
-  readonly setFileViewed: (fileKey: string, viewed: boolean, extendRange: boolean) => void;
-}
-
-// Context updates viewed toggles without invalidating memoized header portals.
-const FileViewedToggleContext = createContext<FileViewedToggleState | null>(null);
-
-function FileViewedToggle({
+// A changed slot renderer, such as for new conversations, runs every mounted file's slots again;
+// memo keeps a header from rendering while its own props are unchanged.
+const FileCollapseToggle = memo(function FileCollapseToggle({
   fileKey,
-  path,
-  stat,
+  collapsed,
+  onToggle,
 }: {
   readonly fileKey: string;
-  readonly path: string;
-  readonly stat: ReactNode;
+  readonly collapsed: boolean;
+  readonly onToggle: (fileKey: string) => void;
 }) {
   const gt = useGT();
-  const viewedFiles = use(FileViewedToggleContext);
-  if (viewedFiles === null || !viewedFiles.enabled) return stat;
-  const viewed = viewedFiles.isViewed(path);
-  const stale = viewedFiles.isStale(path);
+  return (
+    <Button
+      size="icon-micro"
+      variant="ghost-muted"
+      data-diff-file-key={fileKey}
+      aria-expanded={!collapsed}
+      aria-label={collapsed ? gt`Expand diff` : gt`Collapse diff`}
+      className="mr-1"
+      onClick={(event) => {
+        event.stopPropagation();
+        onToggle(fileKey);
+      }}
+    >
+      {collapsed ? <ChevronRightIcon className="size-4" /> : <ChevronDownIcon className="size-4" />}
+    </Button>
+  );
+});
+
+const FileHeaderMetadata = memo(function FileHeaderMetadata({
+  fileKey,
+  enabled,
+  viewed,
+  stale,
+  additions,
+  deletions,
+  onViewedChange,
+}: {
+  readonly fileKey: string;
+  readonly enabled: boolean;
+  readonly viewed: boolean;
+  readonly stale: boolean;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly onViewedChange: (fileKey: string, viewed: boolean, extendRange: boolean) => void;
+}) {
+  const gt = useGT();
+  const stat = (
+    <PullRequestDiffStat
+      additions={additions}
+      deletions={deletions}
+      className="font-mono text-2xs"
+    />
+  );
+  if (!enabled) return stat;
   return (
     <span className="flex items-center gap-3">
       {stat}
@@ -349,7 +395,7 @@ function FileViewedToggle({
           }
           checked={viewed}
           onCheckedChange={(next, details) =>
-            viewedFiles.setFileViewed(
+            onViewedChange(
               fileKey,
               next === true,
               "shiftKey" in details.event && details.event.shiftKey === true,
@@ -376,14 +422,14 @@ function FileViewedToggle({
       </label>
     </span>
   );
-}
+});
 
 interface MutableAnnotationGroup {
   readonly side: PullRequestDiffSide;
   readonly line: number;
   readonly threads: PullRequestReviewThread[];
   readonly pending: PendingReviewComment[];
-  draft: boolean;
+  draft: DraftAnchor | null;
 }
 
 interface DraftAnchor {
@@ -450,8 +496,434 @@ function newestCommitsFirst({ commits, provider }: PullRequestDetailView) {
   );
 }
 
+const MAX_FOLDS_BY_SCOPE_KEY = 200;
 // Session-only: switching threads unmounts the panel, and the Code tab comes back as it was left.
 const foldsByScopeKey = new Map<string, PullRequestDiffFolds>();
+
+function writeFoldsByScopeKey(scopeKey: string, folds: PullRequestDiffFolds): void {
+  foldsByScopeKey.delete(scopeKey);
+  foldsByScopeKey.set(scopeKey, folds);
+  while (foldsByScopeKey.size > MAX_FOLDS_BY_SCOPE_KEY) {
+    const oldest = foldsByScopeKey.keys().next().value;
+    if (oldest === undefined) break;
+    foldsByScopeKey.delete(oldest);
+  }
+}
+
+function createReviewDiffItemCache() {
+  let previousById = new Map<string, ReviewDiffItem>();
+  let previousItems: ReviewDiffItem[] = [];
+  return {
+    reconcile(nextItems: ReviewDiffItem[]): ReviewDiffItem[] {
+      let same = nextItems.length === previousItems.length;
+      const reused: ReviewDiffItem[] = new Array(nextItems.length);
+      const nextById = new Map<string, ReviewDiffItem>();
+      for (let index = 0; index < nextItems.length; index += 1) {
+        const candidate = nextItems[index]!;
+        const previous = previousById.get(candidate.id);
+        const item =
+          previous !== undefined &&
+          previous.version === candidate.version &&
+          previous.fileDiff === candidate.fileDiff &&
+          previous.annotationsVersion === candidate.annotationsVersion &&
+          previous.collapsed === candidate.collapsed &&
+          previous.viewed === candidate.viewed &&
+          previous.stale === candidate.stale &&
+          previous.additions === candidate.additions &&
+          previous.deletions === candidate.deletions
+            ? previous
+            : candidate;
+        reused[index] = item;
+        nextById.set(item.id, item);
+        if (same && previousItems[index] !== item) same = false;
+      }
+      previousById = nextById;
+      if (same) return previousItems;
+      previousItems = reused;
+      return reused;
+    },
+  };
+}
+
+function usePullRequestDiffItems(input: {
+  readonly annotatedFiles: ReadonlyArray<{
+    readonly fileKey: string;
+    readonly foldKey: string;
+    readonly path: string;
+    readonly fileDiff: FileDiffMetadata;
+    readonly annotations: ReviewAnnotation[];
+    readonly annotationsVersion: number;
+  }>;
+  readonly sourceFileStats: ReadonlyMap<string, { additions: number; deletions: number }>;
+  readonly omittedFileStats: ReadonlyMap<string, { additions: number; deletions: number }>;
+  readonly folds: PullRequestDiffFolds;
+  readonly diffFilesCollapsed: boolean;
+  readonly filesViewedEnabled: boolean;
+  readonly isFileViewed: (path: string) => boolean;
+  readonly isFileViewedStale: (path: string) => boolean;
+}) {
+  const {
+    annotatedFiles,
+    sourceFileStats,
+    omittedFileStats,
+    folds,
+    diffFilesCollapsed,
+    filesViewedEnabled,
+    isFileViewed,
+    isFileViewedStale,
+  } = input;
+  const [itemCache] = useState(createReviewDiffItemCache);
+  const rawItems: ReviewDiffItem[] = annotatedFiles.map(
+    ({ fileKey, foldKey, path, fileDiff, annotations, annotationsVersion }) => {
+      const baseGroup = isTestChangedFile(path) ? folds.test : folds.source;
+      const group =
+        baseGroup.override === null && diffFilesCollapsed
+          ? { ...baseGroup, override: "folded" as const }
+          : baseGroup;
+      const viewed = isFileViewed(path);
+      const stale = isFileViewedStale(path);
+      const collapsed = isFileDiffCollapsed(
+        foldKey,
+        group.override,
+        group.choices,
+        filesViewedEnabled && viewed && !stale,
+      );
+      let { additions, deletions } = sourceFileStats.get(fileKey) ?? getDiffLineStat([fileDiff]);
+      if (additions === 0 && deletions === 0) {
+        const withheld = omittedFileStats.get(path);
+        if (withheld) ({ additions, deletions } = withheld);
+      }
+      const viewedMark = filesViewedEnabled ? `e${viewed ? "v" : ""}${stale ? "s" : ""}` : "";
+      return {
+        id: fileKey,
+        type: "diff" as const,
+        fileDiff,
+        annotations,
+        annotationsVersion,
+        collapsed,
+        viewed,
+        stale,
+        additions,
+        deletions,
+        version: fnv1a32(
+          `${collapsed ? "1" : "0"}:${viewedMark}:${additions}:${deletions}:${annotationsVersion}`,
+        ),
+      };
+    },
+  );
+  const items = itemCache.reconcile(rawItems);
+  const fileKeys = items.map((item) => item.id);
+  const collapsedFileKeys = new Set(
+    items.filter((item) => item.collapsed === true).map((item) => item.id),
+  );
+  const allFilesCollapsed = areAllDiffFilesCollapsed(fileKeys, collapsedFileKeys);
+  return { items, fileKeys, allFilesCollapsed };
+}
+
+function usePullRequestCodeDiffModel(input: {
+  readonly scopeKey: string;
+  readonly loadedSlices: ReadonlyArray<DiffSlice>;
+  readonly ignoreWhitespace: boolean;
+  readonly withheldQueryKey: string;
+  readonly withheldPaths: ReadonlyArray<string>;
+  readonly revealUrl: string | undefined;
+  readonly revealRequestPath: string | null;
+  readonly hideTestFiles: boolean;
+  readonly draft: DraftAnchor | null;
+  readonly detail: PullRequestDetailView;
+  readonly commit: string | null;
+  readonly diffLayout: "split" | "stacked";
+  readonly pendingComments: ReadonlyArray<PendingReviewComment>;
+}) {
+  const {
+    scopeKey,
+    loadedSlices,
+    ignoreWhitespace,
+    withheldQueryKey,
+    withheldPaths,
+    revealUrl,
+    revealRequestPath,
+    hideTestFiles,
+    draft,
+    detail,
+    commit,
+    diffLayout,
+    pendingComments,
+  } = input;
+
+  const withheldResults = useAtomValue(withheldFileDiffsAtom(withheldQueryKey));
+  // The linked file stays shown past the test-file filter after the link settles.
+  const [revealedLink, setRevealedLink] = useState<{
+    readonly scope: string;
+    readonly path: string;
+  } | null>(null);
+
+  const {
+    parsedSlices,
+    loadedFiles: pagedFiles,
+    sourceFileStats,
+  } = diffModel(loadedSlices, `pull-request:${scopeKey}:${ignoreWhitespace}`, ignoreWhitespace);
+  // A refetch keeps showing the last patch, whose lines may not exist at the new head.
+  const withheldRefetching = withheldResults.some((result) => result.waiting);
+  const withheldStatuses = new Map<string, WithheldFileStatus>();
+  const withheldFiles = new Map<string, (typeof pagedFiles)[number]>();
+  const cutFiles = new Set<unknown>();
+  withheldPaths.forEach((path, index) => {
+    const result = withheldResults[index];
+    if (result === undefined) return;
+    // A failed refresh still carries the earlier patch; show the failure instead of stale code.
+    const data = result._tag === "Failure" ? null : AsyncResult.getOrElse(result, () => null);
+    if (data === null) {
+      withheldStatuses.set(path, result._tag === "Failure" ? "error" : "loading");
+      return;
+    }
+    const parsed = parseSlice(
+      {
+        source: data,
+        cursor: null,
+        patch: data.patch,
+        truncated: false,
+        nextCursor: null,
+        omittedFileStats: [],
+        headRevision: null,
+      },
+      `pull-request:${scopeKey}:withheld:${path}`,
+      // Cut lines can match up to the cut and differ after it; hiding them would drop changes.
+      false,
+    );
+    const file = parsed?.kind === "files" ? parsed.files[0] : undefined;
+    if (file !== undefined && file.hunks.length > 0) {
+      withheldFiles.set(path, file);
+      if (hasCutLines(data.patch)) cutFiles.add(file);
+    } else withheldStatuses.set(path, "empty");
+  });
+
+  const loadedFiles =
+    withheldFiles.size === 0
+      ? pagedFiles
+      : // A refreshed page may carry the file's patch itself now.
+        pagedFiles.map((file) =>
+          file.hunks.length === 0 ? (withheldFiles.get(resolveFileDiffPath(file)) ?? file) : file,
+        );
+  const linkAnchor = parsePullRequestAnchor(revealUrl);
+  const linkFile =
+    linkAnchor?.kind === "diff"
+      ? loadedFiles.find((file) =>
+          pullRequestDiffPathMatches(linkAnchor.digest, resolveFileDiffPath(file)),
+        )
+      : undefined;
+  const pendingLinkPath = linkFile ? resolveFileDiffPath(linkFile) : null;
+  const linkPath = pendingLinkPath ?? (revealedLink?.scope === scopeKey ? revealedLink.path : null);
+  const testFileCount = loadedFiles.filter((file) =>
+    isTestChangedFile(resolveFileDiffPath(file)),
+  ).length;
+  // A requested file stays visible so a jump to a hidden test still lands.
+  const files = hideTestFiles
+    ? loadedFiles.filter((file) => {
+        const path = resolveFileDiffPath(file);
+        return path === revealRequestPath || path === linkPath || !isTestChangedFile(path);
+      })
+    : loadedFiles;
+  const hiddenTestFileCount = loadedFiles.length - files.length;
+  const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
+  const draftFile =
+    draft === null
+      ? undefined
+      : loadedFiles.find((file) => buildFileDiffIdentityKey(file) === draft.identityKey);
+  const draftFileKey =
+    draftFile !== undefined && buildFileDiffContentVersion(draftFile) === draft?.fileVersion
+      ? buildFileDiffRenderKey(draftFile)
+      : null;
+
+  const filePaths = files.map((file) => resolveFileDiffPath(file));
+  const omittedFileStats = new Map(
+    loadedSlices.flatMap((slice) =>
+      slice.omittedFileStats.map((file) => [file.path, file] as const),
+    ),
+  );
+  const fileTreeEntries = diffFileTreeEntries(files);
+  const threadsByPath = reviewThreadsByPath(detail.reviewThreads);
+  // File membership does not guarantee a rendered hunk for the thread.
+  const placedThreadIds = (() => {
+    const placed = new Set<string>();
+    // Commit diffs use different line coordinates; list conversations separately.
+    if (commit !== null) return placed;
+    for (const file of files) {
+      for (const thread of threadsByPath.get(resolveFileDiffPath(file)) ?? []) {
+        if (thread.line !== null && isLineInFileDiff(file, thread.side, thread.line)) {
+          placed.add(thread.id);
+        }
+      }
+    }
+    return placed;
+  })();
+
+  const imageRevision = commit ?? detail.headSha;
+  const rawFileUrl = sourceControlClients.find(detail.provider)?.rawFileUrl;
+  const repositoryUrl = sourceControlClients.parseChangeRequestUrl(detail.url)?.link.repositoryUrl;
+  // Hosts send no patch for an image, so its expanded row shows the file at this revision.
+  const imagePreviewUrl = (fileDiff: FileDiffMetadata, path: string) =>
+    fileDiff.hunks.length === 0 &&
+    fileDiff.type !== "deleted" &&
+    isWorkspaceImagePreviewPath(path) &&
+    imageRevision !== undefined &&
+    rawFileUrl !== undefined &&
+    repositoryUrl !== undefined
+      ? rawFileUrl({ repositoryUrl, sha: imageRevision, path })
+      : null;
+
+  const annotatedFiles = files.map((fileDiff) => {
+    const fileKey = buildFileDiffRenderKey(fileDiff);
+    const path = resolveFileDiffPath(fileDiff);
+    const groups = new Map<string, MutableAnnotationGroup>();
+    // Stacked view draws a context row once, so its old side shares the new side's annotation.
+    const contextNewLines = fileDiff.additionLines.length === 0 ? null : new Map<number, number>();
+    const groupAt = (anchorSide: PullRequestDiffSide, anchorLine: number) => {
+      if (anchorSide === "left" && diffLayout !== "split" && contextNewLines?.size === 0) {
+        for (const row of fileDiffRows(fileDiff)) {
+          if (row.oldLine !== null && row.newLine !== null) {
+            contextNewLines.set(row.oldLine, row.newLine);
+          }
+        }
+      }
+      const contextLine = anchorSide === "left" ? contextNewLines?.get(anchorLine) : undefined;
+      const side = contextLine === undefined ? anchorSide : "right";
+      const line = contextLine ?? anchorLine;
+      const key = `${side}:${line}`;
+      const existing = groups.get(key);
+      if (existing) return existing;
+      const created: MutableAnnotationGroup = {
+        side,
+        line,
+        threads: [],
+        pending: [],
+        draft: null,
+      };
+      groups.set(key, created);
+      return created;
+    };
+
+    for (const thread of threadsByPath.get(path) ?? []) {
+      if (thread.line === null || !placedThreadIds.has(thread.id)) continue;
+      groupAt(thread.side, thread.line).threads.push(thread);
+    }
+    if (commit === null) {
+      for (const comment of pendingComments) {
+        if (comment.path !== path) continue;
+        const anchor = getReviewPositionAnchor(comment.position);
+        groupAt(anchor.side, anchor.line).pending.push(comment);
+      }
+    }
+    if (draft !== null && draftFileKey === fileKey) {
+      const anchor = getReviewPositionAnchor(draft.position);
+      groupAt(anchor.side, anchor.line).draft = draft;
+    }
+
+    const annotations: ReviewAnnotation[] = [...groups.values()].map((group) => ({
+      side: toViewerSide(group.side),
+      lineNumber: group.line,
+      metadata: { threads: group.threads, pending: group.pending, draft: group.draft },
+    }));
+    const imageUrl = imagePreviewUrl(fileDiff, path);
+    if (imageUrl !== null) {
+      annotations.push({
+        side: "additions",
+        lineNumber: 0,
+        metadata: { threads: [], pending: [], draft: null, image: { url: imageUrl, path } },
+      });
+    } else if (fileDiff.hunks.length === 0 && omittedFileStats.has(path)) {
+      annotations.push({
+        side: "additions",
+        lineNumber: 0,
+        metadata: {
+          threads: [],
+          pending: [],
+          draft: null,
+          withheld: { path, status: withheldStatuses.get(path) ?? "idle" },
+        },
+      });
+    }
+    return {
+      fileKey,
+      foldKey: buildFileDiffFoldKey(fileDiff),
+      path,
+      fileDiff,
+      annotations,
+      // The viewer redraws annotations only when their version changes.
+      annotationsVersion: fnv1a32(
+        annotations
+          .map(({ side, lineNumber, metadata }) => {
+            let draftKey = "";
+            if (metadata.draft !== null) {
+              const anchor = getReviewPositionAnchor(metadata.draft.position);
+              const start = metadata.draft.startPosition
+                ? getReviewPositionAnchor(metadata.draft.startPosition)
+                : null;
+              draftKey = `d:${metadata.draft.range.start}:${metadata.draft.range.end}:${metadata.draft.range.side ?? ""}:${metadata.draft.range.endSide ?? ""}:${anchor.side}:${anchor.line}:${start ? `${start.side}:${start.line}` : ""}`;
+            }
+            return `${side}:${lineNumber}:${metadata.image?.url ?? ""}:${metadata.withheld?.status ?? ""}:${draftKey}:${metadata.pending
+              .map((comment) => `${comment.id}:${comment.body}`)
+              .join(",")}:${metadata.threads
+              .map(
+                (thread) =>
+                  `${thread.id}:${thread.isResolved ? "r" : ""}:${
+                    thread.isOutdated ? "o" : ""
+                  }:${thread.comments
+                    .map(
+                      (comment) =>
+                        `${comment.id}:${comment.author?.login ?? ""}:${comment.createdAt}:${comment.body}:${(
+                          comment.reactions ?? []
+                        )
+                          .map((r) => `${r.content}:${r.count}:${r.viewerHasReacted ? "v" : ""}`)
+                          .join(",")}`,
+                    )
+                    .join(";")}`,
+              )
+              .join(",")}`;
+          })
+          .join("|"),
+      ),
+    };
+  });
+
+  const withheldFilesReadable = loadedSlices[0]?.source.withheldFilesReadable === true;
+  const withheldContent =
+    loadedSlices.some((slice) => slice.truncated) ||
+    parsedSlices.some((parsed) => parsed?.kind === "raw");
+  // Keep the sentinel until all pages load; returning raw slices early would stop pagination.
+  const rawSlices =
+    nextCursor === null
+      ? parsedSlices.flatMap((parsed) => (parsed?.kind === "raw" ? [parsed] : []))
+      : [];
+  const orderedCommits = newestCommitsFirst(detail);
+
+  return {
+    parsedSlices,
+    sourceFileStats,
+    omittedFileStats,
+    withheldRefetching,
+    withheldFiles,
+    cutFiles,
+    linkAnchor,
+    linkFile,
+    pendingLinkPath,
+    setRevealedLink,
+    testFileCount,
+    files,
+    hiddenTestFileCount,
+    nextCursor,
+    draftFile,
+    draftFileKey,
+    filePaths,
+    fileTreeEntries,
+    placedThreadIds,
+    annotatedFiles,
+    withheldFilesReadable,
+    withheldContent,
+    rawSlices,
+    orderedCommits,
+  };
+}
 
 function PullRequestCodeTab({
   scrollerRef,
@@ -549,7 +1021,7 @@ function PullRequestCodeTab({
   const setFolds = (update: (current: PullRequestDiffFolds) => PullRequestDiffFolds) =>
     setFoldsState((current) => {
       const next = update(current);
-      foldsByScopeKey.set(scopeKey, next);
+      writeFoldsByScopeKey(scopeKey, next);
       return next;
     });
   const foldGroup = (path: string) => {
@@ -575,6 +1047,8 @@ function PullRequestCodeTab({
 
   const loadedSlices = sliceState.key === scopeKey ? sliceState.slices : NO_SLICES;
   const cursor = sliceState.key === scopeKey ? sliceState.cursor : null;
+  const headRevision = commit ?? detail.headSha ?? null;
+  const sliceHeadRevision = loadedSlices[0]?.headRevision ?? headRevision;
   const diffQuery = useEnvironmentQuery(
     pullRequestEnvironment.diff({
       environmentId,
@@ -582,6 +1056,9 @@ function PullRequestCodeTab({
         ...reference,
         ...(cursor === null ? {} : { cursor }),
         ...(commit === null ? {} : { commit }),
+        ...(cursor !== null && commit === null && sliceHeadRevision !== null
+          ? { cacheHeadSha: sliceHeadRevision }
+          : {}),
       },
     }),
     messages,
@@ -590,51 +1067,63 @@ function PullRequestCodeTab({
     readonly data: typeof diffQuery.data;
     readonly cursor: string | null;
     readonly scopeKey: string;
+    readonly headRevision: string | null;
   } | null>(null);
   const data = diffQuery.data;
   if (
     data !== null &&
     (appliedPage?.data !== data ||
       appliedPage.cursor !== cursor ||
-      appliedPage.scopeKey !== scopeKey)
+      appliedPage.scopeKey !== scopeKey ||
+      (cursor === null && appliedPage.headRevision !== headRevision))
   ) {
-    setAppliedPage({ data, cursor, scopeKey });
+    setAppliedPage({ data, cursor, scopeKey, headRevision });
     setSliceState((previous) => {
       const slices = previous.key === scopeKey ? previous.slices : NO_SLICES;
-      const next = {
+      const next: DiffSlice = {
         source: data,
         cursor,
         patch: data.patch,
         truncated: data.truncated,
         nextCursor: data.nextCursor,
         omittedFileStats: data.omittedFileStats ?? [],
+        headRevision,
       };
       const index = slices.findIndex((slice) => slice.cursor === cursor);
       if (index === -1) {
         return { key: scopeKey, cursor, slices: [...slices, next] };
       }
       const existing = slices[index];
-      if (
+      const sameContent =
         existing !== undefined &&
         existing.patch === next.patch &&
         existing.truncated === next.truncated &&
         existing.nextCursor === next.nextCursor &&
         existing.source.withheldFilesReadable === next.source.withheldFilesReadable &&
         existing.omittedFileStats.length === next.omittedFileStats.length &&
-        existing.omittedFileStats.every((file, index) => {
-          const refreshed = next.omittedFileStats[index];
+        existing.omittedFileStats.every((file, fileIndex) => {
+          const refreshed = next.omittedFileStats[fileIndex];
           return (
             refreshed !== undefined &&
             refreshed.path === file.path &&
             refreshed.additions === file.additions &&
             refreshed.deletions === file.deletions
           );
-        })
-      ) {
+        });
+      const headChanged = existing !== undefined && existing.headRevision !== next.headRevision;
+      if (sameContent && !headChanged) {
         return previous;
       }
-      // Drop later slices when replacing a changed page; their cursors target the old diff.
-      return { key: scopeKey, cursor, slices: [...slices.slice(0, index), next] };
+      // Drop later slices when replacing a changed page or when the PR head moved; later slices may
+      // come from an older head even when page 0 matches.
+      return {
+        key: scopeKey,
+        cursor,
+        slices: [
+          ...slices.slice(0, index),
+          sameContent ? { ...existing, headRevision: next.headRevision } : next,
+        ],
+      };
     });
   }
   const refreshFirstDiffPage = useAtomRefresh(
@@ -643,7 +1132,6 @@ function PullRequestCodeTab({
       input: { ...reference, ...(commit === null ? {} : { commit }) },
     }),
   );
-  const reviewKey = referenceKey;
   const pendingComments = usePendingReviewComments(reference);
   const addComment = usePullRequestReviewStore((store) => store.addComment);
   const removeComment = usePullRequestReviewStore((store) => store.removeComment);
@@ -706,8 +1194,10 @@ function PullRequestCodeTab({
   useEffect(() => {
     if (appliedBackgroundRefreshToken.current === backgroundRefreshToken) return;
     appliedBackgroundRefreshToken.current = backgroundRefreshToken;
-    // Keeping slices mounted preserves scroll; the page merge invalidates changed pages.
+    // Keeping slices mounted preserves scroll; resetting appliedPage lets an unchanged page 0
+    // still re-check headRevision and invalidate stale later slices.
     setSliceState((previous) => ({ ...previous, cursor: null }));
+    setAppliedPage(null);
     refreshFirstDiffPage();
     refreshWithheldFiles();
     refreshFilesViewed();
@@ -734,48 +1224,65 @@ function PullRequestCodeTab({
   // Agent context is local, so it does not require host comment permission.
   const canSelectLines =
     commit === null && (review.inlineComment || onAddToAgentSelection !== undefined);
+  const loadWithheldFile = useStableCallback((path: string) => {
+    // The read is keyed without the head, so even a first load must not reuse an older one.
+    atomRegistry.refresh(withheldFileDiff(path));
+    if (withheldPaths.includes(path)) return;
+    setWithheldLoads({
+      scope: scopeKey,
+      paths: [...withheldPaths, path],
+      shownKeys: withheldLoads.scope === scopeKey ? withheldLoads.shownKeys : new Map(),
+    });
+  });
   const {
     parsedSlices,
-    loadedFiles: pagedFiles,
     sourceFileStats,
-  } = diffModel(loadedSlices, `pull-request:${scopeKey}:${ignoreWhitespace}`, ignoreWhitespace);
-  const withheldResults = useAtomValue(
-    withheldFileDiffsAtom(
-      JSON.stringify({ environmentId, input: withheldInput, paths: withheldPaths }),
-    ),
-  );
-  // A refetch keeps showing the last patch, whose lines may not exist at the new head.
-  const withheldRefetching = withheldResults.some((result) => result.waiting);
-  const withheldStatuses = new Map<string, WithheldFileStatus>();
-  const withheldFiles = new Map<string, (typeof pagedFiles)[number]>();
-  const cutFiles = new Set<unknown>();
-  withheldPaths.forEach((path, index) => {
-    const result = withheldResults[index];
-    if (result === undefined) return;
-    // A failed refresh still carries the earlier patch; show the failure instead of stale code.
-    const data = result._tag === "Failure" ? null : AsyncResult.getOrElse(result, () => null);
-    if (data === null) {
-      withheldStatuses.set(path, result._tag === "Failure" ? "error" : "loading");
-      return;
-    }
-    const parsed = parseSlice(
-      {
-        source: data,
-        cursor: null,
-        patch: data.patch,
-        truncated: false,
-        nextCursor: null,
-        omittedFileStats: [],
-      },
-      `pull-request:${scopeKey}:withheld:${path}`,
-      // Cut lines can match up to the cut and differ after it; hiding them would drop changes.
-      false,
-    );
-    const file = parsed?.kind === "files" ? parsed.files[0] : undefined;
-    if (file !== undefined && file.hunks.length > 0) {
-      withheldFiles.set(path, file);
-      if (hasCutLines(data.patch)) cutFiles.add(file);
-    } else withheldStatuses.set(path, "empty");
+    omittedFileStats,
+    withheldRefetching,
+    withheldFiles,
+    cutFiles,
+    linkAnchor,
+    linkFile,
+    pendingLinkPath,
+    setRevealedLink,
+    testFileCount,
+    files,
+    hiddenTestFileCount,
+    nextCursor,
+    draftFile,
+    draftFileKey,
+    filePaths,
+    fileTreeEntries,
+    placedThreadIds,
+    annotatedFiles,
+    withheldFilesReadable,
+    withheldContent,
+    rawSlices,
+    orderedCommits,
+  } = usePullRequestCodeDiffModel({
+    scopeKey,
+    loadedSlices,
+    ignoreWhitespace,
+    withheldQueryKey: JSON.stringify({ environmentId, input: withheldInput, paths: withheldPaths }),
+    withheldPaths,
+    revealUrl,
+    revealRequestPath: revealRequest?.path ?? null,
+    hideTestFiles,
+    draft,
+    detail,
+    commit,
+    diffLayout,
+    pendingComments,
+  });
+  const { items, fileKeys, allFilesCollapsed } = usePullRequestDiffItems({
+    annotatedFiles,
+    sourceFileStats,
+    omittedFileStats,
+    folds,
+    diffFilesCollapsed: settings.diffFilesCollapsed,
+    filesViewedEnabled,
+    isFileViewed,
+    isFileViewedStale,
   });
   // A withheld patch opens on first load and keeps its choice when its fold key changes.
   const rekeyed = [...withheldFiles].flatMap(([path, file]) => {
@@ -795,57 +1302,6 @@ function PullRequestCodeTab({
       });
     }
   }
-  const loadedFiles =
-    withheldFiles.size === 0
-      ? pagedFiles
-      : // A refreshed page may carry the file's patch itself now.
-        pagedFiles.map((file) =>
-          file.hunks.length === 0 ? (withheldFiles.get(resolveFileDiffPath(file)) ?? file) : file,
-        );
-  const loadWithheldFile = (path: string) => {
-    // The read is keyed without the head, so even a first load must not reuse an older one.
-    atomRegistry.refresh(withheldFileDiff(path));
-    if (withheldPaths.includes(path)) return;
-    setWithheldLoads({
-      scope: scopeKey,
-      paths: [...withheldPaths, path],
-      shownKeys: withheldLoads.scope === scopeKey ? withheldLoads.shownKeys : new Map(),
-    });
-  };
-  const linkAnchor = parsePullRequestAnchor(revealUrl);
-  const linkFile =
-    linkAnchor?.kind === "diff"
-      ? loadedFiles.find((file) =>
-          pullRequestDiffPathMatches(linkAnchor.digest, resolveFileDiffPath(file)),
-        )
-      : undefined;
-  const pendingLinkPath = linkFile ? resolveFileDiffPath(linkFile) : null;
-  // The linked file stays shown past the test-file filter after the link settles.
-  const [revealedLink, setRevealedLink] = useState<{
-    readonly scope: string;
-    readonly path: string;
-  } | null>(null);
-  const linkPath = pendingLinkPath ?? (revealedLink?.scope === scopeKey ? revealedLink.path : null);
-  const testFileCount = loadedFiles.filter((file) =>
-    isTestChangedFile(resolveFileDiffPath(file)),
-  ).length;
-  // A requested file stays visible so a jump to a hidden test still lands.
-  const files = hideTestFiles
-    ? loadedFiles.filter((file) => {
-        const path = resolveFileDiffPath(file);
-        return path === revealRequest?.path || path === linkPath || !isTestChangedFile(path);
-      })
-    : loadedFiles;
-  const hiddenTestFileCount = loadedFiles.length - files.length;
-  const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
-  const draftFile =
-    draft === null
-      ? undefined
-      : loadedFiles.find((file) => buildFileDiffIdentityKey(file) === draft.identityKey);
-  const draftFileKey =
-    draftFile !== undefined && buildFileDiffContentVersion(draftFile) === draft?.fileVersion
-      ? buildFileDiffRenderKey(draftFile)
-      : null;
   if (draft !== null && draftFileKey === null) {
     // Never attach the draft to lines of a changed file; one missing mid-refresh may come back.
     if (draftFile !== undefined || (loadedSlices.length > 0 && nextCursor === null)) {
@@ -853,159 +1309,6 @@ function PullRequestCodeTab({
       setSelectedLines(null);
     }
   }
-  const filePaths = files.map((file) => resolveFileDiffPath(file));
-  const omittedFileStats = new Map(
-    loadedSlices.flatMap((slice) =>
-      slice.omittedFileStats.map((file) => [file.path, file] as const),
-    ),
-  );
-  const fileTreeEntries = diffFileTreeEntries(files);
-  const threadsByPath = reviewThreadsByPath(detail.reviewThreads);
-  // File membership does not guarantee a rendered hunk for the thread.
-  const placedThreadIds = (() => {
-    const placed = new Set<string>();
-    // Commit diffs use different line coordinates; list conversations separately.
-    if (commit !== null) return placed;
-    for (const file of files) {
-      for (const thread of threadsByPath.get(resolveFileDiffPath(file)) ?? []) {
-        if (thread.line !== null && isLineInFileDiff(file, thread.side, thread.line)) {
-          placed.add(thread.id);
-        }
-      }
-    }
-    return placed;
-  })();
-
-  const imageRevision = commit ?? detail.headSha;
-  const rawFileUrl = sourceControlClients.find(detail.provider)?.rawFileUrl;
-  const repositoryUrl = sourceControlClients.parseChangeRequestUrl(detail.url)?.link.repositoryUrl;
-  // Hosts send no patch for an image, so its expanded row shows the file at this revision.
-  const imagePreviewUrl = (fileDiff: FileDiffMetadata, path: string) =>
-    fileDiff.hunks.length === 0 &&
-    fileDiff.type !== "deleted" &&
-    isWorkspaceImagePreviewPath(path) &&
-    imageRevision !== undefined &&
-    rawFileUrl !== undefined &&
-    repositoryUrl !== undefined
-      ? rawFileUrl({ repositoryUrl, sha: imageRevision, path })
-      : null;
-
-  const annotatedFiles = files.map((fileDiff) => {
-    const fileKey = buildFileDiffRenderKey(fileDiff);
-    const path = resolveFileDiffPath(fileDiff);
-    const groups = new Map<string, MutableAnnotationGroup>();
-    // Stacked view draws a context row once, so its old side shares the new side's annotation.
-    const contextNewLines = new Map<number, number>();
-    const groupAt = (anchorSide: PullRequestDiffSide, anchorLine: number) => {
-      if (anchorSide === "left" && diffLayout !== "split" && contextNewLines.size === 0) {
-        for (const row of fileDiffRows(fileDiff)) {
-          if (row.oldLine !== null && row.newLine !== null) {
-            contextNewLines.set(row.oldLine, row.newLine);
-          }
-        }
-      }
-      const contextLine = anchorSide === "left" ? contextNewLines.get(anchorLine) : undefined;
-      const side = contextLine === undefined ? anchorSide : "right";
-      const line = contextLine ?? anchorLine;
-      const key = `${side}:${line}`;
-      const existing = groups.get(key);
-      if (existing) return existing;
-      const created: MutableAnnotationGroup = {
-        side,
-        line,
-        threads: [],
-        pending: [],
-        draft: false,
-      };
-      groups.set(key, created);
-      return created;
-    };
-
-    for (const thread of threadsByPath.get(path) ?? []) {
-      if (thread.line === null || !placedThreadIds.has(thread.id)) continue;
-      groupAt(thread.side, thread.line).threads.push(thread);
-    }
-    if (commit === null) {
-      for (const comment of pendingComments) {
-        if (comment.path !== path) continue;
-        const anchor = getReviewPositionAnchor(comment.position);
-        groupAt(anchor.side, anchor.line).pending.push(comment);
-      }
-    }
-    if (draft !== null && draftFileKey === fileKey) {
-      const anchor = getReviewPositionAnchor(draft.position);
-      groupAt(anchor.side, anchor.line).draft = true;
-    }
-
-    const annotations: ReviewAnnotation[] = [...groups.values()].map((group) => ({
-      side: toViewerSide(group.side),
-      lineNumber: group.line,
-      metadata: { threads: group.threads, pending: group.pending, draft: group.draft },
-    }));
-    const imageUrl = imagePreviewUrl(fileDiff, path);
-    if (imageUrl !== null) {
-      annotations.push({
-        side: "additions",
-        lineNumber: 0,
-        metadata: { threads: [], pending: [], draft: false, image: { url: imageUrl, path } },
-      });
-    } else if (fileDiff.hunks.length === 0 && omittedFileStats.has(path)) {
-      annotations.push({
-        side: "additions",
-        lineNumber: 0,
-        metadata: {
-          threads: [],
-          pending: [],
-          draft: false,
-          withheld: { path, status: withheldStatuses.get(path) ?? "idle" },
-        },
-      });
-    }
-    return {
-      fileKey,
-      foldKey: buildFileDiffFoldKey(fileDiff),
-      path,
-      fileDiff,
-      annotations,
-      // The viewer redraws annotations only when their version changes.
-      annotationsVersion: fnv1a32(
-        annotations
-          .map(
-            ({ side, lineNumber, metadata }) =>
-              `${side}:${lineNumber}:${metadata.image?.url ?? ""}:${metadata.withheld?.status ?? ""}:${metadata.draft ? "d" : ""}:${metadata.pending
-                .map((comment) => `${comment.id}:${comment.body}`)
-                .join(",")}:${metadata.threads
-                .map(
-                  (thread) =>
-                    `${thread.id}:${thread.isResolved ? "r" : ""}:${
-                      thread.isOutdated ? "o" : ""
-                    }:${thread.comments
-                      .map(
-                        (comment) =>
-                          `${comment.id}:${comment.author?.login ?? ""}:${comment.createdAt}:${comment.body}:${(
-                            comment.reactions ?? []
-                          )
-                            .map((r) => `${r.content}:${r.count}:${r.viewerHasReacted ? "v" : ""}`)
-                            .join(",")}`,
-                      )
-                      .join(";")}`,
-                )
-                .join(",")}`,
-          )
-          .join("|"),
-      ),
-    };
-  });
-
-  const withheldFilesReadable = loadedSlices[0]?.source.withheldFilesReadable === true;
-  const withheldContent =
-    loadedSlices.some((slice) => slice.truncated) ||
-    parsedSlices.some((parsed) => parsed?.kind === "raw");
-  // Keep the sentinel until all pages load; returning raw slices early would stop pagination.
-  const rawSlices =
-    nextCursor === null
-      ? parsedSlices.flatMap((parsed) => (parsed?.kind === "raw" ? [parsed] : []))
-      : [];
   const rawSlicesView =
     files.length === 0 && rawSlices.length > 0 ? (
       <div className="space-y-4 px-4 py-5">
@@ -1031,33 +1334,6 @@ function PullRequestCodeTab({
 
   const foldsAsViewed = (path: string) =>
     filesViewedEnabled && isFileViewed(path) && !isFileViewedStale(path);
-  const items: CodeViewDiffItem<ReviewAnnotationGroup>[] = annotatedFiles.map(
-    ({ fileKey, foldKey, path, fileDiff, annotations, annotationsVersion }) => {
-      const group = foldGroup(path);
-      const collapsed = isFileDiffCollapsed(
-        foldKey,
-        group.override,
-        group.choices,
-        foldsAsViewed(path),
-      );
-      const viewedMark = filesViewedEnabled
-        ? `e${isFileViewed(path) ? "v" : ""}${isFileViewedStale(path) ? "s" : ""}`
-        : "";
-      return {
-        id: fileKey,
-        type: "diff" as const,
-        fileDiff,
-        annotations,
-        collapsed,
-        version: fnv1a32(`${collapsed ? "1" : "0"}:${viewedMark}:${annotationsVersion}`),
-      };
-    },
-  );
-  const fileKeys = items.map((item) => item.id);
-  const collapsedFileKeys = new Set(
-    items.filter((item) => item.collapsed === true).map((item) => item.id),
-  );
-  const allFilesCollapsed = areAllDiffFilesCollapsed(fileKeys, collapsedFileKeys);
 
   // Do not re-arm the visible sentinel after failure; it would retry indefinitely.
   const canLoadNextSlice =
@@ -1091,7 +1367,7 @@ function PullRequestCodeTab({
     );
   };
 
-  const toggleFile = (fileKey: string) => {
+  const toggleFile = useStableCallback((fileKey: string) => {
     const file = annotatedFiles.find((file) => file.fileKey === fileKey);
     if (file === undefined) return;
     const { path, foldKey } = file;
@@ -1100,30 +1376,26 @@ function PullRequestCodeTab({
     setFoldChoices(path, (current) =>
       withFileDiffFold(current, foldKey, !isFileDiffCollapsed(foldKey, override, current, viewed)),
     );
-  };
+  });
 
-  const setFileViewed = (fileKey: string, viewed: boolean, extendRange: boolean) => {
-    const range = getFileViewedRange(
-      annotatedFiles,
-      fileKey,
-      extendRange ? lastViewedFileKey : null,
-    );
-    setLastViewedFileKey(fileKey);
-    for (const file of range) {
-      // A commit's diff names that commit's version of the file, not the head's.
-      setViewed(file.path, viewed, commit === null ? file.fileDiff.newObjectId : undefined);
-    }
-    for (const file of range) {
-      const collapsed = foldGroup(file.path).override === null ? undefined : viewed;
-      setFoldChoices(file.path, (current) => withFileDiffFold(current, file.foldKey, collapsed));
-    }
-  };
-  const fileViewedToggle = {
-    enabled: filesViewedEnabled,
-    isViewed: isFileViewed,
-    isStale: isFileViewedStale,
-    setFileViewed,
-  };
+  const setFileViewed = useStableCallback(
+    (fileKey: string, viewed: boolean, extendRange: boolean) => {
+      const range = getFileViewedRange(
+        annotatedFiles,
+        fileKey,
+        extendRange ? lastViewedFileKey : null,
+      );
+      setLastViewedFileKey(fileKey);
+      for (const file of range) {
+        // A commit's diff names that commit's version of the file, not the head's.
+        setViewed(file.path, viewed, commit === null ? file.fileDiff.newObjectId : undefined);
+      }
+      for (const file of range) {
+        const collapsed = foldGroup(file.path).override === null ? undefined : viewed;
+        setFoldChoices(file.path, (current) => withFileDiffFold(current, file.foldKey, collapsed));
+      }
+    },
+  );
 
   const revealFile = (path: string, range?: SelectedLineRange) => {
     const item = items.find((candidate) => resolveFileDiffPath(candidate.fileDiff) === path);
@@ -1151,60 +1423,55 @@ function PullRequestCodeTab({
     );
   };
 
-  const orderedCommits = newestCommitsFirst(detail);
+  const beginComment = useStableCallback(
+    (range: SelectedLineRange | null, context: { item: CodeViewItem<ReviewAnnotationGroup> }) => {
+      if (!range || !canSelectLines || withheldRefetching) return;
+      const item = context.item;
+      if (item.type !== "diff") return;
+      const file = files.find((candidate) => buildFileDiffRenderKey(candidate) === item.id);
+      if (!file) return;
+      // On a host without ranged comments a range collapses to its last line: one that silently
+      // lost its first line there would be worse than one line.
+      const path = resolveFileDiffPath(file);
+      const previousPath = resolveFileDiffPreviousPath(file);
+      const sourceFile = parsedSlices
+        .flatMap((slice) => (slice?.kind === "files" ? slice.sourceFiles : []))
+        .find((candidate) => resolveFileDiffPath(candidate) === path);
+      const anchor =
+        (sourceFile && resolveDiffReviewAnchor(sourceFile, range, rangeComments)) ??
+        resolveDiffReviewAnchor(file, range, rangeComments);
+      if (anchor === null) return;
+      setDraft({
+        identityKey: buildFileDiffIdentityKey(file),
+        fileVersion: buildFileDiffContentVersion(file),
+        path,
+        oldPath: previousPath === path ? null : previousPath,
+        ...anchor,
+        range,
+      });
+    },
+  );
 
-  const beginComment = (
-    range: SelectedLineRange | null,
-    context: { item: CodeViewItem<ReviewAnnotationGroup> },
-  ) => {
-    if (!range || !canSelectLines || withheldRefetching) return;
-    const item = context.item;
-    if (item.type !== "diff") return;
-    const file = files.find((candidate) => buildFileDiffRenderKey(candidate) === item.id);
-    if (!file) return;
-    // On a host without ranged comments a range collapses to its last line: one that silently
-    // lost its first line there would be worse than one line.
-    const path = resolveFileDiffPath(file);
-    const previousPath = resolveFileDiffPreviousPath(file);
-    const sourceFile = parsedSlices
-      .flatMap((slice) => (slice?.kind === "files" ? slice.sourceFiles : []))
-      .find((candidate) => resolveFileDiffPath(candidate) === path);
-    const anchor =
-      (sourceFile && resolveDiffReviewAnchor(sourceFile, range, rangeComments)) ??
-      resolveDiffReviewAnchor(file, range, rangeComments);
-    if (anchor === null) return;
-    setDraft({
-      identityKey: buildFileDiffIdentityKey(file),
-      fileVersion: buildFileDiffContentVersion(file),
-      path,
-      oldPath: previousPath === path ? null : previousPath,
-      ...anchor,
-      range,
-    });
-  };
-
-  const finishSelection = (
-    anchor: DraftAnchor,
-    text: string,
-    onFinish: (comment: ReviewCommentContext) => void,
-  ) => {
-    const comment =
-      draftFile === undefined || draftFileKey === null
-        ? null
-        : buildDiffReviewComment({
-            id: `pull-request-selection:${diffReviewSelectionId(draftFileKey, anchor.range)}`,
-            sectionId: `pull-request:${detail.number}`,
-            // oxlint-disable-next-line checode/no-untranslated-copy -- context title sent to the agent
-            sectionTitle: `PR #${detail.number} review`,
-            filePath: anchor.path,
-            fileDiff: draftFile,
-            range: anchor.range,
-            text,
-          });
-    setDraft(null);
-    setSelectedLines(null);
-    if (comment !== null) onFinish(comment);
-  };
+  const finishSelection = useStableCallback(
+    (anchor: DraftAnchor, text: string, onFinish: (comment: ReviewCommentContext) => void) => {
+      const comment =
+        draftFile === undefined || draftFileKey === null
+          ? null
+          : buildDiffReviewComment({
+              id: `pull-request-selection:${diffReviewSelectionId(draftFileKey, anchor.range)}`,
+              sectionId: `pull-request:${detail.number}`,
+              // oxlint-disable-next-line checode/no-untranslated-copy -- context title sent to the agent
+              sectionTitle: `PR #${detail.number} review`,
+              filePath: anchor.path,
+              fileDiff: draftFile,
+              range: anchor.range,
+              text,
+            });
+      setDraft(null);
+      setSelectedLines(null);
+      if (comment !== null) onFinish(comment);
+    },
+  );
 
   // Stable props preserve viewer portals during selection, typing, and review updates.
   const renderCodeViewFooter = () =>
@@ -1228,86 +1495,49 @@ function PullRequestCodeTab({
       </div>
     );
 
-  const renderHeaderPrefix = (item: CodeViewItem<ReviewAnnotationGroup>) => {
-    const collapsed = item.collapsed === true;
-    return (
-      <Button
-        size="icon-micro"
-        variant="ghost-muted"
-        data-diff-file-key={item.id}
-        aria-expanded={!collapsed}
-        aria-label={collapsed ? gt`Expand diff` : gt`Collapse diff`}
-        className="mr-1"
-        onClick={(event) => {
-          event.stopPropagation();
-          toggleFile(item.id);
-        }}
-      >
-        {collapsed ? (
-          <ChevronRightIcon className="size-4" />
-        ) : (
-          <ChevronDownIcon className="size-4" />
-        )}
-      </Button>
-    );
-  };
+  const renderHeaderPrefix = (item: CodeViewItem<ReviewAnnotationGroup>) => (
+    <FileCollapseToggle
+      fileKey={item.id}
+      collapsed={item.collapsed === true}
+      onToggle={toggleFile}
+    />
+  );
 
   const renderHeaderMetadata = (item: CodeViewItem<ReviewAnnotationGroup>) => {
-    if (item.type !== "diff") return null;
-    let { additions, deletions } = sourceFileStats.get(item.id) ?? getDiffLineStat([item.fileDiff]);
-    const path = resolveFileDiffPath(item.fileDiff);
-    if (additions === 0 && deletions === 0) {
-      const withheld = omittedFileStats.get(path);
-      if (withheld) ({ additions, deletions } = withheld);
-    }
+    if (!isReviewDiffItem(item)) return null;
     return (
-      <FileViewedToggle
+      <FileHeaderMetadata
         fileKey={item.id}
-        path={path}
-        stat={
-          <PullRequestDiffStat
-            additions={additions}
-            deletions={deletions}
-            className="font-mono text-2xs"
-          />
-        }
+        enabled={filesViewedEnabled}
+        viewed={item.viewed}
+        stale={item.stale}
+        additions={item.additions}
+        deletions={item.deletions}
+        onViewedChange={setFileViewed}
       />
     );
   };
 
-  const diffViewOptions = {
-    diffStyle: diffLayout === "split" ? ("split" as const) : ("unified" as const),
-    lineDiffType: "none" as const,
-    overflow: wordWrap ? ("wrap" as const) : ("scroll" as const),
-    theme: diffThemeName,
-    preferredHighlighter: PREFERRED_HIGHLIGHTER,
-    themeType: resolvedTheme,
-    stickyHeaders: true,
-    // Full contents would not match the cut lines, and would bring back the lines just cut.
-    loadDiffFiles: (fileDiff: FileDiffMetadata) =>
-      cutFiles.has(fileDiff)
-        ? Promise.reject(
-            new Error(m(msg("Unchanged lines are unavailable in a file with cut lines."))),
-          )
-        : loadDiffFiles(fileDiff),
-    enableGutterUtility: canSelectLines && draft === null && !withheldRefetching,
-    enableLineSelection: canSelectLines && draft === null && !withheldRefetching,
-    onGutterUtilityClick: beginComment,
-    onLineSelectionEnd: beginComment,
-    onPostRender: (fileContainer: HTMLElement, instance: object) => {
-      codeViewScroll.flush();
-      codeViewReveal.flush();
-      // Containers are reused across files, so the flag is set or cleared on every render.
-      fileContainer.toggleAttribute(
-        "data-cut-lines",
-        "fileDiff" in instance && cutFiles.has(instance.fileDiff),
-      );
-      if (withheldFiles.size > 0) markCutLineNotes(fileContainer);
-    },
-    onItemCollapsedChange: (
-      _item: CodeViewItem<ReviewAnnotationGroup>,
-      nextItem: CodeViewItem<ReviewAnnotationGroup>,
-    ) => {
+  // Full contents would not match the cut lines, and would bring back the lines just cut.
+  const loadDiffFilesStable = useStableCallback((fileDiff: FileDiffMetadata) =>
+    cutFiles.has(fileDiff)
+      ? Promise.reject(
+          new Error(m(msg("Unchanged lines are unavailable in a file with cut lines."))),
+        )
+      : loadDiffFiles(fileDiff),
+  );
+  const onPostRenderStable = useStableCallback((fileContainer: HTMLElement, instance: object) => {
+    codeViewScroll.flush();
+    codeViewReveal.flush();
+    // Containers are reused across files, so the flag is set or cleared on every render.
+    fileContainer.toggleAttribute(
+      "data-cut-lines",
+      "fileDiff" in instance && cutFiles.has(instance.fileDiff),
+    );
+    if (withheldFiles.size > 0) markCutLineNotes(fileContainer);
+  });
+  const onItemCollapsedChangeStable = useStableCallback(
+    (_item: CodeViewItem<ReviewAnnotationGroup>, nextItem: CodeViewItem<ReviewAnnotationGroup>) => {
       if (nextItem.type !== "diff") return;
       setFoldChoices(resolveFileDiffPath(nextItem.fileDiff), (current) =>
         withFileDiffFold(
@@ -1317,23 +1547,40 @@ function PullRequestCodeTab({
         ),
       );
     },
+  );
+
+  // The viewer redraws every visible file when an option changes, so its callbacks stay stable.
+  const diffViewOptions = {
+    diffStyle: diffLayout === "split" ? ("split" as const) : ("unified" as const),
+    lineDiffType: "none" as const,
+    overflow: wordWrap ? ("wrap" as const) : ("scroll" as const),
+    theme: diffThemeName,
+    preferredHighlighter: PREFERRED_HIGHLIGHTER,
+    themeType: resolvedTheme,
+    stickyHeaders: true,
+    loadDiffFiles: loadDiffFilesStable,
+    enableGutterUtility: canSelectLines && draft === null && !withheldRefetching,
+    enableLineSelection: canSelectLines && draft === null && !withheldRefetching,
+    onGutterUtilityClick: beginComment,
+    onLineSelectionEnd: beginComment,
+    onPostRender: onPostRenderStable,
+    onItemCollapsedChange: onItemCollapsedChangeStable,
   };
 
-  const runThreadCommand = async (
-    label: string,
-    run: () => Promise<{ readonly _tag: string }>,
-  ): Promise<boolean> => {
-    if (threadPending) return false;
-    setThreadPending(true);
-    const result = await run();
-    setThreadPending(false);
-    if (result._tag === "Failure") {
-      toastManager.add({ type: "error", title: label });
-      return false;
-    }
-    onRefresh();
-    return true;
-  };
+  const runThreadCommand = useStableCallback(
+    async (label: string, run: () => Promise<{ readonly _tag: string }>): Promise<boolean> => {
+      if (threadPending) return false;
+      setThreadPending(true);
+      const result = await run();
+      setThreadPending(false);
+      if (result._tag === "Failure") {
+        toastManager.add({ type: "error", title: label });
+        return false;
+      }
+      onRefresh();
+      return true;
+    },
+  );
 
   const renderThreadCard = (thread: PullRequestReviewThread, hidden?: boolean) => (
     <ReviewThreadCard
@@ -1404,86 +1651,97 @@ function PullRequestCodeTab({
     />
   );
 
-  const renderAnnotation = (...[annotation]: CodeViewAnnotationArgs<ReviewAnnotationGroup>) => (
-    // Folded resolved conversations alone add no row, so the code reads straight through.
-    <div className="relative font-sans text-foreground has-[>:not([data-resolved-threads])]:py-1">
-      {annotation.metadata.image ? (
-        <div className="flex justify-center p-3">
-          <ChatMarkdownAssetImage
-            environmentId={environmentId}
-            resource={{
-              _tag: SOURCE_CONTROL_MEDIA_ASSET,
-              cwd: detail.workspaceRoot,
-              url: annotation.metadata.image.url,
-              repository: detail.repository,
-            }}
-            alt={annotation.metadata.image.path}
+  // Derived below the last hook: a value used on both sides of one would keep the compiler from
+  // caching this renderer, and a new one redraws every file's conversations.
+  const reviewKey = pullRequestReviewKey(reference);
+  const renderAnnotation = (...[annotation]: CodeViewAnnotationArgs<ReviewAnnotationGroup>) => {
+    const { draft } = annotation.metadata;
+    return (
+      // Folded resolved conversations alone add no row, so the code reads straight through.
+      <div className="relative font-sans text-foreground has-[>:not([data-resolved-threads])]:py-1">
+        {annotation.metadata.image ? (
+          <div className="flex justify-center p-3">
+            <ChatMarkdownAssetImage
+              environmentId={environmentId}
+              resource={{
+                _tag: SOURCE_CONTROL_MEDIA_ASSET,
+                cwd: detail.workspaceRoot,
+                url: annotation.metadata.image.url,
+                repository: detail.repository,
+              }}
+              alt={annotation.metadata.image.path}
+            />
+          </div>
+        ) : null}
+        {annotation.metadata.withheld ? (
+          <WithheldFileNotice
+            {...annotation.metadata.withheld}
+            onLoad={withheldFilesReadable ? loadWithheldFile : undefined}
           />
-        </div>
-      ) : null}
-      {annotation.metadata.withheld ? (
-        <WithheldFileNotice
-          {...annotation.metadata.withheld}
-          onLoad={withheldFilesReadable ? loadWithheldFile : undefined}
+        ) : null}
+        <InlineReviewThreads
+          threads={annotation.metadata.threads}
+          renderThread={renderThreadCard}
         />
-      ) : null}
-      <InlineReviewThreads threads={annotation.metadata.threads} renderThread={renderThreadCard} />
-      {annotation.metadata.pending.map((comment) => (
-        <PendingReviewCommentCard
-          key={comment.id}
-          comment={comment}
-          onRemove={() => removeComment(reviewKey, comment.id)}
-        />
-      ))}
-      {annotation.metadata.draft && draft && canSelectLines ? (
-        <PullRequestDraftCommentAnnotation
-          draft={draft}
-          environmentId={environmentId}
-          projectId={reference.projectId}
-          ownerKey={JSON.stringify([environmentId, reviewKey, draft])}
-          kind="draft"
-          rangeLabel={`${draft.path}:${getReviewPositionAnchor(draft.position).line}`}
-          completionScope={canCommentOnLines ? completionScope : null}
-          submitLabel={canCommentOnLines ? gt`Add to review` : gt`Add to agent`}
-          {...(canCommentOnLines && onAddToAgentSelection
-            ? {
-                secondaryAction: {
-                  label: gt`Add to agent`,
-                  onAction: (text: string) =>
-                    finishSelection(draft, text, (comment) =>
-                      onAddToAgentSelection({ comment, request: text }),
-                    ),
-                },
+        {annotation.metadata.pending.map((comment) => (
+          <PendingReviewCommentCard
+            key={comment.id}
+            comment={comment}
+            onRemove={() => removeComment(reviewKey, comment.id)}
+          />
+        ))}
+        {draft && canSelectLines ? (
+          <PullRequestDraftCommentAnnotation
+            draft={draft}
+            environmentId={environmentId}
+            projectId={reference.projectId}
+            ownerKey={JSON.stringify([environmentId, reviewKey, draft])}
+            kind="draft"
+            rangeLabel={`${draft.path}:${getReviewPositionAnchor(draft.position).line}`}
+            completionScope={canCommentOnLines ? completionScope : null}
+            submitLabel={canCommentOnLines ? gt`Add to review` : gt`Add to agent`}
+            {...(canCommentOnLines && onAddToAgentSelection
+              ? {
+                  secondaryAction: {
+                    label: gt`Add to agent`,
+                    onAction: (text: string) =>
+                      finishSelection(draft, text, (comment) =>
+                        onAddToAgentSelection({ comment, request: text }),
+                      ),
+                  },
+                }
+              : {})}
+            onCancel={() => {
+              setDraft(null);
+              setSelectedLines(null);
+            }}
+            onComment={(body) => {
+              if (!canCommentOnLines) {
+                if (onAddToAgentSelection) {
+                  finishSelection(draft, body, (comment) =>
+                    onAddToAgentSelection({ comment, request: body }),
+                  );
+                }
+                return;
               }
-            : {})}
-          onCancel={() => {
-            setDraft(null);
-            setSelectedLines(null);
-          }}
-          onComment={(body) => {
-            if (!canCommentOnLines) {
-              if (onAddToAgentSelection) {
-                finishSelection(draft, body, (comment) =>
-                  onAddToAgentSelection({ comment, request: body }),
-                );
-              }
-              return;
-            }
-            addComment(reviewKey, {
-              id: nextPendingReviewCommentId(),
-              path: draft.path,
-              ...(draft.oldPath === null ? {} : { oldPath: draft.oldPath }),
-              ...(draft.startPosition === undefined ? {} : { startPosition: draft.startPosition }),
-              position: draft.position,
-              body,
-            });
-            setDraft(null);
-            setSelectedLines(null);
-          }}
-        />
-      ) : null}
-    </div>
-  );
+              addComment(reviewKey, {
+                id: nextPendingReviewCommentId(),
+                path: draft.path,
+                ...(draft.oldPath === null ? {} : { oldPath: draft.oldPath }),
+                ...(draft.startPosition === undefined
+                  ? {}
+                  : { startPosition: draft.startPosition }),
+                position: draft.position,
+                body,
+              });
+              setDraft(null);
+              setSelectedLines(null);
+            }}
+          />
+        ) : null}
+      </div>
+    );
+  };
 
   const scopeLabel = selectedCommit ? selectedCommit.messageHeadline : gt`All commits`;
   const reportedFileCount = selectedCommit ? selectedCommit.changedFiles : detail.changedFiles;
@@ -1530,7 +1788,10 @@ function PullRequestCodeTab({
               className="min-w-0 max-w-64 shrink-[999]"
               aria-label={gt`Diff scope: ${{ scope: scopeLabel }}`}
             >
-              <span className={cn("truncate", selectedCommit && "hidden @xl:inline")}>
+              <span
+                className={cn("truncate", selectedCommit && "hidden @xl:inline")}
+                dir={textDirection(scopeLabel)}
+              >
                 {scopeLabel}
               </span>
               {selectedCommit ? (
@@ -1554,7 +1815,14 @@ function PullRequestCodeTab({
                   <DropdownMenuRadioItem key={entry.oid} value={entry.oid} closeOnClick>
                     <span className="flex items-center gap-2">
                       <SharedTooltipTrigger
-                        render={<span className="min-w-0 truncate">{entry.messageHeadline}</span>}
+                        render={
+                          <span
+                            className="min-w-0 truncate"
+                            dir={textDirection(entry.messageHeadline)}
+                          >
+                            {entry.messageHeadline}
+                          </span>
+                        }
                         label={entry.messageHeadline}
                       />
                       <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
@@ -2074,7 +2342,11 @@ function PullRequestCodeTab({
                 {[...orphanFiles].map(([path, threads]) => (
                   <div key={path}>
                     <SharedTooltipTrigger
-                      render={<p className="truncate px-3 text-xs text-muted-foreground">{path}</p>}
+                      render={
+                        <p dir="ltr" className="truncate px-3 text-xs text-muted-foreground">
+                          {path}
+                        </p>
+                      }
                       label={<TooltipPath>{path}</TooltipPath>}
                     />
                     <div className="mt-1 space-y-2">
@@ -2101,6 +2373,7 @@ function PullRequestCodeTab({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           className="relative min-h-0 min-w-0 flex-1"
+          aria-keyshortcuts="Space Shift+Space"
           onWheelCapture={codeViewReveal.cancel}
           onTouchStartCapture={codeViewReveal.cancel}
           onPointerDownCapture={codeViewReveal.cancel}
@@ -2123,27 +2396,25 @@ function PullRequestCodeTab({
           }}
         >
           {/* The viewer must own its scroll element to position virtual rows within it. */}
-          <FileViewedToggleContext value={fileViewedToggle}>
-            <StyledDiffCodeView<ReviewAnnotationGroup>
-              className="@container h-full overflow-auto [scrollbar-gutter:stable]"
-              containerRef={(node) => {
-                // Pierre sets tabIndex -1 on this root and forwards no data attributes.
-                node?.setAttribute("data-workspace-focus-default", "");
-                scrollerRef(node);
-              }}
-              viewerRef={attachCodeView}
-              onScroll={codeViewScroll.onScroll}
-              items={items}
-              selectedLines={selectedLines}
-              onSelectedLinesChange={setSelectedLines}
-              options={diffViewOptions}
-              renderCodeViewFooter={renderCodeViewFooter}
-              renderHeaderPrefix={renderHeaderPrefix}
-              renderHeaderMetadata={renderHeaderMetadata}
-              renderAnnotation={renderAnnotation}
-              unsafeCSSExtra={`${REPLACE_FILE_COUNTS_CSS}\n${CUT_LINES_CSS}`}
-            />
-          </FileViewedToggleContext>
+          <StyledDiffCodeView<ReviewAnnotationGroup>
+            className="@container h-full overflow-auto [scrollbar-gutter:stable]"
+            containerRef={(node) => {
+              // Pierre sets tabIndex -1 on this root and forwards no data attributes.
+              node?.setAttribute("data-workspace-focus-default", "");
+              scrollerRef(node);
+            }}
+            viewerRef={attachCodeView}
+            onScroll={codeViewScroll.onScroll}
+            items={items}
+            selectedLines={selectedLines}
+            onSelectedLinesChange={setSelectedLines}
+            options={diffViewOptions}
+            renderCodeViewFooter={renderCodeViewFooter}
+            renderHeaderPrefix={renderHeaderPrefix}
+            renderHeaderMetadata={renderHeaderMetadata}
+            renderAnnotation={renderAnnotation}
+            unsafeCSSExtra={`${REPLACE_FILE_COUNTS_CSS}\n${CUT_LINES_CSS}`}
+          />
         </div>
         {fileTreeOpen ? (
           <FileExplorerPane

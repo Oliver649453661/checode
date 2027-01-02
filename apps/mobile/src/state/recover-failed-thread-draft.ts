@@ -9,7 +9,26 @@ import {
   flushComposerDrafts,
   getComposerDraftSnapshot,
   mergeComposerDraftContent,
+  type ComposerDraftContent,
 } from "./use-composer-drafts";
+
+/**
+ * Merges a failed send back into a draft and restores any missing attachments without caps or
+ * duplicates, swallowing persistence errors so the in-memory recovery always finishes.
+ */
+export async function restoreComposerDraftAfterFailure(
+  draftKey: string,
+  content: Pick<ComposerDraftContent, "text" | "context" | "attachments">,
+): Promise<void> {
+  await mergeComposerDraftContent(draftKey, {
+    text: content.text,
+    context: content.context,
+    attachments: [],
+  }).catch(() => undefined);
+  appendComposerDraftAttachments(draftKey, attachmentsMissingFrom(draftKey, content.attachments), {
+    restore: true,
+  });
+}
 
 export async function recoverFailedThreadDraft(message: QueuedThreadMessage): Promise<void> {
   const sourceKey = scopedThreadKey(message.environmentId, message.threadId);

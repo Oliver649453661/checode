@@ -3,7 +3,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeOS from "node:os";
 import * as NodeURL from "node:url";
 import { resolveWorktreeCheHome } from "@cheche/shared/devHome";
 import * as Console from "effect/Console";
@@ -21,6 +20,11 @@ import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NodeSqliteClient from "@cheche/shared/nodeSqliteClient";
+import {
+  aliasesDatabase,
+  isProtectedDatabaseTarget,
+  resolveDatabasePath,
+} from "./che-sqlite-state.ts";
 
 export class MigrateDevDbNotInWorktreeError extends Schema.TaggedError<MigrateDevDbNotInWorktreeError>()(
   "MigrateDevDbNotInWorktreeError",
@@ -371,45 +375,11 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
   databasePath: string,
   options: RunMigrateDevDbOptions = {},
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  // A symlink, `..` or another letter case can name the live database; compare where they lead.
-  const resolve = (file: string) =>
-    fs.realPath(file).pipe(
-      Effect.catch(() =>
-        fs
-          .realPath(path.dirname(file))
-          .pipe(Effect.map((dir) => path.join(dir, path.basename(file)))),
-      ),
-      Effect.orElseSucceed(() => path.resolve(file)),
-    );
-  const comparable = (resolved: string) =>
-    platform === "linux" ? resolved : resolved.toLowerCase();
-  // A hard link has its own path, so the file itself is compared too.
-  const identity = (file: string) =>
-    fs.stat(file).pipe(
-      Effect.map((info) => Option.map(info.ino, (ino) => `${info.dev}:${ino}`)),
-      Effect.orElseSucceed(() => Option.none<string>()),
-    );
-  const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".che"));
-  const liveDatabase = path.join(sharedHome, "userdata", "statev2.sqlite");
-  const [target, live] = yield* Effect.all([resolve(databasePath), resolve(liveDatabase)]);
-  const targetIdentity = yield* identity(target);
-  const liveIdentities = yield* Effect.forEach(
-    [liveDatabase, `${liveDatabase}-wal`, `${liveDatabase}-shm`],
-    identity,
-  );
-  if (
-    comparable(target) === comparable(live) ||
-    (Option.isSome(targetIdentity) &&
-      liveIdentities.some(
-        (candidate) => Option.isSome(candidate) && candidate.value === targetIdentity.value,
-      ))
-  ) {
+  if (yield* isProtectedDatabaseTarget([databasePath], options)) {
     return yield* new MigrateDevDbSharedHomeError();
   }
   // Beside the real file, where a running server keeps its runtime state.
+  const target = yield* resolveDatabasePath(databasePath);
   yield* ensureNotInUse(target);
   return yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -614,15 +584,19 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  const sharedHome = path.resolve(options.sharedHome ?? path.join(NodeOS.homedir(), ".che"));
   const sourcePath = path.resolve(
-    input.source ?? path.join(sharedHome, "userdata", "statev2.sqlite"),
+    input.source ??
+      path.join(
+        options.sharedHome ?? path.join(yield* HostProcess.HomeDirectory, ".che"),
+        "userdata",
+        "statev2.sqlite",
+      ),
   );
 
   const baseDir =
     input.baseDir !== undefined
       ? path.resolve(input.baseDir)
-      : yield* resolveWorktreeCheHome(process.cwd());
+      : yield* resolveWorktreeCheHome(yield* HostProcess.WorkingDirectory);
   if (baseDir === undefined) {
     return yield* new MigrateDevDbNotInWorktreeError();
   }
@@ -633,24 +607,13 @@ export const runMigrateDevDb = Effect.fn("runMigrateDevDb")(function* (
   if (!(yield* fs.exists(sourcePath))) {
     return yield* new MigrateDevDbSourceMissingError({ sourcePath });
   }
-  const [canonicalBaseDir, canonicalSharedHome] = yield* Effect.all([
-    fs.realPath(baseDir).pipe(Effect.orElseSucceed(() => baseDir)),
-    fs.realPath(sharedHome).pipe(Effect.orElseSucceed(() => sharedHome)),
-  ]);
-  if (canonicalBaseDir === canonicalSharedHome) {
+  const destinations = [databasePath, snapshotPath];
+  if (yield* isProtectedDatabaseTarget(destinations, options)) {
     return yield* new MigrateDevDbSharedHomeError();
   }
   // Both destination and snapshot are deleted below; reject sources resolving to either.
-  const canonicalSourcePath = yield* fs
-    .realPath(sourcePath)
-    .pipe(Effect.orElseSucceed(() => sourcePath));
-  for (const destination of [databasePath, snapshotPath]) {
-    const canonicalDestination = yield* fs
-      .realPath(destination)
-      .pipe(Effect.orElseSucceed(() => destination));
-    if (canonicalSourcePath === canonicalDestination) {
-      return yield* new MigrateDevDbSourceIsDestinationError({ sourcePath });
-    }
+  if (yield* aliasesDatabase(destinations, [sourcePath])) {
+    return yield* new MigrateDevDbSourceIsDestinationError({ sourcePath });
   }
 
   yield* fs.makeDirectory(stateDir, { recursive: true });

@@ -80,7 +80,11 @@ function getCachedTokens(
       return cached.tokens;
     }
   }
-  const tokens = tokenizeCode(typeof contents === "string" ? contents : contents(), language);
+  const tokens = tokenizeCode(
+    typeof contents === "string" ? contents : contents(),
+    language,
+    "diff",
+  );
   if (tokens.byteLength <= MAX_TOKEN_CACHE_BYTES) {
     tokenCache.set(cacheKey, { language, tokens });
     tokenCacheBytes += tokens.byteLength;

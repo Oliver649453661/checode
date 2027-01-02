@@ -9,6 +9,8 @@ import {
   type SpokenWord,
 } from "./readAloud.ts";
 
+const SYSTEM_SETTINGS = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
+
 function deferred<A>() {
   let resolve: (value: A) => void = () => {};
   const promise = new Promise<A>((done) => {
@@ -36,9 +38,8 @@ it("stops obsolete requests before they can play and owns only the newest messag
         },
   );
   const controller = createReadAloudController(prepare);
-  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
-  const first = controller.start("1", "first", settings);
-  const second = controller.start("2", "second", settings);
+  const first = controller.start("1", "first", SYSTEM_SETTINGS);
+  const second = controller.start("2", "second", SYSTEM_SETTINGS);
   await started.promise;
   old.resolve({ play: obsoletePlay, pause: () => {}, stop, finished: Promise.resolve() });
   await first;
@@ -71,9 +72,8 @@ it("keeps the newest reply playing when an older reply's math finishes loading",
     undefined,
     (markdown) => (markdown.includes("$x$") ? math.promise : undefined),
   );
-  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
-  const first = controller.start("1", "First formula: $x$.", settings);
-  const second = controller.start("2", "Second reply.", settings);
+  const first = controller.start("1", "First formula: $x$.", SYSTEM_SETTINGS);
+  const second = controller.start("2", "Second reply.", SYSTEM_SETTINGS);
   await started.promise;
   try {
     math.resolve((tex) => tex);
@@ -99,10 +99,7 @@ it("pauses without recursive audio-focus callbacks and ignores failures after ca
     stop: () => finished.resolve(),
     finished: finished.promise,
   }));
-  const run = controller.start("1", "reply", {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("1", "reply", SYSTEM_SETTINGS);
   await started.promise;
   await controller.resume();
   controller.pause();
@@ -129,10 +126,7 @@ it.each(["prepare", "play"])("keeps a pause requested during %s", async (phase) 
     if (phase === "prepare") await release.promise;
     return { play, pause, stop: () => finished.resolve(), finished: finished.promise };
   });
-  const run = controller.start("1", "reply", {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("1", "reply", SYSTEM_SETTINGS);
   await (phase === "prepare" ? preparing.promise : playing.promise);
   controller.pause();
   expect(controller.getSnapshot().status).toBe("paused");
@@ -161,10 +155,7 @@ it("keeps a pause and a speed change across chunk boundaries", async () => {
     };
   });
   const controller = createReadAloudController(prepare);
-  const run = controller.start("1", "word ".repeat(1000), {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("1", "word ".repeat(1000), SYSTEM_SETTINGS);
   await started.promise;
   await controller.resume();
   await controller.setSpeed(1.5);
@@ -192,10 +183,7 @@ it("does not treat chunk disposal as a pause", async () => {
     };
   });
   controller = createReadAloudController(prepare);
-  const run = controller.start("1", "word ".repeat(1000), {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("1", "word ".repeat(1000), SYSTEM_SETTINGS);
   await started.promise;
   finished.resolve();
   await nextPrepared.promise;
@@ -226,10 +214,7 @@ it("keeps a new pause while resume activates playback", async () => {
   const unsubscribe = controller.subscribe(() => {
     if (controller.getSnapshot().status === "playing") playing.resolve();
   });
-  const run = controller.start("resume", "reply", {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("resume", "reply", SYSTEM_SETTINGS);
   await playing.promise;
   controller.pause();
   const resume = controller.resume();
@@ -283,10 +268,7 @@ it("keeps a reading paused or resumed as it is when a speed change reads it agai
     });
     return status.promise;
   };
-  const run = controller.start("1", "Formula $x$ here.", {
-    ...DEFAULT_READ_ALOUD_SETTINGS,
-    provider: "system",
-  });
+  const run = controller.start("1", "Formula $x$ here.", SYSTEM_SETTINGS);
   maths[0]!.resolve((tex) => tex);
   await started.promise;
   controller.pause();
@@ -359,8 +341,7 @@ it("highlights the spoken word by its markdown range, across chunks, while highl
       },
     };
   });
-  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
-  const run = controller.start("1", markdown, settings);
+  const run = controller.start("1", markdown, SYSTEM_SETTINGS);
   await playing[0]?.promise;
   const bold = texts[0]!.indexOf("bold");
   emit[0]?.({ start: bold, end: bold + 4 });
@@ -407,8 +388,7 @@ it("starts at the block a user picks, keeps its markdown offsets, and ignores a 
       },
     };
   });
-  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
-  const run = controller.start("1", markdown, settings, markdown.indexOf("bold"));
+  const run = controller.start("1", markdown, SYSTEM_SETTINGS, markdown.indexOf("bold"));
   await playing.promise;
   expect(texts).toEqual(["Second bold one."]);
   emit?.({ start: 7, end: 11 });
@@ -443,12 +423,10 @@ it("seeks to a picked word in the audio when its time is known, else reads from 
   const seeks: number[] = [];
   const speeds: number[] = [];
   let seekable = true;
-  const prepared: Array<ReturnType<typeof deferred<void>>> = [];
   const controller = createReadAloudController(async (text, _settings, _signal, from) => {
     texts.push(text);
     froms.push(from);
     const finished = deferred<void>();
-    prepared.push(finished);
     return {
       play: async () => {},
       pause: () => {},
@@ -573,13 +551,12 @@ it("toggles a reply's reading: read, cancel while speech is made, stop, and resu
         resolve();
       });
     });
-  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
   expect(readAloudButtonAction(controller.getSnapshot(), "1")).toBe("read");
-  const reading = controller.toggle("1", "reply", settings);
+  const reading = controller.toggle("1", "reply", SYSTEM_SETTINGS);
   await until("loading");
   expect(readAloudButtonAction(controller.getSnapshot(), "1")).toBe("cancel");
   expect(readAloudButtonAction(controller.getSnapshot(), "2")).toBe("read");
-  await controller.toggle("1", "reply", settings);
+  await controller.toggle("1", "reply", SYSTEM_SETTINGS);
   expect(controller.getSnapshot().status).toBe("idle");
   made.resolve();
   await reading;
@@ -587,13 +564,13 @@ it("toggles a reply's reading: read, cancel while speech is made, stop, and resu
 
   made = deferred<void>();
   made.resolve();
-  void controller.toggle("1", "reply", settings);
+  void controller.toggle("1", "reply", SYSTEM_SETTINGS);
   await until("playing");
   expect(readAloudButtonAction(controller.getSnapshot(), "1")).toBe("stop");
   controller.pause();
   expect(readAloudButtonAction(controller.getSnapshot(), "1")).toBe("resume");
-  await controller.toggle("1", "reply", settings);
+  await controller.toggle("1", "reply", SYSTEM_SETTINGS);
   expect(controller.getSnapshot().status).toBe("playing");
-  await controller.toggle("1", "reply", settings);
+  await controller.toggle("1", "reply", SYSTEM_SETTINGS);
   expect(controller.getSnapshot().status).toBe("idle");
 });

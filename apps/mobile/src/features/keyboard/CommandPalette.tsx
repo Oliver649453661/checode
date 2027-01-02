@@ -57,7 +57,10 @@ import { requestThreadMessageJump } from "../threads/threadMessageJump";
 import { useCanShareWithGuest } from "../threads/useCanShareWithGuest";
 import { useCanMoveThreads } from "../../state/threadHandoff";
 import { useCanMoveThreadWorkspace } from "../threads/useThreadWorkspace";
-import { threadCanStartHandoff } from "@cheche/client-runtime/state/peerLinks";
+import {
+  threadCanChangeProject,
+  threadCanStartHandoff,
+} from "@cheche/client-runtime/state/peerLinks";
 import { threadRuntimeCanArchive } from "@cheche/client-runtime/state/models";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -99,14 +102,21 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   addProject: "folder.badge.plus",
   settings: "gearshape",
   appearance: "paintbrush",
+  threadRows: "text.alignleft",
   environments: "desktopcomputer",
+  scheduledTasks: "clock",
+  tools: "wrench.and.screwdriver",
   usage: "chart.bar.xaxis",
   archive: "archivebox",
+  triage: "stethoscope",
   files: "doc.text",
   agents: "person.2",
   terminal: "terminal",
   review: PullRequestGlyph.pullRequest,
   copyThreadReference: "link",
+  shareWithGuest: "person.badge.plus",
+  moveWorkspace: "folder",
+  continueElsewhere: "arrow.left.arrow.right",
 };
 
 function itemIcon(item: CommandPaletteItem): AppSymbolName {
@@ -231,6 +241,26 @@ function PaletteRow(props: {
   );
 }
 
+function rankCommandPaletteMessageKeys(
+  items: ReadonlyArray<CommandPaletteItem>,
+  matches: ReadonlyArray<EnvironmentThreadSearchMatch>,
+  query: string,
+  now: number,
+): ReadonlyArray<string> {
+  const subjectByKey = new Map(
+    items.flatMap((item) => (item.threadSearch ? [[item.key, item.threadSearch] as const] : [])),
+  );
+  const keyOf = (match: EnvironmentThreadSearchMatch) =>
+    scopedThreadKey(match.environmentId, match.threadId);
+  return rankMessageMatches(
+    matches,
+    (match) => subjectByKey.get(keyOf(match)),
+    foldSearchQuery(query),
+    now,
+    { withoutTitleMatches: true },
+  ).map(keyOf);
+}
+
 /** Mounted only while open, so the app root does not subscribe to the full thread catalog. */
 export function CommandPalette(props: {
   readonly pathname: string;
@@ -319,7 +349,7 @@ export function CommandPalette(props: {
       ),
     [search.matches],
   );
-  const items = useMemo(() => {
+  const items = (() => {
     const actions: CommandPaletteItem[] = [
       {
         key: "newTask",
@@ -378,6 +408,13 @@ export function CommandPalette(props: {
         title: gt`Scheduled tasks`,
         searchTerms: ["schedule", "automations", "recurring"],
         run: () => openSettings(navigation, "SettingsScheduledTasks"),
+      },
+      {
+        key: "tools",
+        kind: "action",
+        title: gt`MCP servers`,
+        searchTerms: ["tools", "mcp", "sign in", "oauth"],
+        run: () => openSettings(navigation, "SettingsTools"),
       },
       {
         key: "usage",
@@ -464,8 +501,7 @@ export function CommandPalette(props: {
       if (
         canMoveWorkspace &&
         activeThread != null &&
-        activeThread.lineage.relationshipToParent !== "subagent" &&
-        threadCanStartHandoff(activeThread.handoff) &&
+        threadCanChangeProject(activeThread) &&
         threadRuntimeCanArchive(activeThread.runtime)
       ) {
         actions.push({
@@ -550,40 +586,8 @@ export function CommandPalette(props: {
         (left.threadSearch ? threadRecentUse(left.threadSearch) : 0),
     );
     return [...actions, ...projectItems, ...threadItems];
-  }, [
-    selectTab,
-    activeThread,
-    activeThreadRef,
-    environments.length,
-    canTriage,
-    canShareWithGuest,
-    canMoveThreads,
-    canMoveWorkspace,
-    navigation,
-    projects,
-    sidebarOrderedProjects,
-    runCommand,
-    savedConnectionsById,
-    selectDetail,
-    startTriage,
-    threads,
-    triageEnvironmentId,
-    gt,
-  ]);
-  const rankedMessageKeys = useMemo(() => {
-    const subjectByKey = new Map(
-      items.flatMap((item) => (item.threadSearch ? [[item.key, item.threadSearch] as const] : [])),
-    );
-    const keyOf = (match: EnvironmentThreadSearchMatch) =>
-      scopedThreadKey(match.environmentId, match.threadId);
-    return rankMessageMatches(
-      search.matches,
-      (match) => subjectByKey.get(keyOf(match)),
-      foldSearchQuery(query),
-      now,
-      { withoutTitleMatches: true },
-    ).map(keyOf);
-  }, [items, now, query, search.matches]);
+  })();
+  const rankedMessageKeys = rankCommandPaletteMessageKeys(items, search.matches, query, now);
   // Rows already shown keep their places when a slower environment answers.
   const [shownOrder, setShownOrder] = useState<ShownOrder | null>(null);
   const messageOrder = nextShownOrder(

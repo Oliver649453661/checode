@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - the guarded file read needs open
 // flags (O_NOFOLLOW, O_NONBLOCK) the FileSystem service does not expose.
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
@@ -186,9 +187,9 @@ export class EnvironmentThemeService extends Context.Service<
 >()("che/environmentTheme/EnvironmentThemeService") {}
 
 /** True when anything, a dangling symlink included, is at the path. */
-const pathIsTaken = (filePath: string): boolean => {
+const pathIsTaken = async (filePath: string): Promise<boolean> => {
   try {
-    NodeFS.lstatSync(filePath);
+    await NodeFSP.lstat(filePath);
     return true;
   } catch {
     return false;
@@ -197,17 +198,20 @@ const pathIsTaken = (filePath: string): boolean => {
 
 /** Validates and reads one handle; rejects symlinked files, allows symlinked directories.
  * Uses non-blocking opens against FIFOs; Windows lacks these flags and checks symlinks with lstat. */
-export const readThemeFileGuarded = (
+export const readThemeFileGuarded = async (
   filePath: string,
   maxBytes: number,
   onMissing?: () => void,
-): string | null => {
-  let fd: number;
+): Promise<string | null> => {
+  let handle: NodeFSP.FileHandle;
   try {
-    if (NodeFS.constants.O_NOFOLLOW === undefined && NodeFS.lstatSync(filePath).isSymbolicLink()) {
+    if (
+      NodeFS.constants.O_NOFOLLOW === undefined &&
+      (await NodeFSP.lstat(filePath)).isSymbolicLink()
+    ) {
       return null;
     }
-    fd = NodeFS.openSync(
+    handle = await NodeFSP.open(
       filePath,
       NodeFS.constants.O_RDONLY |
         (NodeFS.constants.O_NOFOLLOW ?? 0) |
@@ -218,21 +222,21 @@ export const readThemeFileGuarded = (
     return null;
   }
   try {
-    const info = NodeFS.fstatSync(fd);
+    const info = await handle.stat();
     if (!info.isFile() || info.size > maxBytes) return null;
     const contents = Buffer.alloc(info.size);
     let offset = 0;
     while (offset < contents.length) {
-      const read = NodeFS.readSync(fd, contents, offset, contents.length - offset, offset);
-      if (read <= 0) break;
-      offset += read;
+      const { bytesRead } = await handle.read(contents, offset, contents.length - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
     }
     // Unlike Buffer#toString, TextDecoder drops a UTF-8 BOM, which JSON.parse rejects.
     return new TextDecoder().decode(contents.subarray(0, offset));
   } catch {
     return null;
   } finally {
-    NodeFS.closeSync(fd);
+    await handle.close();
   }
 };
 
@@ -240,11 +244,11 @@ export const readThemeFileGuarded = (
  * The background image published beside `themeId`, if any. Symlinks and oversized files are
  * skipped. `entries` lets a directory scan skip lookups for names it did not list.
  */
-export function findThemeBackground(
+export async function findThemeBackground(
   themesDir: string,
   themeId: string,
   entries?: ReadonlySet<string>,
-): { readonly path: string; readonly revision: string } | null {
+): Promise<{ readonly path: string; readonly revision: string } | null> {
   for (const extension of THEME_BACKGROUND_EXTENSIONS) {
     const name = `${themeId}.${extension}`;
     if (entries !== undefined && !entries.has(name)) continue;
@@ -252,7 +256,7 @@ export function findThemeBackground(
     const filePath = NodePath.join(themesDir, name);
     let info: NodeFS.BigIntStats;
     try {
-      info = NodeFS.lstatSync(filePath, { bigint: true });
+      info = await NodeFSP.lstat(filePath, { bigint: true });
     } catch {
       continue;
     }
@@ -300,7 +304,9 @@ export const readPublishedThemes = Effect.fn(function* (
     }
 
     const filePath = `${themesDir}/${entry}`;
-    const raw = readThemeFileGuarded(filePath, MAX_THEME_FILE_BYTES, markListedFileMissing);
+    const raw = yield* Effect.promise(() =>
+      readThemeFileGuarded(filePath, MAX_THEME_FILE_BYTES, markListedFileMissing),
+    );
     if (raw === null) {
       yield* Effect.logWarning("ignoring unusable environment theme file", {
         path: filePath,
@@ -333,7 +339,7 @@ export const readPublishedThemes = Effect.fn(function* (
       break;
     }
 
-    const background = findThemeBackground(themesDir, id, entryNames);
+    const background = yield* Effect.promise(() => findThemeBackground(themesDir, id, entryNames));
     themes.push({ id, ...file, ...(background ? { background: background.revision } : {}) });
   }
   if (listedFileMissing) yield* onPathMissing;
@@ -460,9 +466,11 @@ const make = Effect.gen(function* () {
       );
 
     // The guarded reader does not block on a FIFO and does not follow a symlink.
-    const previous = Option.fromNullOr(readThemeFileGuarded(destination, MAX_THEME_FILE_BYTES));
+    const previous = Option.fromNullOr(
+      yield* Effect.promise(() => readThemeFileGuarded(destination, MAX_THEME_FILE_BYTES)),
+    );
     // A file it cannot read back, such as one over the size limit, could not be restored.
-    if (Option.isNone(previous) && pathIsTaken(destination)) {
+    if (Option.isNone(previous) && (yield* Effect.promise(() => pathIsTaken(destination)))) {
       return yield* new EnvironmentThemeRefusedError({
         themeId,
         problem: "would replace a file that could not be backed up. Use another theme id.",

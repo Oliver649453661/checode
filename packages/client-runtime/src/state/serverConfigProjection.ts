@@ -176,6 +176,8 @@ export function applyServerConfigProjection(
 ): Option.Option<ServerConfigProjection> {
   const event = expandServerConfigStreamEvent(rawEvent, Option.getOrUndefined(current)?.config);
   switch (event.type) {
+    case "snapshotUnchanged":
+      return current;
     case "snapshot": {
       // Wire snapshots never contain published themes. Keep the previous set
       // until the server sends its authoritative theme event.
@@ -201,9 +203,15 @@ export function applyServerConfigProjection(
         ...(carriedSources === undefined ? {} : { usageLimitSources: carriedSources }),
         ...(carriedPressure === undefined ? {} : { hostPressure: carriedPressure }),
       };
+      const reused = Option.isSome(current) ? reuseUnchanged(current.value.config, config) : config;
+      if (
+        Option.isSome(current) &&
+        current.value.source === "live" &&
+        current.value.config === reused
+      )
+        return current;
       return Option.some({
-        // Every reconnect re-sends the whole config, usually unchanged apart from timestamps.
-        config: Option.isSome(current) ? reuseUnchanged(current.value.config, config) : config,
+        config: reused,
         latestEvent: event,
         source: "live" as const,
       });

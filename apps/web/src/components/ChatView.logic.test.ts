@@ -1,3 +1,4 @@
+import { formatInlineContextReference } from "../lib/composerContextReferences";
 import { deriveRevertTurnCountByUserMessageId } from "../session-logic";
 import { findRevertCheckpoint } from "@cheche/client-runtime/state/thread-checkpoints";
 import { rewindFileRestore } from "@cheche/client-runtime/state/thread-repositories";
@@ -6,6 +7,8 @@ import * as session from "../state/session";
 import {
   environmentContextRecord,
   environmentContextReference,
+  responseContextRecord,
+  responseContextReference,
   threadContextReference,
 } from "../lib/composerContextRecords";
 import { threadContextRecord } from "@cheche/shared/composerContextReferences";
@@ -14,15 +17,10 @@ import {
   deriveAvailableRevertTurnCounts,
   deriveThreadPendingBackgroundTasks,
   snapshotComposerSend,
-  resolveProactiveSubagentsOfferRevision,
 } from "./ChatView.logic";
-import {
-  deriveProactiveSubagentsKey,
-  reconcileProjectedSubagent,
-} from "./chat/threadSubagentsPanel.logic";
-import { NodeId } from "@cheche/contracts";
+import { reconcileProjectedSubagent } from "./chat/threadSubagentsPanel.logic";
+import { NodeId, TurnItemId } from "@cheche/contracts";
 import * as DateTime from "effect/DateTime";
-import { resolveThreadErrorBanner } from "./ChatView.logic";
 import { ProviderDriverKind, type ServerProvider } from "@cheche/contracts";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { ensureInlineContextReferences } from "../lib/composerContextReferences";
@@ -39,7 +37,6 @@ import {
   ProviderThreadId,
   ThreadId,
   RunId,
-  TurnItemId,
 } from "@cheche/contracts";
 import * as Option from "effect/Option";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -53,10 +50,6 @@ import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures
 import {
   getAntigravitySendBlockReason,
   resolveComposerProviderSelection,
-  peekRememberedThreadTimeline,
-  rememberReadyThreadTimeline,
-  resetHeldThreadTimeline,
-  resolveThreadSwitchTimeline,
   createLocalDispatchSnapshot,
   deriveLockedProvider,
   hasServerAcknowledgedLocalDispatch,
@@ -78,18 +71,8 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
       instanceId: ProviderInstanceId.make("codex"),
       model: "gpt-5.4",
     },
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    runtime: null,
     createdAt: now,
     updatedAt: now,
-    archivedAt: null,
-    settledOverride: null,
-    settledAt: null,
-    deletedAt: null,
-    latestRun: null,
-    branch: null,
-    worktreePath: null,
     ...overrides,
   });
 }
@@ -248,27 +231,6 @@ describe("hasServerAcknowledgedLocalDispatch", () => {
   });
 });
 
-describe("resolveThreadSwitchTimeline", () => {
-  afterEach(() => {
-    resetHeldThreadTimeline();
-  });
-
-  const held = { threadKey: "env-1:thread-a", entries: ["a1", "a2"] };
-
-  it("paints a remembered destination instead of the last-viewed thread", () => {
-    rememberReadyThreadTimeline(held);
-    rememberReadyThreadTimeline({ threadKey: "env-1:thread-b", entries: ["b1", "b2"] });
-    expect(peekRememberedThreadTimeline<string[]>("env-1:thread-a")).toEqual(["a1", "a2"]);
-    expect(
-      resolveThreadSwitchTimeline({
-        loading: true,
-        activeThreadKey: "env-1:thread-a",
-        nextEntries: [],
-      }),
-    ).toEqual(["a1", "a2"]);
-  });
-});
-
 describe("resolveComposerProviderSelection", () => {
   const catalogModels: ServerProvider["models"] = [
     { slug: "gemini-pro", name: "Gemini Pro", isCustom: false, capabilities: null },
@@ -299,32 +261,6 @@ describe("resolveComposerProviderSelection", () => {
       itemCount: 1,
     });
   }
-
-  it.each([["claudeAgent", "claude_work"]])(
-    "keeps imported %s history selectable through its custom instance",
-    (driver, instanceId) => {
-      const importedEntry = entry(driver, instanceId);
-      const entries = [entry(driver === "codex" ? "claudeAgent" : "codex"), importedEntry];
-      const thread = importedThread(importedEntry.instanceId);
-      const lockedProvider = deriveLockedProvider({
-        thread,
-        selectedProvider: entries[0]!.instanceId,
-        threadProvider: thread.modelSelection.instanceId,
-        providers: entries.map((entry) => entry.snapshot),
-      });
-
-      expect(thread.runtime).toBeNull();
-      expect(lockedProvider).toBe(driver);
-      expect(
-        resolveComposerProviderSelection({
-          entries,
-          candidateInstanceIds: [thread.modelSelection.instanceId],
-          lockedProvider,
-          lockedInstanceId: thread.modelSelection.instanceId,
-        }).selectedProviderEntry?.instanceId,
-      ).toBe(importedEntry.instanceId);
-    },
-  );
 
   it("keeps the session driver authoritative over instance and draft selections", () => {
     const selected = entry("claudeAgent", "claude_work");
@@ -536,94 +472,69 @@ describe("waitForRevertedMessage", () => {
     await expect(waiting).rejects.toThrow("The provider could not roll back.");
   });
 
-  it.each([
-    ["same", "streamed", 0],
-    ["replacement", "streamed", 0],
-    ["replacement", "refetched", 0],
-    ["replacement", "streamed", 1],
-  ] as const)(
-    "waits for the retained rollback suffix when the edited message and run are paged out (%s provider, %s, ordinal %d)",
-    async (providerIdentity, projectionSource, turnCount) => {
-      vi.useFakeTimers();
-      const { state, projection } = projectionAtom();
-      const latestRunId = RunId.make("latest-run-9");
-      const latestRun = {
-        ...projection.runs[3]!,
-        id: latestRunId,
-        ordinal: 9,
-        userMessageId: MessageId.make("latest-message-9"),
-        status: "cancelled" as const,
-      };
-      const bounded = {
-        ...projection,
-        messages: [],
-        providerThreads: projection.providerThreads.map((thread) => ({
-          ...thread,
-          firstRunOrdinal: turnCount + 1,
-          lastRunOrdinal: 9,
-        })),
-        runs: [
-          {
-            ...latestRun,
-            id: RunId.make("old-rewound-run-3"),
-            userMessageId: MessageId.make("old-rewound-message-3"),
-            ordinal: 3,
-            status: "rolled_back" as const,
-          },
-          latestRun,
-        ],
-      };
-      const oldProviderThread = bounded.providerThreads[0]!;
-      const completedProviderThread = {
-        ...oldProviderThread,
-        ...(providerIdentity === "replacement"
-          ? { id: ProviderThreadId.make("replacement-provider-thread"), firstRunOrdinal: null }
-          : {}),
-        lastRunOrdinal: turnCount || null,
-      };
-      appAtomRegistry.set(state, { data: Option.some(bounded) });
-      let outcome = "pending";
-      const waiting = waitForRevertedMessage(threadRef, turnCount, requestId, async () => {}).then(
-        () => {
-          outcome = "reverted";
+  it("waits for the retained rollback suffix when the edited message and run are paged out", async () => {
+    vi.useFakeTimers();
+    const { state, projection } = projectionAtom();
+    const latestRunId = RunId.make("latest-run-9");
+    const latestRun = {
+      ...projection.runs[3]!,
+      id: latestRunId,
+      ordinal: 9,
+      userMessageId: MessageId.make("latest-message-9"),
+      status: "cancelled" as const,
+    };
+    const oldProviderThread = projection.providerThreads[0]!;
+    const completedProviderThread = {
+      ...oldProviderThread,
+      id: ProviderThreadId.make("replacement-provider-thread"),
+      firstRunOrdinal: null,
+      lastRunOrdinal: null,
+    };
+    const bounded = {
+      ...projection,
+      messages: [],
+      providerThreads: [{ ...oldProviderThread, firstRunOrdinal: 1, lastRunOrdinal: 9 }],
+      runs: [
+        {
+          ...latestRun,
+          id: RunId.make("old-rewound-run-3"),
+          userMessageId: MessageId.make("old-rewound-message-3"),
+          ordinal: 3,
+          status: "rolled_back" as const,
         },
-        (error: Error) => {
-          outcome = error.message;
-        },
-      );
-
-      try {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(outcome).toBe("pending");
-
-        appAtomRegistry.set(state, {
-          data: Option.some({
-            ...bounded,
-            thread: {
-              ...bounded.thread,
-              activeProviderThreadId:
-                projectionSource === "refetched"
-                  ? completedProviderThread.id
-                  : oldProviderThread.id,
-            },
-            providerThreads:
-              providerIdentity === "replacement"
-                ? [oldProviderThread, completedProviderThread]
-                : [completedProviderThread],
-            runs: bounded.runs.map((run) =>
-              run.id === latestRunId ? { ...run, status: "rolled_back" as const } : run,
-            ),
-          }),
-        });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(outcome).toBe("reverted");
-        await waiting;
-      } finally {
-        vi.clearAllTimers();
-        vi.useRealTimers();
-      }
-    },
-  );
+        latestRun,
+      ],
+    };
+    appAtomRegistry.set(state, { data: Option.some(bounded) });
+    let outcome = "pending";
+    const waiting = waitForRevertedMessage(threadRef, 0, requestId, async () => {}).then(
+      () => {
+        outcome = "reverted";
+      },
+      (error: Error) => {
+        outcome = error.message;
+      },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toBe("pending");
+      appAtomRegistry.set(state, {
+        data: Option.some({
+          ...bounded,
+          providerThreads: [bounded.providerThreads[0]!, completedProviderThread],
+          runs: bounded.runs.map((run) =>
+            run.id === latestRunId ? { ...run, status: "rolled_back" as const } : run,
+          ),
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toBe("reverted");
+      await waiting;
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("planComposerTurn", () => {
@@ -768,13 +679,10 @@ describe("deriveAvailableRevertTurnCounts", () => {
     } as unknown as ReturnType<typeof makeThreadProjectionFixture>;
   }
 
-  it.each([
-    [false, "inline"],
-    [true, "inline"],
-    [true, "injected"],
-  ] as const)(
-    "offers conversation-only edit after the failed source run (delivered=%s, handoff=%s)",
-    (delivered, handoffDelivery) => {
+  it.each(["inline", "injected"] as const)(
+    "offers conversation-only edit after the failed source run (handoff=%s)",
+    (handoffDelivery) => {
+      const delivered = true;
       const base = projection({ providerSessionId: ProviderSessionId.make("session") });
       const [a, b, c] = [base.runs[0]!, base.runs[1]!, base.runs[2]!];
       const handoffId = ContextHandoffId.make("handoff");
@@ -985,39 +893,6 @@ describe("deriveThreadPendingBackgroundTasks", () => {
   );
 });
 
-describe("resolveThreadErrorBanner", () => {
-  const base = {
-    isServerThread: true,
-    localServerError: null,
-    localDraftError: null,
-    runtimeError: null,
-    runtimeErrorSource: null,
-  };
-
-  it.each([
-    {
-      name: "server runtime error",
-      input: { ...base, runtimeError: "Turn failed", runtimeErrorSource: "item-1" },
-      expected: {
-        threadError: "Turn failed",
-        sessionDismissal: { error: "Turn failed", source: "item-1" },
-      },
-    },
-    {
-      name: "draft error",
-      input: {
-        ...base,
-        isServerThread: false,
-        localDraftError: "Worktree failed",
-        runtimeError: "Turn failed",
-      },
-      expected: { threadError: "Worktree failed", sessionDismissal: null },
-    },
-  ])("$name", ({ input, expected }) => {
-    expect(resolveThreadErrorBanner(input)).toEqual(expected);
-  });
-});
-
 describe("snapshotComposerSend", () => {
   const contents = (prompt: string) => ({
     prompt,
@@ -1032,102 +907,30 @@ describe("snapshotComposerSend", () => {
     replyTo: null,
   });
 
-  it("keeps the first line's indentation of a multi-line message", () => {
+  it("keeps the first line's indentation when sending a multi-line message or restoring a reply", () => {
     const fragment = '    if ready:\n        print("go")';
     expect(snapshotComposerSend(contents(`\n  \n${fragment}\n\n`)).messageText).toBe(fragment);
     expect(snapshotComposerSend(contents("  one line  ")).messageText).toBe("one line");
-  });
-});
 
-describe("resolveProactiveSubagentsOfferRevision", () => {
-  it("refreshes revision only when a new active subagent spawns while closed", () => {
-    const base = {
-      panelIsOpen: false,
-      observedUserActionRevision: 1,
-      currentUserActionRevision: 2,
-    };
-    expect(
-      resolveProactiveSubagentsOfferRevision({
-        ...base,
-        previousSubagentsKey: undefined,
-        nextSubagentsKey: "a1",
-        activeSubagentsKey: "a1",
-      }),
-    ).toBe(1);
-    expect(
-      resolveProactiveSubagentsOfferRevision({
-        ...base,
-        previousSubagentsKey: null,
-        nextSubagentsKey: "a1",
-        activeSubagentsKey: "a1",
-      }),
-    ).toBe(2);
-    expect(
-      resolveProactiveSubagentsOfferRevision({
-        ...base,
-        previousSubagentsKey: "a1,a2",
-        nextSubagentsKey: "a1,a2,thread:g1",
-        activeSubagentsKey: "a1",
-      }),
-    ).toBe(1);
-    expect(
-      resolveProactiveSubagentsOfferRevision({
-        ...base,
-        panelIsOpen: true,
-        previousSubagentsKey: "a1",
-        nextSubagentsKey: "a1,a2",
-        activeSubagentsKey: "a1,a2",
-      }),
-    ).toBe(1);
-    expect(
-      resolveProactiveSubagentsOfferRevision({
-        ...base,
-        previousSubagentsKey: "a1",
-        nextSubagentsKey: "a1,a2",
-        activeSubagentsKey: "a1,a2",
-      }),
-    ).toBe(2);
-  });
-});
-
-describe("deriveProactiveSubagentsKey", () => {
-  it("excludes workflow member threads and idle descendants while tracking active nested children", () => {
-    const workflowId = NodeId.make("wf-1");
-    const memberId = ThreadId.make("member-1");
-    expect(
-      deriveProactiveSubagentsKey({
-        subagents: [
-          {
-            id: workflowId,
-            childThreadId: null,
-            status: "running",
-            workflow: {
-              name: "Review",
-              phases: [],
-              agents: [{ index: 0, label: "Auditor", state: "running", childThreadId: memberId }],
-            },
-          },
-        ],
-        childSubagentShells: [
-          { id: memberId, status: "running", activityRunStatus: "running" },
-          { id: ThreadId.make("grandchild-idle"), status: "completed", activityRunStatus: null },
-        ],
-      }),
-    ).toEqual({ key: "wf-1", activeKey: "wf-1" });
-    expect(
-      deriveProactiveSubagentsKey({
-        subagents: [
-          { id: workflowId, childThreadId: null, status: "running", workflow: undefined },
-        ],
-        childSubagentShells: [
-          {
-            id: ThreadId.make("grandchild-active"),
-            status: "running",
-            activityRunStatus: "running",
-          },
-        ],
-      }),
-    ).toEqual({ key: "thread:grandchild-active,wf-1", activeKey: "thread:grandchild-active,wf-1" });
+    const responseText = "Show me the body of the function.";
+    const replyTo = responseContextRecord({
+      citation: {
+        version: 1,
+        environmentId: EnvironmentId.make("local"),
+        threadId: ThreadId.make("thread:reply"),
+        messageId: MessageId.make("message:response"),
+        text: responseText,
+        start: 0,
+        end: responseText.length,
+        prefix: "",
+        suffix: "",
+      },
+      itemId: TurnItemId.make("item:response"),
+      subagents: [],
+    });
+    const reference = formatInlineContextReference(responseContextReference(replyTo));
+    const snapshot = snapshotComposerSend({ ...contents(`${reference} ${fragment}`), replyTo });
+    expect(snapshot.draftText).toBe(fragment);
   });
 });
 

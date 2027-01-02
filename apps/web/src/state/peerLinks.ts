@@ -18,7 +18,7 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { useEnvironmentIdentities, useEnvironments } from "./environments";
-import { environmentPresentations } from "./presentation";
+import { environmentPresentations, environmentSummaries } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
 import { useEnvironmentsWithScope } from "./session";
@@ -40,19 +40,10 @@ export const offersLinkedEnvironmentsAtom = Atom.family((environmentId: Environm
 
 const offersNoLinksAtom = Atom.make(false).pipe(Atom.withLabel("peer-links:offered:none"));
 
-/**
- * The machines `environmentId` links to, by name, while it offers links, and none otherwise.
- * Its agents can read threads there, and so can a client allowed to read threads on it.
- * A `wanted` machine the names lack makes them reread.
- */
-export function useLinkedEnvironments(
-  environmentId: EnvironmentId | null,
-  wanted?: EnvironmentId,
-): ReadonlyMap<EnvironmentId, string> {
+function usePeerNames(environmentId: EnvironmentId | null, wanted?: EnvironmentId) {
   const offered = useAtomValue(
     environmentId === null ? offersNoLinksAtom : offersLinkedEnvironmentsAtom(environmentId),
   );
-  const identities = useEnvironmentIdentities();
   const links = useEnvironmentQuery(
     offered && environmentId !== null
       ? peerLinkEnvironment.names({ environmentId, input: {} })
@@ -65,10 +56,34 @@ export function useLinkedEnvironments(
     if (queried === null || wanted === undefined) return;
     peerLinkEnvironment.refreshNamesLacking(registry, queried, [wanted]);
   }, [registry, queried, wanted]);
-  return linkedEnvironmentNames({
-    links: offered ? (links.data?.links ?? []) : [],
-    environments: identities,
-  });
+  return offered ? (links.data?.links ?? []) : [];
+}
+
+/**
+ * The machines `environmentId` links to, by name, while it offers links, and none otherwise.
+ * Its agents can read threads there, and so can a client allowed to read threads on it.
+ * A `wanted` machine the names lack makes them reread.
+ */
+export function useLinkedEnvironments(
+  environmentId: EnvironmentId | null,
+  wanted?: EnvironmentId,
+): ReadonlyMap<EnvironmentId, string> {
+  const identities = useEnvironmentIdentities();
+  const links = usePeerNames(environmentId, wanted);
+  return linkedEnvironmentNames({ links, environments: identities });
+}
+
+export function useLinkedEnvironmentLabel(
+  environmentId: EnvironmentId | null,
+  target: EnvironmentId,
+) {
+  const links = usePeerNames(environmentId, target);
+  const link = links.findLast((entry) => entry.environmentId === target);
+  const label = useAtomValue(
+    environmentSummaries.identitiesAtom,
+    (entries) => link && entries.find((entry) => entry.environmentId === target)?.label,
+  );
+  return label ?? link?.label;
 }
 
 export function usePeerLinkHosts() {

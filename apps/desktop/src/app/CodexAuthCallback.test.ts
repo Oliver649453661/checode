@@ -5,25 +5,13 @@ import { codexAuthDeliveryUrl, readCodexAuthDelivery } from "@cheche/shared/code
 import { EnvironmentId, ProviderInstanceId } from "@cheche/contracts";
 import { receiveCodexAuthCallback, cancelCodexAuthCallback } from "./CodexAuthCallback.ts";
 
-// Holds every probe socket until all ports are read, so one call never returns the same port twice.
-async function freePorts(count: number) {
-  const servers = Array.from({ length: count }, () => NodeHttp.createServer());
-  await Promise.all(
-    servers.map((server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))),
-  );
-  const ports = servers.map((server) => {
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("address");
-    return address.port;
-  });
-  await Promise.all(
-    servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
-  );
-  return ports;
-}
 async function freePort() {
-  const [port] = await freePorts(1);
-  return port!;
+  const server = NodeHttp.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("address");
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return address.port;
 }
 function request(port: number, state = "a".repeat(43)) {
   const url = new URL("https://auth.openai.com/api/accounts/authorize");

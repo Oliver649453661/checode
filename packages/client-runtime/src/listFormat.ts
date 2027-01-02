@@ -1,6 +1,21 @@
 import { mFallback, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
+const MAX_CACHED_LIST_FORMATS = 32;
+const conjunctionListFormats = new Map<string, Intl.ListFormat>();
+
+function getConjunctionListFormat(locale: string): Intl.ListFormat {
+  let formatter = conjunctionListFormats.get(locale);
+  if (formatter !== undefined) return formatter;
+  formatter = new Intl.ListFormat(locale, { type: "conjunction" });
+  if (conjunctionListFormats.size >= MAX_CACHED_LIST_FORMATS) {
+    const oldest = conjunctionListFormats.keys().next().value;
+    if (oldest !== undefined) conjunctionListFormats.delete(oldest);
+  }
+  conjunctionListFormats.set(locale, formatter);
+  return formatter;
+}
+
 /** "A, B, and C" in `locale`. Hermes ships without Intl.ListFormat, so it joins with `resolve`. */
 export function formatConjunctionList(
   items: ReadonlyArray<string>,
@@ -8,7 +23,7 @@ export function formatConjunctionList(
   resolve: M = mFallback,
 ): string {
   if (typeof Intl.ListFormat === "function") {
-    return new Intl.ListFormat(locale, { type: "conjunction" }).format(items);
+    return getConjunctionListFormat(locale).format(items);
   }
   if (items.length <= 1) return items[0] ?? "";
   if (items.length === 2) {

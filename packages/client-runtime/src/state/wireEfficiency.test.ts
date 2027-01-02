@@ -13,22 +13,16 @@ import {
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ServerConfig,
   SourceControlProviderKind,
   ThreadId,
-  TurnItemId,
   WS_METHODS,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2Command,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2TurnItem,
+  type OrchestrationV2GetThreadProjectionInput,
+  type OrchestrationV2ThreadDetailSnapshot,
   type PullRequestRef,
   type PullRequestRefreshSignal,
   type PullRequestSubscribeRefreshesInput,
@@ -36,6 +30,7 @@ import {
   type ReviewDiffPreviewInput,
   type ServerConfig as ServerConfigType,
   type ServerLifecycleStreamEvent,
+  type VcsListRefsResult,
 } from "@cheche/contracts";
 import { MAX_SOCKET_ACK_WINDOW } from "@cheche/shared/socketFrameParts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -91,8 +86,8 @@ interface ClientWireEfficiencyResult {
 
 const CLIENT_WIRE_CEILINGS = {
   "lifecycle-subscriptions-on-connect": 3,
-  "diff-patch-refetches-on-unchanged-preview": 5,
-  "command-unbounded-projection-prefetches": 2,
+  "diff-patch-refetches-on-unchanged-preview": 0,
+  "command-unbounded-projection-prefetches": 0,
   "ws-client-acks-per-50-chunks": 50,
   "ws-client-ack-payload-bytes-per-50-chunks": 1_550,
   "thread-visit-dispatches-per-60s-stream": 7,
@@ -177,20 +172,63 @@ const layerTestRandom = Layer.succeed(
   SecureRandom.make((size) => new Uint8Array(size)),
 );
 
-const NOOP_CACHE_STORE = Persistence.EnvironmentCacheStore.of({
-  loadShell: () => Effect.succeedNone,
-  saveShell: () => Effect.void,
-  loadThread: () => Effect.succeedNone,
-  saveThread: () => Effect.void,
-  removeThread: () => Effect.void,
-  loadServerConfig: () => Effect.succeedNone,
-  saveServerConfig: () => Effect.void,
-  loadVcsRefs: () => Effect.succeedNone,
-  saveVcsRefs: () => Effect.void,
-  removeVcsRefs: () => Effect.void,
-  clearVcsRefs: () => Effect.void,
-  clear: () => Effect.void,
-});
+function makeInMemoryCacheStore() {
+  const shells = new Map<EnvironmentId, Persistence.CachedShellSnapshot>();
+  const threads = new Map<string, OrchestrationV2ThreadDetailSnapshot>();
+  const configs = new Map<EnvironmentId, ServerConfigType>();
+  const vcsRefs = new Map<string, VcsListRefsResult>();
+  const threadKey = (envId: EnvironmentId, threadId: ThreadId) => `${envId}\0${threadId}`;
+  const refsKey = (envId: EnvironmentId, cwd: string) => `${envId}\0${cwd}`;
+  const deleteByEnv = <V>(map: Map<string, V>, envId: EnvironmentId) => {
+    const prefix = `${envId}\0`;
+    for (const key of map.keys()) {
+      if (key.startsWith(prefix)) map.delete(key);
+    }
+  };
+  return Persistence.EnvironmentCacheStore.of({
+    loadShell: (envId) => Effect.sync(() => Option.fromUndefinedOr(shells.get(envId))),
+    saveShell: (envId, snapshot, origin) =>
+      Effect.sync(() => {
+        shells.set(envId, { ...snapshot, ...(origin === undefined ? {} : { origin }) });
+      }),
+    loadThread: (envId, threadId) =>
+      Effect.sync(() => Option.fromUndefinedOr(threads.get(threadKey(envId, threadId)))),
+    saveThread: (envId, snapshot) =>
+      Effect.sync(() => {
+        threads.set(threadKey(envId, snapshot.projection.thread.id), snapshot);
+      }),
+    removeThread: (envId, threadId) =>
+      Effect.sync(() => {
+        threads.delete(threadKey(envId, threadId));
+      }),
+    loadServerConfig: (envId) => Effect.sync(() => Option.fromUndefinedOr(configs.get(envId))),
+    saveServerConfig: (envId, config) =>
+      Effect.sync(() => {
+        configs.set(envId, config);
+      }),
+    loadVcsRefs: (envId, cwd) =>
+      Effect.sync(() => Option.fromUndefinedOr(vcsRefs.get(refsKey(envId, cwd)))),
+    saveVcsRefs: (envId, cwd, refs) =>
+      Effect.sync(() => {
+        vcsRefs.set(refsKey(envId, cwd), refs);
+      }),
+    removeVcsRefs: (envId, cwd) =>
+      Effect.sync(() => {
+        vcsRefs.delete(refsKey(envId, cwd));
+      }),
+    clearVcsRefs: (envId) =>
+      Effect.sync(() => {
+        deleteByEnv(vcsRefs, envId);
+      }),
+    clear: (envId) =>
+      Effect.sync(() => {
+        shells.delete(envId);
+        configs.delete(envId);
+        deleteByEnv(threads, envId);
+        deleteByEnv(vcsRefs, envId);
+      }),
+  });
+}
 
 function utf8Bytes(value: string): number {
   return Buffer.byteLength(value, "utf8");
@@ -284,7 +322,7 @@ const makeRpcRuntime = Effect.fn("WireEfficiency.makeRpcRuntime")(function* (
   const runtime = Atom.runtime(
     Layer.mergeAll(
       Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
-      Layer.succeed(Persistence.EnvironmentCacheStore, NOOP_CACHE_STORE),
+      Layer.succeed(Persistence.EnvironmentCacheStore, makeInMemoryCacheStore()),
       Layer.succeed(EnvironmentQueryStore, null),
     ),
   );
@@ -421,6 +459,7 @@ const measureDiffPatchRefetchesOnUnchangedPreview = Effect.fn(
               patchesDeferred: input.file === undefined,
               files: filePaths.map((path) => ({
                 path,
+                ...(input.includeFileFingerprints ? { fingerprint: `stable-${path}` } : {}),
                 previousPath: null,
                 additions: 1,
                 deletions: 0,
@@ -475,237 +514,98 @@ const measureDiffPatchRefetchesOnUnchangedPreview = Effect.fn(
   return patchReads - patchReadsBeforeRefresh;
 });
 
-// 3 & 4. Full-projection prefetches issued by stopThreadSession and revertThreadCheckpoint.
-function makeRichCommandProjection(): OrchestrationV2ThreadProjection {
-  const scopeId = CheckpointScopeId.make("scope-root");
-  const checkpointId = CheckpointId.make("cp-1");
-  const sessionId = ProviderSessionId.make("session-1");
-  const providerInstanceId = ProviderInstanceId.make("codex");
-  const nodeId = NodeId.make("node-root");
+// Only the session id and checkpoint coordinates are needed for these commands.
+const measureExcessCommandReads = Effect.fn("WireEfficiency.measureExcessCommandReads")(
+  function* () {
+    const scopeId = CheckpointScopeId.make("scope-root");
+    const nodeId = NodeId.make("node-root");
+    const checkpointScope: OrchestrationV2CheckpointScope = {
+      id: scopeId,
+      threadId: v2ThreadId,
+      runId: null,
+      nodeId,
+      parentScopeId: null,
+      providerThreadId: null,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: "/workspace/wire-efficiency",
+      createdAt: v2Now,
+    };
+    const checkpoint: OrchestrationV2Checkpoint = {
+      id: CheckpointId.make("cp-1"),
+      threadId: v2ThreadId,
+      scopeId,
+      runId: null,
+      nodeId,
+      parentCheckpointId: null,
+      ordinalWithinScope: 1,
+      appRunOrdinal: 1,
+      ref: CheckpointRef.make("refs/che/checkpoints/cp-1"),
+      status: "ready",
+      files: [],
+      capturedAt: v2Now,
+    };
+    const reads: OrchestrationV2GetThreadProjectionInput[] = [];
+    const dispatched: OrchestrationV2Command[] = [];
 
-  const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = Array.from(
-    { length: 60 },
-    (_, index) => {
-      const item: OrchestrationV2TurnItem = {
-        id: TurnItemId.make(`cmd-item-${index}`),
-        type: "command_execution",
-        threadId: v2ThreadId,
-        runId: null,
-        nodeId,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: index + 1,
-        status: "completed",
-        title: `Command ${index}`,
-        input: `vp test run suite-${index}.test.ts`,
-        output: `output-${index}-`.repeat(512),
-        exitCode: 0,
-        startedAt: v2Now,
-        completedAt: v2Now,
-        updatedAt: v2Now,
-      };
-      return {
-        position: index,
-        visibility: "local",
-        sourceThreadId: v2ThreadId,
-        sourceItemId: item.id,
-        item,
-      };
-    },
-  );
+    const client = {
+      [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (
+        input: OrchestrationV2GetThreadProjectionInput,
+      ) =>
+        Effect.sync(() => {
+          reads.push(input);
+          return {
+            ...v2Projection,
+            providerSessions: [{ id: ProviderSessionId.make("session-1") }],
+            checkpointScopes: [checkpointScope],
+            checkpoints: [checkpoint],
+          };
+        }),
+      [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+        Effect.sync(() => {
+          dispatched.push(command);
+          return { sequence: dispatched.length };
+        }),
+    } as unknown as WsRpcProtocolClient;
 
-  const checkpointScope: OrchestrationV2CheckpointScope = {
-    id: scopeId,
-    threadId: v2ThreadId,
-    runId: null,
-    nodeId,
-    parentScopeId: null,
-    providerThreadId: null,
-    kind: "root_run",
-    ordinalWithinParent: 0,
-    advancesAppRunCount: true,
-    cwd: "/workspace/wire-efficiency",
-    createdAt: v2Now,
-  };
-  const checkpoint: OrchestrationV2Checkpoint = {
-    id: checkpointId,
-    threadId: v2ThreadId,
-    scopeId,
-    runId: null,
-    nodeId,
-    parentCheckpointId: null,
-    ordinalWithinScope: 1,
-    appRunOrdinal: 1,
-    ref: CheckpointRef.make("refs/che/checkpoints/cp-1"),
-    status: "ready",
-    files: Array.from({ length: 12 }, (_, index) => ({
-      path: `src/changed-${index}.ts`,
-      kind: "modified" as const,
-      additions: 12,
-      deletions: 4,
-    })),
-    capturedAt: v2Now,
-  };
-  const capabilities: OrchestrationV2ProviderCapabilities = {
-    sessions: {
-      supportsMultipleProviderThreadsPerSession: false,
-      supportsModelSwitchInSession: false,
-      supportsProviderSwitchingViaHandoff: true,
-      supportsRuntimeModeSwitchInSession: false,
-      pendingRequestsSurviveRestart: false,
-    },
-    threads: {
-      canCreateEmptyThread: true,
-      canReadThreadSnapshot: false,
-      canRollbackThread: true,
-      canForkThread: false,
-      canForkFromTurn: false,
-      canForkFromSubagentThread: false,
-      exposesNativeThreadId: true,
-    },
-    turns: {
-      exposesNativeTurnId: false,
-      emitsTurnStarted: true,
-      emitsTurnCompleted: true,
-      supportsInterrupt: true,
-      supportsActiveSteering: false,
-      supportsSteeringByInterruptRestart: true,
-      supportsQueuedMessages: true,
-      terminalStatusQuality: "strong",
-    },
-    streaming: {
-      streamsAssistantText: true,
-      streamsReasoning: true,
-      streamsToolOutput: true,
-      streamsPlanText: false,
-      emitsMessageCompleted: true,
-    },
-    tools: {
-      exposesToolItemIds: true,
-      emitsToolStarted: true,
-      emitsToolCompleted: true,
-      emitsToolOutput: true,
-      supportsMcpTools: false,
-      supportsDynamicToolCallbacks: false,
-    },
-    approvals: {
-      supportsCommandApproval: true,
-      supportsFileReadApproval: true,
-      supportsFileChangeApproval: true,
-      supportsApplyPatchApproval: false,
-      approvalsHaveNativeRequestIds: false,
-      approvalCallbacksAreLiveOnly: true,
-      approvalsCanOriginateFromSubagents: false,
-    },
-    planning: {
-      emitsPlanUpdated: true,
-      emitsTodoList: true,
-      emitsProposedPlan: false,
-      supportsStructuredQuestions: true,
-      planDeltasHaveItemIds: false,
-    },
-    subagents: {
-      supportsSubagents: false,
-      exposesSubagentThreadIds: false,
-      emitsSubagentLifecycle: false,
-      canWaitForSubagents: false,
-      canCloseSubagents: false,
-      canForkSubagentThread: false,
-    },
-    context: {
-      acceptsSystemContext: false,
-      acceptsDeveloperContext: false,
-      acceptsSyntheticUserContext: true,
-      canGenerateSummaries: true,
-      canConsumeHandoffSummaries: true,
-      supportsDeltaHandoff: true,
-      supportsFullThreadHandoff: true,
-      maxRecommendedHandoffChars: null,
-    },
-    checkpointing: {
-      appCanCheckpointFilesystem: true,
-      supportsNestedCheckpointScopes: true,
-      providerCanRollbackConversation: true,
-      providerRollbackReturnsSnapshot: true,
-      providerCanReadConversationSnapshot: false,
-    },
-    identity: {
-      nativeThreadIds: "strong",
-      nativeTurnIds: "weak",
-      nativeItemIds: "weak",
-      nativeRequestIds: "weak",
-    },
-    runtimePolicy: { enforcement: "native" },
-  };
-  const providerSession: OrchestrationV2ProviderSession = {
-    id: sessionId,
-    driver: ProviderDriverKind.make("codex"),
-    providerInstanceId,
-    status: "ready",
-    cwd: "/workspace/wire-efficiency",
-    model: "gpt-5.4",
-    capabilities,
-    extensionStatuses: [],
-    createdAt: v2Now,
-    updatedAt: v2Now,
-    lastError: null,
-  };
+    const { supervisor } = yield* makeRpcRuntime(client);
+    yield* stopThreadSession({
+      commandId: CommandId.make("cmd-stop-session"),
+      threadId: v2ThreadId,
+    }).pipe(
+      Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      Effect.provide(layerTestRandom),
+    );
+    const stopReads = reads.splice(0);
+    yield* revertThreadCheckpoint({
+      commandId: CommandId.make("cmd-revert-checkpoint"),
+      threadId: v2ThreadId,
+      turnCount: 1,
+    }).pipe(
+      Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      Effect.provide(layerTestRandom),
+    );
 
-  return {
-    ...v2Projection,
-    providerSessions: [providerSession],
-    checkpointScopes: [checkpointScope],
-    checkpoints: [checkpoint],
-    turnItems: visibleTurnItems.map((row) => row.item),
-    visibleTurnItems,
-  };
-}
-
-const measureCommandProjectionPrefetches = Effect.fn(
-  "WireEfficiency.measureCommandProjectionPrefetches",
-)(function* () {
-  const fullProjection = makeRichCommandProjection();
-  let projectionPrefetches = 0;
-  const dispatched: OrchestrationV2Command[] = [];
-
-  const client = {
-    [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: () =>
-      Effect.sync(() => {
-        projectionPrefetches += 1;
-        return fullProjection;
-      }),
-    [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-      Effect.sync(() => {
-        dispatched.push(command);
-        return { sequence: dispatched.length };
-      }),
-  } as unknown as WsRpcProtocolClient;
-
-  const { supervisor } = yield* makeRpcRuntime(client);
-  yield* stopThreadSession({
-    commandId: CommandId.make("cmd-stop-session"),
-    threadId: v2ThreadId,
-  }).pipe(
-    Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-    Effect.provide(layerTestRandom),
-  );
-  yield* revertThreadCheckpoint({
-    commandId: CommandId.make("cmd-revert-checkpoint"),
-    threadId: v2ThreadId,
-    turnCount: 1,
-  }).pipe(
-    Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-    Effect.provide(layerTestRandom),
-  );
-
-  expect(dispatched.map((cmd) => cmd.type)).toEqual([
-    "provider-session.detach",
-    "checkpoint.rollback",
-  ]);
-  return projectionPrefetches;
-});
+    expect(dispatched.map((cmd) => cmd.type)).toEqual([
+      "provider-session.detach",
+      "checkpoint.rollback",
+    ]);
+    // Each command may read its own metadata once. Count extra requests and oversized slices.
+    const excessStop = stopReads.filter(
+      ({ fields }, index) => index > 0 || fields?.length !== 1 || fields[0] !== "providerSessions",
+    );
+    const excessRevert = reads.filter(
+      ({ fields, omitCheckpointFiles }, index) =>
+        index > 0 ||
+        fields?.length !== 2 ||
+        !fields.includes("checkpoints") ||
+        !fields.includes("checkpointScopes") ||
+        !omitCheckpointFiles,
+    );
+    return excessStop.length + excessRevert.length;
+  },
+);
 
 // 5 & 6. Client WebSocket Ack frames and TX bytes per 50 inbound stream chunks.
 type SocketEventType = "open" | "message" | "close" | "error";
@@ -1040,7 +940,7 @@ describe("client wire efficiency benchmark", () => {
       const diffPatchRefetches = yield* measureDiffPatchRefetchesOnUnchangedPreview().pipe(
         Effect.scoped,
       );
-      const unboundedPrefetches = yield* measureCommandProjectionPrefetches().pipe(Effect.scoped);
+      const excessCommandReads = yield* measureExcessCommandReads().pipe(Effect.scoped);
       const { ackFrames, ackPayloadBytes } = yield* measureClientStreamAcks().pipe(Effect.scoped);
       const visitDispatches = yield* measureThreadVisitDispatchesPer60sStream();
       const unrelatedPrRefetches = yield* measurePullRequestUnrelatedRefreshRefetches().pipe(
@@ -1057,16 +957,16 @@ describe("client wire efficiency benchmark", () => {
         },
         {
           id: "diff-patch-refetches-on-unchanged-preview",
-          label: "Diff file patches refetched on unchanged preview",
+          label: "Diff patches refetched with unchanged file fingerprints",
           unit: "count",
           observed: diffPatchRefetches,
           ceiling: CLIENT_WIRE_CEILINGS["diff-patch-refetches-on-unchanged-preview"],
         },
         {
           id: "command-unbounded-projection-prefetches",
-          label: "Unbounded thread projection prefetches in commands",
+          label: "Excess projection reads for session stop and checkpoint rollback",
           unit: "count",
-          observed: unboundedPrefetches,
+          observed: excessCommandReads,
           ceiling: CLIENT_WIRE_CEILINGS["command-unbounded-projection-prefetches"],
         },
         {

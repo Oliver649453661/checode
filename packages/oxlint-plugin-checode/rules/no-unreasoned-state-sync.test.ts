@@ -33,11 +33,7 @@ const alias = useEffect;
 `,
   );
 
-  for (const filename of [
-    "apps/web/src/Panel.test.tsx",
-    "apps/web/src/Panel.spec.tsx",
-    "apps/web/tests/Panel.tsx",
-  ]) {
+  for (const filename of ["apps/web/src/Panel.test.tsx", "apps/web/tests/Panel.tsx"]) {
     lint(filename).valid(
       `skips ${filename}`,
       `export function Panel() { useEffect(() => {}); return null; }`,

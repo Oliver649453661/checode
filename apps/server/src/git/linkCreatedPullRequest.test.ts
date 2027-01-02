@@ -2,11 +2,11 @@ import {
   CommandId,
   ProjectId,
   ProviderInstanceId,
+  SourceControlProviderKind,
   ThreadId,
   type GitRunStackedActionResult,
-  type OrchestrationV2ServerCommand as OrchestrationCommand,
   type OrchestrationProjectShell,
-  SourceControlProviderKind,
+  type OrchestrationV2ServerCommand as OrchestrationCommand,
 } from "@cheche/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -66,89 +66,88 @@ const thread: PullRequestTestThread = {
   latestUserMessageAt: "2026-08-20T00:00:00.000Z",
 };
 
-function prResult(pr: GitRunStackedActionResult["pr"]): Pick<GitRunStackedActionResult, "pr"> {
-  return { pr };
-}
+const trackedIdentity = {
+  ...project.repositoryIdentity!,
+  canonicalKey: "github.acme.test/platform/tracked",
+  locator: {
+    source: "git-remote" as const,
+    remoteName: "origin",
+    remoteUrl: "git@github.acme.test:Platform/Tracked.git",
+  },
+  displayName: "Platform/Tracked",
+  name: "Tracked",
+};
 
-const layerDependenciesFor = (
-  dispatch: Orchestrator.OrchestratorV2Shape["dispatch"],
-  threadShell: PullRequestTestThread | null = thread,
-) =>
+const prResult = (pr: GitRunStackedActionResult["pr"]) => ({ pr });
+
+const layerDependenciesFor = (dispatch: Orchestrator.OrchestratorV2Shape["dispatch"]) =>
   Layer.mergeAll(
-    // Only the tracked repository answers: anywhere else falls back to the project's identity.
-    Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-      resolve: (cwd) =>
-        Effect.succeed(
-          cwd === "/work/tracked"
-            ? {
-                ...project.repositoryIdentity!,
-                canonicalKey: "github.acme.test/platform/tracked",
-                locator: {
-                  source: "git-remote" as const,
-                  remoteName: "origin",
-                  remoteUrl: "git@github.acme.test:Platform/Tracked.git",
-                },
-                displayName: "Platform/Tracked",
-                name: "Tracked",
-              }
-            : null,
-        ),
-    }),
-    Layer.mock(ProjectService.ProjectService)({
-      getShell: () => Effect.succeedSome(project),
-    }),
-    Layer.mock(Orchestrator.OrchestratorV2)({
-      getThreadShell: () => Effect.succeed(threadShell ? v2PullRequestThread(threadShell) : null),
-      dispatch,
-    }),
+    Layer.succeed(
+      RepositoryIdentityResolver.RepositoryIdentityResolver,
+      RepositoryIdentityResolver.RepositoryIdentityResolver.of({
+        // Only the tracked repository answers: anywhere else falls back to the project's identity.
+        resolve: (cwd) => Effect.succeed(cwd === "/work/tracked" ? trackedIdentity : null),
+      }),
+    ),
+    Layer.succeed(
+      ProjectService.ProjectService,
+      ProjectService.ProjectService.of({
+        getShell: () => Effect.succeedSome(project),
+      } as unknown as ProjectService.ProjectService["Service"]),
+    ),
+    Layer.succeed(
+      Orchestrator.OrchestratorV2,
+      Orchestrator.OrchestratorV2.of({
+        getThreadShell: () => Effect.succeed(v2PullRequestThread(thread)),
+        dispatch,
+      } as unknown as Orchestrator.OrchestratorV2["Service"]),
+    ),
   );
 
-const recordingDispatch = Effect.fn("recordingDispatch")(function* () {
-  const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
-  const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) =>
-    Ref.update(commands, (recorded) => [...recorded, command]).pipe(
-      Effect.as({ sequence: 1, storedEvents: [] }),
-    );
-  return { commands, dispatch };
-});
-
 describe("linkCreatedPullRequest", () => {
-  it.effect("links a created pull request to the thread with source created", () =>
+  it.effect("links a created pull request using the URL or the action repository identity", () =>
     Effect.gen(function* () {
-      const { commands, dispatch } = yield* recordingDispatch();
-      yield* linkCreatedPullRequest({
-        threadId: THREAD_ID,
-        result: prResult({
-          status: "created",
-          number: 42,
-          url: "https://github.com/Oliver649453661/checode/pull/42",
-        }),
-        cwd: "/work/project",
-        commandId,
-      }).pipe(Effect.provide(layerDependenciesFor(dispatch)));
-      // An unreadable URL is keyed by the repository the action ran in, not the project's.
-      yield* linkCreatedPullRequest({
-        threadId: THREAD_ID,
-        result: prResult({ status: "created", number: 7, url: "https://ghe.internal/x/7" }),
-        cwd: "/work/tracked",
-        commandId,
-      }).pipe(Effect.provide(layerDependenciesFor(dispatch)));
-
-      expect(
-        (yield* Ref.get(commands)).map((command) => "repository" in command && command.repository),
-      ).toEqual(["oliver649453661/checode", "platform/tracked"]);
-      expect((yield* Ref.get(commands)).slice(0, 1)).toEqual([
-        {
-          type: "thread.pull-request.link",
-          commandId: "server:pr-created-link:test",
+      const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
+      const deps = layerDependenciesFor((command) =>
+        Ref.update(commands, (recorded) => [...recorded, command]).pipe(
+          Effect.as({ sequence: 1, storedEvents: [] }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* linkCreatedPullRequest({
           threadId: THREAD_ID,
-          host: "github.com",
-          repository: "oliver649453661/checode",
-          number: 42,
-          url: "https://github.com/Oliver649453661/checode/pull/42",
-          source: "created",
-        },
+          result: prResult({
+            status: "created",
+            number: 42,
+            url: "https://github.com/Oliver649453661/checode/pull/42",
+          }),
+          cwd: "/work/project",
+          commandId,
+        });
+        // An unreadable URL is keyed by the repository the action ran in, not the project's.
+        yield* linkCreatedPullRequest({
+          threadId: THREAD_ID,
+          result: prResult({ status: "created", number: 7, url: "https://ghe.internal/x/7" }),
+          cwd: "/work/tracked",
+          commandId,
+        });
+      }).pipe(Effect.provide(deps));
+
+      const recorded = yield* Ref.get(commands);
+      expect(recorded.map((command) => "repository" in command && command.repository)).toEqual([
+        "oliver649453661/checode",
+        "platform/tracked",
       ]);
+      expect(recorded[0]).toEqual({
+        type: "thread.pull-request.link",
+        commandId: "server:pr-created-link:test",
+        threadId: THREAD_ID,
+        host: "github.com",
+        repository: "oliver649453661/checode",
+        number: 42,
+        url: "https://github.com/Oliver649453661/checode/pull/42",
+        source: "created",
+      });
     }),
   );
 });

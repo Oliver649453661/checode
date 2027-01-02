@@ -135,7 +135,11 @@ export class MacPermissionHelper {
       }
     };
     const onMessage = (event: Electron.IpcMainEvent, action: unknown) => {
-      if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
+      if (
+        event.sender !== window.webContents ||
+        event.senderFrame == null ||
+        event.senderFrame !== window.webContents.mainFrame
+      )
         return;
       if (action === "drag") {
         try {
@@ -180,7 +184,9 @@ export class MacPermissionHelper {
     };
     let stopTracking = () => {};
     window.on("blur", syncPosition);
-    const onOwnerClosed = () => window.destroy();
+    const onOwnerClosed = () => {
+      if (!window.isDestroyed()) window.destroy();
+    };
     Electron.ipcMain.on(MAC_PERMISSION_HELPER_CHANNEL, onMessage);
     const timer = setInterval(check, 1_000);
     owner?.once("closed", onOwnerClosed);
@@ -188,7 +194,7 @@ export class MacPermissionHelper {
       clearInterval(timer);
       stopTracking();
       Electron.ipcMain.removeListener(MAC_PERMISSION_HELPER_CHANNEL, onMessage);
-      owner?.removeListener("closed", onOwnerClosed);
+      if (owner && !owner.isDestroyed()) owner.removeListener("closed", onOwnerClosed);
       if (this.window === window) this.window = undefined;
     });
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

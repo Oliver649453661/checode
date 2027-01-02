@@ -48,12 +48,16 @@ describe("Muse item presentation", () => {
     ).toMatchObject({ type: "file_change", diffStr: "@@ -1 +1 @@\n-old\n+new" });
   });
 
-  it.each(["rejected"])("does not report native %s activity as successful", (status) => {
-    const native = item({ tool: "search_files", status, fallbackText: "Native explanation" });
+  it("does not report native rejected activity as successful", () => {
+    const native = item({
+      tool: "search_files",
+      status: "rejected",
+      fallbackText: "Native explanation",
+    });
     expect(museItemStatus(native)).toBe("failed");
     expect(museToolPresentation(native)).toMatchObject({
       status: "failed",
-      output: `Muse reported ${status}.\nNative explanation`,
+      output: "Muse reported rejected.\nNative explanation",
     });
   });
 });

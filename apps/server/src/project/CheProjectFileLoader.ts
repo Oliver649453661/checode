@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 import { Che_PROJECT_FILE_NAME, type CheProjectFile } from "@cheche/contracts";
 import { CheProjectFileFromJson } from "@cheche/shared/cheProjectFile";
 
+import { projectFileProbe } from "../workspace/WorkspacePaths.ts";
+
 const decodeCheProjectFileJson = Schema.decodeEffect(CheProjectFileFromJson);
 
 export class CheProjectFileLoadError extends Schema.TaggedError<CheProjectFileLoadError>()(
@@ -28,8 +30,13 @@ export class CheProjectFileLoadError extends Schema.TaggedError<CheProjectFileLo
 export class CheProjectFileLoader extends Context.Service<
   CheProjectFileLoader,
   {
-    /** Never fails; missing/unreadable/invalid files return none, with warnings for invalid files. */
-    readonly load: (workspaceRoot: string) => Effect.Effect<Option.Option<CheProjectFile>>;
+    /**
+     * Missing/unreadable/invalid files return none, with warnings for invalid files. Fails only when
+     * the read timed out, because then the file may exist and callers must not cache its absence.
+     */
+    readonly load: (
+      workspaceRoot: string,
+    ) => Effect.Effect<Option.Option<CheProjectFile>, CheProjectFileLoadError>;
   }
 >()("che/project/CheProjectFileLoader") {}
 
@@ -51,20 +58,21 @@ export const make = Effect.gen(function* () {
   const load: CheProjectFileLoader["Service"]["load"] = Effect.fn("CheProjectFileLoader.load")(
     function* (workspaceRoot) {
       const filePath = path.join(workspaceRoot, Che_PROJECT_FILE_NAME);
-      const raw = yield* fileSystem.readFileString(filePath).pipe(
+      const raw = yield* projectFileProbe(fileSystem.readFileString(filePath)).pipe(
         Effect.asSome,
         Effect.catchTags({
-          PlatformError: (error) =>
-            error.reason._tag === "NotFound"
-              ? Effect.succeed(Option.none<string>())
-              : logCheProjectFileLoadError(
-                  new CheProjectFileLoadError({
-                    operation: "read",
-                    workspaceRoot,
-                    filePath,
-                    cause: error,
-                  }),
-                ).pipe(Effect.as(Option.none<string>())),
+          PlatformError: (error) => {
+            if (error.reason._tag === "NotFound") return Effect.succeed(Option.none<string>());
+            const failure = new CheProjectFileLoadError({
+              operation: "read",
+              workspaceRoot,
+              filePath,
+              cause: error,
+            });
+            return error.reason._tag === "TimedOut"
+              ? Effect.fail(failure)
+              : logCheProjectFileLoadError(failure).pipe(Effect.as(Option.none<string>()));
+          },
         }),
       );
       if (Option.isNone(raw)) {

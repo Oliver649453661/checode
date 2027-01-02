@@ -16,12 +16,25 @@ export function changeRequestReferenceAutolinker(
     : (text) => find(text, repositoryUrl);
 }
 
+export function resolveRelativeArtifactLink(href: string, artifactUrl: string | undefined) {
+  if (!artifactUrl || !href || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(href)) return null;
+  try {
+    const base = new URL(artifactUrl);
+    const link = new URL(href, base);
+    return link.origin === base.origin ? link.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Forges link uploads root-relative, as GitCafe's `/api/attachments/<id>`. In a change request
  * body that always means the forge's origin, never a path on the machine rendering it.
  */
 export function resolveChangeRequestMediaUrl(url: string, changeRequestUrl: string): string {
-  if (!/^\/(?![/\\])/u.test(url)) return url;
+  const host = sourceControlClients.findByChangeRequestUrl(changeRequestUrl);
+  const pageRelative = host?.pageRelativeLinks === true && url.startsWith("../");
+  if (!pageRelative && !/^\/(?![/\\])/u.test(url)) return url;
   try {
     return new URL(url, changeRequestUrl).href;
   } catch {

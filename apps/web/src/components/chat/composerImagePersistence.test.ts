@@ -1,10 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { ComposerImageAttachment } from "../../composerDraftStore";
-import { readFileAsDataUrl } from "../../lib/imageCompression";
 import { serializeComposerImages } from "./composerImagePersistence";
-
-vi.mock("../../lib/imageCompression", () => ({ readFileAsDataUrl: vi.fn() }));
 
 function image(id: string): ComposerImageAttachment {
   const file = new File([id], `${id}.png`, { type: "image/png" });
@@ -20,16 +17,35 @@ function image(id: string): ComposerImageAttachment {
 }
 
 describe("serializeComposerImages", () => {
-  beforeEach(() => {
-    vi.mocked(readFileAsDataUrl).mockReset();
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("reads only new images and drops removed images without rereading retained bytes", async () => {
     const a = image("a");
     const b = image("b");
-    vi.mocked(readFileAsDataUrl).mockImplementation(async (file) =>
-      file === a.file ? "data:image/png;base64,YQ==" : "data:image/png;base64,Yg==",
-    );
+    const readFiles: Blob[] = [];
+    class FakeFileReader {
+      result: string | null = null;
+      error: Error | null = null;
+      private readonly listeners = new Map<string, Array<() => void>>();
+
+      addEventListener(type: string, listener: () => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(listener);
+        this.listeners.set(type, list);
+      }
+
+      readAsDataURL(file: Blob) {
+        readFiles.push(file);
+        queueMicrotask(() => {
+          this.result =
+            file === a.file ? "data:image/png;base64,YQ==" : "data:image/png;base64,Yg==";
+          for (const listener of this.listeners.get("load") ?? []) listener();
+        });
+      }
+    }
+    vi.stubGlobal("FileReader", FakeFileReader);
 
     const first = await serializeComposerImages([a], []);
     expect(first).toEqual([
@@ -41,7 +57,7 @@ describe("serializeComposerImages", () => {
         dataUrl: "data:image/png;base64,YQ==",
       },
     ]);
-    expect(readFileAsDataUrl).toHaveBeenCalledTimes(1);
+    expect(readFiles).toEqual([a.file]);
 
     const second = await serializeComposerImages([a, b], first);
     expect(second).toEqual([
@@ -54,11 +70,10 @@ describe("serializeComposerImages", () => {
         dataUrl: "data:image/png;base64,Yg==",
       },
     ]);
-    expect(readFileAsDataUrl).toHaveBeenCalledTimes(2);
-    expect(readFileAsDataUrl).toHaveBeenNthCalledWith(2, b.file);
+    expect(readFiles).toEqual([a.file, b.file]);
 
     expect(await serializeComposerImages([a], second)).toEqual(first);
     expect(await serializeComposerImages([], second)).toEqual([]);
-    expect(readFileAsDataUrl).toHaveBeenCalledTimes(2);
+    expect(readFiles).toEqual([a.file, b.file]);
   });
 });

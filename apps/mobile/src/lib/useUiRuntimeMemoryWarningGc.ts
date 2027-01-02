@@ -1,5 +1,9 @@
+import { Image } from "expo-image";
 import { AppState } from "react-native";
 import { scheduleOnUI } from "react-native-worklets";
+
+import { clearSourceFileDocumentCache } from "../features/files/source-file-document";
+import { clearMarkdownDocumentCaches } from "./markdownDocument";
 
 function collectUiRuntimeGarbage() {
   "worklet";
@@ -13,7 +17,15 @@ function collectUiRuntimeGarbage() {
  * little to collect on its own, so leaving the app collects it as well.
  */
 export function installUiRuntimeMemoryWarningGc(): () => void {
-  const collect = () => scheduleOnUI(collectUiRuntimeGarbage);
+  const trimCaches = () => {
+    void Image.clearMemoryCache().catch(() => {});
+    clearSourceFileDocumentCache();
+    clearMarkdownDocumentCaches();
+  };
+  const collect = () => {
+    trimCaches();
+    scheduleOnUI(collectUiRuntimeGarbage);
+  };
   const warning = AppState.addEventListener("memoryWarning", collect);
   const leave = AppState.addEventListener("change", (state) => {
     if (state === "background") collect();

@@ -1,8 +1,9 @@
 import { BUILT_IN_THEMES } from "@cheche/shared/themePalettes";
-import { msg, T, useGT, useMessages } from "gt-react";
-import { MonitorIcon, MoonIcon, PaletteIcon, SunIcon } from "lucide-react";
+import { T, useGT, useMessages } from "gt-react";
+import { MonitorIcon, PaletteIcon } from "lucide-react";
 
-import { m } from "../i18n/messages";
+import { APPEARANCE_OPTIONS, notifyThemeSaveFailure } from "./appearanceOptions";
+
 import { useCustomThemes } from "../hooks/useCustomThemes";
 import { useEnvironmentThemeDefinitions } from "../hooks/useEnvironmentTheme";
 import { useTheme } from "../hooks/useTheme";
@@ -19,23 +20,6 @@ import {
   getThemeCardDefinition,
   ThemePreviewCircle,
 } from "./settings/ThemePreviewCircles";
-import { stackedThreadToast, toastManager } from "./ui/toast";
-
-export const APPEARANCE_OPTIONS = [
-  { mode: "system", label: msg("System"), icon: MonitorIcon },
-  { mode: "light", label: msg("Light"), icon: SunIcon },
-  { mode: "dark", label: msg("Dark"), icon: MoonIcon },
-] as const;
-
-export function notifyThemeSaveFailure(): void {
-  toastManager.add(
-    stackedThreadToast({
-      type: "error",
-      title: m(msg("Couldn't save theme selection")),
-      description: m(msg("Try again.")),
-    }),
-  );
-}
 
 // Reads its own source hooks so the compiler caches the cards on them. Taking the
 // sources as arguments would leave it hook-free, and the compiler would cache nothing.

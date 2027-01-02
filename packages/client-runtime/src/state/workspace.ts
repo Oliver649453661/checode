@@ -191,54 +191,48 @@ export interface WorkspaceConnectionStatusPresentation {
   readonly showsProgress: boolean;
 }
 
-function shouldShowWorkspaceConnectionStatus(state: WorkspaceState): boolean {
-  if (state.networkStatus === "offline") return true;
-  if (state.hasReadyEnvironment) return state.hasSyncingConnectedEnvironment;
-  return (
-    state.connectionError !== null ||
-    state.hasConnectingEnvironment ||
-    state.hasPendingShellSnapshot ||
-    (state.hasLoadedShellSnapshot && !state.hasReadyEnvironment)
-  );
-}
-
-function workspaceConnectionStatusLabel(state: WorkspaceState, resolve: M): string {
+function workspaceConnectionStatusLabel(state: WorkspaceState, resolve: M): string | null {
   if (state.networkStatus === "offline") return resolve(msg("You are offline"));
-  if (state.hasReadyEnvironment && state.hasSyncingConnectedEnvironment) {
-    return state.hasLoadedShellSnapshot
-      ? resolve(msg("Syncing threads..."))
-      : resolve(msg("Loading threads..."));
-  }
-  if (state.connectingEnvironments.length === 1) {
-    return resolve(
-      msg`Reconnecting to ${{ environment: state.connectingEnvironments[0]!.environmentLabel }}`,
-    );
-  }
-  if (state.connectingEnvironments.length > 1) {
+  if (state.hasReadyEnvironment) {
+    if (!state.hasSyncingConnectedEnvironment) return null;
+  } else if (state.hasConnectingEnvironment) {
+    const count = state.connectingEnvironments.length;
+    const environment = count === 1 ? state.connectingEnvironments[0]!.environmentLabel : null;
+    if (state.connectionState === "connecting" && state.connectionError === null) {
+      const target =
+        environment ??
+        resolve(
+          msg`${plural(
+            { count },
+            {
+              one: part`${{ count }} environment`,
+              other: part`${{ count }} environments`,
+            },
+          )}`,
+        );
+      return `${resolve(msg("Connecting…"))} · ${target}`;
+    }
+    if (environment !== null) {
+      return resolve(msg`Reconnecting to ${{ environment }}`);
+    }
     return resolve(
       msg`${plural(
-        { count: state.connectingEnvironments.length },
+        { count },
         {
-          one: part`Reconnecting ${{ count: state.connectingEnvironments.length }} environment`,
-          other: part`Reconnecting ${{ count: state.connectingEnvironments.length }} environments`,
+          one: part`Reconnecting ${{ count }} environment`,
+          other: part`Reconnecting ${{ count }} environments`,
         },
       )}`,
     );
+  } else if (state.connectionError !== null) {
+    const { connectionError: error, i18nConnectionError: i18nError } = state;
+    return connectionErrorText(i18nError === undefined ? { error } : { error, i18nError }, resolve);
+  } else if (!state.hasPendingShellSnapshot) {
+    return state.hasLoadedShellSnapshot ? resolve(msg("Not connected")) : null;
   }
-  const connectionError = connectionErrorText(
-    {
-      error: state.connectionError,
-      ...(state.i18nConnectionError === undefined ? {} : { i18nError: state.i18nConnectionError }),
-    },
-    resolve,
-  );
-  if (connectionError !== null) return connectionError;
-  if (state.hasPendingShellSnapshot) {
-    return state.hasLoadedShellSnapshot
-      ? resolve(msg("Syncing threads..."))
-      : resolve(msg("Loading threads..."));
-  }
-  return resolve(msg("Not connected"));
+  return state.hasLoadedShellSnapshot
+    ? resolve(msg("Syncing threads..."))
+    : resolve(msg("Loading threads..."));
 }
 
 /** What a header shows in place of its title while the workspace connects, if anything. */
@@ -246,9 +240,10 @@ export function workspaceConnectionStatusPresentation(
   state: WorkspaceState,
   resolve: M = mFallback,
 ): WorkspaceConnectionStatusPresentation | null {
-  if (!shouldShowWorkspaceConnectionStatus(state)) return null;
+  const label = workspaceConnectionStatusLabel(state, resolve);
+  if (label === null) return null;
   return {
-    label: workspaceConnectionStatusLabel(state, resolve),
+    label,
     showsProgress:
       state.networkStatus !== "offline" &&
       (state.hasReadyEnvironment || state.connectionError === null) &&

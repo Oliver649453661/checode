@@ -13,6 +13,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { registerPreparingComposerImagesCanceler } from "../../lib/draftAttachmentCleanup";
 import { composerDraftContentChanged } from "./composerSend.logic";
 
 export interface PreparingComposerImage {
@@ -153,6 +154,7 @@ export function removePreparingComposerImages(
   return removed;
 }
 
+const MAX_CANCEL_GENERATIONS = 500;
 // Bumped on cancel so a send held for the cancelled images is dropped rather than released.
 const cancelGenerations = new Map<string, number>();
 
@@ -167,7 +169,14 @@ const useHeldSendStore = create<{ readonly targetKeys: Readonly<Record<string, t
 let preparedImagesJoiningDraft = false;
 
 function invalidatePendingSubmit(targetKey: string) {
-  cancelGenerations.set(targetKey, (cancelGenerations.get(targetKey) ?? 0) + 1);
+  const next = (cancelGenerations.get(targetKey) ?? 0) + 1;
+  if (cancelGenerations.has(targetKey)) cancelGenerations.delete(targetKey);
+  cancelGenerations.set(targetKey, next);
+  while (cancelGenerations.size > MAX_CANCEL_GENERATIONS) {
+    const oldest = cancelGenerations.keys().next().value;
+    if (oldest === undefined) break;
+    cancelGenerations.delete(oldest);
+  }
   heldSends.get(targetKey)?.({ status: "cancelled" });
 }
 
@@ -345,6 +354,8 @@ export function cancelPreparingComposerImages(targetKey: string): void {
     return { byTargetKey };
   });
 }
+
+registerPreparingComposerImagesCanceler(cancelPreparingComposerImages);
 
 /**
  * Holds a send made while the target still has images compressing, and runs it once they finish,

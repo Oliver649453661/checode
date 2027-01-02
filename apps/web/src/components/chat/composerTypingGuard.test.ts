@@ -9,16 +9,16 @@ function typing() {
 }
 
 describe("composer typing guard", () => {
-  it.each(["idle"] as const)("releases on %s and never re-holds the request", (type) => {
+  it("releases on idle and never re-holds the request", () => {
     let state = updateComposerTypingGuard(typing(), {
       type: "requests",
       requestIds: ["question"],
       now: 1200,
     });
-    state = updateComposerTypingGuard(state, { type });
+    state = updateComposerTypingGuard(state, { type: "idle" });
     expect([...state.held]).toEqual([]);
     const released = state.held;
-    state = updateComposerTypingGuard(state, { type });
+    state = updateComposerTypingGuard(state, { type: "idle" });
     expect(state.held).toBe(released);
     state = updateComposerTypingGuard(state, { type: "focus" });
     state = updateComposerTypingGuard(state, { type: "type", now: 2000 });

@@ -377,7 +377,7 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
       });
     // However the request ends, the window drops its prompt, so no ended prompt stays on screen.
     const notifySettled = runPresentationOperation("send-prompt-settled", () => {
-      if (!window.value.isDestroyed()) {
+      if (!window.value.isDestroyed() && window.value.webContents?.isDestroyed?.() !== true) {
         window.value.webContents.send(SSH_PASSWORD_PROMPT_SETTLED_CHANNEL, requestId);
       }
     }).pipe(Effect.ignore);
@@ -386,7 +386,7 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
         window.value.removeListener("closed", cancelOnWindowClosed);
       }
     }).pipe(
-      Effect.orDie,
+      Effect.ignore,
       Effect.ensuring(removePending(pendingRef, requestId)),
       Effect.ensuring(notifySettled),
       Effect.asVoid,

@@ -18,6 +18,13 @@ export const cursorClient = defineProviderClient({
       sensitive: true,
     },
   ],
+  signInKey: {
+    name: "CURSOR_API_KEY",
+    label: "API key",
+    placeholder: "Paste API key",
+    action: "Use API key",
+    choice: "Sign in, or use an API key.",
+  },
   icon: {
     // Cube mark used in the official Grok Build product artwork.
     viewBox: "0 0 466.73 532.09",

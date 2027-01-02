@@ -81,19 +81,16 @@ describe("Word preview limits", () => {
     expect(await result.part("word/document.xml")).toContain("Item 5999");
   });
 
-  const text = "x".repeat(140_000);
-  it.each([["on its own", `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`]])(
-    "stops before a paragraph too long to lay out %s",
-    async (_, long) => {
-      const result = await prepared(
-        await wordFile(paragraph("Kept") + long + paragraph("Not reached")),
-      );
-      expect(result.truncated).toBe(true);
-      const document = await result.part("word/document.xml");
-      expect(document).toContain("Kept");
-      expect(document).not.toContain("Not reached");
-    },
-  );
+  it("stops before a paragraph too long to lay out on its own", async () => {
+    const long = `<w:p><w:r><w:t>${"x".repeat(140_000)}</w:t></w:r></w:p>`;
+    const result = await prepared(
+      await wordFile(paragraph("Kept") + long + paragraph("Not reached")),
+    );
+    expect(result.truncated).toBe(true);
+    const document = await result.part("word/document.xml");
+    expect(document).toContain("Kept");
+    expect(document).not.toContain("Not reached");
+  });
 });
 
 describe("Word relationship targets", () => {
@@ -148,13 +145,7 @@ describe("Word relationship targets", () => {
   });
 });
 
-async function workbookFile(
-  target: string,
-  sheetPath: string,
-  extraRels = "",
-  targetMode = "Internal",
-  sheetData = `<row r="1"><c r="A1"><v>42</v></c></row>`,
-) {
+async function workbookFile(target: string, sheetPath: string) {
   const zip = new JSZip();
   zip.file(
     "[Content_Types].xml",
@@ -170,28 +161,26 @@ async function workbookFile(
   );
   zip.file(
     "xl/_rels/workbook.xml.rels",
-    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${target}" TargetMode="${targetMode}"/>${extraRels}</Relationships>`,
+    `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${target}" TargetMode="Internal"/></Relationships>`,
   );
   zip.file(
     sheetPath,
-    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetData}</sheetData></worksheet>`,
+    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>`,
   );
   return zip.generateAsync({ type: "arraybuffer" });
 }
 
 describe("Workbook relationship targets", () => {
-  it.each(["sheet 1.xml"])(
-    "prepares a worksheet whose ZIP name matches its target literally (%s)",
-    async (name) => {
-      const result = await prepareOffice(
-        await workbookFile(`worksheets/${name}`, `xl/worksheets/${name}`),
-        "xlsx",
-      );
-      const zip = await JSZip.loadAsync(result.bytes);
-      expect(result.truncated).toBe(false);
-      expect(await zip.file(`xl/worksheets/${name}`)?.async("string")).toContain("42");
-    },
-  );
+  it("prepares a worksheet whose ZIP name matches its target literally", async () => {
+    const name = "sheet 1.xml";
+    const result = await prepareOffice(
+      await workbookFile(`worksheets/${name}`, `xl/worksheets/${name}`),
+      "xlsx",
+    );
+    const zip = await JSZip.loadAsync(result.bytes);
+    expect(result.truncated).toBe(false);
+    expect(await zip.file(`xl/worksheets/${name}`)?.async("string")).toContain("42");
+  });
 });
 
 describe("Case-insensitive XML size limits", () => {

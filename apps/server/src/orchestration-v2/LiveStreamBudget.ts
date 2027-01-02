@@ -10,6 +10,8 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { estimateCachedJsonBytes, estimateJsonBytes } from "./estimateJsonBytes.ts";
+
 export class LiveStreamBufferError extends Schema.TaggedError<LiveStreamBufferError>()(
   "LiveStreamBufferError",
   { message: Schema.String },
@@ -23,15 +25,41 @@ export interface RetainedLiveItem<A> {
   readonly serializedBytes: number;
 }
 
-// Immutable events are shared across subscribers; cache sizes without retaining events or serialized copies.
+// Per-subscriber `{ kind: "event", sequence?, event }` envelopes share an immutable inner `event`,
+// so caching on `event` avoids re-measuring per subscriber while keeping exact JSON byte budgets.
 const serializedSizes = new WeakMap<object, number>();
+
+function isEventEnvelope(
+  value: object,
+): value is { readonly kind: "event"; readonly sequence?: unknown; readonly event: object } {
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "event") return false;
+  const inner = record.event;
+  if (typeof inner !== "object" || inner === null) return false;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key !== "kind" && key !== "sequence" && key !== "event") return false;
+  }
+  return true;
+}
 
 function serializedSize(value: object): number {
   const cached = serializedSizes.get(value);
   if (cached !== undefined) {
     return cached;
   }
-  const bytes = Buffer.byteLength(JSON.stringify(value));
+  let bytes: number;
+  if (isEventEnvelope(value)) {
+    const innerBytes = estimateCachedJsonBytes(value.event);
+    bytes =
+      value.sequence === undefined ||
+      typeof value.sequence === "function" ||
+      typeof value.sequence === "symbol"
+        ? 25 + innerBytes
+        : 37 + estimateJsonBytes(value.sequence) + innerBytes;
+  } else {
+    bytes = estimateCachedJsonBytes(value);
+  }
   serializedSizes.set(value, bytes);
   return bytes;
 }

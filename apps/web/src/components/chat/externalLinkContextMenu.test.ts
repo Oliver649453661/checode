@@ -3,13 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 
 describe("external chat link context menu", () => {
-  it.each([
-    [
-      "https://example.com/docs?topic=security#links",
-      "https://example.com/docs?topic=security#links",
-    ],
-  ])("resolves the safe external web-link href for %s as %s", (href, expected) => {
-    expect(resolveExternalWebLinkHref(href)).toBe(expected);
+  it("resolves a safe https external web-link href", () => {
+    const href = "https://example.com/docs?topic=security#links";
+    expect(resolveExternalWebLinkHref(href)).toBe(href);
   });
 
   it.each([

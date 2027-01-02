@@ -1,3 +1,4 @@
+import type { SelectedLineRange } from "@pierre/diffs";
 import type { ThreadStructureVisibleTurnItem } from "@cheche/client-runtime/state/shell";
 import { turnItemDetailRevision } from "@cheche/client-runtime/work-log/item-detail";
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
@@ -230,9 +231,10 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
           },
         });
       },
-      removeThread: (ref) =>
+      removeThread: (ref) => {
+        const threadKey = scopedThreadKey(ref);
+        useDiffPanelSessionStore.getState().clearReviewDrafts(threadKey);
         set((state) => {
-          const threadKey = scopedThreadKey(ref);
           if (
             !(threadKey in state.byThreadKey) &&
             !(threadKey in state.branchBaseRefByThreadKey) &&
@@ -246,7 +248,8 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
           const { [threadKey]: _removedRepository, ...gitRepositoryPathByThreadKey } =
             state.gitRepositoryPathByThreadKey;
           return { byThreadKey, branchBaseRefByThreadKey, gitRepositoryPathByThreadKey };
-        }),
+        });
+      },
     }),
     {
       name: "checode:diff-panel-state:v1",
@@ -263,7 +266,22 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
   ),
 );
 
+// Keep only the edit and its anchor. Parsed patches and their viewer can be released on close.
+export interface DiffReviewDraft {
+  readonly id: string;
+  readonly owner: string;
+  readonly scope: string;
+  readonly fileKey: string;
+  readonly filePath: string;
+  readonly range: SelectedLineRange;
+  readonly excerpt: string;
+  readonly text: string;
+}
+
 interface DiffPanelSessionStoreState {
+  readonly reviewDrafts: ReadonlyArray<DiffReviewDraft>;
+  updateReviewDraft: (draft: DiffReviewDraft) => void;
+  clearReviewDrafts: (owner: string) => void;
   collapsedFileKeysByScopeKey: Record<string, ReadonlySet<string>>;
   // Every file present at a fold change; a file outside it starts folded as the default says.
   knownFileKeysByScopeKey: Record<string, ReadonlySet<string>>;
@@ -281,6 +299,14 @@ interface DiffPanelSessionStoreState {
 // Session-only so folds and the whitespace toggle survive right-panel switches without
 // changing reload defaults.
 export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((set) => ({
+  reviewDrafts: [],
+  updateReviewDraft: (draft) =>
+    set((state) => {
+      const others = state.reviewDrafts.filter((entry) => entry.id !== draft.id);
+      return { reviewDrafts: draft.text ? [...others, draft] : others };
+    }),
+  clearReviewDrafts: (owner) =>
+    set((state) => ({ reviewDrafts: state.reviewDrafts.filter((entry) => entry.owner !== owner) })),
   collapsedFileKeysByScopeKey: {},
   knownFileKeysByScopeKey: {},
   updateCollapsedFileKeys: (scopeKey, fileKeys, defaults, update) =>

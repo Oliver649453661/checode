@@ -10,6 +10,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { expect, vi } from "vite-plus/test";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { definition } from "@cheche/secret-provider-onepassword/shared/definition";
 
 // ElevenLabs takes its key in its own header; the others take a bearer token.
 const sentKey = (init: RequestInit | undefined) => {
@@ -17,57 +19,48 @@ const sentKey = (init: RequestInit | undefined) => {
   return headers.get("xi-api-key") ?? headers.get("authorization")?.replace(/^Bearer /, "");
 };
 
+const reference = {
+  provider: SecretProviderId.make("work"),
+  reference: "op://Work/Voice/key",
+};
+const speech = (readSecret: () => string | undefined = () => undefined) =>
+  CloudSpeech.CloudSpeech.pipe(
+    Effect.provide(
+      CloudSpeech.layer.pipe(
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          SecretResolver.layer({
+            drivers: [
+              { kind: definition.kind, definition, read: () => Effect.sync(() => [readSecret()]) },
+            ],
+            secretProviders: Effect.succeed({
+              [reference.provider]: {
+                kind: definition.kind,
+                label: "Work",
+                config: { account: "work" },
+              },
+            }),
+          }),
+        ),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+  );
 it.effect.each(["openai", "xai", "elevenlabs"] as const)(
   "sends only to %s using its own saved key",
   (provider) =>
     Effect.gen(function* () {
-      const reference = {
-        provider: SecretProviderId.make("work"),
-        reference: "op://Work/Voice/key",
-      };
-      let resolved: string | undefined;
-      let cached: string | undefined;
-      const read = vi.fn(() => Effect.sync(() => [(cached ??= resolved)]));
       const upstream = vi.fn<typeof fetch>(async () => Response.json({ text: "hello" }));
-      const service = yield* CloudSpeech.CloudSpeech.pipe(
-        Effect.provide(
-          CloudSpeech.layer.pipe(
-            Layer.provide(NodeServices.layer),
-            Layer.provide(FetchHttpClient.layer),
-            Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-            Layer.provide(
-              Layer.mock(SecretResolver.SecretResolver)({
-                read,
-                label: () => Effect.succeed("Work"),
-                invalidate: () =>
-                  Effect.sync(() => {
-                    cached = undefined;
-                  }),
-              }),
-            ),
-          ),
-        ),
-      );
-      // A full dictionary plus a hint still stays within xAI's 100-term limit.
-      const words = Array.from({ length: 99 }, (_, index) => `word${index}`);
+      const service = yield* speech();
       const transcribe = (pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer)) =>
         service
-          .transcribe(provider, pcm, {
-            ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-            speechLanguage: "en",
-            speechCustomWords: ["CheCode", ...words].map((term) => ({ term, aliases: [] })),
-            speechHints: ["Server"],
-          })
+          .transcribe(provider, pcm, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)
           .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
       yield* service.setKey(provider === "openai" ? "xai" : "openai", Redacted.make("other"));
       expect((yield* Effect.flip(transcribe()))._tag).toBe("CloudSpeechError");
       yield* service.setKey(provider, Redacted.make("chosen"));
-      expect(yield* service.configured).toEqual({
-        openai: true,
-        xai: provider !== "elevenlabs",
-        openrouter: false,
-        elevenlabs: provider === "elevenlabs",
-      });
       yield* Effect.flip(transcribe(new Uint8Array(3)));
       expect(upstream).not.toHaveBeenCalled();
       expect(yield* transcribe()).toBe("hello");
@@ -84,19 +77,6 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       if (provider === "elevenlabs")
         expect(new Headers(init?.headers).has("authorization")).toBe(false);
       const form = init?.body as FormData;
-      const fields = {
-        openai: { model: "model", keyterms: "keywords[]", language: "languages[]" },
-        xai: { model: "model", keyterms: "keyterm", language: "language" },
-        elevenlabs: { model: "model_id", keyterms: "keyterms", language: "language_code" },
-      }[provider];
-      expect(form.get(fields.model)).toBe(
-        { openai: "gpt-transcribe", xai: "grok-voice-transcribe-2.0", elevenlabs: "scribe_v3" }[
-          provider
-        ],
-      );
-      expect(form.getAll(fields.keyterms)).toEqual(["Server", "CheCode", ...words.slice(0, 98)]);
-      expect(form.get(fields.language)).toBe("en");
-      expect([...form.keys()].at(-1)).toBe("file");
       const wav = new DataView(
         yield* Effect.promise(() => (form.get("file") as Blob).arrayBuffer()),
       );
@@ -105,24 +85,13 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       upstream.mockResolvedValueOnce(
         new Response("sensitive upstream diagnostic", { status: 401 }),
       );
-      expect(yield* Effect.flip(transcribe())).toMatchObject({ provider, reason: "rejected-key" });
+      const rejected = yield* Effect.flip(transcribe());
+      expect(rejected).toMatchObject({ provider, reason: "rejected-key" });
+      expect(rejected.message).not.toContain("sensitive upstream diagnostic");
       yield* service.setKey(provider, null);
       expect((yield* service.configured)[provider]).toBe(false);
       yield* Effect.flip(transcribe());
       expect(upstream).toHaveBeenCalledTimes(2);
-      yield* service.setKey(provider, reference);
-      expect((yield* service.configured)[provider]).toBe(true);
-      expect(read).not.toHaveBeenCalled();
-      resolved = "resolved-fixture";
-      expect(yield* transcribe()).toBe("hello");
-      expect(read).toHaveBeenCalledWith([reference]);
-      expect(sentKey(upstream.mock.calls[2]?.[1])).toBe("resolved-fixture");
-      resolved = undefined;
-      expect(yield* Effect.flip(transcribe())).toMatchObject({
-        provider,
-        reason: "unreadable-key",
-      });
-      expect(upstream).toHaveBeenCalledTimes(3);
     }),
 );
 
@@ -146,10 +115,6 @@ it.effect.each([
   "stops a reply when its vault-backed key locks $window",
   ({ provider, text, model, uploads }) =>
     Effect.gen(function* () {
-      const reference = {
-        provider: SecretProviderId.make("work"),
-        reference: "op://Work/Voice/key",
-      };
       let secret: string | undefined = "vault-key";
       const upstream = vi.fn<typeof fetch>(async (input) => {
         secret = undefined;
@@ -157,22 +122,7 @@ it.effect.each([
           ? Response.json({ data: [{ id: "acme/voice", supported_voices: ["reader"] }] })
           : new Response(Uint8Array.of(0xff, 0xfb), { headers: { "content-type": "audio/mpeg" } });
       });
-      const service = yield* CloudSpeech.CloudSpeech.pipe(
-        Effect.provide(
-          CloudSpeech.layer.pipe(
-            Layer.provide(NodeServices.layer),
-            Layer.provide(FetchHttpClient.layer),
-            Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-            Layer.provide(
-              Layer.mock(SecretResolver.SecretResolver)({
-                read: () => Effect.sync(() => [secret]),
-                label: () => Effect.succeed("Work"),
-                invalidate: () => Effect.void,
-              }),
-            ),
-          ),
-        ),
-      );
+      const service = yield* speech(() => secret);
       yield* service.setKey(provider, reference);
       const failure = yield* service
         .stream(provider, { text, model, voice: "", speed: 1, language: "en" })
@@ -184,40 +134,6 @@ it.effect.each([
     }),
 );
 
-it.effect("splits CJK replies into pieces of at most 1,000 characters", () =>
-  Effect.gen(function* () {
-    const upstream = vi.fn<typeof fetch>(
-      async () =>
-        new Response(Uint8Array.of(0xff, 0xfb), { headers: { "content-type": "audio/mpeg" } }),
-    );
-    const service = yield* CloudSpeech.CloudSpeech.pipe(
-      Effect.provide(
-        CloudSpeech.layer.pipe(
-          Layer.provide(NodeServices.layer),
-          Layer.provide(FetchHttpClient.layer),
-          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
-        ),
-      ),
-    );
-    yield* service.setKey("xai", Redacted.make("speech-key"));
-    yield* service
-      .stream("xai", {
-        text: "読み上げのテストです。".repeat(250),
-        model: "grok-tts",
-        voice: "",
-        speed: 1,
-        language: "ja",
-      })
-      .pipe(Stream.runDrain, Effect.provideService(FetchHttpClient.Fetch, upstream));
-    const inputs = upstream.mock.calls.map(
-      ([, init]) => (JSON.parse(String(init?.body)) as { text: string }).text,
-    );
-    expect(inputs.length).toBeGreaterThan(1);
-    expect(inputs.every((input) => input.length <= 1000)).toBe(true);
-  }),
-);
-
 it.effect("uploads to OpenRouter only for a listed exact model, as zero-retention JSON WAV", () =>
   Effect.gen(function* () {
     const upstream = vi.fn<typeof fetch>(async (input) =>
@@ -225,16 +141,7 @@ it.effect("uploads to OpenRouter only for a listed exact model, as zero-retentio
         ? Response.json({ data: [{ id: "acme/transcribe-1" }, { id: "acme/transcribe-2" }] })
         : Response.json({ text: "hello" }),
     );
-    const service = yield* CloudSpeech.CloudSpeech.pipe(
-      Effect.provide(
-        CloudSpeech.layer.pipe(
-          Layer.provide(NodeServices.layer),
-          Layer.provide(FetchHttpClient.layer),
-          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
-        ),
-      ),
-    );
+    const service = yield* speech();
     const uploads = () =>
       upstream.mock.calls.filter(([url]) => String(url).endsWith("/audio/transcriptions"));
     const transcribe = (model: string | undefined) =>

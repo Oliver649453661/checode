@@ -34,12 +34,6 @@ import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
 import { PullRequestBatchesGraphQLGroup } from "./pullRequestBatches.graphql.ts";
 import { driver } from "./driver.ts";
 
-const appSignedOut = Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({
-  enabled: false,
-  token: () => Effect.succeedNone,
-  invalidate: () => Effect.void,
-});
-
 const NOW = Date.parse("2026-10-05T12:00:00.000Z");
 
 function harness(respond: (request: HttpClientRequest.HttpClientRequest) => Response) {
@@ -75,6 +69,9 @@ function harness(respond: (request: HttpClientRequest.HttpClientRequest) => Resp
       requests.push(request);
       return Effect.succeed(HttpClientResponse.fromWeb(request, respond(request)));
     }),
+  );
+  const appSignedOut = GitHubAppSignIn.layer.pipe(
+    Layer.provide(Layer.mergeAll(TestSourceControlHost.layer(), FeatureFlags.layerTest(), http)),
   );
   const layer = GitHubRest.layer.pipe(
     Layer.provide(Layer.mergeAll(credentials, http, appSignedOut)),

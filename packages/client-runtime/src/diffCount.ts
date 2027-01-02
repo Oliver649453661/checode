@@ -1,5 +1,5 @@
-const DIFF_COUNT_FORMAT = new Intl.NumberFormat();
+let diffCountFormat: Intl.NumberFormat | undefined;
 
 export function formatDiffCount(count: number): string {
-  return DIFF_COUNT_FORMAT.format(count);
+  return (diffCountFormat ??= new Intl.NumberFormat()).format(count);
 }

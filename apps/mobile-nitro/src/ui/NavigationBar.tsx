@@ -90,6 +90,7 @@ const NativeNavigationBar = registerView("NavigationBarItems", () => new Navigat
   },
 });
 
+const CONFIRM_ACTION = "__confirm__";
 export type { NavigationAction, NavigationFilter };
 
 /** One row of the bar's menu; `onPress` runs when it is chosen. */
@@ -154,6 +155,17 @@ export function NavigationBar(props: {
     readonly items: ReadonlyArray<NavigationAction>;
     readonly onSelect: (id: string) => void;
   };
+  /**
+   * The page's Save, last in the bar on a pushed page or a sheet's root. The native bar can't dim a
+   * button, so a disabled one is left out, and `busyLabel` replaces it with a spinner and that
+   * label in the title's place.
+   */
+  readonly confirm?: {
+    readonly label: string;
+    readonly onPress: () => void;
+    readonly disabled?: boolean;
+    readonly busyLabel?: string | undefined;
+  };
   /** An ellipsis button after `actions` with a native menu, like apps/mobile's AppBar menus. */
   readonly menu?: { readonly title: string; readonly items: ReadonlyArray<MenuItem> };
   /**
@@ -179,7 +191,7 @@ export function NavigationBar(props: {
   /** Omit the automatic Close button when rendered inside the native Inspector column. */
   readonly hideInspectorClose?: boolean;
 }) {
-  const { search, filters, actions, title, menu, menus } = props;
+  const { search, filters, actions, title, menu, menus, confirm } = props;
   const inspectorPane = useInspectorPane();
   const m = useMessages();
   const theme = useTheme();
@@ -213,6 +225,9 @@ export function NavigationBar(props: {
     ...(props.menusFirst === true ? inlineMenuActions : []),
     ...(actions === undefined ? [] : actions.items),
     ...(props.menusFirst === true ? [] : inlineMenuActions),
+    ...(confirm === undefined || confirm.disabled === true || confirm.busyLabel !== undefined
+      ? []
+      : [{ id: CONFIRM_ACTION, title: confirm.label, systemImage: "checkmark" }]),
     ...(hasInspectorClose
       ? [{ id: "inspector-close", title: m(msg("Close")), systemImage: "xmark" }]
       : []),
@@ -243,6 +258,10 @@ export function NavigationBar(props: {
   const onAction = (id: string) => {
     if (id === "inspector-close" && inspectorPane !== null) {
       inspectorPane.close();
+      return;
+    }
+    if (id === CONFIRM_ACTION) {
+      confirm?.onPress();
       return;
     }
     const item = allMenuLookup.find((entry) => entry.id === id);
@@ -278,9 +297,10 @@ export function NavigationBar(props: {
       materialBackground={props.materialBackground ?? false}
       minimization={nativeMinimization}
       statusTitle={
-        title?.status === undefined || title.status.label === "" ? undefined : title.status.label
+        confirm?.busyLabel ??
+        (title?.status === undefined || title.status.label === "" ? undefined : title.status.label)
       }
-      statusProgress={title?.status?.progress ?? false}
+      statusProgress={confirm?.busyLabel !== undefined || (title?.status?.progress ?? false)}
       statusColor={theme.muted}
       statusIconColor={theme.iconMuted}
       ref={(view) => {

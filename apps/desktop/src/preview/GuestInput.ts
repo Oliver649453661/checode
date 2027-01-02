@@ -85,7 +85,7 @@ const keyCodeFor = (key: string) => {
 };
 
 /** Electron derives text from keyCode, so typed text needs separate char events. */
-export const toKeyboardInputEvents = (
+const toKeyboardInputEvents = (
   params: Record<string, unknown>,
 ): Array<Electron.KeyboardInputEvent> => {
   const bits = typeof params["modifiers"] === "number" ? params["modifiers"] : 0;
@@ -124,6 +124,7 @@ const sendPointerPress = async (
 ) => {
   const host = webContents.hostWebContents;
   if (!host || host.isDestroyed() || webContents.focusedFrame) return dispatch();
+  const webContentsId = webContents.id;
   // Focus in a webview with a press in flight came from that press, so keep the earlier save.
   await host.executeJavaScript(`(() => {
     const state = (${HOST_FOCUS} ??= { saved: null, presses: [] });
@@ -135,25 +136,27 @@ const sendPointerPress = async (
     if (!pressed) {
       state.saved = active && active !== document.body && active.tagName !== "WEBVIEW" ? active : null;
     }
-    state.presses.push(${webContents.id});
+    state.presses.push(${webContentsId});
   })()`);
   try {
     return await dispatch();
   } finally {
     if (!host.isDestroyed()) {
       // Membership check: a host reload starts a new state without this press.
-      await host.executeJavaScript(`(() => {
+      await host
+        .executeJavaScript(`(() => {
         const state = ${HOST_FOCUS};
-        const index = state ? state.presses.indexOf(${webContents.id}) : -1;
+        const index = state ? state.presses.indexOf(${webContentsId}) : -1;
         if (index < 0) return;
         state.presses.splice(index, 1);
         if (state.presses.length === 0) delete ${HOST_FOCUS};
         const current = document.activeElement;
         try {
           if (state.saved?.isConnected && current?.tagName === "WEBVIEW" &&
-              current.getWebContentsId() === ${webContents.id}) state.saved.focus({ preventScroll: true });
+              current.getWebContentsId() === ${webContentsId}) state.saved.focus({ preventScroll: true });
         } catch {}
-      })()`);
+      })()`)
+        .catch(() => undefined);
     }
   }
 };

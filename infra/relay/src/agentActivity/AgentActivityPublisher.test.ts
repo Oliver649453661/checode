@@ -118,7 +118,7 @@ function makeEnvironmentLinks(
     listForUser: () => Effect.succeed([]),
     getForUser: () => Effect.succeed(null),
     findActiveManagedForEnvironment: () => Effect.succeed([]),
-    updateLiveActivityPreference: () => Effect.die("unexpected Live Activity preference update"),
+    updateLiveActivityPreference: () => Effect.succeed(true),
     setHoldWebhooksWhileOffline: () => Effect.void,
     revokeForUser: () => Effect.succeed(false),
     ...overrides,
@@ -221,15 +221,9 @@ describe("AgentActivityPublisher", () => {
     );
   });
 
-  it.effect.each([
-    {
-      name: "aggregates activity for a running iOS Live Activity",
-      activityToken: "activity-token",
-      listCalls: 1,
-    },
-  ])("$name", ({ activityToken, listCalls }) => {
+  it.effect("aggregates activity for a running iOS Live Activity", () => {
     const android = { ...target("android"), platform: "android" as const, ios_major_version: null };
-    const ios = { ...target("ios"), activity_push_token: activityToken };
+    const ios = { ...target("ios"), activity_push_token: "activity-token" };
     let listed = 0;
     const hasAggregate: boolean[] = [];
     return Effect.gen(function* () {
@@ -240,8 +234,8 @@ describe("AgentActivityPublisher", () => {
         threadId: state.threadId,
         state,
       });
-      expect(listed).toBe(listCalls);
-      expect(hasAggregate).toEqual([listCalls > 0]);
+      expect(listed).toBe(1);
+      expect(hasAggregate).toEqual([true]);
     }).pipe(
       Effect.provide(
         AgentActivityPublisher.layer.pipe(
@@ -354,23 +348,23 @@ describe("AgentActivityPublisher", () => {
     });
   });
 
-  it.effect.each([
-    { phase: "waiting_for_input", pushToStartToken: null, body: "Input: Project" },
-  ] as const)(
-    "queues $phase notifications for notification-only links and respects link opt-out",
-    ({ phase, pushToStartToken, body }) => {
-      const publishedState: RelayAgentActivityState = { ...state, phase };
+  it.effect(
+    "queues waiting_for_input notifications for notification-only links and respects link opt-out",
+    () => {
+      const publishedState: RelayAgentActivityState = { ...state, phase: "waiting_for_input" };
       const queuedJobs: Array<SignedApnsDeliveryJob> = [];
       let notificationsEnabled = true;
       let liveActivitiesEnabled = false;
+      let listForUserCalls = 0;
       const dependencies = Layer.mergeAll(
         Layer.succeed(
           AgentActivityRows.AgentActivityRows,
           makeAgentActivityRows({
             listForUser: () =>
-              liveActivitiesEnabled
-                ? Effect.succeed([publishedState])
-                : Effect.die("Notification-only delivery must not read rows"),
+              Effect.sync(() => {
+                listForUserCalls += 1;
+                return [publishedState];
+              }),
           }),
         ),
         Layer.succeed(EnvironmentLinks.EnvironmentLinks, makeEnvironmentLinks()),
@@ -383,7 +377,7 @@ describe("AgentActivityPublisher", () => {
                   {
                     ...target("device-1"),
                     push_token: "apns-device-token",
-                    push_to_start_token: pushToStartToken,
+                    push_to_start_token: null,
                     preferences_json: JSON.stringify({
                       liveActivitiesEnabled: true,
                       notificationsEnabled: true,
@@ -412,18 +406,38 @@ describe("AgentActivityPublisher", () => {
               queuedJobs.push(job);
             }),
         }),
-        Layer.succeed(DeliveryAttempts.DeliveryAttempts, {
-          pruneExpired: Effect.succeed(0),
-          claimSourceJob: () => Effect.succeed("claimed" as const),
-          completeSourceJob: () => Effect.void,
-        }),
+        Layer.succeed(
+          DeliveryAttempts.DeliveryAttempts,
+          (() => {
+            const claims = new Map<string, boolean>();
+            return DeliveryAttempts.DeliveryAttempts.of({
+              pruneExpired: Effect.sync(() => {
+                const count = claims.size;
+                claims.clear();
+                return count;
+              }),
+              claimSourceJob: ({ sourceJobId }) =>
+                Effect.sync(() => {
+                  const completed = claims.get(sourceJobId);
+                  if (completed === true) return "completed" as const;
+                  if (completed === false) return "in_flight" as const;
+                  claims.set(sourceJobId, false);
+                  return "claimed" as const;
+                }),
+              completeSourceJob: ({ sourceJobId }) =>
+                Effect.sync(() => {
+                  if (claims.has(sourceJobId)) claims.set(sourceJobId, true);
+                }),
+            });
+          })(),
+        ),
         RelayConfiguration.layer({
           relayIssuer: "https://relay.example.test",
           apns: {
             environment: "sandbox",
             teamId: "team-id",
             keyId: "key-id",
-            privateKey: Redacted.make("unused-key"),
+            privateKey: Redacted.make("test-apns-private-key"),
             bundleId: "com.cheche.checode.dev",
           },
           apnsDeliveryJobSigningSecret: Redacted.make("job-signing-secret"),
@@ -460,8 +474,13 @@ describe("AgentActivityPublisher", () => {
           { deviceId: "device-1", kind: "push_notification", queued: true },
         ]);
         expect(queuedJobs.map((job) => job.payload)).toMatchObject([
-          { kind: "push_notification", notification: { body, threadId: state.threadId } },
+          {
+            kind: "push_notification",
+            notification: { body: "Input: Project", threadId: state.threadId },
+          },
         ]);
+
+        expect(listForUserCalls).toBe(0);
 
         notificationsEnabled = false;
         liveActivitiesEnabled = true;

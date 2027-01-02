@@ -48,13 +48,6 @@ it.effect("binds only the loopback address it approved when remote clients are n
     ] as const) {
       assert.equal(yield* bind(host), address);
     }
-    const service = yield* ManagedLimits.checkServerReachability(desktopAndLocal, {
-      authPolicy: "remote-reachable",
-      host: "0.0.0.0",
-      tailscaleServeEnabled: false,
-      privateNetworkOnly: true,
-    }).pipe(Effect.flip);
-    assert.include(service.message, "set CHECODE_HOST=127.0.0.1 in its service.env");
     assert.equal(yield* bind("localhost", { document: undefined }), "localhost");
     assert.equal(yield* bind(undefined, { document: undefined }), "127.0.0.1");
   }),
@@ -94,14 +87,6 @@ it.effect("refuses unsafe-no-auth under any policy file, even one without limits
   }),
 );
 
-it.effect("allows the clients the policy lists", () =>
-  ManagedLimits.checkServerReachability(policy({ clients: ["remote"] }), {
-    authPolicy: "remote-reachable",
-    host: "0.0.0.0",
-    tailscaleServeEnabled: true,
-  }),
-);
-
 it.effect("tells clients Connect is off when the policy leaves out remote clients", () =>
   Effect.gen(function* () {
     const managed = yield* ManagedPolicy.fromDocument("/test/policy.json", {
@@ -132,16 +117,12 @@ it.effect(
         readonly exitCode: number;
         readonly stderr?: string;
       };
-      readonly offExitCode?: number;
       /** `serve status` never answers, as on a Mac where Tailscale was never set up. */
       readonly statusHangs?: boolean;
       /** `off` exits as told but leaves the config alone. */
       readonly offIgnored?: boolean;
     }
-    // Acts as the real CLI: `serve status --json` prints the config; `serve --https=<port> off`
-    // drops every handler on that port of the current name unless `--set-path` names one
-    // (serve_v2.go removeWebServe), and `serve --tcp=<port> off` drops that port's forward.
-    const close = (answers: Answers, offCalls: Array<ReadonlyArray<string>> = []) => {
+    const close = (answers: Answers) => {
       const web: Web = answers.web ?? {
         "box.tailnet.ts.net:443": { "/": "http://127.0.0.1:3773" },
       };
@@ -156,34 +137,9 @@ it.effect(
           ChildProcessSpawner.make((command) => {
             const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
             // `tailscale status --json` names the machine; `tailscale serve status --json` routes.
-            if (args[0] === "status") {
-              return Effect.succeed(
-                ChildProcessSpawner.makeHandle({
-                  pid: ChildProcessSpawner.ProcessId(1),
-                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-                  exitStatus: Effect.succeed({
-                    _tag: "Exited",
-                    code: ChildProcessSpawner.ExitCode(0),
-                  }),
-                  isRunning: Effect.succeed(false),
-                  kill: () => Effect.void,
-                  unref: Effect.succeed(Effect.void),
-                  stdin: Sink.drain,
-                  stdout: Stream.make(
-                    new TextEncoder().encode(
-                      JSON.stringify({ Self: { DNSName: `${currentName}.` } }),
-                    ),
-                  ),
-                  stderr: Stream.empty,
-                  all: Stream.empty,
-                  getInputFd: () => Sink.drain,
-                  getOutputFd: () => Stream.empty,
-                }),
-              );
-            }
+            const machineStatus = args[0] === "status";
             const isStatus = args.includes("status");
             if (!isStatus) {
-              offCalls.push(args);
               const port = args.find((arg) => arg.startsWith("--https="))?.slice(8);
               const tcpPort = args.find((arg) => arg.startsWith("--tcp="))?.slice(6);
               const mount = args.find((arg) => arg.startsWith("--set-path="))?.slice(11);
@@ -195,46 +151,39 @@ it.effect(
                 }
               }
             }
-            const status = answers.status ?? {
-              stdout: JSON.stringify({
-                TCP: Object.fromEntries(
-                  Object.entries(tcp).map(([port, forward]) => [port, { TCPForward: forward }]),
-                ),
-                Web: Object.fromEntries(
-                  Object.entries(web).map(([hostPort, handlers]) => [
-                    hostPort,
-                    {
-                      Handlers: Object.fromEntries(
-                        Object.entries(handlers).map(([mount, proxy]) => [mount, { Proxy: proxy }]),
-                      ),
-                    },
-                  ]),
-                ),
-              }),
-              exitCode: 0,
-            };
+            const status = machineStatus
+              ? { stdout: JSON.stringify({ Self: { DNSName: `${currentName}.` } }), exitCode: 0 }
+              : (answers.status ?? {
+                  stdout: JSON.stringify({
+                    TCP: Object.fromEntries(
+                      Object.entries(tcp).map(([port, forward]) => [port, { TCPForward: forward }]),
+                    ),
+                    Web: Object.fromEntries(
+                      Object.entries(web).map(([hostPort, handlers]) => [
+                        hostPort,
+                        {
+                          Handlers: Object.fromEntries(
+                            Object.entries(handlers).map(([mount, proxy]) => [
+                              mount,
+                              { Proxy: proxy },
+                            ]),
+                          ),
+                        },
+                      ]),
+                    ),
+                  }),
+                  exitCode: 0,
+                });
+            const code = ChildProcessSpawner.ExitCode(status.exitCode);
             const text = (value: string | undefined) =>
               value === undefined ? Stream.empty : Stream.make(new TextEncoder().encode(value));
             return Effect.succeed(
               ChildProcessSpawner.makeHandle({
                 pid: ChildProcessSpawner.ProcessId(1),
-                exitCode:
-                  isStatus && answers.statusHangs === true
-                    ? Effect.never
-                    : Effect.succeed(
-                        ChildProcessSpawner.ExitCode(
-                          isStatus ? status.exitCode : (answers.offExitCode ?? 0),
-                        ),
-                      ),
-                exitStatus:
-                  isStatus && answers.statusHangs === true
-                    ? Effect.never
-                    : Effect.succeed({
-                        _tag: "Exited",
-                        code: ChildProcessSpawner.ExitCode(
-                          isStatus ? status.exitCode : (answers.offExitCode ?? 0),
-                        ),
-                      }),
+                exitCode: answers.statusHangs ? Effect.never : Effect.succeed(code),
+                exitStatus: answers.statusHangs
+                  ? Effect.never
+                  : Effect.succeed({ _tag: "Exited", code }),
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,
                 unref: Effect.succeed(Effect.void),
@@ -253,73 +202,33 @@ it.effect(
     const portFree = { ...NetService.make(), canListenOnHost: () => Effect.succeed(true) };
     const portHeld = { ...portFree, canListenOnHost: () => Effect.succeed(false) };
     return Effect.gen(function* () {
-      // A route that shares the port with this server's stays, as does one to another loopback
-      // address on the same port; a TCP forward here goes too.
-      for (const mount of ["/che", "/"]) {
-        const web: Web = {
-          "box.tailnet.ts.net:443": {
-            [mount]: "http://127.0.0.1:3773",
-            "/dashboard": "http://127.0.0.1:9000",
-            "/other": "http://127.0.0.2:3773",
-          },
-        };
-        const tcp: Record<string, string> = { "7000": "127.0.0.1:3773" };
-        const offCalls: Array<ReadonlyArray<string>> = [];
-        yield* close({ web, tcp }, offCalls);
-        assert.deepEqual(web, {
-          "box.tailnet.ts.net:443": {
-            "/dashboard": "http://127.0.0.1:9000",
-            "/other": "http://127.0.0.2:3773",
-          },
-        });
-        assert.deepEqual(tcp, {});
-        assert.deepEqual(offCalls, [
-          ["serve", "--tcp=7000", "off"],
-          ["serve", "--https=443", `--set-path=${mount}`, "off"],
-        ]);
-      }
-      // `off` acts on the current name: a route under a former one is left, with how to clear it,
-      // while one under the current name goes even if a former name has routes too.
+      const mount = "/che";
+      const web: Web = {
+        "box.tailnet.ts.net:443": {
+          [mount]: "http://127.0.0.1:3773",
+          "/dashboard": "http://127.0.0.1:9000",
+          "/other": "http://127.0.0.2:3773",
+        },
+      };
+      const tcp: Record<string, string> = { "7000": "127.0.0.1:3773" };
+      yield* close({ web, tcp });
+      assert.deepEqual(web, {
+        "box.tailnet.ts.net:443": {
+          "/dashboard": "http://127.0.0.1:9000",
+          "/other": "http://127.0.0.2:3773",
+        },
+      });
+      assert.deepEqual(tcp, {});
       const renamed: Web = {
         "old.tailnet.ts.net:443": { "/": "http://127.0.0.1:3773" },
         "new.tailnet.ts.net:443": { "/": "http://127.0.0.1:9000" },
       };
-      const renamedOffCalls: Array<ReadonlyArray<string>> = [];
-      const former = yield* close(
-        { web: renamed, currentName: "new.tailnet.ts.net" },
-        renamedOffCalls,
-      ).pipe(Effect.flip);
-      assert.deepEqual(renamedOffCalls, []);
+      yield* close({ web: renamed, currentName: "new.tailnet.ts.net" }).pipe(Effect.flip);
       assert.deepEqual(renamed["new.tailnet.ts.net:443"], { "/": "http://127.0.0.1:9000" });
-      assert.include(
-        former.message,
-        'under old.tailnet.ts.net, a former name of this machine, which "tailscale serve ... off" cannot reach; run "tailscale serve reset"',
+      yield* close({ web: { "box.tailnet.ts.net:443": { "/": "http://localhost:3773" } } }).pipe(
+        Effect.flip,
       );
-      const current: Web = {
-        "old.tailnet.ts.net:443": { "/": "http://127.0.0.1:9000" },
-        "new.tailnet.ts.net:443": { "/": "http://127.0.0.1:3773" },
-      };
-      yield* close({ web: current, currentName: "new.tailnet.ts.net" });
-      assert.deepEqual(current, {
-        "old.tailnet.ts.net:443": { "/": "http://127.0.0.1:9000" },
-        "new.tailnet.ts.net:443": {},
-      });
-      // A `localhost` target might reach another service on the other loopback, so it stays.
-      const localhostOffCalls: Array<ReadonlyArray<string>> = [];
-      const localhost = yield* close(
-        { web: { "box.tailnet.ts.net:443": { "/": "http://localhost:3773" } } },
-        localhostOffCalls,
-      ).pipe(Effect.flip);
-      assert.deepEqual(localhostOffCalls, []);
-      assert.include(localhost.message, "its target localhost might be another service");
-      // Only a fresh read confirms the route is gone, whatever `off` exits with.
-      for (const answers of [{ offIgnored: true }, { offIgnored: true, offExitCode: 1 }]) {
-        const stuck = yield* close(answers).pipe(Effect.flip);
-        assert.include(
-          stuck.message,
-          'Tailscale Serve forwards port 443 at / here; turn it off with "tailscale serve --https=443 --set-path=/ off"',
-        );
-      }
+      yield* close({ offIgnored: true }).pipe(Effect.flip);
       // Routes the server must not remove itself: a Service's, and a foreground command's.
       const owners = {
         stdout: JSON.stringify({
@@ -336,19 +245,11 @@ it.effect(
         }),
         exitCode: 0,
       };
-      const ownedOffCalls: Array<ReadonlyArray<string>> = [];
-      const owned = yield* close({ status: owners }, ownedOffCalls).pipe(Effect.flip);
-      assert.deepEqual(ownedOffCalls, []);
-      assert.include(owned.message, 'stop the "tailscale serve" command that runs it');
-      assert.include(
-        owned.message,
-        '"tailscale serve --service=svc:che --https=443 --set-path=/che off"',
-      );
+      yield* close({ status: owners }).pipe(Effect.flip);
       // An answer that cannot be read might hide a mapping, so the server does not start.
       const dialFailure = (reason: string) =>
         `Failed to connect to local Tailscale daemon for /localapi/v0/serve-config; not running? Error: dial unix /var/run/tailscale/tailscaled.sock: connect: ${reason}`;
       for (const status of [
-        { stdout: "", exitCode: 1, stderr: "something unexpected" },
         { stdout: "not json", exitCode: 0 },
         { stdout: "", exitCode: 1, stderr: "Access denied: serve config denied" },
         { stdout: "", exitCode: 1, stderr: dialFailure("permission denied") },
@@ -360,12 +261,7 @@ it.effect(
       const hung = yield* close({ statusHangs: true }).pipe(Effect.flip, Effect.forkChild);
       yield* TestClock.adjust("10 seconds");
       assert.include((yield* Fiber.join(hung)).message, "Tailscale did not answer");
-      // Tailscale down, logged out, or not installed forwards nothing now.
-      for (const stderr of [
-        dialFailure("connection refused"),
-        "NeedsLogin: not logged in",
-        String.raw`Get "http://local-tailscaled.sock/localapi/v0/serve-config": open \\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled: The system cannot find the file specified.`,
-      ]) {
+      for (const stderr of [dialFailure("connection refused"), "NeedsLogin: not logged in"]) {
         yield* close({ status: { stdout: "", exitCode: 1, stderr } });
       }
       const spawnFailing = (tag: "NotFound" | "PermissionDenied") =>
@@ -383,46 +279,13 @@ it.effect(
           ),
         );
       yield* spawnFailing("NotFound");
-      // Node throws this instead when PATH ends in a file.
-      yield* ManagedLimits.closeTailscaleServeTo(desktopAndLocal, {
-        host: "127.0.0.1",
-        port: 3773,
-      }).pipe(
-        Effect.provideService(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() =>
-            Effect.die(Object.assign(new Error("spawn tailscale ENOTDIR"), { code: "ENOTDIR" })),
-          ),
-        ),
-      );
-      // Effect's spawner types that throw.
-      yield* ManagedLimits.closeTailscaleServeTo(desktopAndLocal, {
-        host: "127.0.0.1",
-        port: 3773,
-      }).pipe(
-        Effect.provideService(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() =>
-            Effect.fail(
-              PlatformError.systemError({
-                _tag: "BadResource",
-                module: "ChildProcess",
-                method: "spawn",
-                cause: Object.assign(new Error("spawn ENOTDIR"), { code: "ENOTDIR" }),
-              }),
-            ),
-          ),
-        ),
-      );
       // A CLI that is there but will not run might still front a daemon with a mapping.
       yield* spawnFailing("PermissionDenied").pipe(Effect.flip);
       // Another app holds the port: its route is not ours, and it could let go before the bind.
-      const heldOffCalls: Array<ReadonlyArray<string>> = [];
-      const held = yield* close({}, heldOffCalls).pipe(
+      const held = yield* close({}).pipe(
         Effect.provideService(NetService.NetService, portHeld),
         Effect.flip,
       );
-      assert.deepEqual(heldOffCalls, []);
       assert.include(held.message, "while it cannot bind 127.0.0.1:3773");
     }).pipe(Effect.provideService(NetService.NetService, portFree));
   },

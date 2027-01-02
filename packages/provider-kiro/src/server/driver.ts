@@ -1,9 +1,6 @@
 import { ProviderDriverKind, TextGenerationError } from "@cheche/contracts";
 import { KiroSettings } from "../settings.ts";
-import {
-  resolveEffectiveProviderBinary,
-  withInAppProviderEnvironment,
-} from "@cheche/shared/DataHome";
+import { resolveEffectiveProviderBinary } from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -17,14 +14,17 @@ import {
   type ProviderInstance,
 } from "@cheche/provider-core/server/driver";
 import { ProviderDriverError } from "@cheche/provider-core/server/errors";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import { resolveInAppProviderEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import {
   hasCliTerminalAuthRuntime,
   makeCliTerminalAuthController,
 } from "@cheche/provider-core/server/cliTerminalAuth";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-core/server/maintenanceResolver";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -94,29 +94,27 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     const host = yield* ProviderHost.ProviderHost;
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
-    const mergedEnv = yield* mergeProviderInstanceEnvironment(
+    const processEnv = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
       environment,
       yield* HostProcess.Environment,
     );
-    const resolveLiveKiro = () => {
-      const env = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
-      return {
-        env,
-        config: {
-          ...config,
-          enabled,
-          binaryPath: resolveEffectiveProviderBinary({
-            configuredPath: config.binaryPath,
-            defaultCommand: "kiro-cli",
-            cliId: "kiro",
-            baseDir: host.paths.baseDir,
-            env,
-            homeDirectory,
-            platform,
-          }),
-        } satisfies KiroSettings,
-      };
-    };
+    const resolveLiveKiro = () => ({
+      env: processEnv,
+      config: {
+        ...config,
+        enabled,
+        binaryPath: resolveEffectiveProviderBinary({
+          configuredPath: config.binaryPath,
+          defaultCommand: "kiro-cli",
+          cliId: "kiro",
+          baseDir: host.paths.baseDir,
+          env: processEnv,
+          homeDirectory,
+          platform,
+        }),
+      } satisfies KiroSettings,
+    });
     const initialLive = resolveLiveKiro();
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
@@ -140,6 +138,13 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
           }
         : stamped;
     };
+    const checkUsageLimits = withUsageAccess(
+      usageAccess,
+      Effect.suspend(() => {
+        const live = resolveLiveKiro();
+        return readKiroAccountUsage(live.config, live.env);
+      }),
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(initialLive.config);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<KiroSettings>>({
       resolveMaintenance: () => Effect.succeed(MAINTENANCE),
@@ -148,13 +153,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialKiroProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkUsageLimits: withUsageAccess(
-        usageAccess,
-        Effect.suspend(() => {
-          const live = resolveLiveKiro();
-          return readKiroAccountUsage(live.config, live.env);
-        }),
-      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+      checkUsageLimits,
       checkProvider: Effect.suspend(() => {
         const live = resolveLiveKiro();
         return checkKiroProviderStatus(live.config, live.env);
@@ -163,6 +162,9 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(SecureRandom.SecureRandom, crypto),
       ),
+      refreshOnInterval: shouldRefreshProviderOnInterval,
+      recoverUsageOnInterval: true,
+      refreshUsageOnInterval: checkUsageLimits,
     }).pipe(
       Effect.mapError(
         (cause) =>

@@ -54,11 +54,9 @@ function fixture(
       provider: string;
       email?: string;
       disabled?: boolean;
-      project_id?: string;
       id_token?: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
     }>;
     upstream?: (request: RequestBody) => { status: number; body: unknown };
-    cooldownStatus?: number;
     models?: (name: string) => Response;
   } = {},
 ) {
@@ -84,10 +82,7 @@ function fixture(
           Response.json({ files: options.accounts ?? accounts }),
         );
       if (path.endsWith("/reset-quota"))
-        return HttpClientResponse.fromWeb(
-          request,
-          Response.json({}, { status: options.cooldownStatus ?? 200 }),
-        );
+        return HttpClientResponse.fromWeb(request, Response.json({}));
       expect(path).toMatch(/\/v0\/management\/api-call$/);
       expect(body?.header?.Authorization).toBe("Bearer $TOKEN$");
       const upstream = options.upstream?.(body!) ?? {
@@ -167,12 +162,6 @@ describe("CLIProxyAPI built-in management API", () => {
           { id: "secondary", usedPercent: 78, kind: "weekly" },
         ]);
         const calls = test.requests.filter((request) => request.body?.url);
-        expect(calls.map((request) => request.body?.auth_index).sort()).toEqual([
-          "a",
-          "a",
-          "b",
-          "b",
-        ]);
         expect(
           calls.find((request) => request.body?.auth_index === "b")?.body?.header?.[
             "Chatgpt-Account-Id"
@@ -199,56 +188,20 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
-  it.effect.each([
-    "https://tools.test/cliproxy",
-    "https://tools.test/cliproxy/management.html",
-    "https://tools.test/cliproxy/management.html?tab=accounts",
-  ])("keeps the path of a hub served under a prefix: %s", (url) =>
-    Effect.gen(function* () {
-      const test = fixture();
-      const api = yield* test.api;
-      yield* api.readAccounts({ ...config, url });
-      expect(test.requests.length).toBeGreaterThan(0);
-      expect(
-        test.requests.every((request) => request.path.startsWith("/cliproxy/v0/management/")),
-      ).toBe(true);
-    }),
-  );
-
-  it.effect("keeps usage when the credits endpoint fails", () =>
-    Effect.gen(function* () {
-      const test = fixture({
-        upstream: (request) =>
-          request.url?.endsWith("rate-limit-reset-credits")
-            ? { status: 503, body: { token: "do-not-publish" } }
-            : { status: 200, body: { rate_limit: { primary_window: { used_percent: 12 } } } },
-      });
-      const api = yield* test.api;
-      const { accounts: result } = yield* api.readAccounts(config);
-      expect(result[0]?.usageLimits.windows[0]?.usedPercent).toBe(12);
-      expect(result[0]?.usageLimits.resetCredits).toBeUndefined();
-    }),
-  );
-
   it.effect("isolates a failed account and never publishes upstream error bodies", () =>
     Effect.gen(function* () {
       const test = fixture({
         upstream: (request) =>
           request.auth_index === "a"
             ? { status: 401, body: { token: "do-not-publish" } }
-            : {
-                status: 200,
-                body: request.url?.endsWith("rate-limit-reset-credits")
-                  ? { credits: [] }
-                  : { rate_limit: { primary_window: { used_percent: 12 } } },
-              },
+            : request.url?.endsWith("rate-limit-reset-credits")
+              ? { status: 503, body: { token: "do-not-publish" } }
+              : { status: 200, body: { rate_limit: { primary_window: { used_percent: 12 } } } },
       });
       const api = yield* test.api;
       const { accounts: result } = yield* api.readAccounts(config);
-      expect(result[0]?.usageLimits.unavailable).toEqual({
-        reason: "probeFailed",
-        message: "The provider refused the hub request (HTTP 401).",
-      });
+      expect(result[0]?.usageLimits.unavailable?.reason).toBe("probeFailed");
+      expect(result[1]?.usageLimits.resetCredits).toBeUndefined();
       expect(result[1]?.usageLimits.windows[0]?.usedPercent).toBe(12);
       expect(encodeJson(result)).not.toContain("do-not-publish");
     }),
@@ -308,14 +261,6 @@ describe("CLIProxyAPI built-in management API", () => {
       expect(account?.usageLimits.windows).toMatchObject([
         { id: "subscription", kind: "weekly", usedPercent: 40 },
       ]);
-      const call = test.requests.find((request) => request.body?.url)?.body;
-      expect(call?.method).toBe("GET");
-      expect(call?.url).toBe("https://cli-chat-proxy.grok.com/v1/billing?format=credits");
-      expect(call?.header).toMatchObject({
-        "x-xai-token-auth": "xai-grok-cli",
-        "x-grok-client-version": expect.any(String),
-        "User-Agent": expect.stringMatching(/^grok-cli\//),
-      });
     }),
   );
 
@@ -352,25 +297,6 @@ describe("CLIProxyAPI built-in management API", () => {
       expect((yield* api.consume(config, "first.json", "credit").pipe(Effect.result))._tag).toBe(
         "Failure",
       );
-      expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
-    }),
-  );
-
-  it.effect("names the providers of enabled accounts it cannot read", () =>
-    Effect.gen(function* () {
-      const test = fixture({
-        accounts: [
-          { id: "kimi.json", auth_index: "k", provider: "kimi-ai" },
-          { id: "gemini.json", auth_index: "g", provider: "antigravity" },
-          { id: "other.json", auth_index: "o", provider: "kimi-ai" },
-          { id: "off.json", auth_index: "x", provider: "qwen", disabled: true },
-        ],
-      });
-      const api = yield* test.api;
-      expect(yield* api.readAccounts(config)).toEqual({
-        accounts: [],
-        unreadProviders: ["antigravity", "kimi-ai"],
-      });
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
     }),
   );

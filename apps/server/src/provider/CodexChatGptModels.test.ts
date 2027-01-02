@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+
 import { chatGptModels } from "./CodexChatGptModels.ts";
 
 it.effect(
@@ -12,50 +13,44 @@ it.effect(
         Effect.sync(() => {
           assert.strictEqual(request.url, "https://api.openai.com/v1/models");
           requests.push(request.headers.authorization!);
-          return HttpClientResponse.fromWeb(
-            request,
-            new Response(
-              JSON.stringify({
-                models:
-                  request.headers.authorization === "Bearer account-a"
-                    ? [
-                        {
-                          slug: "second",
-                          display_name: "Second from OpenAI",
-                          visibility: "list",
-                          default_reasoning_level: "low",
-                          supported_reasoning_levels: [
-                            { effort: "low", description: "Fast" },
-                            { effort: "high", description: "Deep" },
-                          ],
-                        },
-                        {
-                          slug: "hidden",
-                          display_name: "Hidden",
-                          visibility: "hidden",
-                          default_reasoning_level: null,
-                          supported_reasoning_levels: null,
-                        },
-                        {
-                          slug: "first",
-                          display_name: "First from OpenAI",
-                          visibility: "list",
-                          default_reasoning_level: "high",
-                          supported_reasoning_levels: [{ effort: "high", description: "Deep" }],
-                        },
-                      ]
-                    : [
-                        {
-                          slug: "account-b-only",
-                          display_name: "B",
-                          visibility: "list",
-                          default_reasoning_level: null,
-                          supported_reasoning_levels: null,
-                        },
-                      ],
-              }),
-            ),
-          );
+          const models =
+            request.headers.authorization === "Bearer account-a"
+              ? [
+                  {
+                    slug: "second",
+                    display_name: "Second from OpenAI",
+                    visibility: "list",
+                    default_reasoning_level: "low",
+                    supported_reasoning_levels: [
+                      { effort: "low", description: "Fast" },
+                      { effort: "high", description: "Deep" },
+                    ],
+                  },
+                  {
+                    slug: "hidden",
+                    display_name: "Hidden",
+                    visibility: "hidden",
+                    default_reasoning_level: null,
+                    supported_reasoning_levels: null,
+                  },
+                  {
+                    slug: "first",
+                    display_name: "First from OpenAI",
+                    visibility: "list",
+                    default_reasoning_level: "high",
+                    supported_reasoning_levels: [{ effort: "high", description: "Deep" }],
+                  },
+                ]
+              : [
+                  {
+                    slug: "account-b-only",
+                    display_name: "B",
+                    visibility: "list",
+                    default_reasoning_level: null,
+                    supported_reasoning_levels: null,
+                  },
+                ];
+          return HttpClientResponse.fromWeb(request, Response.json({ models }));
         }),
       );
       const native = [
@@ -63,6 +58,7 @@ it.effect(
           slug: "first",
           name: "Cached first",
           isCustom: false,
+          supportsAudioInput: true,
           capabilities: { optionDescriptors: [] },
         },
         { slug: "not-entitled", name: "Cached other", isCustom: false, capabilities: null },
@@ -78,6 +74,7 @@ it.effect(
         ],
       );
       assert.deepEqual(a[1]!.capabilities, native[0]!.capabilities);
+      assert.isNotTrue(a[1]!.supportsAudioInput);
       assert.deepEqual(a[0]!.capabilities?.optionDescriptors, [
         {
           id: "reasoningEffort",

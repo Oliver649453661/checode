@@ -117,7 +117,6 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
 const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
-const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
 
 const settingsChange = (settings: DesktopSettings, changed: boolean): DesktopSettingsChange => ({
@@ -205,7 +204,23 @@ function normalizeWslDistro(value: unknown): string | null {
 }
 
 export function normalizeMainWindowBounds(value: unknown): DesktopWindowBounds | null {
-  return Option.getOrNull(decodeDesktopWindowBounds(value));
+  if (typeof value !== "object" || value === null) return null;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isSafeInteger(x) ||
+    !Number.isSafeInteger(y) ||
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width < MIN_MAIN_WINDOW_SIZE.width ||
+    height < MIN_MAIN_WINDOW_SIZE.height
+  ) {
+    return null;
+  }
+  return { x, y, width, height };
 }
 
 function normalizeDesktopSettingsDocument(

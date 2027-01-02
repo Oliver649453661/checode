@@ -245,7 +245,7 @@ export const resolveCookieDatabase = Effect.fnUntraced(function* (
 });
 
 /** Install* sections select defaults, not profiles; only ProfileN blocks describe profiles. */
-export function parseFirefoxProfiles(
+function parseFirefoxProfiles(
   ini: string,
   path: Path.Path,
   root: string,

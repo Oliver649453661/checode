@@ -15,7 +15,6 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../../../config.ts";
 import * as Preview from "../../../preview/Manager.ts";
-import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
@@ -68,9 +67,6 @@ it.effect.each([
       Layer.succeed(Preview.PreviewManager, manager),
       Layer.succeed(McpInvocationContext.McpInvocationContext, scope),
       McpToolAccessTestkit.liveThreadsLayer,
-      Layer.mock(ServerSettings.ServerSettingsService)({
-        getSettings: Effect.succeed(settings),
-      }),
     );
     const toolkit = yield* PreviewControlsToolkit.pipe(
       Effect.provide(

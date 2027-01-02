@@ -195,7 +195,7 @@ describe("splitMarkdown", () => {
     expect(chunks.map((chunk) => chunk.text).join("\n")).toBe(md);
   });
 
-  it.each([""])("collects link definitions outside code with fence indent %j", (indent) => {
+  it("collects link definitions outside code", () => {
     const text = [
       "[![badge][b]][site]",
       "",
@@ -221,9 +221,9 @@ describe("splitMarkdown", () => {
       "===",
       "[p]: /paragraph-text",
       "",
-      `${indent}\`\`\`sh`,
+      "```sh",
       "npm install",
-      `${indent}\`\`\``,
+      "```",
       "[fence]: /after-fence",
       "~~~",
       "~~~",
@@ -244,15 +244,15 @@ describe("splitMarkdown", () => {
       "[code]: /inside-a-fence-after-a-comment",
       "```",
       "",
-      `${indent}<!-- Links`,
-      `${indent}[hidden]: /inside-a-comment`,
-      `${indent}-->`,
+      "<!-- Links",
+      "[hidden]: /inside-a-comment",
+      "-->",
       "[html]: /after-an-html-block",
       "",
-      `${indent}<!-- Links -->`,
+      "<!-- Links -->",
       "[one-line]: /after-a-one-line-comment",
       "",
-      `${indent}<pre></pre>`,
+      "<pre></pre>",
       "[pre]: /after-a-one-line-html-block",
       "",
       "- ```md",

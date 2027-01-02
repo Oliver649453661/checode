@@ -1,3 +1,5 @@
+import { plainTypedText } from "@cheche/client-runtime/typed-text";
+import { promptSecret } from "../../ui/uikit.ts";
 import { Platform } from "nitro-ui-core";
 import { msg } from "gt-i18n";
 import { useState, type ReactNode } from "react";
@@ -9,17 +11,20 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 
+export const SETTINGS_SECTION_GAP = 28;
 export const NOT_AVAILABLE_YET = msg("Not available yet");
 
 /** A settings page body: grouped sections on the screen color, inset like the RN app. */
 export function SettingsPage(props: {
   readonly children: ReactNode;
+  readonly scrollTo?: { readonly key: string } | null;
   readonly refreshControl?: RefreshControl;
 }) {
   const theme = useTheme();
   return (
     <ScrollPage
-      gap={28}
+      gap={SETTINGS_SECTION_GAP}
+      scrollTo={props.scrollTo ?? null}
       paddingTop={16}
       paddingBottom={24}
       paddingHorizontal={16}
@@ -205,6 +210,7 @@ export function ConfirmRow(props: {
   const theme = useTheme();
   const m = useMessages();
   const [armed, setArmed] = useState(false);
+  if (armed && props.disabled) setArmed(false);
   const tint =
     props.disabled === true ? theme.tertiary : props.destructive ? theme.danger : theme.primary;
   const content = (
@@ -254,6 +260,7 @@ export function ConfirmRow(props: {
 
 /** A tinted action row; `busy` swaps its title for progress text and ignores taps. */
 export function ActionRow(props: {
+  readonly destructive?: boolean;
   readonly icon: string;
   readonly title: string;
   readonly busyTitle?: string;
@@ -263,7 +270,7 @@ export function ActionRow(props: {
 }) {
   const theme = useTheme();
   const inert = props.disabled === true || props.busy === true;
-  const tint = inert ? theme.tertiary : theme.primary;
+  const tint = inert ? theme.tertiary : props.destructive ? theme.danger : theme.primary;
   const content = (
     <View
       layout={{
@@ -286,20 +293,72 @@ export function ActionRow(props: {
 
 /** A labelled single-line field inside a grouped card. */
 export function FieldRow(props: {
-  readonly placeholder: string;
+  readonly placeholder?: string;
+  readonly disabled?: boolean;
+  readonly label?: string;
+  readonly secret?: boolean;
+  readonly stored?: boolean;
+  readonly verbatim?: boolean;
   readonly defaultValue: string;
   readonly multiline?: boolean;
   readonly onChange: (text: string) => void;
 }) {
+  const theme = useTheme();
+  const m = useMessages();
+  const placeholder = props.placeholder ?? "";
+  const editSecret = async () => {
+    const value = await promptSecret({
+      title: props.label ?? placeholder,
+      placeholder,
+      confirmText: m(msg("Save")),
+    });
+    if (value !== undefined) props.onChange(value);
+  };
   return (
-    <View layout={{ paddingLeft: 18, paddingRight: 18, paddingTop: 6, paddingBottom: 6 }}>
-      <TextInput
-        defaultValue={props.defaultValue}
-        placeholder={props.placeholder}
-        multiline={props.multiline === true}
-        onTextChanged={(change) => props.onChange(change.text)}
-        layout={props.multiline === true ? { minHeight: 96 } : { height: 44 }}
-      />
+    <View
+      layout={{
+        flexDirection: "row",
+        alignItems: "center",
+        paddingLeft: 18,
+        paddingRight: 18,
+        paddingTop: 6,
+        paddingBottom: 6,
+      }}
+    >
+      {props.label ? (
+        <Text color={theme.foreground} fontSize={16} numberOfLines={0} layout={{ width: 116 }}>
+          {props.label}
+        </Text>
+      ) : null}
+      <View layout={{ flex: 1 }}>
+        {props.secret ? (
+          <Pressable
+            onPress={() => {
+              if (!props.disabled) void editSecret();
+            }}
+            layout={{ minHeight: 44, justifyContent: "center" }}
+          >
+            <Text fontSize={16} color={theme.secondary}>
+              {props.stored || props.defaultValue ? "••••••••" : placeholder}
+            </Text>
+          </Pressable>
+        ) : (
+          <TextInput
+            defaultValue={props.defaultValue}
+            onBeforeTextChange={(edit) =>
+              props.disabled
+                ? edit.text
+                : props.verbatim
+                  ? plainTypedText(edit.text, edit.proposedText)
+                  : edit.proposedText
+            }
+            placeholder={placeholder}
+            multiline={props.multiline === true}
+            onTextChanged={(change) => props.onChange(change.text)}
+            layout={props.multiline === true ? { minHeight: 96 } : { height: 44 }}
+          />
+        )}
+      </View>
     </View>
   );
 }

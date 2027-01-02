@@ -1,29 +1,11 @@
 import { EnvironmentId, type ProjectReadFileResult } from "@cheche/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
-
-const projectFile = vi.hoisted(async () => {
-  const { AsyncResult, Atom } = await import("effect/reactivity");
-  return {
-    query: Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(AsyncResult.initial()),
-  };
-});
-
-vi.mock("~/state/projects", async () => {
-  const { Atom } = await import("effect/reactivity");
-  const { query } = await projectFile;
-  const optimistic = Atom.make<{ data: ProjectReadFileResult } | null>(null);
-  return {
-    projectEnvironment: {
-      readFile: () => query,
-      optimisticFile: () => optimistic,
-    },
-  };
-});
+import { AsyncResult, Atom } from "effect/reactivity";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { projectEnvironment } from "~/state/projects";
 import { peekCheProjectFile, readCheProjectFile } from "./cheProjectFileDefaults";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -31,6 +13,20 @@ const environmentId = EnvironmentId.make("environment-1");
 function cheJson(contents: string): ProjectReadFileResult {
   return { relativePath: "che.json", contents, byteLength: contents.length, truncated: false };
 }
+
+function stubProjectFile() {
+  const query = Atom.make<AsyncResult.AsyncResult<ProjectReadFileResult, never>>(
+    AsyncResult.initial(),
+  );
+  const optimistic = Atom.make<{ data: ProjectReadFileResult } | null>(null);
+  vi.spyOn(projectEnvironment, "readFile").mockReturnValue(query as never);
+  vi.spyOn(projectEnvironment, "optimisticFile").mockReturnValue(optimistic as never);
+  return query;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("peekCheProjectFile", () => {
   it.each([
@@ -44,8 +40,9 @@ describe("peekCheProjectFile", () => {
       AsyncResult.waiting(AsyncResult.success(cheJson('{"defaultThreadEnvMode":"local"}'))),
       undefined,
     ],
-  ])("returns the cached file %s", async (_, result, expected) => {
-    appAtomRegistry.set((await projectFile).query, result);
+  ])("returns the cached file %s", (_, result, expected) => {
+    const query = stubProjectFile();
+    appAtomRegistry.set(query, result);
     expect(peekCheProjectFile(environmentId, "/repo")).toEqual(expected);
   });
 });
@@ -67,7 +64,7 @@ describe("readCheProjectFile", () => {
       { defaultThreadEnvMode: "worktree" },
     ],
   ])("%s", async (_, settled, expected) => {
-    const { query } = await projectFile;
+    const query = stubProjectFile();
     appAtomRegistry.set(query, AsyncResult.waiting(AsyncResult.success(cached)));
     const read = readCheProjectFile(environmentId, "/repo");
     appAtomRegistry.set(query, settled);

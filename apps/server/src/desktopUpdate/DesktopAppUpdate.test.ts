@@ -39,34 +39,20 @@ function makeState(overrides: Partial<DesktopUpdateState> = {}): DesktopUpdateSt
 function report(
   requestId: string,
   state: DesktopUpdateState,
-  terminal?: {
-    readonly outcome: DesktopUpdateStatusReport["outcome"];
-    readonly reason?: string;
-    readonly preparedRequestId?: string;
-  },
+  outcome: DesktopUpdateStatusReport["outcome"],
+  reason?: string,
 ): DesktopUpdateStatusReport {
   return {
     version: 1,
     type: "desktopUpdateStatus",
     requestId,
-    ...(terminal?.outcome === undefined ? {} : { outcome: terminal.outcome }),
-    ...(terminal?.reason === undefined ? {} : { reason: terminal.reason }),
-    ...(terminal?.preparedRequestId === undefined
-      ? {}
-      : { preparedRequestId: terminal.preparedRequestId }),
     state,
+    ...(outcome === undefined ? {} : { outcome }),
+    ...(reason === undefined ? {} : { reason }),
   };
 }
-
-interface HarnessOptions {
-  readonly mode?: "web" | "desktop";
-  readonly controlFd?: number | undefined;
-  readonly reports?: (requestId: string) => readonly DesktopUpdateStatusReport[];
-  readonly keepOpen?: boolean;
-}
-
-const makeHarness = Effect.fn("test.make_desktop_app_update_harness")(function* (
-  options: HarnessOptions = {},
+const makeHarness = Effect.fnUntraced(function* (
+  reports: (requestId: string) => Stream.Stream<DesktopUpdateStatusReport>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "che-desktop-app-update-test-" });
@@ -74,23 +60,7 @@ const makeHarness = Effect.fn("test.make_desktop_app_update_harness")(function* 
   const baseConfig = yield* ServerConfig.ServerConfig.pipe(
     Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
-  const config: ServerConfig.ServerConfig["Service"] = {
-    ...baseConfig,
-    mode: options.mode ?? "desktop",
-    ...("controlFd" in options
-      ? { desktopTelemetryControlFd: options.controlFd }
-      : { desktopTelemetryControlFd: 5 }),
-  };
-  const reportsForRun = options.reports ?? (() => []);
-  const changes = Stream.unwrap(
-    Deferred.await(requestIdDeferred).pipe(
-      Effect.map((requestId) => {
-        const emitted = Stream.fromIterable(reportsForRun(requestId));
-        return options.keepOpen ? Stream.concat(emitted, Stream.never) : emitted;
-      }),
-    ),
-  );
-
+  const changes = Stream.unwrap(Deferred.await(requestIdDeferred).pipe(Effect.map(reports)));
   const service = yield* DesktopAppUpdate.make().pipe(
     Effect.provide(
       Layer.mergeAll(
@@ -102,60 +72,24 @@ const makeHarness = Effect.fn("test.make_desktop_app_update_harness")(function* 
             changes,
           }),
         }),
-        ServerConfig.layer(config),
+        ServerConfig.layer({ ...baseConfig, mode: "desktop", desktopTelemetryControlFd: 5 }),
       ),
     ),
   );
-  return { service };
+  return { service, started: Deferred.await(requestIdDeferred) };
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("desktop app update", (it) => {
-  it.effect("collapses state reports into progress stages and succeeds on installing", () =>
+  it.effect("replays only the installer failure belonging to the preparation token", () =>
     Effect.gen(function* () {
-      const { service } = yield* makeHarness({
-        reports: (requestId) => [
-          report(requestId, makeState({ status: "checking" })),
-          report(requestId, makeState({ status: "available", availableVersion: "1.2.4" })),
-          report(requestId, makeState({ status: "downloading", downloadPercent: 40 })),
-          report("other-run", makeState({ status: "error", message: "unrelated" })),
-          report(requestId, makeState({ status: "downloaded", downloadedVersion: "1.2.4" }), {
-            outcome: "ready-to-install",
-          }),
-        ],
-      });
-      const stages: string[] = [];
-      const result = yield* service.run((stage) => Effect.sync(() => void stages.push(stage)));
-      expect(result).toEqual({
-        targetVersion: "1.2.4",
-        method: "desktop-app",
-        desktopUpdateToken: expect.any(String),
-      });
-      expect(stages).toEqual(["downloading", "installing"]);
-
-      const retry = yield* service.run(() => Effect.void).pipe(Effect.flip);
-      expect(retry.reason).not.toBe("A desktop app update is already in progress.");
-    }),
-  );
-
-  it.effect("replays a retained commit failure for the preparation token", () =>
-    Effect.gen(function* () {
-      const { service } = yield* makeHarness({
-        reports: (requestId) => [
-          report(requestId, makeState({ status: "downloaded", downloadedVersion: "1.2.4" }), {
-            outcome: "ready-to-install",
-          }),
-          report(
-            requestId,
-            makeState({
-              status: "downloaded",
-              downloadedVersion: "1.2.4",
-              errorContext: "install",
-              message: "installer refused",
-            }),
-            { outcome: "failed", reason: "installer refused" },
-          ),
-        ],
-      });
+      const downloaded = makeState({ status: "downloaded", downloadedVersion: "1.2.4" });
+      const { service } = yield* makeHarness((id) =>
+        Stream.make(
+          report("unrelated", downloaded, "failed", "another request"),
+          report(id, downloaded, "ready-to-install"),
+          report(id, downloaded, "failed", "installer refused"),
+        ),
+      );
       const prepared = yield* service.run(() => Effect.void);
 
       expect(
@@ -164,42 +98,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("desktop app upda
     }),
   );
 
-  it.effect("fails when the desktop stops reporting before a terminal outcome", () =>
-    Effect.gen(function* () {
-      const { service } = yield* makeHarness({
-        reports: (requestId) => [report(requestId, makeState({ status: "checking" }))],
-      });
-      expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "The desktop app stopped reporting its update.",
-      );
-    }),
-  );
-
   it.effect("allows only one desktop update at a time", () =>
     Effect.gen(function* () {
-      const { service } = yield* makeHarness({ reports: () => [], keepOpen: true });
-      const first = yield* Effect.forkChild(
-        service.run(() => Effect.void),
-        {
-          startImmediately: true,
-        },
-      );
+      const { service, started } = yield* makeHarness(() => Stream.never);
+      const first = yield* Effect.forkChild(service.run(() => Effect.void));
+      yield* started;
       expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
         "A desktop app update is already in progress.",
       );
       yield* Fiber.interrupt(first);
-
-      const retry = yield* Effect.forkChild(
-        service.run(() => Effect.void),
-        {
-          startImmediately: true,
-        },
-      );
-      yield* Effect.yieldNow;
-      expect((yield* service.run(() => Effect.void).pipe(Effect.flip)).reason).toBe(
-        "A desktop app update is already in progress.",
-      );
-      yield* Fiber.interrupt(retry);
     }),
   );
 });

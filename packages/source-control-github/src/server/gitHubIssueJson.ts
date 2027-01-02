@@ -53,7 +53,9 @@ function toActors(raw: ReadonlyArray<Actor | null> | null | undefined): Readonly
   return (raw ?? []).flatMap((entry) => toActor(entry) ?? []);
 }
 
-function toLabels(raw: ReadonlyArray<Label | null> | null | undefined): ReadonlyArray<IssueLabel> {
+export function toLabels(
+  raw: ReadonlyArray<Label | null> | null | undefined,
+): ReadonlyArray<IssueLabel> {
   return (raw ?? []).flatMap((label) => {
     const name = trimmed(label?.name);
     return name === null ? [] : [{ name, color: trimmed(label?.color) }];
@@ -119,17 +121,27 @@ function toIssueState(
 
 type IssueStatusRead = NonNullable<Issues.IssueStatuses.Result["repository"]>;
 
+/** Only open dependencies count. Older Enterprise Server versions omit the summary. */
+export function issueBlockers(openBlockerCount: number | null | undefined, state?: string) {
+  return openBlockerCount == null || !Number.isSafeInteger(openBlockerCount) || openBlockerCount < 0
+    ? {}
+    : { openBlockerCount, blocked: openBlockerCount > 0 && state?.toUpperCase() !== "CLOSED" };
+}
+
 function toSummary(
   raw: Omit<Issues.IssueSearchSearchNodesIssue, "__typename"> & {
+    readonly issueDependenciesSummary?: { readonly blockedBy: number };
     readonly status?: Issues.PlanningStatusFields | null;
   },
 ): TrackerIssueSummary {
   return {
     key: String(raw.number),
+    kind: "issue",
     displayKey: `#${raw.number}`,
     title: raw.title,
     url: raw.url,
     author: toActor(raw.author),
+    ...issueBlockers(raw.issueDependenciesSummary?.blockedBy, raw.state),
     state: toIssueState(raw.state, raw.stateReason, raw.status),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,

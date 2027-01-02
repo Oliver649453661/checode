@@ -9,13 +9,17 @@ import {
   findStackRoute,
   restoreDraftLinkState,
   shouldHandleAppLink,
+  takeCachedAndroidNotificationPath,
   updateLinkedRoute,
 } from "./appLinking";
 
 describe("shouldHandleAppLink", () => {
-  it.each(["checode://"])("ignores scheme-only URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
-  });
+  it.each(["checode://", "checode://expo-sharing/anything"])(
+    "ignores scheme-only and lifecycle URL %s",
+    (url) => {
+      expect(shouldHandleAppLink(url, true)).toBe(false);
+    },
+  );
 
   it.each(["checode://threads/env-1/thread-1", "checode://pair?pairingUrl=x"])(
     "handles path-bearing URL %s",
@@ -23,10 +27,6 @@ describe("shouldHandleAppLink", () => {
       expect(shouldHandleAppLink(url, true)).toBe(true);
     },
   );
-
-  it.each(["checode://expo-sharing/anything"])("ignores lifecycle URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
-  });
 });
 
 describe("consumeInitialAppURL", () => {
@@ -124,6 +124,56 @@ describe("consumeInitialAppURL", () => {
   });
 });
 
+describe("takeCachedAndroidNotificationPath", () => {
+  function cachedLinking(url: string | null) {
+    const linking = {
+      url,
+      getLinkingURL: () => linking.url,
+      clearInitialURL: vi.fn(() => {
+        linking.url = null;
+      }),
+    };
+    return linking;
+  }
+
+  it("opens a notification tap that arrived before navigation was ready, once", () => {
+    const linking = cachedLinking("checode-preview://threads/env-1/thread-1");
+
+    expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/env-1/thread-1");
+    expect(takeCachedAndroidNotificationPath(linking)).toBeUndefined();
+    expect(linking.clearInitialURL).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not clear a newer notification that overtook the asynchronous launch URL", async () => {
+    const linking = cachedLinking("checode-dev://threads/host/second");
+    const first = "checode-dev://threads/host/first";
+    const consume = vi.fn(() => true);
+    expect(
+      await consumeInitialAppURL({
+        ...linking,
+        getInitialURL: async () => first,
+        consumeNativeLaunchIntent: consume,
+        cloudConfigured: false,
+        isAndroid: true,
+      }),
+    ).toBe(first);
+    expect(consume).not.toHaveBeenCalled();
+    expect(takeCachedAndroidNotificationPath(linking)).toBe("/threads/host/second");
+  });
+
+  it("leaves other cached links and a newer cached tap alone", () => {
+    const other = cachedLinking("checode://pair?pairingUrl=x");
+    expect(takeCachedAndroidNotificationPath(other)).toBeUndefined();
+
+    const newer = cachedLinking("checode://threads/env-1/thread-2");
+    expect(
+      takeCachedAndroidNotificationPath(newer, "checode://threads/env-1/thread-1"),
+    ).toBeUndefined();
+    expect(other.clearInitialURL).not.toHaveBeenCalled();
+    expect(newer.clearInitialURL).not.toHaveBeenCalled();
+  });
+});
+
 describe("file deep links", () => {
   const { getStateFromPath } = NodeModule.createRequire(
     NodeModule.createRequire(import.meta.url).resolve("@react-navigation/native/package.json"),
@@ -136,7 +186,8 @@ describe("file deep links", () => {
     NotFound: "*",
   };
 
-  it.each(["packages/expo-development-client.ts"])("opens the file %s", (path) => {
+  it("opens a nested file path", () => {
+    const path = "packages/expo-development-client.ts";
     expect(getStateFromPath(`threads/env-1/thread-1/files/${path}`, { screens })?.routes).toEqual([
       expect.objectContaining({
         name: "ThreadFile",
@@ -151,13 +202,10 @@ describe("file deep links", () => {
 });
 
 describe("cloud-only deep links", () => {
-  it.each(["checode://connect-onboarding"])("ignores %s without cloud config", (url) => {
-    expect(shouldHandleAppLink(url, false)).toBe(false);
-    expect(shouldHandleAppLink(url, true)).toBe(true);
-  });
-
-  it.each(["checode://settings"])("still handles %s without cloud config", (url) => {
-    expect(shouldHandleAppLink(url, false)).toBe(true);
+  it("ignores connect-onboarding without cloud config while still handling settings", () => {
+    expect(shouldHandleAppLink("checode://connect-onboarding", false)).toBe(false);
+    expect(shouldHandleAppLink("checode://connect-onboarding", true)).toBe(true);
+    expect(shouldHandleAppLink("checode://settings", false)).toBe(true);
   });
 });
 
@@ -175,25 +223,24 @@ describe("draft deep links", () => {
     });
   });
 
-  it.each([["environment", "NewTaskEnvironment"]])(
-    "restores a draft beneath its %s screen",
-    (path, name) => {
-      const params = { environmentId: "env-1", projectId: "project-1" };
-      const target = { name, params };
-      expect(
-        restoreDraftLinkState({ routes: [{ name: "Home" }, target] }, `/new/draft/${path}`),
-      ).toEqual({
-        index: 2,
-        routes: [{ name: "Home" }, { name: "Thread", params: { draft: params } }, target],
-      });
-    },
-  );
+  it("restores a draft beneath its environment screen", () => {
+    const params = { environmentId: "env-1", projectId: "project-1" };
+    const target = { name: "NewTaskEnvironment", params };
+    expect(
+      restoreDraftLinkState({ routes: [{ name: "Home" }, target] }, "/new/draft/environment"),
+    ).toEqual({
+      index: 2,
+      routes: [{ name: "Home" }, { name: "Thread", params: { draft: params } }, target],
+    });
+  });
 
-  it.each(["/new/draft"])("drops the checkout a %s link names", (path) => {
+  it("drops the checkout a /new/draft link names", () => {
     const project = { environmentId: "env-1", projectId: "project-1" };
     const linked = { ...project, branch: "other", worktreePath: "/elsewhere" };
-    const name = path === "/new/draft" ? "Thread" : "NewTaskBranch";
-    expect(restoreDraftLinkState({ routes: [{ name, params: linked }] }, path)?.routes[0]).toEqual({
+    expect(
+      restoreDraftLinkState({ routes: [{ name: "Thread", params: linked }] }, "/new/draft")
+        ?.routes[0],
+    ).toEqual({
       name: "Thread",
       params: { draft: project },
     });

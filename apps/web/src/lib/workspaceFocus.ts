@@ -1,6 +1,6 @@
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseScopedThreadKey } from "@cheche/client-runtime/environment";
-import { dismissContextMenu } from "../contextMenuFallback";
+import { dismissContextMenu } from "../contextMenuFallbackState";
 import { useRightPanelStore } from "../rightPanelStore";
 import { threadPopoutWindow } from "../threadPopoutStore";
 
@@ -101,7 +101,7 @@ function revealInScrollers(target: HTMLElement) {
 }
 
 /** Keeps area focus local, like VS Code's layout service focusPart/visible-neighbour actions. */
-export function createWorkspaceFocusController(doc: Document) {
+function createWorkspaceFocusController(doc: Document) {
   const lastFocused = new Map<string, HTMLElement>();
   let lastArea: string | undefined;
   // An area that took focus itself from the keyboard, or the non-tabbable default (the

@@ -3,11 +3,16 @@ import * as NodeWorkerThreads from "node:worker_threads";
 import type { WindowsForegroundFocusTarget } from "./WindowsForegroundFocusThread.ts";
 import type { Element } from "@crowecawcaw/xa11y";
 
-type FocusRequest = {
-  readonly type: "prepare" | "focus";
-  readonly requestId: number;
-  readonly target: WindowsForegroundFocusTarget;
-};
+type FocusRequest =
+  | {
+      readonly type: "prepare" | "focus";
+      readonly requestId: number;
+      readonly target: WindowsForegroundFocusTarget;
+    }
+  | {
+      readonly type: "forget";
+      readonly windowId: number;
+    };
 
 function matchesTarget(
   element: {
@@ -35,7 +40,27 @@ async function findTarget(
   return children.find((candidate) => matchesTarget(candidate, target));
 }
 
+const MAX_CACHED_ELEMENTS = 16;
 const cachedElements = new Map<number, Element>();
+
+function cacheElement(windowId: number, element: Element): void {
+  cachedElements.delete(windowId);
+  cachedElements.set(windowId, element);
+  while (cachedElements.size > MAX_CACHED_ELEMENTS) {
+    const oldestWindowId = cachedElements.keys().next().value;
+    if (oldestWindowId === undefined) break;
+    cachedElements.delete(oldestWindowId);
+  }
+}
+
+function getCachedElement(windowId: number): Element | undefined {
+  const element = cachedElements.get(windowId);
+  if (element !== undefined) {
+    cachedElements.delete(windowId);
+    cachedElements.set(windowId, element);
+  }
+  return element;
+}
 
 async function prepareTarget(
   App: (typeof import("@crowecawcaw/xa11y"))["App"],
@@ -46,7 +71,7 @@ async function prepareTarget(
     cachedElements.delete(target.windowId);
     return false;
   }
-  cachedElements.set(target.windowId, element);
+  cacheElement(target.windowId, element);
   return true;
 }
 
@@ -54,18 +79,30 @@ async function focusTarget(
   App: (typeof import("@crowecawcaw/xa11y"))["App"],
   target: WindowsForegroundFocusTarget,
 ): Promise<boolean> {
-  let element = cachedElements.get(target.windowId);
+  let fromCache = true;
+  let element = getCachedElement(target.windowId);
   if (!element) {
+    fromCache = false;
     element = await findTarget(App, target);
     if (!element) return false;
-    cachedElements.set(target.windowId, element);
+    cacheElement(target.windowId, element);
   }
   try {
     await element.focus();
     return true;
   } catch {
     cachedElements.delete(target.windowId);
-    return false;
+    if (!fromCache) return false;
+    const freshElement = await findTarget(App, target);
+    if (!freshElement) return false;
+    cacheElement(target.windowId, freshElement);
+    try {
+      await freshElement.focus();
+      return true;
+    } catch {
+      cachedElements.delete(target.windowId);
+      return false;
+    }
   }
 }
 
@@ -75,6 +112,12 @@ async function start() {
   if (!parentPort) return;
   let work = Promise.resolve();
   parentPort.on("message", (message: FocusRequest) => {
+    if (message.type === "forget") {
+      work = work.then(() => {
+        cachedElements.delete(message.windowId);
+      });
+      return;
+    }
     if (message.type !== "prepare" && message.type !== "focus") return;
     work = work.then(async () => {
       const focused = await (
@@ -90,4 +133,4 @@ async function start() {
   parentPort.postMessage("ready");
 }
 
-void start();
+void start().catch(() => undefined);

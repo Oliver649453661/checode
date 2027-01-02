@@ -3,12 +3,11 @@ import { describe, expect, it } from "@effect/vitest";
 import { fxSubagentOutcome } from "./adapter.ts";
 
 describe("fx subagent replies", () => {
-  it.each([0])("recovers incomplete Unicode escapes after %i literal backslashes", (slashes) => {
+  it("recovers incomplete Unicode escapes", () => {
     for (const digits of ["", "0", "00", "000"]) {
-      const prefix = "reply" + "\\".repeat(slashes * 2);
-      expect(fxSubagentOutcome('{"ok":true,"result":"' + prefix + "\\u" + digits)).toEqual({
+      expect(fxSubagentOutcome('{"ok":true,"result":"reply\\u' + digits)).toEqual({
         ok: true,
-        result: "reply" + "\\".repeat(slashes) + "…",
+        result: "reply…",
       });
     }
   });

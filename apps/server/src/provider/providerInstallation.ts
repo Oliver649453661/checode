@@ -37,6 +37,7 @@ import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydra
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import * as HostProcess from "@cheche/shared/HostProcess";
 
 const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
 const hasBinaryPath = Schema.is(Schema.Struct({ binaryPath: Schema.String }));
@@ -203,7 +204,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
             instanceId,
             operation,
             detail:
-              "This instance uses a custom executable. Clear its binary path to manage installation in CheCode.",
+              "This provider runs a custom executable. Clear Command in its settings to manage installation in CheCode.",
           });
         }
       }
@@ -229,7 +230,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
         instanceId,
         operation,
         detail:
-          "This instance uses a custom executable. Clear its binary path to manage installation in CheCode.",
+          "This provider runs a custom executable. Clear Command in its settings to manage installation in CheCode.",
       });
     }
     if (isCodex && (!("setupMode" in config) || config.setupMode !== "managed")) {
@@ -385,8 +386,9 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           return [];
         }
         const binaryPath = entry.config.binaryPath.trim();
+        const hostEnvironment = yield* HostProcess.Environment;
         const resolved = yield* resolveCommandPath(binaryPath, {
-          env: yield* mergeProviderInstanceEnvironment(entry.environment),
+          env: yield* mergeProviderInstanceEnvironment(entry.environment, hostEnvironment),
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),

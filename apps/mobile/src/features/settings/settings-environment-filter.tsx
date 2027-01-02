@@ -143,6 +143,30 @@ export function useSettingsEnvironmentFilter() {
       ),
     [availableTargets, selectedIds],
   );
+  const pending = (projectKey: string | null) => {
+    const members =
+      projectKey === null
+        ? null
+        : (projectGroups.find((group) => group.key === projectKey)?.members ?? []);
+    const inScope = environments.filter(
+      ({ environmentId }) =>
+        (!selectedIds || selectedIds.has(environmentId)) &&
+        (!members || members.some((member) => member.project.environmentId === environmentId)),
+    );
+    return (
+      !inScope.some(
+        (environment) =>
+          environment.connection.phase === "connected" && environment.serverConfig !== null,
+      ) &&
+      inScope.some(
+        (environment) =>
+          environment.connection.phase === "connecting" ||
+          environment.connection.phase === "connected",
+      )
+    );
+  };
+  const configPending = pending(null);
+  const scopeConfigPending = pending(selectedProjectKey);
   const selectableProjectGroups = useMemo(
     () =>
       projectGroups.filter((group) =>
@@ -156,6 +180,8 @@ export function useSettingsEnvironmentFilter() {
     () => ({
       availableTargets,
       selectedTargets,
+      configPending,
+      scopeConfigPending,
       selectedIds,
       projectGroups,
       selectableProjectGroups,
@@ -163,6 +189,7 @@ export function useSettingsEnvironmentFilter() {
       selectProject,
       getSelectedProjectKey,
       selectAll: () => setSelectedIds(null),
+      selectOnly: (environmentId: EnvironmentId) => setSelectedIds(new Set([environmentId])),
       toggleEnvironment: (environmentId: EnvironmentId) =>
         setSelectedIds((current) =>
           toggleSettingsEnvironment(current, availableTargets, environmentId, environments),
@@ -172,6 +199,8 @@ export function useSettingsEnvironmentFilter() {
       environments,
       availableTargets,
       selectedTargets,
+      configPending,
+      scopeConfigPending,
       selectedIds,
       projectGroups,
       selectableProjectGroups,

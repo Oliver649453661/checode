@@ -93,7 +93,7 @@ function emitClientSettingsHydrationChange() {
   }
 }
 
-function getClientSettingsSnapshot(): ClientSettings {
+export function getClientSettings(): ClientSettings {
   return clientSettingsSnapshot;
 }
 
@@ -112,7 +112,7 @@ function setClientSettingsHydrationStatus(nextStatus: ClientSettingsHydrationSta
 
 export function subscribeClientSettings(listener: () => void): () => void {
   clientSettingsListeners.add(listener);
-  void hydrateClientSettings().catch(() => undefined);
+  void ensureClientSettingsHydrated().catch(() => undefined);
   return () => {
     clientSettingsListeners.delete(listener);
   };
@@ -128,13 +128,14 @@ function getClientSettingsHydrationStatusSnapshot(): ClientSettingsHydrationStat
 
 export function subscribeClientSettingsHydration(listener: () => void): () => void {
   clientSettingsHydrationListeners.add(listener);
-  void hydrateClientSettings().catch(() => undefined);
+  void ensureClientSettingsHydrated().catch(() => undefined);
   return () => {
     clientSettingsHydrationListeners.delete(listener);
   };
 }
 
-async function hydrateClientSettings(): Promise<void> {
+/** Failed reads reject and remain retryable so defaults cannot overwrite saved preferences. */
+export async function ensureClientSettingsHydrated(): Promise<void> {
   if (clientSettingsHydrationStatus === "ready") {
     return;
   }
@@ -219,26 +220,26 @@ export function persistClientSettingsPatch(
   if (deferPatch) {
     deferredClientSettingsPatchCount += 1;
   } else {
-    replaceClientSettingsSnapshot({ ...getClientSettingsSnapshot(), ...patch });
+    replaceClientSettingsSnapshot({ ...getClientSettings(), ...patch });
   }
   return enqueueClientSettingsPersistence(async () => {
     if (deferPatch) {
       try {
         if (clientSettingsHydrationStatus !== "ready") {
-          await hydrateClientSettings();
+          await ensureClientSettingsHydrated();
         }
       } finally {
         deferredClientSettingsPatchCount -= 1;
       }
     }
     // Also reapplies an optimistic patch that a refresh from another tab replaced.
-    const current = getClientSettingsSnapshot();
+    const current = getClientSettings();
     if (
       !Object.entries(patch).every(([key, value]) => current[key as keyof ClientSettings] === value)
     ) {
       replaceClientSettingsSnapshot({ ...current, ...patch });
     }
-    await persist(getClientSettingsSnapshot());
+    await persist(getClientSettings());
   }).catch((error) => {
     console.error(`${CLIENT_SETTINGS_PERSISTENCE_ERROR_SCOPE} persist failed`, {
       operation: "persist",
@@ -254,13 +255,13 @@ export async function persistClientSettingsUpdate(
 ): Promise<ClientSettings> {
   return enqueueClientSettingsPersistence(async () => {
     if (clientSettingsHydrationStatus !== "ready") {
-      await hydrateClientSettings();
+      await ensureClientSettingsHydrated();
     }
     for (;;) {
-      const current = getClientSettingsSnapshot();
+      const current = getClientSettings();
       const next = update(current);
       await persist(next);
-      if (getClientSettingsSnapshot() === current) {
+      if (getClientSettings() === current) {
         replaceClientSettingsSnapshot(next);
         return next;
       }
@@ -289,18 +290,7 @@ function splitPatch(patch: UnifiedSettingsPatch): {
   };
 }
 
-export function getClientSettings(): ClientSettings {
-  return getClientSettingsSnapshot();
-}
-
-export function isClientSettingsHydrated(): boolean {
-  return getClientSettingsHydratedSnapshot();
-}
-
-/** Failed reads reject and remain retryable so defaults cannot overwrite saved preferences. */
-export function ensureClientSettingsHydrated(): Promise<void> {
-  return hydrateClientSettings();
-}
+export { getClientSettingsHydratedSnapshot as isClientSettingsHydrated };
 
 export function useClientSettingsHydrated(): boolean {
   return useSyncExternalStore(
@@ -327,7 +317,7 @@ export function useClientSettings<T = ClientSettings>(
 ): T {
   return useSyncExternalStoreWithSelector(
     subscribeClientSettings,
-    getClientSettingsSnapshot,
+    getClientSettings,
     getDefaultClientSettings,
     selector ?? (selectWholeClientSettings as (settings: ClientSettings) => T),
     Equal.equals,
@@ -611,7 +601,7 @@ function deniedSettingsDescription(environmentLabel: string | null | undefined):
       );
 }
 
-function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
+export function useUpdateEnvironmentSettings(environmentId: EnvironmentId | null) {
   useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const persist = useAtomCommand(serverEnvironment.updateSettings, {
     label: "server settings update",
@@ -794,12 +784,8 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
   return updateSettings;
 }
 
-export function useUpdateEnvironmentSettings(environmentId: EnvironmentId | null) {
-  return useUpdateSettingsTarget(environmentId);
-}
-
 export function useUpdatePrimarySettings() {
-  return useUpdateSettingsTarget(usePrimaryEnvironment()?.environmentId ?? null);
+  return useUpdateEnvironmentSettings(usePrimaryEnvironment()?.environmentId ?? null);
 }
 
 export function updateClientSettings(patch: ClientSettingsPatch): Promise<void> {

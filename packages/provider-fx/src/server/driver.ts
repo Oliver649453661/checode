@@ -4,7 +4,6 @@ import * as HostProcess from "@cheche/shared/HostProcess";
 import {
   resolveEffectiveProviderBinary,
   resolveManagedProviderExecutable,
-  withInAppProviderEnvironment,
 } from "@cheche/shared/DataHome";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -24,7 +23,10 @@ import {
   readFxAccountUsage,
   readFxDefaultChoice,
 } from "./status.ts";
-import { makeManagedServerProvider } from "@cheche/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  shouldRefreshProviderOnInterval,
+} from "@cheche/provider-core/server/managedProvider";
 import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import {
   defaultProviderContinuationIdentity,
@@ -36,7 +38,7 @@ import {
   hasCliTerminalAuthRuntime,
   makeCliTerminalAuthController,
 } from "@cheche/provider-core/server/cliTerminalAuth";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import { resolveInAppProviderEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
 import { discoverFxSkills } from "./skills.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -110,11 +112,11 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
-    const mergedEnv = yield* mergeProviderInstanceEnvironment(
+    const processEnv = yield* resolveInAppProviderEnvironment(
+      host.paths.baseDir,
       environment,
       yield* HostProcess.Environment,
     );
-    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: FX_DRIVER_KIND,
       instanceId,
@@ -194,6 +196,14 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         lastExternalBinaryPath = liveBinary;
         return externalMaintenance(binaryChanged ? { fresh: true } : options);
       });
+    const checkUsageLimits = withUsageAccess(
+      usageAccess,
+      Effect.suspend(() => readFxAccountUsage(effectiveConfig, processEnv)),
+    ).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<FxSettings>>({
       resolveMaintenance,
@@ -202,20 +212,16 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         buildInitialFxProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
-      checkUsageLimits: withUsageAccess(
-        usageAccess,
-        Effect.suspend(() => readFxAccountUsage(effectiveConfig, processEnv)),
-      ).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-      ),
+      checkUsageLimits,
       checkProvider: Effect.suspend(() => checkFxProviderStatus(effectiveConfig, processEnv)).pipe(
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),
+      refreshOnInterval: shouldRefreshProviderOnInterval,
+      recoverUsageOnInterval: true,
+      refreshUsageOnInterval: checkUsageLimits,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(

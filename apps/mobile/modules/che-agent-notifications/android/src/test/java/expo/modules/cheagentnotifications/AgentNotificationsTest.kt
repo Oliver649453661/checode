@@ -182,15 +182,13 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
     )
 
     AgentNotifications.receive(context, grouped)
-    AgentNotifications.receive(
-      context,
-      grouped + ("alert_body" to "A retry must not replace this alert")
-    )
+    val retry = grouped + ("alert_body" to "A retry must not replace this alert")
+    AgentNotifications.receive(context, retry)
 
-    val alert = manager.activeNotifications.single()
-    assertEquals("5 agents finished", alert.notification.extras.getString(Notification.EXTRA_TITLE))
-    assertEquals(titles, alert.notification.extras.getString(Notification.EXTRA_BIG_TEXT))
-    assertEquals("checode-dev://", shadowOf(alert.notification.contentIntent).savedIntent.dataString)
+    val alert = manager.activeNotifications.single().notification
+    assertEquals("5 agents finished", alert.extras.getString(Notification.EXTRA_TITLE))
+    assertEquals(titles, alert.extras.getString(Notification.EXTRA_BIG_TEXT))
+    assertEquals("checode-dev://", shadowOf(alert.contentIntent).savedIntent.dataString)
   }
 
   @Test

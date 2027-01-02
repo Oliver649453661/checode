@@ -209,14 +209,14 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
           }),
         catch: bridgeError,
       });
+      yield* Effect.promise(
+        () => response.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
+      );
       if (!response.ok && response.status !== 404) {
         return yield* new AcpMcpOverAcpError({
           message: `CheCode MCP endpoint rejected disconnect with HTTP ${response.status}.`,
         });
       }
-      yield* Effect.promise(
-        () => response.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
-      );
     }).pipe(
       (close) => untilNegotiated(connection, close),
       Effect.timeoutOrElse({

@@ -6,20 +6,24 @@ import {
   type ModelSelection,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadProjection,
-  ProjectId,
-  ProviderInstanceId,
   ProviderDriverKind,
+  ProviderInstanceId,
   type ProviderReplayTranscript,
   ThreadId,
 } from "@cheche/contracts";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import {
+  decodeProviderReplayNdjson,
+  materializeReplayTranscriptWorkspace,
+} from "@cheche/provider-testing/replayTranscript";
+import { makeCheckpointWorkspace } from "@cheche/provider-testing/replayWorkspace";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 
 import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import {
   CODEX_MODEL_SELECTION,
@@ -32,11 +36,6 @@ import {
   THREAD_MERGE_BACK_SIBLINGS_SOURCE_PROMPT,
 } from "./fixtures/shared.ts";
 import { runOrchestratorV2ProviderReplayScenario } from "./ProviderReplayHarness.ts";
-import { makeCheckpointWorkspace } from "@cheche/provider-testing/replayWorkspace";
-import {
-  decodeProviderReplayNdjson,
-  materializeReplayTranscriptWorkspace,
-} from "@cheche/provider-testing/replayTranscript";
 
 const CodexHistoryReplayHarness: typeof CodexOrchestratorReplayHarness = {
   ...CodexOrchestratorReplayHarness,
@@ -89,104 +88,81 @@ const CodexHistoryReplayHarness: typeof CodexOrchestratorReplayHarness = {
     ),
 };
 
-const CLAUDE_MODEL_SELECTION = {
+const CLAUDE_MODEL = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
   model: "claude-sonnet-4-6",
 } as const;
-const FIRST_SIBLING_MERGE_USER_TEXT =
+const FIRST_MERGE_TEXT =
   "Retain the first transferred marker for later. Respond with exactly: first merge delta stored";
-const SECOND_SIBLING_MERGE_USER_TEXT =
+const SECOND_MERGE_TEXT =
   "Retain the second transferred marker for later. Respond with exactly: second merge delta stored";
 
-interface ProviderVariant {
+const PROVIDERS: ReadonlyArray<{
   readonly driver: ProviderDriverKind;
   readonly modelSelection: ModelSelection;
-}
-
-const PROVIDERS: ReadonlyArray<ProviderVariant> = [
+}> = [
   {
     driver: ProviderDriverKind.make("codex"),
     // Recorded on gpt-6-sol: gpt-6-luna tends to recall an acknowledgement instead of the markers.
     modelSelection: { ...CODEX_MODEL_SELECTION, model: "gpt-6-sol" },
   },
-  {
-    driver: ProviderDriverKind.make("claudeAgent"),
-    modelSelection: CLAUDE_MODEL_SELECTION,
-  },
+  { driver: ProviderDriverKind.make("claudeAgent"), modelSelection: CLAUDE_MODEL },
 ];
 
-function transcriptPath(scenario: string, driver: ProviderDriverKind): string {
-  const fileName = driver === "codex" ? "codex_transcript.ndjson" : "claude_transcript.ndjson";
-  return `${import.meta.dirname}/fixtures/${scenario}/${fileName}`;
-}
+const readTranscript = (scenario: string, driver: ProviderDriverKind) =>
+  Effect.service(FileSystem.FileSystem).pipe(
+    Effect.flatMap((fs) =>
+      fs.readFileString(
+        `${import.meta.dirname}/fixtures/${scenario}/${driver === "codex" ? "codex" : "claude"}_transcript.ndjson`,
+      ),
+    ),
+    Effect.flatMap(decodeProviderReplayNdjson),
+  );
 
-function readTranscript(scenario: string, driver: ProviderDriverKind) {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const text = yield* fs.readFileString(transcriptPath(scenario, driver));
-    return yield* decodeProviderReplayNdjson(text);
-  });
-}
+const compact = (text: string, maxLength = 240) => {
+  const normalized = text.replace(/\s+/gu, " ").trim();
+  return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 3)}...`;
+};
 
-function compactExpectedText(text: string, maxLength = 240): string {
-  const compacted = text.replace(/\s+/gu, " ").trim();
-  return compacted.length <= maxLength ? compacted : `${compacted.slice(0, maxLength - 3)}...`;
-}
-
-function forkDeltaSummary(input: {
-  readonly sourceThreadId: ThreadId;
-  readonly targetThreadId: ThreadId;
-  readonly forkUserText: string;
-  readonly forkAssistantText: string;
-}): string {
-  return [
+const forkDeltaSummary = (
+  sourceThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  forkUserText: string,
+  forkAssistantText: string,
+) =>
+  [
     "Merge-back context from forked conversation.",
-    `Source thread: ${input.sourceThreadId}`,
-    `Target thread: ${input.targetThreadId}`,
+    `Source thread: ${sourceThreadId}`,
+    `Target thread: ${targetThreadId}`,
     "Covered fork runs: 1-1",
     "",
     "Fork delta:",
-    `- User: ${compactExpectedText(input.forkUserText)}`,
-    `- Assistant: ${compactExpectedText(input.forkAssistantText)}`,
+    `- User: ${compact(forkUserText)}`,
+    `- Assistant: ${compact(forkAssistantText)}`,
     "- Checkpoint: 0 files",
   ].join("\n");
-}
 
-function providerMessage(summary: string, userText: string): string {
-  return [
-    "Context handoff (merge_back / fork_delta_summary):",
-    summary,
-    "",
-    "User message:",
-    userText,
-  ].join("\n");
-}
+const providerMessage = (summary: string, userText: string) =>
+  `Context handoff (merge_back / fork_delta_summary):\n${summary}\n\nUser message:\n${userText}`;
 
 function replaceExactString(value: unknown, from: string, to: string): unknown {
-  if (value === from) {
-    return to;
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => replaceExactString(entry, from, to));
-  }
-  if (typeof value !== "object" || value === null) {
-    return value;
-  }
+  if (value === from) return to;
+  if (Array.isArray(value)) return value.map((entry) => replaceExactString(entry, from, to));
+  if (typeof value !== "object" || value === null) return value;
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [key, replaceExactString(entry, from, to)]),
   );
 }
 
-function parameterizeHandoffs(
+const parameterizeHandoffs = (
   transcript: ProviderReplayTranscript,
   replacements: ReadonlyArray<readonly [recorded: string, generated: string]>,
-): ProviderReplayTranscript {
-  return replacements.reduce(
+) =>
+  replacements.reduce(
     (current, [recorded, generated]) =>
       replaceExactString(current, recorded, generated) as ProviderReplayTranscript,
     transcript,
   );
-}
 
 function nativeSourceThreadId(transcript: ProviderReplayTranscript): string {
   if (transcript.provider === "claudeAgent") {
@@ -197,9 +173,7 @@ function nativeSourceThreadId(transcript: ProviderReplayTranscript): string {
     return value;
   }
   for (const entry of transcript.entries) {
-    if (entry.type !== "emit_inbound") {
-      continue;
-    }
+    if (entry.type !== "emit_inbound") continue;
     const frame = entry.frame as {
       readonly method?: unknown;
       readonly params?: { readonly thread?: { readonly id?: unknown } };
@@ -211,39 +185,38 @@ function nativeSourceThreadId(transcript: ProviderReplayTranscript): string {
   throw new Error(`${transcript.scenario} is missing the source native thread id.`);
 }
 
-function visibleConversationText(projection: OrchestrationV2ThreadProjection): string {
-  return projection.visibleTurnItems
+const visibleText = (projection: OrchestrationV2ThreadProjection) =>
+  projection.visibleTurnItems
     .flatMap(({ item }) =>
       item.type === "user_message" || item.type === "assistant_message" ? [item.text] : [],
     )
     .join("\n");
-}
 
-function normalizePipeSpacing(text: string): string {
-  return text.replace(/\s*\|\s*/gu, "|");
-}
+const dispatchCmd = (
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: string,
+  text: string,
+  modelSelection: ModelSelection,
+): OrchestrationV2Command => ({
+  type: "message.dispatch",
+  createdBy: "user",
+  creationSource: "web",
+  commandId,
+  threadId,
+  messageId: MessageId.make(messageId),
+  text,
+  attachments: [],
+  modelSelection,
+  dispatchMode: { type: "start_immediately" },
+});
 
-function makeCreateCommand(input: {
-  readonly commandId: CommandId;
-  readonly threadId: ThreadId;
-  readonly projectId: ProjectId;
-  readonly modelSelection: ModelSelection;
-}): OrchestrationV2Command {
-  return {
-    type: "thread.create",
-    createdBy: "user",
-    creationSource: "web",
-    commandId: input.commandId,
-    threadId: input.threadId,
-    projectId: input.projectId,
-    title: "Merge-back source",
-    modelSelection: input.modelSelection,
-    runtimeMode: "full-access",
-    interactionMode: "default",
-    branch: null,
-    worktreePath: null,
-  };
-}
+const step = (command: OrchestrationV2Command) => ({
+  type: "dispatch" as const,
+  command,
+  await: true,
+});
+const idle = (threadId: ThreadId) => ({ type: "await_thread_idle" as const, threadId });
 
 describe("orchestration V2 merge-back provider replay", () => {
   it.effect.each(PROVIDERS)(
@@ -251,7 +224,7 @@ describe("orchestration V2 merge-back provider replay", () => {
     (variant) =>
       Effect.gen(function* () {
         const rawTranscript = yield* readTranscript("thread_merge_back_siblings", variant.driver);
-        const materialized = yield* Effect.gen(function* () {
+        const m = yield* Effect.gen(function* () {
           const ids = yield* IdAllocator.IdAllocatorV2;
           const fixtureName = `thread-merge-back-siblings-${variant.driver}`;
           const projectId = yield* ids.allocate.project({ fixtureName });
@@ -263,126 +236,104 @@ describe("orchestration V2 merge-back provider replay", () => {
           const secondForkThreadId = ThreadId.make(`${fixtureName}-second-fork`);
           const firstForkRunId = ids.derive.run({ threadId: firstForkThreadId, ordinal: 1 });
           const secondForkRunId = ids.derive.run({ threadId: secondForkThreadId, ordinal: 1 });
-          const commandId = (commandName: string) =>
-            ids.allocate.command({ fixtureName, commandName });
-          const commands = [
-            makeCreateCommand({
-              commandId: yield* commandId("create"),
-              threadId: sourceThreadId,
-              projectId,
-              modelSelection: variant.modelSelection,
-            }),
+          const cid = (commandName: string) => ids.allocate.command({ fixtureName, commandName });
+          const msg = (suffix: string) => `message-${fixtureName}-${suffix}`;
+          const commands: ReadonlyArray<OrchestrationV2Command> = [
             {
-              type: "message.dispatch",
+              type: "thread.create",
               createdBy: "user",
               creationSource: "web",
-              commandId: yield* commandId("source"),
+              commandId: yield* cid("create"),
               threadId: sourceThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-source`),
-              text: THREAD_MERGE_BACK_SIBLINGS_SOURCE_PROMPT,
-              attachments: [],
+              projectId,
+              title: "Merge-back source",
               modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
             },
+            dispatchCmd(
+              yield* cid("source"),
+              sourceThreadId,
+              msg("source"),
+              THREAD_MERGE_BACK_SIBLINGS_SOURCE_PROMPT,
+              variant.modelSelection,
+            ),
             {
               type: "thread.fork",
               createdBy: "user",
               creationSource: "web",
-              commandId: yield* commandId("first-fork"),
+              commandId: yield* cid("first-fork"),
               sourceThreadId,
               targetThreadId: firstForkThreadId,
               sourcePoint: { type: "latest_stable" },
               title: "First merge-back sibling",
             },
-            {
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: yield* commandId("first-fork-delta"),
-              threadId: firstForkThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-first-fork`),
-              text: THREAD_MERGE_BACK_SIBLINGS_FIRST_FORK_PROMPT,
-              attachments: [],
-              modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            },
+            dispatchCmd(
+              yield* cid("first-fork-delta"),
+              firstForkThreadId,
+              msg("first-fork"),
+              THREAD_MERGE_BACK_SIBLINGS_FIRST_FORK_PROMPT,
+              variant.modelSelection,
+            ),
             {
               type: "thread.fork",
               createdBy: "user",
               creationSource: "web",
-              commandId: yield* commandId("second-fork"),
+              commandId: yield* cid("second-fork"),
               sourceThreadId,
               targetThreadId: secondForkThreadId,
               sourcePoint: { type: "latest_stable" },
               title: "Second merge-back sibling",
             },
-            {
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: yield* commandId("second-fork-delta"),
-              threadId: secondForkThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-second-fork`),
-              text: THREAD_MERGE_BACK_SIBLINGS_SECOND_FORK_PROMPT,
-              attachments: [],
-              modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            },
+            dispatchCmd(
+              yield* cid("second-fork-delta"),
+              secondForkThreadId,
+              msg("second-fork"),
+              THREAD_MERGE_BACK_SIBLINGS_SECOND_FORK_PROMPT,
+              variant.modelSelection,
+            ),
             {
               type: "thread.merge_back",
               createdBy: "user",
               creationSource: "web",
-              commandId: yield* commandId("merge-first"),
+              commandId: yield* cid("merge-first"),
               sourceThreadId: firstForkThreadId,
               targetThreadId: sourceThreadId,
               sourcePoint: { type: "run", runId: firstForkRunId },
             },
-            {
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: yield* commandId("consume-first"),
-              threadId: sourceThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-consume-first`),
-              text: FIRST_SIBLING_MERGE_USER_TEXT,
-              attachments: [],
-              modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            },
+            dispatchCmd(
+              yield* cid("consume-first"),
+              sourceThreadId,
+              msg("consume-first"),
+              FIRST_MERGE_TEXT,
+              variant.modelSelection,
+            ),
             {
               type: "thread.merge_back",
               createdBy: "user",
               creationSource: "web",
-              commandId: yield* commandId("merge-second"),
+              commandId: yield* cid("merge-second"),
               sourceThreadId: secondForkThreadId,
               targetThreadId: sourceThreadId,
               sourcePoint: { type: "run", runId: secondForkRunId },
             },
-            {
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: yield* commandId("consume-second"),
-              threadId: sourceThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-consume-second`),
-              text: SECOND_SIBLING_MERGE_USER_TEXT,
-              attachments: [],
-              modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            },
-            {
-              type: "message.dispatch",
-              createdBy: "user",
-              creationSource: "web",
-              commandId: yield* commandId("recall"),
-              threadId: sourceThreadId,
-              messageId: MessageId.make(`message-${fixtureName}-recall`),
-              text: THREAD_MERGE_BACK_SIBLINGS_RECALL_PROMPT,
-              attachments: [],
-              modelSelection: variant.modelSelection,
-              dispatchMode: { type: "start_immediately" },
-            },
-          ] satisfies ReadonlyArray<OrchestrationV2Command>;
+            dispatchCmd(
+              yield* cid("consume-second"),
+              sourceThreadId,
+              msg("consume-second"),
+              SECOND_MERGE_TEXT,
+              variant.modelSelection,
+            ),
+            dispatchCmd(
+              yield* cid("recall"),
+              sourceThreadId,
+              msg("recall"),
+              THREAD_MERGE_BACK_SIBLINGS_RECALL_PROMPT,
+              variant.modelSelection,
+            ),
+          ];
           return {
             commands,
             sourceThreadId,
@@ -392,30 +343,31 @@ describe("orchestration V2 merge-back provider replay", () => {
             secondForkRunId,
           };
         }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
-        const firstSummary = forkDeltaSummary({
-          sourceThreadId: materialized.firstForkThreadId,
-          targetThreadId: materialized.sourceThreadId,
-          forkUserText: THREAD_MERGE_BACK_SIBLINGS_FIRST_FORK_PROMPT,
-          forkAssistantText: "first merge sibling stored",
-        });
-        const secondSummary = forkDeltaSummary({
-          sourceThreadId: materialized.secondForkThreadId,
-          targetThreadId: materialized.sourceThreadId,
-          forkUserText: THREAD_MERGE_BACK_SIBLINGS_SECOND_FORK_PROMPT,
-          forkAssistantText: "second merge sibling stored",
-        });
+
+        const firstSummary = forkDeltaSummary(
+          m.firstForkThreadId,
+          m.sourceThreadId,
+          THREAD_MERGE_BACK_SIBLINGS_FIRST_FORK_PROMPT,
+          "first merge sibling stored",
+        );
+        const secondSummary = forkDeltaSummary(
+          m.secondForkThreadId,
+          m.sourceThreadId,
+          THREAD_MERGE_BACK_SIBLINGS_SECOND_FORK_PROMPT,
+          "second merge sibling stored",
+        );
         const transcript = parameterizeHandoffs(rawTranscript, [
           [
             THREAD_MERGE_BACK_SIBLINGS_FIRST_HANDOFF_PROMPT,
             variant.driver === "codex"
-              ? FIRST_SIBLING_MERGE_USER_TEXT
-              : providerMessage(firstSummary, FIRST_SIBLING_MERGE_USER_TEXT),
+              ? FIRST_MERGE_TEXT
+              : providerMessage(firstSummary, FIRST_MERGE_TEXT),
           ],
           [
             THREAD_MERGE_BACK_SIBLINGS_SECOND_HANDOFF_PROMPT,
             variant.driver === "codex"
-              ? SECOND_SIBLING_MERGE_USER_TEXT
-              : providerMessage(secondSummary, SECOND_SIBLING_MERGE_USER_TEXT),
+              ? SECOND_MERGE_TEXT
+              : providerMessage(secondSummary, SECOND_MERGE_TEXT),
           ],
         ]);
         const cwd = yield* Effect.acquireRelease(
@@ -426,35 +378,31 @@ describe("orchestration V2 merge-back provider replay", () => {
               Effect.orDie,
             ),
         );
-        const steps = [
-          { type: "dispatch" as const, command: materialized.commands[0]!, await: true },
-          { type: "advance_clock" as const, duration: "1 millis" as const },
-          { type: "dispatch" as const, command: materialized.commands[1]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.sourceThreadId },
-          { type: "dispatch" as const, command: materialized.commands[2]!, await: true },
-          { type: "dispatch" as const, command: materialized.commands[3]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.firstForkThreadId },
-          { type: "dispatch" as const, command: materialized.commands[4]!, await: true },
-          { type: "dispatch" as const, command: materialized.commands[5]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.secondForkThreadId },
-          { type: "dispatch" as const, command: materialized.commands[6]!, await: true },
-          { type: "dispatch" as const, command: materialized.commands[7]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.sourceThreadId },
-          { type: "dispatch" as const, command: materialized.commands[8]!, await: true },
-          { type: "dispatch" as const, command: materialized.commands[9]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.sourceThreadId },
-          { type: "dispatch" as const, command: materialized.commands[10]!, await: true },
-          { type: "await_thread_idle" as const, threadId: materialized.sourceThreadId },
-        ];
+        const c = m.commands;
         const scenario = {
           name: `thread_merge_back_siblings/${variant.driver}`,
-          commands: materialized.commands,
-          steps,
-          projectionThreadIds: [
-            materialized.sourceThreadId,
-            materialized.firstForkThreadId,
-            materialized.secondForkThreadId,
+          commands: c,
+          steps: [
+            step(c[0]!),
+            { type: "advance_clock" as const, duration: "1 millis" as const },
+            step(c[1]!),
+            idle(m.sourceThreadId),
+            step(c[2]!),
+            step(c[3]!),
+            idle(m.firstForkThreadId),
+            step(c[4]!),
+            step(c[5]!),
+            idle(m.secondForkThreadId),
+            step(c[6]!),
+            step(c[7]!),
+            idle(m.sourceThreadId),
+            step(c[8]!),
+            step(c[9]!),
+            idle(m.sourceThreadId),
+            step(c[10]!),
+            idle(m.sourceThreadId),
           ],
+          projectionThreadIds: [m.sourceThreadId, m.firstForkThreadId, m.secondForkThreadId],
           runtimePolicyOverride: { cwd },
         };
         const result =
@@ -476,9 +424,9 @@ describe("orchestration V2 merge-back provider replay", () => {
                 ClaudeOrchestratorReplayHarness,
               ).pipe(provideDeterministicTestRuntime);
 
-        const source = result.projections.get(materialized.sourceThreadId);
-        const firstFork = result.projections.get(materialized.firstForkThreadId);
-        const secondFork = result.projections.get(materialized.secondForkThreadId);
+        const source = result.projections.get(m.sourceThreadId);
+        const firstFork = result.projections.get(m.firstForkThreadId);
+        const secondFork = result.projections.get(m.secondForkThreadId);
         assert.isDefined(source);
         assert.isDefined(firstFork);
         assert.isDefined(secondFork);
@@ -486,38 +434,36 @@ describe("orchestration V2 merge-back provider replay", () => {
           source.providerThreads[0]?.nativeThreadRef?.nativeId,
           nativeSourceThreadId(rawTranscript),
         );
-        const firstForkNativeId = firstFork.providerThreads[0]?.nativeThreadRef?.nativeId;
-        const secondForkNativeId = secondFork.providerThreads[0]?.nativeThreadRef?.nativeId;
-        assert.isDefined(firstForkNativeId);
-        assert.isDefined(secondForkNativeId);
-        assert.notEqual(firstForkNativeId, secondForkNativeId);
-        assert.notEqual(firstForkNativeId, source.providerThreads[0]?.nativeThreadRef?.nativeId);
-        assert.notEqual(secondForkNativeId, source.providerThreads[0]?.nativeThreadRef?.nativeId);
+        const firstNative = firstFork.providerThreads[0]?.nativeThreadRef?.nativeId;
+        const secondNative = secondFork.providerThreads[0]?.nativeThreadRef?.nativeId;
+        assert.isDefined(firstNative);
+        assert.isDefined(secondNative);
+        assert.notEqual(firstNative, secondNative);
+        assert.notEqual(firstNative, source.providerThreads[0]?.nativeThreadRef?.nativeId);
+        assert.notEqual(secondNative, source.providerThreads[0]?.nativeThreadRef?.nativeId);
         assert.deepEqual(
           source.contextHandoffs.map((handoff) => handoff.summaryText),
           [firstSummary, secondSummary],
         );
-        const mergeTransfers = source.contextTransfers.filter(
-          (transfer) => transfer.type === "merge_back",
-        );
+        const mergeTransfers = source.contextTransfers.filter((t) => t.type === "merge_back");
         assert.lengthOf(mergeTransfers, 2);
         assert.deepEqual(
-          mergeTransfers.map((transfer) => transfer.status),
+          mergeTransfers.map((t) => t.status),
           ["consumed", "consumed"],
         );
         assert.deepEqual(
-          mergeTransfers.map((transfer) => transfer.sourcePoint.runId),
-          [materialized.firstForkRunId, materialized.secondForkRunId],
+          mergeTransfers.map((t) => t.sourcePoint.runId),
+          [m.firstForkRunId, m.secondForkRunId],
         );
         assert.include(
-          normalizePipeSpacing(visibleConversationText(source)),
+          visibleText(source).replace(/\s*\|\s*/gu, "|"),
           THREAD_MERGE_BACK_SIBLINGS_RECALL,
         );
-        assert.notInclude(visibleConversationText(source), "Context handoff (");
-        assert.include(visibleConversationText(firstFork), "first merge sibling stored");
-        assert.notInclude(visibleConversationText(firstFork), "second merge sibling stored");
-        assert.include(visibleConversationText(secondFork), "second merge sibling stored");
-        assert.notInclude(visibleConversationText(secondFork), "first merge sibling stored");
+        assert.notInclude(visibleText(source), "Context handoff (");
+        assert.include(visibleText(firstFork), "first merge sibling stored");
+        assert.notInclude(visibleText(firstFork), "second merge sibling stored");
+        assert.include(visibleText(secondFork), "second merge sibling stored");
+        assert.notInclude(visibleText(secondFork), "first merge sibling stored");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

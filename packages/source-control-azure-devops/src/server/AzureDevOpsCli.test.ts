@@ -394,21 +394,18 @@ describe("scopeAzureCliArgs", () => {
     ]);
   });
 
-  it.each([["https://dev.azure.com/acme/_git/My%20Repo", "https://dev.azure.com/acme", "My Repo"]])(
-    "reads shorthand %s as a project named after its repository",
-    (url, organization, name) => {
-      expect(scopeAzureCliArgs(show, url)).toEqual([
-        "repos",
-        "show",
-        "--detect",
-        "false",
-        "--organization",
-        organization,
-        `--project=${name}`,
-        `--repository=${name}`,
-      ]);
-    },
-  );
+  it("reads shorthand URLs as a project named after its repository", () => {
+    expect(scopeAzureCliArgs(show, "https://dev.azure.com/acme/_git/My%20Repo")).toEqual([
+      "repos",
+      "show",
+      "--detect",
+      "false",
+      "--organization",
+      "https://dev.azure.com/acme",
+      "--project=My Repo",
+      "--repository=My Repo",
+    ]);
+  });
 
   it("keeps the caller's project and repository", () => {
     for (const selection of [

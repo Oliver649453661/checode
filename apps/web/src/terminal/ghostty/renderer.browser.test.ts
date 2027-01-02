@@ -48,31 +48,46 @@ const layout = {
   originY: 4,
 };
 
+function makeSnapshot(cursorStyle: number, cell = blank): GhosttySnapshot {
+  return {
+    cols: 3,
+    rows: 3,
+    foreground: { r: 0, g: 0, b: 0 },
+    background,
+    cursor: { r: 0, g: 0, b: 0 },
+    cursorX: 2,
+    cursorY: 1,
+    cursorVisible: true,
+    cursorBlinking: true,
+    cursorStyle,
+    dirtyRows: new Set(),
+    rowData: [0, 1, 2].map(() => ({
+      cells: [cell, blank, blank],
+      text: cell.text,
+      isWrapContinuation: false,
+      wrapsToNext: false,
+    })),
+  };
+}
+
 describe.each([1.25, 2.2])("renderGhosttySnapshot at a %sx device pixel ratio", (scale) => {
+  it("draws a vertical box border without gaps between rows", () => {
+    const context = scaledContext(scale);
+    const snapshot = makeSnapshot(0, { ...blank, text: "│" });
+    renderGhosttySnapshot({ ...layout, context, snapshot, forceFull: true, cursorOn: false });
+    const x = Math.floor((layout.padding + layout.metrics.width / 2) * scale);
+    const top = Math.round(layout.originY * scale);
+    const bottom = Math.round((layout.originY + snapshot.rows * layout.metrics.height) * scale);
+    const border = context.getImageData(x, top, 1, bottom - top);
+    expect(border.data.every((value, index) => index % 4 === 3 || value === 0)).toBe(true);
+  });
+
   it.each([
     ["bar", 0],
     ["block", 1],
   ])("erases a %s cursor completely when it blinks off", (_name, cursorStyle) => {
     const context = scaledContext(scale);
-    const snapshot: GhosttySnapshot = {
-      cols: 3,
-      rows: 3,
-      foreground: { r: 0, g: 0, b: 0 },
-      background,
-      cursor: { r: 0, g: 0, b: 0 },
-      cursorX: 2,
-      cursorY: 1,
-      cursorVisible: true,
-      cursorBlinking: true,
-      cursorStyle,
-      dirtyRows: new Set(),
-      rowData: [0, 1, 2].map(() => ({
-        cells: [blank, blank, blank],
-        text: "",
-        isWrapContinuation: false,
-        wrapsToNext: false,
-      })),
-    };
+    const snapshot = makeSnapshot(cursorStyle);
     const options = { ...layout, context, snapshot };
 
     renderGhosttySnapshot({ ...options, forceFull: true, cursorOn: true });

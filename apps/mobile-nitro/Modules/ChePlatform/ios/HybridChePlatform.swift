@@ -132,17 +132,42 @@ final class HybridChePlatform: HybridChePlatformSpec {
     return .async {
       let url = try Self.cacheURL(path)
       guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-      return try String(contentsOf: url, encoding: .utf8)
+      let data = try Data(contentsOf: url)
+      // Damaged compressed caches are disposable, but plain text can contain drafts.
+      let isLzfse =
+        data.starts(with: "bvx2".utf8) ||
+        data.starts(with: "bvx1".utf8) ||
+        data.starts(with: "bvxn".utf8) ||
+        data.starts(with: "bvx-".utf8) ||
+        data.starts(with: "bvx$".utf8)
+      if isLzfse {
+        if let unpacked = try? (data as NSData).decompressed(using: .lzfse) {
+          return String(data: unpacked as Data, encoding: .utf8)
+        }
+        return String(data: data, encoding: .utf8)
+      }
+      guard let text = String(data: data, encoding: .utf8) else {
+        throw RuntimeError("Invalid text in \(path)")
+      }
+      return text
     }
   }
 
   func writeCacheFile(path: String, contents: String) throws -> any Promise<Void> {
+    return .async { try Self.writeCacheData(path, Data(contents.utf8)) }
+  }
+
+  func writeCompressedCacheFile(path: String, contents: String) throws -> any Promise<Void> {
     return .async {
-      let url = try Self.cacheURL(path)
-      try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try Data(contents.utf8).write(to: url, options: .atomic)
+      try Self.writeCacheData(path, (Data(contents.utf8) as NSData).compressed(using: .lzfse) as Data)
     }
+  }
+
+  private static func writeCacheData(_ path: String, _ data: Data) throws {
+    let url = try Self.cacheURL(path)
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: url, options: .atomic)
   }
 
   func readCacheFileBytes(path: String) throws -> any Promise<ArrayBuffer> {

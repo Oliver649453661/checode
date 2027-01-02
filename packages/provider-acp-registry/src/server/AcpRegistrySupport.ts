@@ -15,6 +15,7 @@ import type { AcpRegistryDistributionPreference } from "../settings.ts";
 import type { AcpRegistrySettings } from "../settings.ts";
 import { cliArchiveTarCommand } from "@cheche/shared/cliRelease";
 import * as HostProcess from "@cheche/shared/HostProcess";
+import { mergeEnvironmentVariables } from "@cheche/provider-core/server/instanceEnvironment";
 import {
   mergePathEntries,
   resolveSpawnCommand,
@@ -318,14 +319,19 @@ function readEnvironmentPath(
   );
 }
 
-// Windows env keys are case-insensitive, and an inherited NPM_CONFIG_PREFIX would win over ours.
-function withoutNpmPrefix(
+const WINDOWS_PATH_KEYS = new Set(["path"]);
+const WINDOWS_NPM_PACKAGE_KEYS = new Set(["npm_config_prefix", "npm_config_cache"]);
+const WINDOWS_UV_PACKAGE_KEYS = new Set(["uv_tool_dir", "uv_tool_bin_dir", "uv_cache_dir"]);
+
+// Windows env keys are case-insensitive; strip conflicting spellings before setting ours.
+function withoutEnvironmentKeys(
   environment: NodeJS.ProcessEnv,
+  keys: ReadonlySet<string>,
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv {
   if (platform !== "win32") return environment;
   return Object.fromEntries(
-    Object.entries(environment).filter(([key]) => key.toLowerCase() !== "npm_config_prefix"),
+    Object.entries(environment).filter(([key]) => !keys.has(key.toLowerCase())),
   );
 }
 
@@ -334,8 +340,9 @@ function withPreferredPath(
   directory: string,
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv {
+  const base = withoutEnvironmentKeys(environment, WINDOWS_PATH_KEYS, platform);
   return {
-    ...environment,
+    ...base,
     PATH: mergePathEntries(directory, readEnvironmentPath(environment, platform), platform),
   };
 }
@@ -1500,7 +1507,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         timeout: PACKAGE_QUERY_TIMEOUT,
         truncatedOutputReason: "install_failed",
       }).pipe(Effect.flatMap((output) => parsePackageManagerPath(managerPath, output)));
-      const managedBinEnvironment = { ...environment, PATH: binDirectory };
+      const managedBinEnvironment = {
+        ...withoutEnvironmentKeys(environment, WINDOWS_PATH_KEYS, platform),
+        PATH: binDirectory,
+      };
       let executablePath: string | undefined;
       for (const candidate of packageCommandCandidates(agent, packageIdentity.name)) {
         executablePath = yield* resolveExecutable(candidate, managedBinEnvironment);
@@ -1552,12 +1562,12 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     const packageEnvironment =
       distribution === "npx"
         ? {
-            ...withoutNpmPrefix(environment, platform),
+            ...withoutEnvironmentKeys(environment, WINDOWS_NPM_PACKAGE_KEYS, platform),
             npm_config_prefix: packageRoot,
             npm_config_cache: path.join(registryDirectory, "npm-cache"),
           }
         : {
-            ...environment,
+            ...withoutEnvironmentKeys(environment, WINDOWS_UV_PACKAGE_KEYS, platform),
             UV_TOOL_DIR: packageRoot,
             UV_TOOL_BIN_DIR: packageBinDirectory(agent, distribution),
             UV_CACHE_DIR: path.join(registryDirectory, "uv-cache"),
@@ -1881,9 +1891,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         yield* fileSystem.rename(archivePath, targetPath);
       } else {
         const tarCommand =
-          platformTarget === "windows-aarch64" &&
-          paths.platformTarget === "windows-x86_64" &&
-          kind === "zip"
+          platform === "win32" && kind === "zip"
             ? cliArchiveTarCommand(platform, hostEnvironment)
             : "tar";
         const listArgs =
@@ -1976,7 +1984,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
     function* (input) {
       const { index: registry } = yield* recentRegistry();
       const ranked = [];
-      const managerAvailability = new Map<string, boolean>();
+      // Agents whose npm or uv is missing stay listed; `prepare` reports the missing runner.
       for (const agent of registry.agents) {
         const distribution = resolveAcpRegistryDistribution({
           agent,
@@ -1985,15 +1993,6 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         });
         const rank = searchRank(agent, input.query);
         if (distribution === undefined || rank === undefined) continue;
-        const packageManager = packageManagerFor(distribution.kind);
-        if (packageManager !== undefined) {
-          let available = managerAvailability.get(packageManager);
-          if (available === undefined) {
-            available = (yield* resolveExecutable(packageManager, hostEnvironment)) !== undefined;
-            managerAvailability.set(packageManager, available);
-          }
-          if (!available) continue;
-        }
         ranked.push({ agent, distribution, rank });
       }
       ranked.sort(
@@ -2243,10 +2242,11 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       args = distribution.args;
     }
 
-    const baseSpawnEnvironment = {
-      ...effectiveEnvironment,
-      ...distribution.env,
-    };
+    const baseSpawnEnvironment = mergeEnvironmentVariables(
+      effectiveEnvironment,
+      distribution.env,
+      platform,
+    );
     const pathEnvironment =
       commandBinDirectory === undefined
         ? baseSpawnEnvironment

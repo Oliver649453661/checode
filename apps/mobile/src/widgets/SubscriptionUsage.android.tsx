@@ -56,17 +56,29 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
       };
   // English until the app publishes its first snapshot in the UI language.
   const text = props.text ?? {
-    refresh: "Open Che to refresh",
+    refresh: "Open CheCode to refresh",
     left: "left",
     asOf: "As of {time}",
-    tapToConnect: "Tap to connect in Che",
+    tapToConnect: "Tap to connect in CheCode",
     moreInApp: {} as Record<string, string>,
   };
   const providers = props.providers ?? [
-    // oxlint-disable-next-line checode/no-untranslated-copy -- widget fallback until the app publishes translated text
-    { name: "Codex", detail: "Open Che to connect", windows: [], expiresAt: 0, totalWindows: 0 },
-    // oxlint-disable-next-line checode/no-untranslated-copy -- widget fallback until the app publishes translated text
-    { name: "Claude", detail: "Open Che to connect", windows: [], expiresAt: 0, totalWindows: 0 },
+    {
+      name: "Codex",
+      // oxlint-disable-next-line checode/no-untranslated-copy -- widget fallback until the app publishes translated text
+      detail: "Open CheCode to connect",
+      windows: [],
+      expiresAt: 0,
+      totalWindows: 0,
+    },
+    {
+      name: "Claude",
+      // oxlint-disable-next-line checode/no-untranslated-copy -- widget fallback until the app publishes translated text
+      detail: "Open CheCode to connect",
+      windows: [],
+      expiresAt: 0,
+      totalWindows: 0,
+    },
   ];
 
   const pad = 14;

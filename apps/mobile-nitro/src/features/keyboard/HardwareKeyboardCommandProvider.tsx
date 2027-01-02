@@ -31,6 +31,7 @@ import {
   getHardwareKeyboardCommandRegistrationVersion,
   getRegisteredHardwareKeyboardCommands,
   subscribeToHardwareKeyboardCommandRegistrations,
+  threadJumpHints,
   type HardwareKeyboardCommand,
 } from "./hardwareKeyboardCommands.ts";
 
@@ -82,7 +83,11 @@ export function HardwareKeyboardCommandProvider() {
     const commands = new Set<HardwareKeyboardCommand>(getRegisteredHardwareKeyboardCommands());
     commands.add("commandPalette");
     commands.add("newTask");
-    if (activeRoute.name !== "Chats" && activeRoute.name !== "Thread") {
+    if (
+      activeRoute.name !== "Chats" &&
+      activeRoute.name !== "OverflowChats" &&
+      activeRoute.name !== "Thread"
+    ) {
       for (const cmd of commands) {
         if (cmd.startsWith("thread.jump.")) commands.delete(cmd);
       }
@@ -101,8 +106,17 @@ export function HardwareKeyboardCommandProvider() {
     // oxlint-disable-next-line react/memo-dependencies -- registrationVersion and splitControlsKey invalidate external command/split snapshots.
   }, [activeRoute.name, activeThreadRef, paletteOpen, registrationVersion, splitControlsKey]);
 
+  const jumpHintsAllowed = !paletteOpen && enabledCommands.includes("thread.jump.1");
+  useEffect(() => {
+    if (!jumpHintsAllowed) threadJumpHints.setModifierHeld(false);
+  }, [jumpHintsAllowed]);
+
   const onCommand = useCallback(
     (command: HardwareKeyboardCommand) => {
+      if (command === "threadJumpHold" || command === "threadJumpRelease") {
+        threadJumpHints.setModifierHeld(command === "threadJumpHold" && jumpHintsAllowed);
+        return;
+      }
       if (handleCommandPaletteKey(command)) return;
       if (command === "commandPalette") {
         openCommandPalette();
@@ -156,7 +170,7 @@ export function HardwareKeyboardCommandProvider() {
         openTabDetail("Chats", "ThreadReview", activeThreadRef);
       }
     },
-    [activeRoute.name, activeThreadRef, copyTarget],
+    [activeRoute.name, activeThreadRef, copyTarget, jumpHintsAllowed],
   );
 
   useEffect(() => {

@@ -1,9 +1,13 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import { expandHomePath } from "@cheche/provider-core/server/pathExpansion";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -104,6 +108,46 @@ export class WorkspacePaths extends Context.Service<
   }
 >()("che/workspace/WorkspacePaths") {}
 
+const PROJECT_FILE_TIMEOUT_MS = 10_000;
+// A started file call cannot be cancelled, so serialize project-file probes under one permit
+// to avoid saturating libuv's threadpool when a directory blocks.
+const projectFilePermit = Semaphore.makeUnsafe(1);
+let projectFileCallStartedAt: number | undefined;
+export const projectFileProbe = Effect.fnUntraced(function* <A, E, R>(
+  call: Effect.Effect<A, E, R>,
+) {
+  const timedOut = PlatformError.systemError({
+    _tag: "TimedOut",
+    module: "FileSystem",
+    method: "projectFileProbe",
+  });
+  const overdue = Effect.gen(function* () {
+    while (true) {
+      const now = yield* Clock.currentTimeMillis;
+      const remaining = (projectFileCallStartedAt ?? now) + PROJECT_FILE_TIMEOUT_MS - now;
+      if (remaining <= 0) return yield* timedOut;
+      yield* Effect.sleep(remaining);
+    }
+  });
+  const held = Effect.gen(function* () {
+    projectFileCallStartedAt = yield* Clock.currentTimeMillis;
+    return yield* call;
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        projectFileCallStartedAt = undefined;
+      }),
+    ),
+    Effect.uninterruptible,
+    projectFilePermit.withPermit,
+  );
+  return yield* Effect.acquireUseRelease(
+    Effect.forkDetach(held),
+    (fiber) => Effect.raceFirst(Fiber.join(fiber), overdue),
+    (fiber) => Effect.sync(() => fiber.interruptUnsafe()),
+  );
+});
+
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -135,7 +179,7 @@ const make = Effect.gen(function* () {
     "WorkspacePaths.normalizeWorkspaceRoot",
   )(function* (workspaceRoot, options) {
     const normalizedWorkspaceRoot = path.resolve(
-      expandHomePath(workspaceRoot.trim(), yield* HostProcess.HomeDirectory),
+      expandHomePath(workspaceRoot, yield* HostProcess.HomeDirectory),
     );
     let workspaceStat = yield* statWorkspaceRoot(
       workspaceRoot,

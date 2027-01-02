@@ -76,6 +76,14 @@ describe("DesktopStatePaths & unified DataHome precedence", () => {
       }),
     ).toThrow(/offline or disconnected/i);
 
+    expect(() =>
+      resolveDesktopBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        joinPath: NodePath.win32.join,
+        cheHome: Option.some("C:\\Checode"),
+      }),
+    ).toThrow(DataHomeError);
+
     expect(
       resolveDesktopBaseDir({
         homeDirectory: "C:\\Users\\Alice",
@@ -85,6 +93,16 @@ describe("DesktopStatePaths & unified DataHome precedence", () => {
         isDriveMounted: () => true,
       }),
     ).toBe("D:\\Checode");
+
+    // Non-Windows tests running on Windows hosts may pass os.tmpdir() paths on drive C:.
+    expect(
+      resolveDesktopBaseDir({
+        homeDirectory: "C:\\Users\\Alice",
+        joinPath: NodePath.posix.join,
+        cheHome: Option.some("C:\\Users\\Alice\\AppData\\Local\\Temp\\che-test"),
+        platform: "linux",
+      }),
+    ).toBe("C:\\Users\\Alice\\AppData\\Local\\Temp\\che-test");
   });
 
   it("uses userdata instead of dev subdirectory when CHECODE_DATA_HOME is explicitly configured in dev mode", () => {

@@ -166,6 +166,11 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
     else if (revealPx > 0f) invalidate()
   }
 
+  // Refresh snooze times on a new swipe without changing an open tray.
+  private fun refreshLazyActions() {
+    if (actionProvider != null && revealPx == 0f && !dragging) actionsLoaded = false
+  }
+
   private fun ensureActionsLoaded() {
     if (actionsLoaded && resolvedActions.isNotEmpty()) return
     val provider = actionProvider ?: return
@@ -288,6 +293,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
     if (!swipeEnabled) return false
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
+        refreshLazyActions()
         springAnim?.cancel()
         downX = event.x
         downY = event.y
@@ -326,6 +332,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
 
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
+        refreshLazyActions()
         downX = event.x
         downY = event.y
         panStartReveal = revealPx

@@ -21,6 +21,7 @@ vi.mock("expo-image-manipulator", () => ({
     manipulate: (source: string | { width: number; height: number }) => {
       let size = typeof source === "string" ? { width: 3000, height: 1500 } : source;
       const context = {
+        release: vi.fn(),
         resize: (next: { width: number; height: number }) => {
           nativeImage.resize(next);
           size = next;
@@ -244,9 +245,12 @@ describe("incoming native shares", () => {
     expect(removeOwnedFile).toHaveBeenCalledWith(file.value);
   });
 
-  it.each([
-    { value: "file:///shared/clip.MOV", mimeType: "video/quicktime", originalName: "clip.MOV" },
-  ])("imports a shared video from $value without reading it as an image", async (video) => {
+  it("imports a shared video without reading it as an image", async () => {
+    const video = {
+      value: "file:///shared/clip.MOV",
+      mimeType: "video/quicktime",
+      originalName: "clip.MOV",
+    };
     const sizeBytes = 20 * 1024 * 1024;
     const fileUri = `file:///documents/${video.originalName}`;
     const readBase64 = vi.fn(async () => "unused");

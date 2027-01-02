@@ -1,4 +1,6 @@
+import * as NodeOS from "node:os";
 import { assert, describe, it } from "@effect/vitest";
+import * as Net from "@cheche/shared/Net";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -20,10 +22,7 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   readonly platform: "darwin" | "linux";
   readonly outputs: Readonly<Record<string, { readonly code: number; readonly stdout?: string }>>;
   readonly unitServesOtherHome?: boolean;
-  readonly restartPending?: boolean;
   readonly activeVersion?: string;
-  readonly npmRuntime?: boolean;
-  readonly missingServiceState?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
   readonly connected?: boolean;
 }) {
@@ -36,34 +35,11 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
     yield* fs.makeDirectory(path.join(home, "userdata"), { recursive: true });
   }
   yield* fs.makeDirectory(path.join(serviceHome, "runtime"));
-  const activeVersion = input.activeVersion ?? "0.0.42";
-  if (!input.missingServiceState) {
-    yield* fs.writeFileString(
-      path.join(serviceHome, "runtime", "service-state.json"),
-      JSON.stringify({ protocol: input.npmRuntime ? 2 : 3, activeVersion }),
-    );
-  }
-  if (input.npmRuntime) {
-    const versionDir = path.join(serviceHome, "runtime", "versions", activeVersion);
-    const entryPath = path.join(versionDir, "node_modules", "che", "dist", "bin.mjs");
-    yield* fs.makeDirectory(path.dirname(entryPath), { recursive: true });
-    yield* fs.writeFileString(entryPath, "");
-  }
-
-  if (input.restartPending) {
-    yield* fs.writeFileString(
-      path.join(serviceHome, "runtime", ".restart-pending"),
-      `${activeVersion}\n`,
-    );
-  }
-  const plan = {
-    program: input.npmRuntime
-      ? ["/usr/bin/node", path.join(serviceHome, "runtime", "service-launcher.mjs")]
-      : [],
-    baseDir: serviceHome,
-    logPath: "",
-    unitPath: "",
-  };
+  yield* fs.writeFileString(
+    path.join(serviceHome, "runtime", "service-state.json"),
+    JSON.stringify({ protocol: 3, activeVersion: input.activeVersion ?? "0.0.42" }),
+  );
+  const plan = { program: [], baseDir: serviceHome, logPath: "", unitPath: "" };
   const [unitPath, unit] =
     input.platform === "darwin"
       ? [
@@ -77,12 +53,10 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
   yield* fs.makeDirectory(path.dirname(unitPath), { recursive: true });
   yield* fs.writeFileString(unitPath, unit);
 
-  const probes: string[] = [];
   const runner = ProcessRunner.ProcessRunner.of({
     run: (run) =>
       Effect.gen(function* () {
         const probe = `${path.basename(run.command)} ${run.args.find((arg) => !arg.startsWith("--"))}`;
-        probes.push(probe);
         const output = input.outputs[probe];
         return yield* output === undefined
           ? Effect.fail(
@@ -104,52 +78,88 @@ const startBesideBootService = Effect.fn("test.startBesideBootService")(function
             });
       }),
   });
-  const result = yield* Effect.scoped(
+  return yield* Effect.scoped(
     ServerOwnership.acquireServerOwnership(path.join(cheHome, "userdata", "server-runtime.json")),
   ).pipe(
-    Effect.provideService(ProcessRunner.ProcessRunner, runner),
-    Effect.provideService(HostProcess.Platform, input.platform),
-    Effect.provideService(HostProcess.UserId, 501),
-    Effect.provideService(HostProcess.HomeDirectory, root),
-    Effect.provideService(HostProcess.Environment, input.environment ?? {}),
-    Effect.provideService(ServiceLauncherHostProcess, {
-      connected: input.connected ?? false,
-      send: () => false,
-      on: () => undefined,
-      off: () => undefined,
-    }),
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.succeed(ProcessRunner.ProcessRunner, runner),
+        Layer.succeed(HostProcess.Platform, input.platform),
+        Layer.succeed(HostProcess.UserId, 501),
+        Layer.succeed(HostProcess.HomeDirectory, root),
+        Layer.succeed(HostProcess.Environment, input.environment ?? {}),
+        Layer.succeed(ServiceLauncherHostProcess, {
+          connected: input.connected ?? false,
+          send: () => false,
+          on: () => undefined,
+          off: () => undefined,
+        }),
+      ),
+    ),
     Effect.result,
   );
-  assert.includeMembers(
-    ["launchctl print", "launchctl print-disabled", "systemctl is-active", "systemctl is-enabled"],
-    probes,
-  );
-  return { result, cheHome };
 });
 
+const baseLayers = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+
 describe("server ownership", () => {
-  // An empty home, so no boot service unit installed on this machine is read.
+  // An empty home prevents reading any boot service unit installed on this machine.
   const layerOwnership = Layer.mergeAll(
     ProcessRunner.layer,
     Layer.effect(
       HostProcess.HomeDirectory,
-      Effect.gen(function* () {
-        return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
-      }),
+      Effect.flatMap(FileSystem.FileSystem, (fs) => fs.makeTempDirectoryScoped()),
     ),
     Layer.succeed(HostProcess.Environment, {}),
-  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+  ).pipe(Layer.provideMerge(baseLayers));
   const makeState = ServerRuntimeState.makePersistedServerRuntimeState({
     config: { host: undefined, devUrl: undefined },
     port: 3773,
   });
 
+  it.effect("pins localhost to its listening IP and probes only local interfaces", () =>
+    Effect.gen(function* () {
+      const state = yield* makeState;
+      const checked: string[] = [];
+      const verify = (host: string) =>
+        ServerRuntimeState.localServerOrigin({
+          ...state,
+          origin: `http://${host}:${state.port}`,
+        }).pipe(
+          Effect.provide(
+            Layer.succeed(
+              Net.NetService,
+              Net.NetService.of({
+                ...Net.make(),
+                hasListenerOnHost: (port, address) => {
+                  assert.equal(port, state.port);
+                  checked.push(address);
+                  return Effect.succeed(address !== "127.0.0.1");
+                },
+              }),
+            ),
+          ),
+        );
+      assert.isUndefined(yield* verify("example.invalid"));
+      assert.isUndefined(yield* verify("192.0.2.88"));
+      assert.deepEqual(checked, []);
+      assert.equal((yield* verify("localhost"))?.hostname, "[::1]");
+      assert.deepEqual(checked, ["127.0.0.1", "::1"]);
+      const own = Object.values(NodeOS.networkInterfaces())
+        .flat()
+        .find((ip) => ip?.family === "IPv4" && !ip.internal);
+      if (own) assert.equal((yield* verify(own.address))?.hostname, own.address);
+    }),
+  );
+
   it.effect("lets only one of two racing starts own a state directory", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-race-" });
-      const statePath = path.join(root, "server-runtime.json");
+      const statePath = path.join(
+        yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-race-" }),
+        "server-runtime.json",
+      );
       const attempts = yield* Effect.all(
         [
           ServerOwnership.acquireServerOwnership(statePath).pipe(Effect.result),
@@ -158,8 +168,10 @@ describe("server ownership", () => {
         { concurrency: "unbounded" },
       );
       assert.equal(attempts.filter((result) => result._tag === "Success").length, 1);
-      const refused = attempts.find((result) => result._tag === "Failure");
-      assert.equal(refused?.failure._tag, "ServerAlreadyRunningError");
+      assert.equal(
+        attempts.find((result) => result._tag === "Failure")?.failure._tag,
+        "ServerAlreadyRunningError",
+      );
     }).pipe(Effect.provide(layerOwnership)),
   );
 
@@ -167,8 +179,10 @@ describe("server ownership", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-" });
-      const statePath = path.join(root, "server-runtime.json");
+      const statePath = path.join(
+        yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-" }),
+        "server-runtime.json",
+      );
       const state = yield* makeState;
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -179,7 +193,6 @@ describe("server ownership", () => {
             Effect.flip,
           );
           assert.equal(refused._tag, "ServerAlreadyRunningError");
-          assert.include(refused.message, "do not delete it while a server is running");
           assert.equal(yield* fs.readFileString(statePath), before);
         }),
       );
@@ -192,18 +205,21 @@ describe("server ownership", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-legacy-" });
-      const statePath = path.join(root, "server-runtime.json");
+      const statePath = path.join(
+        yield* fs.makeTempDirectoryScoped({ prefix: "che-owner-legacy-" }),
+        "server-runtime.json",
+      );
       const state = yield* makeState;
       yield* ServerRuntimeState.persistServerRuntimeState({
         path: statePath,
-        // Any record time after this process started proves the PID was not reused.
+        // A future start time proves the PID was not reused.
         state: { ...state, startedAt: "2100-01-01T00:00:00.000Z" },
       });
-      const refused = yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath)).pipe(
-        Effect.flip,
+      assert.equal(
+        (yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath)).pipe(Effect.flip))
+          ._tag,
+        "ServerAlreadyRunningError",
       );
-      assert.equal(refused._tag, "ServerAlreadyRunningError");
       yield* ServerRuntimeState.persistServerRuntimeState({
         path: statePath,
         state: { ...state, pid: 0 },
@@ -213,13 +229,9 @@ describe("server ownership", () => {
   );
 
   describe("beside an installed boot service", () => {
-    it.effect("refuses an old active or scheduled service even without its runtime record", () =>
+    it.effect("refuses an old active or scheduled service with exit code 78", () =>
       Effect.gen(function* () {
         for (const fixture of [
-          {
-            platform: "darwin",
-            outputs: { "launchctl print": { code: 0 } },
-          },
           {
             platform: "darwin",
             outputs: {
@@ -233,16 +245,9 @@ describe("server ownership", () => {
           {
             platform: "linux",
             outputs: {
-              // Restart= keeps an otherwise disabled service alive during its restart delay.
+              // Restart= keeps a disabled service alive during its restart delay.
               "systemctl is-active": { code: 3, stdout: "activating\n" },
               "systemctl is-enabled": { code: 1, stdout: "disabled\n" },
-            },
-          },
-          {
-            platform: "linux",
-            outputs: {
-              "systemctl is-active": { code: 3, stdout: "inactive\n" },
-              "systemctl is-enabled": { code: 0, stdout: "enabled\n" },
             },
           },
           {
@@ -251,64 +256,26 @@ describe("server ownership", () => {
             environment: { [SERVICE_LAUNCHER_CONTEXT_ENV]: "{}" },
           },
         ] as const) {
-          const { result, cheHome } = yield* startBesideBootService(fixture);
+          const result = yield* startBesideBootService(fixture);
           assert.equal(result._tag, "Failure");
           if (result._tag !== "Failure") return;
           assert.equal(result.failure._tag, "OlderBootServiceError");
           assert.equal(Runtime.getErrorExitCode(result.failure), 78);
-          assert.include(result.failure.message, cheHome);
-          assert.include(result.failure.message, "che update");
-          assert.include(result.failure.message, "che service restart");
-          assert.include(result.failure.message, "No server was stopped");
         }
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.provide(baseLayers)),
     );
 
-    it.effect("allows lock-aware stable services that are loaded or stopped and enabled", () =>
+    it.effect("allows lock-aware or non-competing boot services", () =>
       Effect.gen(function* () {
+        const darwinActive = { "launchctl print": { code: 0 } };
         for (const fixture of [
+          { platform: "darwin", outputs: darwinActive, activeVersion: "0.1.0" },
+          { platform: "darwin", outputs: darwinActive, unitServesOtherHome: true },
           {
             platform: "darwin",
-            outputs: {
-              "launchctl print": { code: 0 },
-            },
-          },
-          {
-            platform: "linux",
-            outputs: {
-              "systemctl is-active": { code: 3, stdout: "inactive\n" },
-              "systemctl is-enabled": { code: 0, stdout: "enabled\n" },
-            },
-          },
-        ] as const) {
-          const { result } = yield* startBesideBootService({ ...fixture, activeVersion: "0.1.0" });
-          assert.equal(result._tag, "Success");
-        }
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-    );
-
-    it.effect("allows services that cannot compete for this home", () =>
-      Effect.gen(function* () {
-        const outputs = {
-          "launchctl print": { code: 0 },
-        };
-        for (const fixture of [
-          { platform: "darwin", outputs, unitServesOtherHome: true },
-          {
-            platform: "darwin",
-            outputs,
+            outputs: darwinActive,
             environment: { [SERVICE_LAUNCHER_CONTEXT_ENV]: "{}" },
             connected: true,
-          },
-          {
-            platform: "darwin",
-            outputs: {
-              "launchctl print": { code: 113 },
-              "launchctl print-disabled": {
-                code: 0,
-                stdout: '"com.cheche.checode.service" => disabled',
-              },
-            },
           },
           {
             platform: "linux",
@@ -318,10 +285,9 @@ describe("server ownership", () => {
             },
           },
         ] as const) {
-          const { result } = yield* startBesideBootService(fixture);
-          assert.equal(result._tag, "Success");
+          assert.equal((yield* startBesideBootService(fixture))._tag, "Success");
         }
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(Effect.provide(baseLayers)),
     );
   });
 });

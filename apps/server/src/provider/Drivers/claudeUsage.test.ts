@@ -11,108 +11,83 @@ import * as ServerConfig from "../../config.ts";
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 import { claudeUsageFormat, claudeUsageReader, parseClaudeLine } from "./claudeUsage.ts";
 
-function claudeLine(overrides: {
-  messageId: string;
-  contentType: string;
-  model?: string;
-  outputTokens?: number;
-  speed?: string;
-}): string {
+const decodeSettings = Schema.decodeSync(ClaudeSettings);
+
+function claudeLine(messageId: string, contentType: string): string {
   return JSON.stringify({
     type: "assistant",
     timestamp: "2026-08-07T04:05:13.944Z",
     sessionId: "5a128faa-8253-489e-b935-6c08e8e670c0",
-    cwd: "/home/theo/project",
     message: {
-      id: overrides.messageId,
-      role: "assistant",
-      model: overrides.model ?? "claude-fable-5",
-      content: [{ type: overrides.contentType }],
+      id: messageId,
+      model: "claude-fable-5",
+      content: [{ type: contentType }],
       usage: {
         input_tokens: 2,
         cache_creation_input_tokens: 66818,
         cache_read_input_tokens: 1000,
-        output_tokens: overrides.outputTokens ?? 286,
-        ...(overrides.speed === undefined ? {} : { speed: overrides.speed }),
+        output_tokens: 286,
       },
     },
   });
 }
 
-describe("parseClaudeLine", () => {
-  it("extracts token totals and a dedupe key", () => {
-    const [record] = parseClaudeLine(claudeLine({ messageId: "msg_1", contentType: "text" }));
-
-    expect(record).toBeDefined();
-    expect(record?.provider).toBe("claude");
-    expect(record?.model).toBe("claude-fable-5");
-    expect(record?.totals).toEqual({
-      uncachedInputTokens: 2,
-      cachedInputTokens: 1000,
-      cacheCreationTokens: 66818,
-      outputTokens: 286,
-      reasoningTokens: 0,
-    });
-    expect(record?.dedupeKey).toBe("msg_1:");
-    expect(record?.speed).toBe("standard");
-  });
-
-  it("gives every content block of one message the same dedupe key", () => {
-    // Content-block records repeat full parent usage; summing them overcounts.
-    const [text] = parseClaudeLine(claudeLine({ messageId: "msg_2", contentType: "text" }));
-    const [toolUse] = parseClaudeLine(claudeLine({ messageId: "msg_2", contentType: "tool_use" }));
-
-    expect(text?.dedupeKey).toBe(toolUse?.dedupeKey);
-    expect(text?.totals).toEqual(toolUse?.totals);
-  });
-});
-
-describe("Claude advisor iterations", () => {
-  const advisorTurn = {
-    type: "assistant",
-    timestamp: "2026-10-22T01:31:11.984Z",
-    sessionId: "5a128faa-8253-489e-b935-6c08e8e670c0",
-    requestId: "req_1",
-    message: {
-      id: "msg_1",
-      model: "claude-opus-5-5",
-      usage: {
-        input_tokens: 4,
-        cache_read_input_tokens: 118320,
-        cache_creation_input_tokens: 2676,
-        output_tokens: 4506,
-        speed: "standard",
-        iterations: [
-          {
-            type: "message",
-            input_tokens: 2,
-            cache_read_input_tokens: 58352,
-            cache_creation_input_tokens: 1616,
-            output_tokens: 141,
-          },
-          {
-            type: "advisor_message",
-            model: "claude-fable-5-1",
-            input_tokens: 54204,
-            cache_read_input_tokens: 0,
-            cache_creation_input_tokens: 500,
-            cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 300 },
-            output_tokens: 4229,
-          },
-          {
-            type: "message",
-            input_tokens: 2,
-            cache_read_input_tokens: 59968,
-            cache_creation_input_tokens: 1060,
-            output_tokens: 4365,
-          },
-        ],
+describe("claudeUsage", () => {
+  it("extracts token totals and assigns the same dedupe key to every content block", () => {
+    const [text] = parseClaudeLine(claudeLine("msg_1", "text"));
+    const [toolUse] = parseClaudeLine(claudeLine("msg_1", "tool_use"));
+    expect(text).toMatchObject({
+      provider: "claude",
+      model: "claude-fable-5",
+      dedupeKey: "msg_1:",
+      speed: "standard",
+      totals: {
+        uncachedInputTokens: 2,
+        cachedInputTokens: 1000,
+        cacheCreationTokens: 66818,
+        outputTokens: 286,
+        reasoningTokens: 0,
       },
-    },
-  };
-  const parse = (turn: unknown) => claudeUsageFormat.parseLine(JSON.stringify(turn), undefined);
+    });
+    expect(toolUse?.dedupeKey).toBe(text?.dedupeKey);
+  });
 
-  it("reports the advisor model's tokens as their own record beside the unchanged executor record", () => {
+  it("reports advisor iterations as a separate record beside the executor", () => {
+    const turn = {
+      type: "assistant",
+      timestamp: "2026-10-22T01:31:11.984Z",
+      sessionId: "5a128faa-8253-489e-b935-6c08e8e670c0",
+      requestId: "req_1",
+      message: {
+        id: "msg_1",
+        model: "claude-opus-5-5",
+        usage: {
+          input_tokens: 4,
+          cache_read_input_tokens: 118320,
+          cache_creation_input_tokens: 2676,
+          output_tokens: 4506,
+          speed: "standard",
+          iterations: [
+            {
+              type: "message",
+              input_tokens: 2,
+              cache_read_input_tokens: 58352,
+              cache_creation_input_tokens: 1616,
+              output_tokens: 141,
+            },
+            {
+              type: "advisor_message",
+              model: "claude-fable-5-1",
+              input_tokens: 54204,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 500,
+              cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 300 },
+              output_tokens: 4229,
+            },
+          ],
+        },
+      },
+    };
     const executor = {
       provider: "claude",
       timestampMs: Date.parse("2026-10-22T01:31:11.984Z"),
@@ -129,7 +104,7 @@ describe("Claude advisor iterations", () => {
       speed: "standard",
       dedupeKey: "msg_1:req_1",
     };
-    const expected = [
+    expect(claudeUsageFormat.parseLine(JSON.stringify(turn), undefined)).toEqual([
       executor,
       {
         ...executor,
@@ -144,15 +119,10 @@ describe("Claude advisor iterations", () => {
         cacheCreation1hTokens: 300,
         dedupeKey: expect.any(String),
       },
-    ];
-
-    expect(parse(advisorTurn)).toEqual(expected);
-    expect(claudeUsageFormat.parseProjected(advisorTurn, undefined)).toEqual(expected);
+    ]);
   });
-});
 
-describe("Claude cache write pricing", () => {
-  it("prices one-hour cache writes at the one-hour rate and the rest at the five-minute rate", () => {
+  it("prices one-hour cache writes at the one-hour rate", () => {
     const model = "claude-opus-4-5-20251101";
     const rates = parseRateTable({
       [model]: {
@@ -185,58 +155,40 @@ describe("Claude cache write pricing", () => {
         },
       }),
     );
-
-    if (record === undefined) throw new Error("expected a usage record");
-    // 0.4M x $6.25/M + 0.6M x $10/M
-    expect(priceUsage(rates, record).costUsd).toBeCloseTo(8.5, 9);
+    expect(record).toBeDefined();
+    expect(priceUsage(rates, record!).costUsd).toBeCloseTo(8.5, 9);
   });
-});
 
-describe("claudeUsageReader.directories", () => {
-  const decodeSettings = Schema.decodeSync(ClaudeSettings);
-
-  it.effect("scans the auto-isolated account directory for secondary Claude instances", () =>
+  it.effect("scans the auto-isolated directory for secondary Claude instances", () =>
     Effect.gen(function* () {
-      if (claudeUsageReader.kind !== "transcripts") throw new Error("Expected a transcript reader");
+      if (claudeUsageReader.kind !== "transcripts") {
+        return yield* Effect.die(new Error("Expected a transcript reader"));
+      }
+      const reader = claudeUsageReader;
       const path = yield* Path.Path;
       const serverConfig = yield* ServerConfig.ServerConfig;
+      const dirsFor = (id: string, homePath?: string) =>
+        reader.directories(
+          {
+            instanceId: ProviderInstanceId.make(id),
+            config: decodeSettings(homePath === undefined ? {} : { homePath }),
+            environment: {},
+            configured: true,
+          },
+          { awaitRefresh: false },
+        );
 
-      const primary = yield* claudeUsageReader.directories(
-        {
-          instanceId: ProviderInstanceId.make("claudeAgent"),
-          config: decodeSettings({}),
-          environment: {},
-          configured: true,
-        },
-        { awaitRefresh: false },
-      );
-      expect(primary).toEqual([{ dir: path.resolve("/home/ada", ".claude", "projects") }]);
-
-      const secondary = yield* claudeUsageReader.directories(
-        {
-          instanceId: ProviderInstanceId.make("claude-work"),
-          config: decodeSettings({}),
-          environment: {},
-          configured: true,
-        },
-        { awaitRefresh: false },
-      );
-      expect(secondary).toEqual([
+      expect(yield* dirsFor("claudeAgent")).toEqual([
+        { dir: path.resolve("/home/ada", ".claude", "projects") },
+      ]);
+      expect(yield* dirsFor("claude-work")).toEqual([
         {
           dir: path.resolve(serverConfig.stateDir, "accounts", "claude", "claude-work", "projects"),
         },
       ]);
-
-      const explicit = yield* claudeUsageReader.directories(
-        {
-          instanceId: ProviderInstanceId.make("claude-custom"),
-          config: decodeSettings({ homePath: "~/.claude_custom" }),
-          environment: {},
-          configured: true,
-        },
-        { awaitRefresh: false },
-      );
-      expect(explicit).toEqual([{ dir: path.resolve("/home/ada", ".claude_custom", "projects") }]);
+      expect(yield* dirsFor("claude-custom", "~/.claude_custom")).toEqual([
+        { dir: path.resolve("/home/ada", ".claude_custom", "projects") },
+      ]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

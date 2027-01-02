@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
-  CommandId,
   EnvironmentId,
   type OrchestrationV2ThreadProjection,
   type Project,
@@ -16,17 +15,12 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
-import {
-  OrchestratorDispatchError,
-  OrchestratorProjectionError,
-} from "../orchestration-v2/Orchestrator.ts";
+import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -92,37 +86,18 @@ const project: Project = {
 } as Project;
 
 interface HarnessOptions {
-  readonly git?: Partial<GitWorkflowService.GitWorkflowService["Service"]>;
   readonly thread?: ThreadFixture | null;
-  readonly threadReadError?: "projection" | "dispatch";
-  readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
-  readonly currentBranch?: string | null;
-  readonly notARepo?: boolean;
-  readonly newWorktreesStartFromOrigin?: boolean;
   readonly projectNewWorktreesStartFromOrigin?: boolean;
-  readonly setupScript?: "started" | "no-script" | "fails" | "dies";
-  readonly dispatchFails?: boolean;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
   readonly dispatchGate?: Effect.Effect<void>;
-  readonly threadAttachedOnRecheck?: boolean;
-  readonly threadArchivedOnRecheck?: boolean;
-  readonly threadReadFailsOnRecheck?: boolean;
-  readonly projectMissing?: boolean;
-  readonly projectReadFails?: boolean;
   readonly existingBranchWorktreePath?: string | null;
-  readonly createWorktreeFails?: boolean;
-  readonly fetchWorktreeBaseFails?: boolean;
   readonly worktreeBaseMissing?: boolean;
-  readonly removeWorktreeFails?: boolean;
-  readonly deleteLocalBranchFails?: boolean;
-  readonly createWorktreeGate?: Effect.Effect<void>;
-  readonly existsFails?: boolean;
 }
 
 const makeHarness = (options: HarnessOptions = {}) => {
   const thread = options.thread === undefined ? {} : options.thread;
-  const scope = makeScope(options.capabilities ?? new Set(["preview", "worktree"]));
+  const scope = makeScope(new Set(["preview", "worktree"]));
   const dispatch = vi.fn((_: unknown) =>
     (options.dispatchGate ?? Effect.void).pipe(
       Effect.andThen(
@@ -130,98 +105,39 @@ const makeHarness = (options: HarnessOptions = {}) => {
           ? (Effect.failCause(Cause.interrupt()) as never)
           : options.dispatchDies
             ? Effect.die(new Error("dispatch defect"))
-            : options.dispatchFails
-              ? (Effect.fail("simulated dispatch failure") as never)
-              : Effect.succeed({ sequence: 1, storedEvents: [] }),
+            : Effect.succeed({ sequence: 1, storedEvents: [] }),
       ),
     ),
   );
-  const listLocalBranchNames = vi.fn((_: string) =>
+  const listLocalBranchNames = (_: string) =>
     Effect.succeed(
       options.existingBranchWorktreePath === undefined
         ? ["dev"]
         : ["dev", "feature/taken", "feature/taken-idle"],
-    ),
-  );
-  const getThreadRecords = vi.fn((id: ThreadId) => {
-    if (options.threadReadError === "dispatch") {
-      return Effect.fail(
-        new OrchestratorDispatchError({
-          commandId: CommandId.make("command:test:read"),
-          commandType: "thread.metadata.update",
-        }),
-      ) as never;
-    }
-    if (options.threadReadFailsOnRecheck === true && getThreadRecords.mock.calls.length > 1) {
-      return Effect.fail(
-        new OrchestratorDispatchError({
-          commandId: CommandId.make("command:test:recheck"),
-          commandType: "thread.metadata.update",
-        }),
-      ) as never;
-    }
-    if (
-      options.threadAttachedOnRecheck === true &&
-      getThreadRecords.mock.calls.length > 1 &&
-      thread !== null
-    ) {
-      return Effect.succeed(
-        makeProjection({ ...thread, worktreePath: "/worktrees/project/raced" }),
-      );
-    }
-    if (
-      options.threadArchivedOnRecheck === true &&
-      getThreadRecords.mock.calls.length > 1 &&
-      thread !== null
-    ) {
-      return Effect.succeed(makeProjection({ ...thread, archivedAt: "2026-01-02T00:00:00.000Z" }));
-    }
-    return id === threadId && thread !== null
+    );
+  const getThreadRecords = (id: ThreadId) =>
+    id === threadId && thread !== null
       ? Effect.succeed(makeProjection(thread))
       : Effect.fail(new OrchestratorProjectionError({ threadId: id }));
-  });
-  const getById = vi.fn((id: ProjectId) =>
-    options.projectReadFails
-      ? (Effect.fail("simulated project read failure") as never)
-      : Effect.succeed(
-          id === projectId && options.projectMissing !== true
-            ? Option.some(project)
-            : Option.none(),
-        ),
-  );
-  const removeWorktree = vi.fn((_: unknown) =>
-    options.removeWorktreeFails
-      ? (Effect.fail("simulated worktree removal failure") as never)
-      : Effect.void,
-  );
-  const deleteLocalBranch = vi.fn((_: unknown) =>
-    options.deleteLocalBranchFails
-      ? (Effect.fail("simulated local branch deletion failure") as never)
-      : Effect.void,
-  );
+  const getById = (id: ProjectId) =>
+    Effect.succeed(id === projectId ? Option.some(project) : Option.none());
+  const removeWorktree = vi.fn((_: unknown) => Effect.void);
+  const deleteLocalBranch = (_: unknown) => Effect.void;
   const fetchWorktreeBaseCommit = vi.fn((_: unknown) =>
-    options.fetchWorktreeBaseFails
-      ? (Effect.fail("simulated fetch failure") as never)
-      : options.worktreeBaseMissing
-        ? Effect.succeed(null)
-        : Effect.succeed({ commitSha: "abc123", remoteRefName: "origin/dev" }),
+    options.worktreeBaseMissing
+      ? Effect.succeed(null)
+      : Effect.succeed({ commitSha: "abc123", remoteRefName: "origin/dev" }),
   );
   const createWorktree = vi.fn(
     (input: { readonly newRefName?: string | undefined; readonly path: string | null }) =>
-      options.createWorktreeFails
-        ? (Effect.fail("simulated worktree creation failure") as never)
-        : (options.createWorktreeGate ?? Effect.void).pipe(
-            Effect.andThen(
-              Effect.succeed({
-                worktree: {
-                  path: input.path ?? `/worktrees/project/${input.newRefName}`,
-                  refName: input.newRefName ?? "detached",
-                },
-              }),
-            ),
-          ),
+      Effect.succeed({
+        worktree: {
+          path: input.path ?? `/worktrees/project/${input.newRefName}`,
+          refName: input.newRefName ?? "detached",
+        },
+      }),
   );
-  const listRefs = vi.fn((input: { readonly cwd: string; readonly query?: string | undefined }) =>
+  const listRefs = (input: { readonly cwd: string; readonly query?: string | undefined }) =>
     Effect.succeed({
       refs:
         options.existingBranchWorktreePath === undefined
@@ -238,44 +154,28 @@ const makeHarness = (options: HarnessOptions = {}) => {
       hasPrimaryRemote: true,
       nextCursor: null,
       totalCount: options.existingBranchWorktreePath === undefined ? 0 : 1,
-    }),
-  );
-  const localStatus = vi.fn((_: unknown) =>
+    });
+  const localStatus = (_: unknown) =>
     Effect.succeed({
-      isRepo: options.notARepo !== true,
+      isRepo: true,
       hasPrimaryRemote: true,
       isDefaultRef: false,
-      refName: options.currentBranch === undefined ? "dev" : options.currentBranch,
+      refName: "dev",
       hasWorkingTreeChanges: false,
       workingTree: { files: [], insertions: 0, deletions: 0 },
-    }),
+    });
+  const refreshStatus = (_: string) => Effect.die("refreshStatus stub");
+  const runForThread = vi.fn((input: { readonly worktreePath: string }) =>
+    Effect.succeed({
+      status: "started",
+      async: false,
+      scriptId: "setup",
+      scriptName: "Setup",
+      scriptCommand: "vp install",
+      terminalId: "setup-terminal",
+      cwd: input.worktreePath,
+    } as const),
   );
-  const refreshStatus = vi.fn((_: string) => Effect.die("refreshStatus stub"));
-  const runForThread = vi.fn((input: { readonly worktreePath: string }) => {
-    switch (options.setupScript ?? "started") {
-      case "no-script":
-        return Effect.succeed({ status: "no-script" } as const);
-      case "dies":
-        return Effect.die(new Error("setup runner defect"));
-      case "fails":
-        return Effect.fail(
-          new ProjectSetupScriptRunner.ProjectSetupScriptProjectNotFoundError({
-            threadId,
-            worktreePath: input.worktreePath,
-          }),
-        );
-      default:
-        return Effect.succeed({
-          status: "started",
-          async: false,
-          scriptId: "setup",
-          scriptName: "Setup",
-          scriptCommand: "vp install",
-          terminalId: "setup-terminal",
-          cwd: input.worktreePath,
-        } as const);
-    }
-  });
 
   const layer = WorktreeMcpService.layer.pipe(
     Layer.provide(
@@ -288,7 +188,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
           getById,
         } satisfies Partial<ProjectService.ProjectService["Service"]>),
         ServerSettings.layerTest({
-          newWorktreesStartFromOrigin: options.newWorktreesStartFromOrigin ?? false,
+          newWorktreesStartFromOrigin: false,
           ...(options.projectNewWorktreesStartFromOrigin === undefined
             ? {}
             : {
@@ -307,7 +207,6 @@ const makeHarness = (options: HarnessOptions = {}) => {
           createWorktree,
           removeWorktree,
           deleteLocalBranch,
-          ...options.git,
         } satisfies Partial<GitWorkflowService.GitWorkflowService["Service"]>),
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
           runForThread,
@@ -321,19 +220,6 @@ const makeHarness = (options: HarnessOptions = {}) => {
         } satisfies Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>),
         NodeServices.layer,
         NodeCrypto.layer,
-        options.existsFails
-          ? FileSystem.layerNoop({
-              exists: (path) =>
-                Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "exists",
-                    pathOrDescriptor: path,
-                  }),
-                ),
-            })
-          : Layer.empty,
       ),
     ),
   );
@@ -341,13 +227,10 @@ const makeHarness = (options: HarnessOptions = {}) => {
   return {
     layer,
     scope,
-    listRefs,
     dispatch,
     fetchWorktreeBaseCommit,
     createWorktree,
     removeWorktree,
-    deleteLocalBranch,
-    localStatus,
     runForThread,
   };
 };

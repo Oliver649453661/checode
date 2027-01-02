@@ -15,13 +15,15 @@ import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 class CheNativeControlsModule : Module() {
   private var filePreviewPromise: Promise? = null
 
-  @Suppress("TooGenericExceptionCaught") // Clear the pending promise before rethrowing.
   override fun definition() = ModuleDefinition {
     Name("CheNativeControls")
 
@@ -47,43 +49,32 @@ class CheNativeControlsModule : Module() {
 
     AsyncFunction("signDpop") { key: ByteArray, input: ByteArray -> CheDpopKeys.sign(key, input) }
 
-    AsyncFunction("openFile") { uri: String, mimeType: String, promise: Promise ->
-      check(filePreviewPromise == null) { "A document viewer is already open." }
-      val activity = appContext.currentActivity ?: error("The app is not active.")
-      val file = File(URI(uri)).canonicalFile
-      require(file.isFile) { "The file is no longer available." }
-      val contentUri = FileProvider.getUriForFile(
-        activity,
-        "${activity.packageName}.FileSystemFileProvider",
-        file
-      )
-      val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(contentUri, mimeType)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-      filePreviewPromise = promise
-      try {
-        activity.startActivityForResult(intent, 7343)
-      } catch (error: Exception) {
-        filePreviewPromise = null
-        throw error
-      }
-    }
+    AsyncFunction("compressText", ::compressText)
 
-    AsyncFunction("saveImageToLibrary") { uri: String, mimeType: String, name: String ->
+    AsyncFunction("decompressText", ::decompressText)
+
+    AsyncFunction("openFile", ::openFile).runOnQueue(Queues.MAIN)
+
+    AsyncFunction("consumeLaunchIntent") { _: String ->
+      consumeLaunchIntent()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("saveToMediaLibrary") { uri: String, mimeType: String, name: String ->
       val context = appContext.reactContext ?: error("The app is not active.")
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        saveImageToPictures(context, Uri.parse(uri), mimeType, name)
+        saveMediaToLibrary(context, Uri.parse(uri), mimeType, name)
       } else {
-        error("Saving images needs Android 10 or later.")
+        error("Saving media needs Android 10 or later.")
       }
     }
 
     OnActivityResult { _, (requestCode) ->
-      if (requestCode == 7343) {
-        filePreviewPromise?.resolve(null)
-        filePreviewPromise = null
-      }
+      if (requestCode == 7343) finishFilePreview()
+    }
+
+    OnActivityEntersForeground {
+      // Unstick if an external viewer launched in another task without returning onActivityResult.
+      finishFilePreview()
     }
 
     Function("getShowcasePairingUrl") {
@@ -118,31 +109,100 @@ class CheNativeControlsModule : Module() {
         ?.writeText(scene)
     }
   }
+
+  @Suppress("TooGenericExceptionCaught") // Clear the pending promise before rethrowing.
+  private fun openFile(uri: String, mimeType: String, promise: Promise) {
+    check(filePreviewPromise == null) { "A document viewer is already open." }
+    val activity = appContext.currentActivity ?: error("The app is not active.")
+    val file = File(URI(uri)).canonicalFile
+    require(file.isFile) { "The file is no longer available." }
+    val contentUri = FileProvider.getUriForFile(
+      activity,
+      "${activity.packageName}.FileSystemFileProvider",
+      file
+    )
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(contentUri, mimeType)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    filePreviewPromise = promise
+    try {
+      activity.startActivityForResult(intent, 7343)
+    } catch (error: Exception) {
+      filePreviewPromise = null
+      throw error
+    }
+  }
+
+  private fun finishFilePreview() {
+    filePreviewPromise?.resolve(null)
+    filePreviewPromise = null
+  }
+
+  private fun consumeLaunchIntent(): Boolean {
+    val activity = appContext.currentActivity ?: return false
+    val intent = activity.intent
+    return when {
+      intent == null || intent.getBooleanExtra(LAUNCH_INTENT_CONSUMED_EXTRA, false) -> false
+      intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE -> true
+      else -> {
+        val replacement = Intent(Intent.ACTION_MAIN)
+          .addCategory(Intent.CATEGORY_LAUNCHER)
+          .putExtra(LAUNCH_INTENT_CONSUMED_EXTRA, true)
+        for (key in SHOWCASE_INTENT_EXTRAS) {
+          intent.getStringExtra(key)?.let { replacement.putExtra(key, it) }
+        }
+        activity.setIntent(replacement)
+        true
+      }
+    }
+  }
+
+  private fun compressText(text: String): ByteArray {
+    val data = ByteArrayOutputStream()
+    GZIPOutputStream(data).use { it.write(text.toByteArray()) }
+    return data.toByteArray()
+  }
+
+  private fun decompressText(data: ByteArray): String =
+    GZIPInputStream(data.inputStream()).bufferedReader().use { it.readText() }
 }
+
+private const val LAUNCH_INTENT_CONSUMED_EXTRA = "com.cheche.checode.LAUNCH_INTENT_CONSUMED"
+private val SHOWCASE_INTENT_EXTRAS = listOf("showcasePairingUrl", "showcaseScene", "showcaseTheme")
 
 // Android 10+ lets apps add their own media without a storage permission.
 @RequiresApi(Build.VERSION_CODES.Q)
-private fun saveImageToPictures(context: Context, source: Uri, mimeType: String, name: String) {
+private fun saveMediaToLibrary(context: Context, source: Uri, mimeType: String, name: String) {
+  val isVideo = mimeType.startsWith("video/", ignoreCase = true)
+  val collection = if (isVideo) {
+    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+  } else {
+    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+  }
+  val relativePath = if (isVideo) {
+    "${Environment.DIRECTORY_MOVIES}/CheCode"
+  } else {
+    "${Environment.DIRECTORY_PICTURES}/CheCode"
+  }
   val resolver = context.contentResolver
   val values = ContentValues().apply {
-    put(MediaStore.Images.Media.DISPLAY_NAME, name)
-    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/CheCode")
-    put(MediaStore.Images.Media.IS_PENDING, 1)
+    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+    put(MediaStore.MediaColumns.IS_PENDING, 1)
   }
-  val target = resolver.insert(
-    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-    values
-  ) ?: error("Could not create the image in Pictures.")
+  val target = resolver.insert(collection, values)
+    ?: error("Could not create the media file in ${if (isVideo) "Movies" else "Pictures"}.")
   runCatching {
-    val input = resolver.openInputStream(source) ?: error("The image is no longer available.")
+    val input = resolver.openInputStream(source) ?: error("The media file is no longer available.")
     input.use { from ->
-      val output = resolver.openOutputStream(target) ?: error("Could not write the image.")
+      val output = resolver.openOutputStream(target) ?: error("Could not write the media file.")
       output.use { from.copyTo(it) }
     }
     resolver.update(
       target,
-      ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+      ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
       null,
       null
     )

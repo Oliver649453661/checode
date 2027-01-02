@@ -36,7 +36,7 @@ export function userMessageMarkdown(source: string, shown: string): string | nul
       ),
     )
       // Leading blank lines go, but not the indent that makes a first line code.
-      .replace(/^(?:[ \t]*\n)+/, "")
+      .replace(/^(?:[ \t]*\r?\n)+/, "")
       .trimEnd();
     cache.set(source, markdown);
   }

@@ -6,6 +6,7 @@ import {
   ThreadId,
   WS_METHODS,
 } from "@cheche/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -26,9 +27,73 @@ import { resolveMediaSource } from "../mediaSource.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import {
   ASSET_URL_MAX_IN_FLIGHT,
+  ASSET_URL_NOT_FOUND_COOLDOWN_MS,
+  ASSET_URL_REMINT_COOLDOWN_MS,
   createAssetEnvironmentAtoms,
   makeRevisionedAssetUrlFamily,
 } from "./assets.ts";
+
+const createAssetTestEnvironment = Effect.fn("TestAssetUrl.createEnvironment")(function* (
+  supervisors: ReadonlyMap<EnvironmentId, EnvironmentSupervisor.EnvironmentSupervisor["Service"]>,
+  localFallback?: EnvironmentId,
+) {
+  const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (environmentId, effect) =>
+    Effect.provideService(
+      effect,
+      EnvironmentSupervisor.EnvironmentSupervisor,
+      supervisors.get(environmentId)!,
+    );
+  const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+    environmentId,
+    stream,
+  ) =>
+    Stream.provideService(
+      stream,
+      EnvironmentSupervisor.EnvironmentSupervisor,
+      supervisors.get(environmentId)!,
+    );
+  const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+    run,
+    followStream,
+  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+  const registry = AtomRegistry.make();
+  yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+  const atoms = createAssetEnvironmentAtoms(
+    Atom.runtime(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry)),
+    localFallback === undefined
+      ? undefined
+      : Atom.make({ environmentId: localFallback, httpBaseUrl: `https://${localFallback}.test` }),
+  );
+  return { registry, atoms };
+});
+
+const makeSupervisor = (
+  environmentId: EnvironmentId,
+  session: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>,
+) =>
+  Effect.gen(function* () {
+    return EnvironmentSupervisor.EnvironmentSupervisor.of({
+      target: new PrimaryConnectionTarget({
+        environmentId,
+        label: environmentId,
+        httpBaseUrl: `https://${environmentId}.test`,
+        wsBaseUrl: `wss://${environmentId}.test`,
+      }),
+      state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        network: "online",
+        phase: "connected",
+        attempt: 1,
+        generation: 1,
+      }),
+      session,
+      prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
+      connect: Effect.void,
+      disconnect: Effect.void,
+      retryNow: Effect.void,
+    } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+  });
 
 /**
  * Environments whose `assets.createUrl` never answers until the test releases a call.
@@ -74,55 +139,9 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
     releases.set(environmentId, yield* Queue.unbounded<void>());
     const session = yield* SubscriptionRef.make(Option.some(makeSession(environmentId)));
     sessions.set(environmentId, session);
-    supervisors.set(
-      environmentId,
-      EnvironmentSupervisor.EnvironmentSupervisor.of({
-        target: new PrimaryConnectionTarget({
-          environmentId,
-          label: environmentId,
-          httpBaseUrl: "https://assets.example.test",
-          wsBaseUrl: "wss://assets.example.test",
-        }),
-        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
-          ...AVAILABLE_CONNECTION_STATE,
-          desired: true,
-          network: "online",
-          phase: "connected",
-          attempt: 1,
-          generation: 1,
-        }),
-        session,
-        prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
-        connect: Effect.void,
-        disconnect: Effect.void,
-        retryNow: Effect.void,
-      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
-    );
+    supervisors.set(environmentId, yield* makeSupervisor(environmentId, session));
   }
-  const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (environmentId, effect) =>
-    Effect.provideService(
-      effect,
-      EnvironmentSupervisor.EnvironmentSupervisor,
-      supervisors.get(environmentId)!,
-    );
-  const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
-    environmentId,
-    stream,
-  ) =>
-    Stream.provideService(
-      stream,
-      EnvironmentSupervisor.EnvironmentSupervisor,
-      supervisors.get(environmentId)!,
-    );
-  const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
-    run,
-    followStream,
-  } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
-  const registry = AtomRegistry.make();
-  yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
-  const atoms = createAssetEnvironmentAtoms(
-    Atom.runtime(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry)),
-  );
+  const { registry, atoms } = yield* createAssetTestEnvironment(supervisors);
   return {
     started,
     inFlight: (environmentId: EnvironmentId) => inFlight.get(environmentId) ?? 0,
@@ -191,68 +210,32 @@ describe("desktop-local media fallback", () => {
   // The remote is missing every file; the desktop has one at every absolute path.
   const makeFallback = Effect.fn("TestAssetUrl.makeFallback")(function* () {
     const calls: Array<EnvironmentId> = [];
-    const supervisor = (environmentId: EnvironmentId) =>
-      Effect.gen(function* () {
-        const session = {
-          client: {
-            [WS_METHODS.assetsCreateUrl]: ({ resource }: { resource: AssetResource }) =>
-              Effect.suspend(() => {
-                calls.push(environmentId);
-                return environmentId === remote
-                  ? Effect.fail(new AssetWorkspaceAssetNotFoundError({ resource }))
-                  : Effect.succeed({ relativeUrl: "/api/assets/t/local.png", expiresAt: 4e12 });
-              }),
-          },
-        } as unknown as RpcSession.RpcSession;
-        return EnvironmentSupervisor.EnvironmentSupervisor.of({
-          target: new PrimaryConnectionTarget({
-            environmentId,
-            label: environmentId,
-            httpBaseUrl: `https://${environmentId}.test`,
-            wsBaseUrl: `wss://${environmentId}.test`,
-          }),
-          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
-            ...AVAILABLE_CONNECTION_STATE,
-            desired: true,
-            network: "online",
-            phase: "connected",
-            attempt: 1,
-            generation: 1,
-          }),
-          session: yield* SubscriptionRef.make(Option.some(session)),
-          prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
-          connect: Effect.void,
-          disconnect: Effect.void,
-          retryNow: Effect.void,
-        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
-      });
+    const makeSession = (environmentId: EnvironmentId) =>
+      ({
+        client: {
+          [WS_METHODS.assetsCreateUrl]: ({ resource }: { resource: AssetResource }) =>
+            Effect.suspend(() => {
+              calls.push(environmentId);
+              return environmentId === remote
+                ? Effect.fail(new AssetWorkspaceAssetNotFoundError({ resource }))
+                : Effect.succeed({ relativeUrl: "/api/assets/t/local.png", expiresAt: 4e12 });
+            }),
+        },
+      }) as unknown as RpcSession.RpcSession;
     const supervisors = new Map([
-      [remote, yield* supervisor(remote)],
-      [local, yield* supervisor(local)],
+      [
+        remote,
+        yield* makeSupervisor(
+          remote,
+          yield* SubscriptionRef.make(Option.some(makeSession(remote))),
+        ),
+      ],
+      [
+        local,
+        yield* makeSupervisor(local, yield* SubscriptionRef.make(Option.some(makeSession(local)))),
+      ],
     ]);
-    type Registry = EnvironmentRegistry.EnvironmentRegistry["Service"];
-    const run: Registry["run"] = (environmentId, effect) =>
-      Effect.provideService(
-        effect,
-        EnvironmentSupervisor.EnvironmentSupervisor,
-        supervisors.get(environmentId)!,
-      );
-    const followStream: Registry["followStream"] = (environmentId, stream) =>
-      Stream.provideService(
-        stream,
-        EnvironmentSupervisor.EnvironmentSupervisor,
-        supervisors.get(environmentId)!,
-      );
-    const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
-      run,
-      followStream,
-    } as unknown as Registry);
-    const registry = AtomRegistry.make();
-    yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
-    const atoms = createAssetEnvironmentAtoms(
-      Atom.runtime(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry)),
-      Atom.make({ environmentId: local, httpBaseUrl: "https://media-local.test" }),
-    );
+    const { registry, atoms } = yield* createAssetTestEnvironment(supervisors, local);
     const load = (source: string) => {
       const media = resolveMediaSource(source, { threadId, workspaceRoot: "/tmp/repo" });
       if (media?.access !== "environment") throw new Error(`${source} is not host media`);
@@ -288,16 +271,19 @@ const revisionedResource: AssetResource = {
   path: "docs/diagram.png",
 };
 
-type MintResult = AsyncResult.AsyncResult<{
-  relativeUrl: string;
-  expiresAt: number;
-  fileRevision?: string;
-}>;
+type MintResult = AsyncResult.AsyncResult<
+  {
+    relativeUrl: string;
+    expiresAt: number;
+    fileRevision?: string;
+  },
+  unknown
+>;
 
-const minted = (n: number, fileRevision?: string): MintResult =>
+const minted = (n: number, fileRevision?: string, expiresAt = 60 * 60_000): MintResult =>
   AsyncResult.success({
     relativeUrl: `/a/${n}`,
-    expiresAt: 60 * 60_000,
+    expiresAt,
     ...(fileRevision === undefined ? {} : { fileRevision }),
   });
 
@@ -305,6 +291,7 @@ const minted = (n: number, fileRevision?: string): MintResult =>
 // waiting) and `settle` completes the latest one.
 function setup(initial: MintResult) {
   let mints = 0;
+  let clock = 0;
   // Node removal runs on the registry's scheduler; `unmount` flushes it so the
   // next mount of the same revision builds a fresh node.
   const scheduled: Array<() => void> = [];
@@ -324,7 +311,7 @@ function setup(initial: MintResult) {
   ).pipe(Atom.keepAlive);
   const revisioned = makeRevisionedAssetUrlFamily(
     () => query,
-    () => 0,
+    () => clock,
   );
   const atom = (revision: string | null) =>
     revisioned({
@@ -339,17 +326,33 @@ function setup(initial: MintResult) {
       for (const task of scheduled.splice(0)) task();
     };
   };
-  const settle = (fileRevision?: string) => registry.set(server, minted(mints + 1, fileRevision));
+  const settle = (fileRevision?: string, expiresAt?: number) =>
+    registry.set(server, minted(mints + 1, fileRevision, expiresAt));
+  const failNotFound = () =>
+    registry.set(
+      server,
+      AsyncResult.failure(
+        Cause.fail(new AssetWorkspaceAssetNotFoundError({ resource: revisionedResource })),
+      ),
+    );
   const url = (revision: string | null) => {
     const result = registry.get(atom(revision));
     return result._tag === "Success" ? result.value.relativeUrl : null;
   };
-  return { mount, settle, url, mints: () => mints };
+  const visit = (rev: string | null, dt = 0, fn?: () => void) => {
+    clock += dt;
+    const off = mount(rev);
+    fn?.();
+    off();
+  };
+  const refreshQuery = () => registry.refresh(query);
+  const advance = (ms: number) => (clock += ms);
+  return { mount, visit, settle, failNotFound, refreshQuery, advance, url, mints: () => mints };
 }
 
 describe("makeRevisionedAssetUrlFamily", () => {
-  it("re-mints a settled URL on first read and on each new revision, not on remount", () => {
-    const { mount, settle, mints } = setup(minted(0));
+  it("re-mints a settled URL on first read and on each new revision after cooldown, not on remount", () => {
+    const { mount, settle, advance, mints } = setup(minted(0));
 
     mount("mutation-1")();
     expect(mints()).toBe(1);
@@ -358,32 +361,64 @@ describe("makeRevisionedAssetUrlFamily", () => {
     mount("mutation-1")();
     expect(mints()).toBe(1);
 
+    advance(ASSET_URL_REMINT_COOLDOWN_MS);
     mount("mutation-2")();
     expect(mints()).toBe(2);
   });
 
   it("keeps the URL while the file is unchanged and swaps it once the file changes", () => {
-    const { mount, settle, url } = setup(minted(0, "file-a"));
+    const { mount, settle, advance, url } = setup(minted(0, "file-a"));
 
     const first = mount("mutation-1");
     settle("file-a");
     first();
 
+    advance(ASSET_URL_REMINT_COOLDOWN_MS);
     const unchanged = mount("mutation-2");
     settle("file-a");
     expect(url("mutation-2")).toBe("/a/0");
     unchanged();
 
     // The query now holds /a/3; a later revision must still keep the URL on screen.
+    advance(ASSET_URL_REMINT_COOLDOWN_MS);
     const stillUnchanged = mount("mutation-3");
     expect(url("mutation-3")).toBe("/a/0");
     settle("file-a");
     expect(url("mutation-3")).toBe("/a/0");
     stillUnchanged();
 
+    advance(ASSET_URL_REMINT_COOLDOWN_MS);
     const edited = mount("mutation-4");
     settle("file-b");
     expect(url("mutation-4")).toBe("/a/5");
     edited();
+  });
+
+  it("throttles background re-mints for 15s unless refreshed or nearing expiry", () => {
+    const { visit, settle, mints } = setup(minted(0, "a"));
+    visit("m-1", 0, () => settle("a"));
+    visit("m-2", ASSET_URL_REMINT_COOLDOWN_MS - 1);
+    expect(mints()).toBe(1);
+    visit("m-2:refresh:1", 0, () => settle("a", 100_000));
+    expect(mints()).toBe(2);
+    visit("m-3:refresh:1", 1_000, () => settle("a"));
+    expect(mints()).toBe(3);
+    visit("m-4:refresh:1", ASSET_URL_REMINT_COOLDOWN_MS);
+    expect(mints()).toBe(4);
+  });
+
+  it("negative-caches NotFound for 60s and clears on manual retry", () => {
+    const { visit, settle, failNotFound, refreshQuery, mints } = setup(AsyncResult.initial(true));
+    visit("m-1", 0, failNotFound);
+    visit("m-2", ASSET_URL_NOT_FOUND_COOLDOWN_MS - 1);
+    expect(mints()).toBe(0);
+    visit("m-3", 1, failNotFound);
+    visit("m-4", 0, () => {
+      expect(mints()).toBe(1);
+      refreshQuery();
+      settle("created");
+    });
+    visit("m-5", ASSET_URL_REMINT_COOLDOWN_MS);
+    expect(mints()).toBe(3);
   });
 });

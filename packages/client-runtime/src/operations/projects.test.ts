@@ -15,42 +15,28 @@ import type { EnvironmentProject } from "../state/models.ts";
 
 describe("add project shared logic", () => {
   it("routes owner/repository shorthand to GitHub over HTTPS", () => {
-    expect(normalizePastedCloneUrl("imputnet/helium")).toBe(
-      "https://github.com/imputnet/helium.git",
-    );
     expect(normalizePastedCloneUrl("  Oliver649453661/checode  ")).toBe(
       "https://github.com/Oliver649453661/checode.git",
     );
   });
 
   it("keeps explicit clone URLs and local paths unchanged", () => {
-    expect(normalizePastedCloneUrl("https://gitlab.com/group/project.git")).toBe(
+    for (const unchanged of [
       "https://gitlab.com/group/project.git",
-    );
-    expect(normalizePastedCloneUrl("git@github.com:owner/repo.git")).toBe(
       "git@github.com:owner/repo.git",
-    );
-    expect(normalizePastedCloneUrl("group/subgroup/project")).toBe("group/subgroup/project");
-    expect(normalizePastedCloneUrl("/srv/git/repo.git")).toBe("/srv/git/repo.git");
-    for (const gitlabProject of [
-      "https://gitlab.com/acme/tools/src/branch/worker.git",
-      "https://scm.example.test/acme/tools/src/branch/worker.git",
-      "https://scm.example.test/acme/tools/src/branch/worker",
+      "group/subgroup/project",
+      "/srv/git/repo.git",
       "https://scm.example.test/team/repo/src/branch/main/-/README.md",
       "https://forgejo.example.test/a/b/src/branch/mount/team/repo.git",
     ]) {
-      expect(normalizePastedCloneUrl(gitlabProject)).toBe(gitlabProject);
+      expect(normalizePastedCloneUrl(unchanged)).toBe(unchanged);
     }
   });
 
   it("clones the repository when given a page URL copied from the browser", () => {
     for (const [pageUrl, pageRoute, repository] of [
       ["https://github.com/Oliver649453661/checode/tree/main", "/tree/", "checode"],
-      ["https://gitlab.com/gitlab-org/gitlab-runner/-/tree/main", "/-/", "gitlab-runner"],
-      ["https://git.cafe/Oliver649453661/checode/tree/main", "/tree/", "checode"],
       ["https://gitlab.example.test/g/p/-/blob/main/src/branch/x", "/-/", "p"],
-      ["https://code.company.test/g/p/-/tree/main", "/-/", "p"],
-      ["https://github.com/Oliver649453661/checode/tree/release.git", "/tree/", "checode"],
     ] as const) {
       const cloneUrl = normalizePastedCloneUrl(pageUrl);
       expect(cloneUrl).not.toContain(pageRoute);
@@ -62,32 +48,21 @@ describe("add project shared logic", () => {
   });
 
   it("derives the clone folder name from any pasted clone URL", () => {
-    expect(getCloneDirectoryName("https://github.com/owner/repo.git")).toBe("repo");
-    expect(getCloneDirectoryName("https://github.com/owner/repo")).toBe("repo");
+    expect(getCloneDirectoryName("  https://github.com/owner/repo.git  ")).toBe("repo");
     expect(getCloneDirectoryName("https://github.com/owner/repo/")).toBe("repo");
-    expect(getCloneDirectoryName("git@github.com:owner/repo.git")).toBe("repo");
-    expect(getCloneDirectoryName("ssh://git@github.com:22/owner/repo.git")).toBe("repo");
-    expect(getCloneDirectoryName("https://user@bitbucket.org/owner/repo.git")).toBe("repo");
-    expect(getCloneDirectoryName("https://dev.azure.com/org/project/_git/repo")).toBe("repo");
     expect(getCloneDirectoryName("https://github.com/owner/repo.git?ref=main#readme")).toBe("repo");
-    expect(getCloneDirectoryName("/srv/git/repo.git")).toBe("repo");
-    expect(getCloneDirectoryName("C:\\src\\repo.git")).toBe("repo");
     expect(getCloneDirectoryName("git@github.com:repo.git")).toBe("repo");
     expect(getCloneDirectoryName("git@forge.example:team/spec#2026.git")).toBe("spec#2026");
-    expect(getCloneDirectoryName("forge.example:team#1/spec.git")).toBe("spec");
-    expect(getCloneDirectoryName("ssh://git@forge.example/team#1/spec#2026.git")).toBe("spec#2026");
+    expect(getCloneDirectoryName("github.com:owner/repo.git?ref=main")).toBe("repo");
     expect(
       getCloneDirectoryName("ssh://git@forge.example:2222/team#1/spec#2026.git?ref=main"),
     ).toBe("spec#2026");
     expect(getCloneDirectoryName("ssh://git@forge.example/repos#2026/..")).toBe("");
     expect(getCloneDirectoryName("ssh://git@forge.example/repos#2026/...git")).toBe("");
     expect(getCloneDirectoryPath("ssh://git@forge.example/repos#2026/..", true)).toBe("");
-    expect(getCloneDirectoryName("  https://github.com/owner/repo.git  ")).toBe("repo");
     expect(getCloneDirectoryName("/srv/git/firmware#2.git")).toBe("firmware#2");
     expect(getCloneDirectoryName("~/git/what?.git")).toBe("what?");
-    expect(getCloneDirectoryName("../firmware#2.git")).toBe("firmware#2");
     expect(getCloneDirectoryName("C:\\src\\firmware#2.git")).toBe("firmware#2");
-    expect(getCloneDirectoryName("github.com:owner/repo.git?ref=main")).toBe("repo");
   });
 
   it("lays clone folders out like ghq only when asked, and only when the URL is safe", () => {

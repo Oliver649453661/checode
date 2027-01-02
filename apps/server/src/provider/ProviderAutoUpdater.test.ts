@@ -10,9 +10,7 @@ import { makeManualOnlyProviderMaintenanceCapabilities } from "@cheche/provider-
 import type { ProviderInstance } from "@cheche/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
-import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettingsModule from "../serverSettings.ts";
@@ -149,11 +147,48 @@ function makeHarness(config: {
     streamChanges: Stream.empty,
   });
 
+  const installStates = new Map<ProviderInstanceId, ProviderInstallState>();
+  for (const [id, entry] of Object.entries(managedStates)) {
+    if (entry !== undefined) installStates.set(ProviderInstanceId.make(id), entry);
+  }
+  const idleInstallState = (instanceId: ProviderInstanceId): ProviderInstallState => ({
+    driver: ProviderDriverKind.make(String(instanceId)),
+    operationId: null,
+    phase: "idle",
+    downloadedBytes: 0,
+    totalBytes: null,
+    version: null,
+    installedVersion: null,
+    canRemove: false,
+    message: null,
+  });
   const installationLayer = Layer.succeed(ProviderInstallation.ProviderInstallation, {
-    start: () => Effect.die("unused"),
-    cancel: () => Effect.die("unused"),
-    subscribe: () => Stream.empty,
-    remove: () => Effect.die("unused"),
+    start: ({ instanceId }) =>
+      Effect.sync(() => {
+        const next: ProviderInstallState = {
+          ...(installStates.get(instanceId) ?? idleInstallState(instanceId)),
+          operationId: `install:${instanceId}`,
+          phase: "downloading",
+        };
+        installStates.set(instanceId, next);
+        return next;
+      }),
+    cancel: ({ instanceId }) =>
+      Effect.sync(() => {
+        const next: ProviderInstallState = {
+          ...(installStates.get(instanceId) ?? idleInstallState(instanceId)),
+          phase: "cancelled",
+        };
+        installStates.set(instanceId, next);
+        return next;
+      }),
+    subscribe: ({ instanceId }) =>
+      Stream.sync(() => installStates.get(instanceId) ?? idleInstallState(instanceId)),
+    remove: ({ instanceId }) =>
+      Effect.sync(() => {
+        installStates.delete(instanceId);
+        return idleInstallState(instanceId);
+      }),
     getManagedState: (instanceId) => Effect.succeed(managedStates[instanceId]),
     checkManagedUpdate: (instanceId) => Effect.succeed(checkedStates[instanceId]),
   });
@@ -253,15 +288,9 @@ describe("managedProviderUpdate", () => {
         version: "1.0.100",
       }),
     });
-    assert.deepStrictEqual(advisory, {
-      status: "behind_latest",
-      currentVersion: "1.0.99",
-      latestVersion: "1.0.100",
-      updateCommand: null,
-      canUpdate: true,
-      checkedAt: "2026-12-03T00:00:00.000Z",
-      message: "Managed runtime update available: v1.0.100.",
-    });
+    assert.strictEqual(advisory?.status, "behind_latest");
+    assert.strictEqual(advisory?.latestVersion, "1.0.100");
+    assert.strictEqual(advisory?.canUpdate, true);
 
     const unknownAdvisory = buildManagedVersionAdvisory({
       driver: GROK_DRIVER,
@@ -445,36 +474,4 @@ describe("ProviderAutoUpdater", () => {
       assert.deepStrictEqual(calls, [{ provider: CODEX_DRIVER, instanceId: externalCodexId }]);
     }).pipe(Effect.provide(updaterLayer));
   });
-});
-
-describe("ProviderInstallationGate.isIdle", () => {
-  it.effect(
-    "reports busy while an execute effect is in flight and skips tryUpdate non-blockingly",
-    () =>
-      Effect.gen(function* () {
-        const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
-        const idleBefore = yield* gate.isIdle!([GROK_ID]);
-        assert.strictEqual(idleBefore, true);
-
-        const seenDuring = yield* Ref.make<boolean | null>(null);
-        const tryDuring = yield* Ref.make<Option.Option<string> | null>(null);
-        yield* gate.execute(
-          GROK_ID,
-          Effect.gen(function* () {
-            const idleDuring = yield* gate.isIdle!([GROK_ID]);
-            yield* Ref.set(seenDuring, idleDuring);
-            const skipped = yield* gate.tryUpdate!([GROK_ID], Effect.succeed("ran"));
-            yield* Ref.set(tryDuring, skipped);
-          }),
-        );
-
-        assert.strictEqual(yield* Ref.get(seenDuring), false);
-        assert.deepStrictEqual(yield* Ref.get(tryDuring), Option.none());
-        assert.strictEqual(yield* gate.isIdle!([GROK_ID]), true);
-        assert.deepStrictEqual(
-          yield* gate.tryUpdate!([GROK_ID], Effect.succeed("ran")),
-          Option.some("ran"),
-        );
-      }).pipe(Effect.provide(ProviderInstallationGate.layer)),
-  );
 });

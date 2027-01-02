@@ -1,5 +1,6 @@
 import {
   CommandId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type MessageId,
   type OrchestrationV2ThreadProjection,
   type ThreadId,
@@ -7,23 +8,29 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@cheche/provider-core/server/ProviderContinuationRequests";
+import { expandAssistantCitationsForProvider } from "@cheche/shared/assistantCitations";
+import { graphemePrefix } from "@cheche/shared/graphemes";
 import * as KeyedLock from "@cheche/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
-import { isUndeliveredMailboxSteer, openDelegatedCompletion } from "./NotificationMailbox.ts";
+import {
+  delegatedCompletionText,
+  isUndeliveredMailboxSteer,
+  openDelegatedCompletion,
+} from "./NotificationMailbox.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 
-function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
-  const taskList = taskIds.join(", ");
-  return taskIds.length === 1
-    ? `Delegated task ${taskList} reached a terminal state. Use task_status with taskId ${taskList} to read the result.`
-    : `Delegated tasks ${taskList} reached terminal states. Use task_status with each taskId to read the results.`;
+// The provider already has a buffered wake's text, so the stored copy can be cut to fit a message.
+function bufferedWakeText(text: string): string {
+  const expanded = expandAssistantCitationsForProvider(text);
+  if (expanded.length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return text;
+  const note = `\n\n[Shortened from ${expanded.length.toLocaleString("en-US")} characters. The agent received the full text.]`;
+  return `${graphemePrefix(expanded, PROVIDER_SEND_TURN_MAX_INPUT_CHARS - note.length)}${note}`;
 }
 
 function currentDelegatedCompletionDelivery(
@@ -63,24 +70,21 @@ export const layer = Layer.effectDiscard(
     const ids = yield* IdAllocator.IdAllocatorV2;
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
-    const retryAttempts = yield* Ref.make(new Map<string, number>());
+    // The attempts of a delivery are shared by every request for it.
+    const retryAttempts = new Map<string, number>();
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
-    const clearRetryAttempt = (key: string) =>
-      Ref.update(retryAttempts, (current) => {
-        if (!current.has(key)) return current;
-        const updated = new Map(current);
-        updated.delete(key);
-        return updated;
-      });
+    const nextRetryDelay = (key: string) => {
+      const attempt = retryAttempts.get(key) ?? 0;
+      retryAttempts.set(key, attempt + 1);
+      return Math.min(100 * 2 ** Math.min(attempt, 6), 5_000);
+    };
 
-    const nextRetryDelay = (key: string) =>
-      Ref.modify(retryAttempts, (current) => {
-        const attempt = current.get(key) ?? 0;
-        const updated = new Map(current);
-        updated.set(key, attempt + 1);
-        return [Math.min(100 * 2 ** Math.min(attempt, 6), 5_000), updated] as const;
-      });
+    // Without its own clear, a request releases the adapter's wake latch with an empty dispatch.
+    const clearWake = (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
+      Effect.asVoid(
+        request.clearIfCurrent?.() ?? request.dispatchIfCurrent?.(Effect.void) ?? Effect.void,
+      );
 
     // Cancelling or stopping a queued continuation ends it unstarted; only the request can release the adapter's wake latch.
     const releaseIfNeverStarted = Effect.fn("ProviderContinuationService.releaseIfNeverStarted")(
@@ -148,16 +152,9 @@ export const layer = Layer.effectDiscard(
             providerThreadId: request.providerThreadId,
           });
           if (request.delegatedCompletion !== undefined) {
-            yield* clearRetryAttempt(
-              delegatedCompletionRetryKey(request, request.delegatedCompletion),
-            );
+            retryAttempts.delete(delegatedCompletionRetryKey(request, request.delegatedCompletion));
           }
-          if (request.clearIfCurrent !== undefined) {
-            yield* request.clearIfCurrent();
-          } else if (request.dispatchIfCurrent !== undefined) {
-            yield* request.dispatchIfCurrent(Effect.void);
-          }
-          return;
+          return yield* clearWake(request);
         }
         if (request.delegatedCompletion !== undefined) {
           const retryKey = delegatedCompletionRetryKey(request, request.delegatedCompletion);
@@ -166,7 +163,7 @@ export const layer = Layer.effectDiscard(
             request.delegatedCompletion,
           );
           if (delivery === undefined) {
-            yield* clearRetryAttempt(retryKey);
+            retryAttempts.delete(retryKey);
             return;
           }
           const commandId = yield* ids.allocate.command({
@@ -223,17 +220,11 @@ export const layer = Layer.effectDiscard(
                         { discard: true },
                       ),
                     ),
-                    Effect.andThen(
-                      request.clearIfCurrent !== undefined
-                        ? request.clearIfCurrent()
-                        : request.dispatchIfCurrent !== undefined
-                          ? request.dispatchIfCurrent(Effect.void)
-                          : Effect.void,
-                    ),
+                    Effect.andThen(clearWake(request)),
                   ),
               }),
             );
-          yield* clearRetryAttempt(retryKey);
+          retryAttempts.delete(retryKey);
           return;
         }
         const messageId =
@@ -243,13 +234,14 @@ export const layer = Layer.effectDiscard(
             ordinal: projection.messages.length + 1,
           }));
         const commandId = CommandId.make(`provider-continuation:${messageId}`);
+        const detail = request.detail ?? CONTINUATION_MESSAGE_TEXT;
         const dispatch = threads
           .dispatch({
             type: "message.dispatch",
             commandId,
             threadId: request.threadId,
             messageId,
-            text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
+            text: request.delivery === "message_text" ? detail : bufferedWakeText(detail),
             notification: request.notification ?? {
               source: { kind: "background_task" },
               outcome: "updated",
@@ -262,31 +254,16 @@ export const layer = Layer.effectDiscard(
             creationSource: request.delivery === "message_text" ? "server" : "provider",
           })
           .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
-        // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
-        const logInstanceDisabled = (
-          error: ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
-        ) =>
-          Effect.logInfo("orchestration-v2.provider-continuation.instance-disabled", {
-            threadId: request.threadId,
-            providerThreadId: request.providerThreadId,
-            projectId: error.projectId,
-            instanceId: error.instanceId,
-          }).pipe(
-            Effect.andThen(
-              request.clearIfCurrent !== undefined ? request.clearIfCurrent() : Effect.void,
-            ),
-          );
-        if (request.dispatchIfCurrent === undefined) {
-          yield* dispatch.pipe(
-            Effect.catchTags({
-              ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
-            }),
-          );
-          return;
-        }
-        yield* request.dispatchIfCurrent(dispatch).pipe(
+        yield* (request.dispatchIfCurrent ?? Effect.asSome)(dispatch).pipe(
+          // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
           Effect.catchTags({
-            ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
+            ThreadManagementProviderInstanceDisabledError: (error) =>
+              Effect.logInfo("orchestration-v2.provider-continuation.instance-disabled", {
+                threadId: request.threadId,
+                providerThreadId: request.providerThreadId,
+                projectId: error.projectId,
+                instanceId: error.instanceId,
+              }).pipe(Effect.andThen(request.clearIfCurrent?.() ?? Effect.void)),
           }),
         );
       },
@@ -305,7 +282,7 @@ export const layer = Layer.effectDiscard(
               if (request.delegatedCompletion !== undefined) {
                 const completion = request.delegatedCompletion;
                 const retryKey = delegatedCompletionRetryKey(request, completion);
-                const retryDelay = yield* nextRetryDelay(retryKey);
+                const retryDelay = nextRetryDelay(retryKey);
                 yield* Effect.gen(function* () {
                   yield* Effect.sleep(`${retryDelay} millis`);
                   const projection = yield* threads.getThreadRecords(
@@ -321,7 +298,7 @@ export const layer = Layer.effectDiscard(
                   if (currentDelegatedCompletionDelivery(projection, completion) !== undefined) {
                     yield* requests.offer(request);
                   } else {
-                    yield* clearRetryAttempt(retryKey);
+                    retryAttempts.delete(retryKey);
                   }
                 }).pipe(
                   Effect.catchCause((retryCause) =>

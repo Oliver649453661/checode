@@ -4,7 +4,8 @@ import {
   squashAtomCommandFailure,
 } from "@cheche/client-runtime/state/runtime";
 import {
-  deriveThreadQueueWorkflowState,
+  type deriveThreadQueueWorkflowState,
+  sendAllQueuedInput,
   queuePauseLabel,
   queuedRunMoves,
 } from "@cheche/client-runtime/state/thread-workflows";
@@ -19,6 +20,7 @@ import {
 } from "@cheche/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@cheche/shared/composerInlineTokens";
 import {
+  CommandId,
   parseGoalCommand,
   type ChatAttachment as ContractChatAttachment,
   type EnvironmentId,
@@ -45,12 +47,13 @@ import { errorDisplayMessage, thrownErrorMessage } from "@cheche/client-runtime/
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
-import { threadEnvironment } from "../../state/threads";
+import { useAtomValue } from "@effect/atom-react";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
-import { cn } from "~/lib/utils";
+import { cn, randomUUID } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { trimMessageText } from "@cheche/shared/model";
 import { formatShortcutKeyParts, formatShortcutLabel } from "../../keybindings";
@@ -144,6 +147,7 @@ export function QueuedRunsControl({
   const threadKey = scopedThreadKey(threadRef);
   const projection = useQuietThreadProjection(threadRef)?.projection;
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
+  const sendAll = useAtomCommand(threadEnvironment.sendAllQueued, { reportFailure: false });
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
@@ -156,7 +160,7 @@ export function QueuedRunsControl({
   >({});
   const busyRunId = busyRunByThreadKey[threadKey] ?? null;
   const inFlightThreadKeysRef = useRef(new Set<string>());
-  const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const workflow = useAtomValue(environmentThreadDetails.queueWorkflowAtom(threadRef));
   const queued = workflow?.queuedRuns ?? [];
   const queuedImageAttachmentResources = queuedImageResources(queued);
   const queuedImageAttachmentUrls = useAssetUrls(
@@ -166,6 +170,7 @@ export function QueuedRunsControl({
   const activeRun = workflow?.activeRun ?? null;
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean, stopBlocksPromotion = false) =>
+    props.canOperateThread &&
     !props.workspaceMissing &&
     (workflow?.canSendNow === true ||
       (workflow?.canPromoteToSteer === true &&
@@ -195,7 +200,7 @@ export function QueuedRunsControl({
       freshContext: run.freshContext === true,
       stopBlocksPromotion: queued[serverIndex]!.stopBlocksPromotion,
       serverIndex,
-      text,
+      text: message === undefined && text === "Queued message" ? gt`Queued message` : text,
       // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
       editable: context?.guest === undefined,
       attachments,
@@ -239,6 +244,30 @@ export function QueuedRunsControl({
           return rest;
         });
       });
+  };
+
+  const canSendAll =
+    workflow?.canSendAllQueued === true &&
+    props.canOperateThread &&
+    !props.workspaceMissing &&
+    props.editingRunId === null &&
+    props.editBlockedReason === null &&
+    optimisticQueued.length === 0;
+  const sendAllQueued = async () => {
+    if (!canSendAll || busyRunId !== null) return;
+    const input = sendAllQueuedInput(workflow, CommandId.make(randomUUID()));
+    if (!input || input.threadId !== props.threadId) return;
+    const result = await runQueueAction(input.targetRunId, () =>
+      sendAll({ environmentId: props.environmentId, input }),
+    );
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title: m(msg("Could not send queued messages")),
+        description:
+          errorDisplayMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      });
+    }
   };
 
   const sendQueuedMessage = async (queuedRunId: RunId) => {
@@ -372,6 +401,21 @@ export function QueuedRunsControl({
         <p role="status" className="text-end text-xs text-muted-foreground">
           {queuePauseLabel(workflow.holdReason, messages)}
         </p>
+      ) : null}
+      {canSendAll ? (
+        <div className="self-end">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={busyRunId !== null}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={() => void sendAllQueued()}
+          >
+            <ArrowUpIcon aria-hidden />
+            <T>Send all</T>
+          </Button>
+        </div>
       ) : null}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {

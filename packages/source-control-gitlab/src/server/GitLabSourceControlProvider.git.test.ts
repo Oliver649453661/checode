@@ -188,7 +188,7 @@ const withRepository = <A, E>(
     yield* git("add", "README.md");
     yield* git("commit", "-m", "Initial commit");
     const provider = yield* GitLabSourceControlProvider.make.pipe(
-      Effect.provide(Layer.mock(GitLabCli.GitLabCli)({})),
+      Effect.provide(GitLabCli.layer.pipe(Layer.provide(FileSystem.layerNoop({})))),
     );
     return yield* test({
       git,

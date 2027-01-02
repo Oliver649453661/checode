@@ -1,46 +1,15 @@
-import type { ScopedThreadRef } from "@cheche/contracts";
+import { DEFAULT_CLIENT_SETTINGS, type ScopedThreadRef } from "@cheche/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { OpenPreviewMutation } from "~/browser/openFileInPreview";
 import * as previewRuntime from "~/browser/previewRuntime";
+import * as browserHistory from "~/browserHistoryStore";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { resetPreviewStateForTests } from "~/previewStateStore";
+import { useRightPanelStore } from "~/rightPanelStore";
 import { openTerminalLinkInPreview } from "./openTerminalLinkInPreview";
-
-vi.mock("~/previewStateStore", () => ({
-  applyPreviewServerSnapshot: vi.fn(),
-  isPreviewSupportedInRuntime: () => true,
-}));
-
-vi.mock("~/rightPanelStore", () => ({
-  useRightPanelStore: {
-    getState: () => ({ openBrowser: vi.fn() }),
-  },
-}));
-
-const browserDefaultsMocks = vi.hoisted(() => ({
-  resolve: vi.fn(),
-}));
-
-vi.mock("~/browser/browserDefaults", () => ({
-  resolveBrowserDefaults: browserDefaultsMocks.resolve,
-}));
-
-const linkTargetMocks = vi.hoisted(() => ({
-  preference: vi.fn<() => "system" | "app">(),
-}));
-
-vi.mock("~/browser/browserLinkTarget", () => ({
-  resolveBrowserLinkTargetPreference: async () => linkTargetMocks.preference(),
-  isWebUrl: (url: string) => /^https?:/u.test(url),
-}));
-
-const hydratedDefaults = {
-  viewport: { _tag: "fixed", width: 1280, height: 720 } as const,
-  profileId: "work",
-  zoomFactor: 0.8,
-  appearance: "dark",
-};
 
 const threadRef = {
   environmentId: "local" as ScopedThreadRef["environmentId"],
@@ -48,9 +17,18 @@ const threadRef = {
 };
 
 beforeEach(() => {
-  browserDefaultsMocks.resolve.mockReset();
-  browserDefaultsMocks.resolve.mockResolvedValue(hydratedDefaults);
-  linkTargetMocks.preference.mockReturnValue("app");
+  resetPreviewStateForTests();
+  useRightPanelStore.setState({ byThreadKey: {}, threadPanelVisibilityByThreadKey: {} });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    browserLinkTarget: "app",
+    browserDefaultViewport: { _tag: "freeform", width: 1280, height: 720 },
+    browserDefaultProfileId: "work",
+    browserProfiles: [{ id: "work", name: "Work", kind: "persistent" }],
+    browserDefaultZoomFactor: 0.8,
+    browserDefaultAppearance: "dark",
+  });
+  vi.spyOn(previewRuntime, "isPreviewAvailableFor").mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -74,6 +52,32 @@ describe("openTerminalLinkInPreview", () => {
     expect(fallbackToBrowser).not.toHaveBeenCalled();
   });
 
+  it("does not record a terminal URL when the host has chosen incognito", async () => {
+    vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
+    const recordVisit = vi
+      .spyOn(browserHistory, "recordVisitForThread")
+      .mockImplementation(() => {});
+
+    await openTerminalLinkInPreview({
+      url: "https://example.test/private",
+      threadRef,
+      openPreview: async () =>
+        AsyncResult.success({
+          threadId: threadRef.threadId,
+          tabId: "private",
+          navStatus: { _tag: "Idle" },
+          profileId: "incognito",
+          runtime: "server",
+          canGoBack: false,
+          canGoForward: false,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        }),
+      fallbackToBrowser: () => {},
+      forceBrowser: false,
+    });
+    expect(recordVisit).not.toHaveBeenCalled();
+  });
+
   it("opens a server tab with the default zoom and appearance", async () => {
     vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
     const openPreview = vi.fn<OpenPreviewMutation>(async () =>
@@ -90,7 +94,13 @@ describe("openTerminalLinkInPreview", () => {
 
     expect(openPreview).toHaveBeenCalledExactlyOnceWith({
       environmentId: threadRef.environmentId,
-      input: expect.objectContaining({ runtime: "server", zoomFactor: 0.8, colorScheme: "dark" }),
+      input: expect.objectContaining({
+        runtime: "server",
+        zoomFactor: 0.8,
+        colorScheme: "dark",
+        profileId: "work",
+        preferHostDefault: true,
+      }),
     });
   });
 });

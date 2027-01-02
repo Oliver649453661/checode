@@ -14,8 +14,8 @@ describe("guest host images", () => {
     ["![a](/w/a.png)", "/a.png", null],
     ["![a](//host/s/x.png)", "//host/s/x.png", null],
     ["![a](/w/a.svg)", "/w/a.svg", null],
-  ])("%j serves %j as %j", (text, path, type) => {
-    const served = guestHostImageType(path) !== null && repliesShowImage(path, [{ text }]);
+  ])("%j serves %j as %j", async (text, path, type) => {
+    const served = guestHostImageType(path) !== null && (await repliesShowImage(path, [{ text }]));
     expect(served ? guestHostImageType(path) : null).toBe(type);
   });
 });

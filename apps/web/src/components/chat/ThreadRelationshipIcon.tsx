@@ -1,6 +1,6 @@
 import type { ProviderDriverKind, ServerProvider } from "@cheche/contracts";
 import { msg } from "gt-react";
-import { BotIcon, type LucideIcon } from "lucide-react";
+import { WorkflowIcon, type LucideIcon } from "lucide-react";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/utils";
 import {
@@ -58,7 +58,7 @@ export function ThreadRelationshipIcon({
   providerEntries = [],
   anyInstanceBadge = hasInstanceBadge(providerEntries),
   status,
-  fallbackIcon: FallbackIcon = BotIcon,
+  fallbackIcon: FallbackIcon = WorkflowIcon,
 }: {
   driver?: ProviderDriverKind | undefined;
   provider?: ServerProvider | undefined;

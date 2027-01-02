@@ -8,13 +8,6 @@ import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Input, type InputProps } from "~/components/ui/input";
 import { ScrollArea } from "~/components/ui/scroll-area";
-import {
-  Sheet,
-  SheetDescription,
-  SheetHeader,
-  SheetPopup,
-  SheetTitle,
-} from "~/components/ui/sheet";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { useResizeDrag } from "~/hooks/useResizeDrag";
@@ -30,8 +23,10 @@ import * as Schema from "effect/Schema";
 import { announceSidebarVisibility } from "~/lib/accessibilityAnnouncements";
 
 const SIDEBAR_WIDTH = "16rem";
-const SIDEBAR_WIDTH_MOBILE = "calc(100vw - var(--spacing) * 3)";
 const SIDEBAR_WIDTH_ICON = "3rem";
+const LazySidebarMobileSheet = React.lazy(() =>
+  import("./SidebarMobileSheet").then((module) => ({ default: module.SidebarMobileSheet })),
+);
 const SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH = 16 * 16;
 const SIDEBAR_COLLAPSE_DRAG_RATIO = 0.75;
 
@@ -310,7 +305,6 @@ function Sidebar({
   resizable?: boolean | SidebarResizableOptions;
 }) {
   const { isMobile, state, openMobile, setOpenMobile, setMobileSheetMounted } = useSidebar();
-  const gt = useGT();
   // Not usePanelAnimationSettings: its navigation suppression would snap the sheet shut mid-exit when an item navigates.
   const panelAnimationDurationMs = useClientSettings(
     (settings) => settings.panelAnimationDurationMs,
@@ -342,49 +336,25 @@ function Sidebar({
   if (isMobile) {
     return (
       <SidebarInstanceContext value={instanceContextValue}>
-        <Sheet
-          onOpenChange={setOpenMobile}
-          onOpenChangeComplete={(open) => {
-            if (!open) setMobileSheetMounted(false);
-          }}
-          open={openMobile}
-        >
-          {/* Children stay mounted while closed so their window shortcuts, like thread jumps, keep working. */}
-          <SheetPopup
-            keepMounted
-            {...(panelAnimationsActive ? {} : { transitionDurationMs: 0 })}
-            className={cn(
-              "w-(--sidebar-width) max-w-none bg-sidebar surface-grain p-0 text-sidebar-foreground",
-              className,
-            )}
-            data-mobile="true"
-            data-sidebar="sidebar"
-            data-slot="sidebar"
-            showCloseButton={false}
-            side={side}
-            style={
-              {
-                "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
-              } as React.CSSProperties
-            }
-          >
-            <SheetHeader className="sr-only">
-              <SheetTitle>{props["aria-label"] ?? gt`Sidebar`}</SheetTitle>
-              <SheetDescription>
-                <T>Displays the mobile sidebar.</T>
-              </SheetDescription>
-            </SheetHeader>
-            <div
-              className={cn(
-                "flex h-full w-full flex-col pb-safe pt-safe",
-                side === "left" ? "pl-safe" : "pr-safe",
-              )}
-              {...props}
-            >
+        <React.Suspense
+          fallback={
+            <div className="hidden" aria-hidden="true">
               {children}
             </div>
-          </SheetPopup>
-        </Sheet>
+          }
+        >
+          <LazySidebarMobileSheet
+            side={side}
+            openMobile={openMobile}
+            setOpenMobile={setOpenMobile}
+            setMobileSheetMounted={setMobileSheetMounted}
+            panelAnimationsActive={panelAnimationsActive}
+            className={className}
+            {...props}
+          >
+            {children}
+          </LazySidebarMobileSheet>
+        </React.Suspense>
       </SidebarInstanceContext>
     );
   }

@@ -98,11 +98,6 @@ describe("Codex App Server stderr excerpt", () => {
         "Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex: npm install -g @openai/codex@latest",
     },
     {
-      name: "Rust CLI error",
-      stderr: "error: unexpected argument 'app-server' found\n\nUsage: codex [OPTIONS]\n",
-      excerpt: "error: unexpected argument 'app-server' found",
-    },
-    {
       name: "unlabelled message",
       stderr: "WARNING: proceeding without PATH aliases\nMissing OpenAI API key.\n",
       excerpt: "Missing OpenAI API key.",

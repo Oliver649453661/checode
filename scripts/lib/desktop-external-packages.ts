@@ -5,10 +5,12 @@ const DESKTOP_RUNTIME_EXTERNAL_PREFIXES = [
   "@clerk/electron-passkeys",
   "electron-webauthn",
   "ffi-rs",
+  "koffi",
+  "@koromix/",
   "@yuuang/",
-  // Playwright reads its runtime bundle/driver from disk; inlining cannot replace those files.
-  "playwright-core",
 ] as const;
+
+const MAC_ONLY_DESKTOP_EXTERNAL_PREFIXES = ["electron-webauthn"] as const;
 
 export function isDesktopRuntimeExternalDependency(id: string): boolean {
   return DESKTOP_RUNTIME_EXTERNAL_PREFIXES.some((prefix) => id.startsWith(prefix));
@@ -16,8 +18,15 @@ export function isDesktopRuntimeExternalDependency(id: string): boolean {
 
 export function selectDesktopRuntimeExternalDependencies(
   dependencies: Readonly<Record<string, string>>,
+  platform?: "mac" | "linux" | "win",
 ): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(dependencies).filter(([name]) => isDesktopRuntimeExternalDependency(name)),
+    Object.entries(dependencies).filter(
+      ([name]) =>
+        isDesktopRuntimeExternalDependency(name) &&
+        (platform === undefined ||
+          platform === "mac" ||
+          !MAC_ONLY_DESKTOP_EXTERNAL_PREFIXES.some((prefix) => name.startsWith(prefix))),
+    ),
   );
 }

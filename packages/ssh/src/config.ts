@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Predicate from "effect/Predicate";
 
 import { SshHostDiscoveryError } from "./errors.ts";
 
@@ -72,7 +73,6 @@ function expandHomePath(input: string, homeDir: string): string {
 
 const resolveSshConfigIncludePattern = Effect.fnUntraced(function* (
   includePattern: string,
-  _directory: string,
   homeDir: string,
 ) {
   const path = yield* Path.Path;
@@ -109,50 +109,104 @@ function hasGlobWildcard(value: string): boolean {
   return value.includes("*") || value.includes("?");
 }
 
+const platformErrorCode = (error: PlatformError.PlatformError): string | undefined =>
+  Predicate.hasProperty(error.reason.cause, "code") && typeof error.reason.cause.code === "string"
+    ? error.reason.cause.code
+    : undefined;
+
+const isPermissionDenied = (error: PlatformError.PlatformError): boolean => {
+  if (error.reason._tag === "PermissionDenied") return true;
+  const code = platformErrorCode(error);
+  return code === "EACCES" || code === "EPERM";
+};
+
+const isUnresolvablePathError = (error: PlatformError.PlatformError): boolean => {
+  if (isPermissionDenied(error)) return true;
+  const code = platformErrorCode(error);
+  return code === "ELOOP" || code === "ENOTDIR";
+};
+
+// Symlink loops, paths through files, and unreadable parents resolve to no Include target.
+const includeExists = (fs: FileSystem.FileSystem, path: string) =>
+  fs.exists(path).pipe(Effect.catchIf(isUnresolvablePathError, () => Effect.succeed(false)));
+
 const expandGlob = Effect.fnUntraced(function* (
   pattern: string,
 ): Effect.fn.Return<
-  ReadonlyArray<string>,
+  { readonly paths: ReadonlyArray<string>; readonly uncertain: boolean },
   PlatformError.PlatformError,
   FileSystem.FileSystem | Path.Path
 > {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (!hasGlobWildcard(pattern)) {
-    return (yield* fs.exists(pattern)) ? [pattern] : NO_HOSTS;
+    let uncertain = false;
+    const exists = yield* fs.exists(pattern).pipe(
+      Effect.catchIf(isUnresolvablePathError, (error) => {
+        if (isPermissionDenied(error)) uncertain = true;
+        return Effect.succeed(false);
+      }),
+    );
+    return { paths: exists ? [pattern] : NO_HOSTS, uncertain };
   }
 
   const directoryPattern = path.dirname(pattern);
   const basePattern = path.basename(pattern);
   const directoryIsGlob = hasGlobWildcard(directoryPattern);
-  const directories = directoryIsGlob ? yield* expandGlob(directoryPattern) : [directoryPattern];
+  const expandedDirectories = directoryIsGlob
+    ? yield* expandGlob(directoryPattern)
+    : { paths: [directoryPattern], uncertain: false };
+  let uncertain = expandedDirectories.uncertain;
 
   const matches = globMatcher(basePattern);
   const matchedPaths: string[] = [];
-  for (const directory of directories) {
-    if (!(yield* fs.exists(directory))) continue;
-    if ((yield* fs.stat(directory)).type !== "Directory") continue;
-    // Like OpenSSH's glob, a wildcard-matched directory we cannot read matches nothing.
+  for (const directory of expandedDirectories.paths) {
+    const directoryExists = yield* fs.exists(directory).pipe(
+      Effect.catchIf(isUnresolvablePathError, (error) => {
+        if (isPermissionDenied(error)) uncertain = true;
+        return Effect.succeed(false);
+      }),
+    );
+    if (!directoryExists) continue;
+    const directoryInfo = yield* fs.stat(directory).pipe(
+      Effect.catchIf(isUnresolvablePathError, (error) => {
+        if (isPermissionDenied(error)) uncertain = true;
+        return Effect.succeed(null);
+      }),
+    );
+    if (directoryInfo === null || directoryInfo.type !== "Directory") continue;
+    // Like OpenSSH's glob, an unreadable Include directory matches nothing and makes later rules uncertain.
     const entries = directoryIsGlob
-      ? yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => NO_HOSTS))
-      : yield* fs.readDirectory(directory);
+      ? yield* fs.readDirectory(directory).pipe(
+          Effect.catch(() => {
+            uncertain = true;
+            return Effect.succeed(NO_HOSTS);
+          }),
+        )
+      : yield* fs.readDirectory(directory).pipe(
+          Effect.catchIf(isPermissionDenied, () => {
+            uncertain = true;
+            return Effect.succeed(NO_HOSTS);
+          }),
+        );
     for (const entry of entries) {
       if (entry.startsWith(".") && !basePattern.startsWith(".")) continue;
       if (!matches(entry)) {
         continue;
       }
       const entryPath = path.join(directory, entry);
-      if (yield* fs.exists(entryPath)) {
+      if (yield* includeExists(fs, entryPath)) {
         matchedPaths.push(entryPath);
       }
     }
   }
   // OpenSSH's glob sorts matches by UTF-8 bytes, not UTF-16 code units.
-  return matchedPaths.toSorted((left, right) => {
+  const paths = matchedPaths.toSorted((left, right) => {
     const leftBytes = globBytes(left);
     const rightBytes = globBytes(right);
     return leftBytes < rightBytes ? -1 : leftBytes > rightBytes ? 1 : 0;
   });
+  return { paths, uncertain };
 });
 
 type HostCondition = ReadonlyArray<string> | null;
@@ -228,11 +282,10 @@ const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
     hostNameRules.push({ conditions: inheritedConditions, directive: null, value: null });
     return;
   }
-  if (!(yield* fs.exists(resolvedPath))) return;
+  if (!(yield* includeExists(fs, resolvedPath))) return;
   if ((yield* fs.stat(resolvedPath)).type === "Directory") return;
   visited.add(resolvedPath);
 
-  const directory = path.dirname(resolvedPath);
   const raw = yield* fs.readFileString(resolvedPath);
   let condition: HostCondition = ["*"];
 
@@ -268,11 +321,7 @@ const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
         continue;
       }
       for (const includePattern of args) {
-        const resolvedPattern = yield* resolveSshConfigIncludePattern(
-          includePattern,
-          directory,
-          homeDir,
-        );
+        const resolvedPattern = yield* resolveSshConfigIncludePattern(includePattern, homeDir);
         if (
           /%|\$\{|\[/u.test(includePattern) ||
           (includePattern.startsWith("~") && !/^~(?=$|\/|\\)/u.test(includePattern))
@@ -280,7 +329,7 @@ const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
           hostNameRules.push({ conditions, directive: null, value: null });
           continue;
         }
-        const includedPaths = yield* expandGlob(resolvedPattern);
+        const { paths: includedPaths, uncertain } = yield* expandGlob(resolvedPattern);
         for (const includedPath of includedPaths) {
           yield* collectSshConfigAliasesFromFile(
             includedPath,
@@ -290,6 +339,9 @@ const collectSshConfigAliasesFromFile = Effect.fnUntraced(function* (
             hostNameRules,
             conditions,
           );
+        }
+        if (uncertain) {
+          hostNameRules.push({ conditions, directive: null, value: null });
         }
       }
     }

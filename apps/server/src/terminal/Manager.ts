@@ -84,15 +84,24 @@ import {
   withVendorCliInstallPath,
 } from "@cheche/provider-core/server/instanceEnvironment";
 import {
+  codexHomeConfig,
+  normalizeCodexEnvironment,
   resolveCodexHomeLayout,
   resolveCodexInstanceHomeLayout,
+  withCodexSqliteHome,
 } from "../provider/Drivers/CodexHomeLayout.ts";
-import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
+import { resolveManagedCodexHomeLayout } from "../provider/CodexManagedHome.ts";
+import {
+  makeClaudeEnvironment,
+  resolveAutoIsolatedClaudeHomePath,
+} from "../provider/Drivers/ClaudeHome.ts";
+import { claudeProfileEnvironment } from "../provider/Drivers/ClaudeProfile.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
 import { expandHomeVariable } from "@cheche/provider-core/server/pathExpansion";
 import * as ProcessRunner from "../processRunner.ts";
+import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
@@ -362,7 +371,7 @@ interface TerminalSessionState {
   outputDeltaEvictedThroughSequence: number;
   outputDeltaBasePending: boolean;
   outputDeltaTrailingHighSurrogate: boolean;
-  pendingHistoryControlSequence: string;
+  pendingHistoryControlSequence: PendingHistorySequence;
   pendingProcessEvents: Array<PendingProcessEvent | undefined>;
   pendingProcessEventIndex: number;
   processEventDrainRunning: boolean;
@@ -854,7 +863,12 @@ const resolveShellCandidates = Effect.fn("terminal.resolveShellCandidates")(func
   terminalShell: string | undefined,
 ) {
   // This is an executable path, not a command line; spaces belong to the path.
-  const configured = shellCandidateFromCommand(terminalShell?.trim() || null, platform);
+  const name = terminalShell?.trim();
+  // Windows node-pty checks the exact file name on PATH without appending .exe.
+  const configured = shellCandidateFromCommand(
+    platform === "win32" && name && !/[:.\\/]/.test(name) ? `${name}.exe` : name || null,
+    platform,
+  );
   const requested = shellCandidateFromCommand(
     yield* normalizeShellCommand(shellResolver(), platform),
     platform,
@@ -1112,6 +1126,10 @@ const windowsProcessTableSnapshot = Effect.fn("terminal.windowsProcessTableSnaps
   TerminalSubprocessCheckError,
   ProcessRunner.ProcessRunner
 > {
+  const native = yield* WindowsProcessTable.readWindowsProcessTableNative();
+  if (native !== null) {
+    return processTableSnapshotFromProcesses(native);
+  }
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const powershell = windowsPowerShellPath(yield* HostProcess.Environment);
   const command =
@@ -1666,7 +1684,7 @@ function snapshotHistory(
   supportsSnapshotSequenceState: boolean,
   maxHistoryBytes?: number,
 ) {
-  const held = session.pendingHistoryControlSequence;
+  const held = String(session.pendingHistoryControlSequence);
   const history =
     maxHistoryBytes !== undefined && held.length === 0
       ? session.history.snapshotSource(maxHistoryBytes)
@@ -1690,13 +1708,62 @@ function snapshotHistory(
     : { history: closedHistory, historySequenceState: state };
 }
 
+// An OSC, DCS, PM or APC string still waiting for its end, kept as the chunks it arrived in.
+// Joining them on every chunk would copy all the held text each time, because reading a
+// concatenated string makes V8 flatten it.
+class HeldString {
+  private readonly chunks: string[];
+  private readonly isOsc: boolean;
+  private lastCodeUnit: string;
+  length: number;
+
+  private constructor(held: string) {
+    this.chunks = [held];
+    this.isOsc = held.charCodeAt(1) === 0x5d;
+    this.lastCodeUnit = held.slice(-1);
+    this.length = held.length;
+  }
+
+  /** Holds `data` in `held` when the string goes on past it, as the full scan would. */
+  static append(held: PendingHistorySequence, data: string): HeldString | undefined {
+    const string =
+      typeof held !== "string" ? held : /^\u001b[\]P^_]/.test(held) ? new HeldString(held) : null;
+    if (
+      string === null ||
+      string.length + data.length > MAX_HELD_SEQUENCE_LENGTH ||
+      // Only the held text's final code unit, an ESC or a high surrogate, can begin an end.
+      findStringEnd(string.lastCodeUnit + data, 0, string.isOsc) !== null
+    ) {
+      return undefined;
+    }
+    if (data.length > 0) {
+      string.chunks.push(data);
+      string.lastCodeUnit = data.slice(-1);
+      string.length += data.length;
+    }
+    return string;
+  }
+
+  toString(): string {
+    const text = this.chunks.join("");
+    this.chunks.splice(0, this.chunks.length, text);
+    return text;
+  }
+}
+
+/** Held text of an unfinished sequence. A `HeldString` passed in is reused for the result. */
+export type PendingHistorySequence = string | HeldString;
+
 export function sanitizeTerminalHistoryChunk(
-  pendingControlSequence: string,
+  pending: PendingHistorySequence,
   data: string,
-): { visibleText: string; pendingControlSequence: string } {
-  if (pendingControlSequence.length === 0 && !HISTORY_SEQUENCE_START.test(data)) {
+): { visibleText: string; pendingControlSequence: PendingHistorySequence } {
+  if (pending.length === 0 && !HISTORY_SEQUENCE_START.test(data)) {
     return { visibleText: data, pendingControlSequence: "" };
   }
+  const heldString = HeldString.append(pending, data);
+  if (heldString) return { visibleText: "", pendingControlSequence: heldString };
+  const pendingControlSequence = String(pending);
 
   const resumesOversized = pendingControlSequence.startsWith(OVERSIZED_SEQUENCE);
   const held = resumesOversized ? pendingControlSequence.slice(1) : pendingControlSequence;
@@ -2029,10 +2096,7 @@ interface TerminalManagerOptions {
 
 interface ProviderInstanceTerminalEnvironment {
   readonly env: Record<string, string>;
-  /**
-   * Names the instance sets from a secret reference. Terminals are not given secret values, and
-   * the host's value of the same name must not stand in for the instance's, so they are unset.
-   */
+  /** Host variables that would override a saved account or stand in for an unresolved secret. */
   readonly unset: ReadonlyArray<string>;
 }
 
@@ -2056,31 +2120,58 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   }
 
   let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {});
+  const unset = (instance.environment ?? []).flatMap((variable) =>
+    typeof variable.value === "string" ? [] : [variable.name],
+  );
   let vendorCli = instance.driver === "antigravity";
   if (instance.driver === "codex") {
     const config = decodeCodexSettings(instance.config ?? {});
     if (Option.isSome(config)) {
       vendorCli = config.value.setupMode !== "managed";
-      const environmentHome = resolved.CODEX_HOME;
-      const homeConfig =
-        !config.value.homePath.trim() && environmentHome?.trim()
-          ? { ...config.value, homePath: environmentHome }
-          : config.value;
+      const platform = yield* HostProcess.Platform;
+      resolved = normalizeCodexEnvironment(resolved, platform);
+      // Resolve against the same host, terminal and instance precedence as the spawned shell.
+      const effective = yield* mergeProviderInstanceEnvironment(instance.environment, {
+        ...normalizeCodexEnvironment(yield* HostProcess.Environment, platform),
+        ...normalizeCodexEnvironment(input.env ?? {}, platform),
+      });
+      const homeConfig = codexHomeConfig(config.value, effective);
       const layout = yield* (
-        input.stateDir !== undefined
-          ? resolveCodexInstanceHomeLayout(input.stateDir, providerInstanceId, homeConfig)
-          : resolveCodexHomeLayout(homeConfig)
+        input.stateDir === undefined
+          ? resolveCodexHomeLayout(homeConfig)
+          : homeConfig.setupMode === "managed"
+            ? resolveManagedCodexHomeLayout(input.stateDir, providerInstanceId, homeConfig)
+            : resolveCodexInstanceHomeLayout(input.stateDir, providerInstanceId, homeConfig)
       ).pipe(Effect.provideService(Path.Path, input.path));
-      if (layout.effectiveHomePath)
-        resolved = { ...resolved, CODEX_HOME: layout.effectiveHomePath };
+      if (layout.effectiveHomePath) {
+        const sqliteHome = withCodexSqliteHome(layout, effective).CODEX_SQLITE_HOME;
+        resolved = {
+          ...resolved,
+          ...(sqliteHome !== effective.CODEX_SQLITE_HOME ? { CODEX_SQLITE_HOME: sqliteHome } : {}),
+          CODEX_HOME: layout.effectiveHomePath,
+        };
+      }
     }
   } else if (instance.driver === "claudeAgent") {
     vendorCli = true;
     const config = decodeClaudeSettings(instance.config ?? {});
     if (Option.isSome(config)) {
-      resolved = yield* makeClaudeEnvironment(config.value, resolved).pipe(
+      const platform = yield* HostProcess.Platform;
+      const effective = yield* mergeProviderInstanceEnvironment(instance.environment, {
+        ...claudeProfileEnvironment(yield* HostProcess.Environment, platform),
+        ...claudeProfileEnvironment(input.env ?? {}, platform),
+      });
+      const homePath = yield* resolveAutoIsolatedClaudeHomePath(
+        input.stateDir,
+        providerInstanceId,
+        config.value,
+        effective,
+      ).pipe(Effect.provideService(Path.Path, input.path));
+      resolved = yield* makeClaudeEnvironment({ homePath }, resolved).pipe(
         Effect.provideService(Path.Path, input.path),
       );
+      // The shell inherits its host after this overlay is built. Explicit instance values win last.
+      if (resolved.CLAUDE_CONFIG_DIR?.trim()) unset.push("CLAUDE_CODE_OAUTH_TOKEN");
     }
   }
   if (vendorCli) {
@@ -2102,9 +2193,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     env: Object.fromEntries(
       Object.entries(resolved).filter((entry): entry is [string, string] => entry[1] !== undefined),
     ),
-    unset: (instance.environment ?? []).flatMap((variable) =>
-      typeof variable.value === "string" ? [] : [variable.name],
-    ),
+    unset,
   } satisfies ProviderInstanceTerminalEnvironment;
 });
 
@@ -2407,6 +2496,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const reservedSessions = new Set<TerminalSessionState>();
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
+  const sessionEventListeners = new Map<
+    string,
+    Set<(event: TerminalEvent) => Effect.Effect<void>>
+  >();
   const metadataListeners = new Set<(change: TerminalMetadataChange) => void>();
   const enqueueMetadataChange = (change: TerminalMetadataChange) => {
     for (const listener of metadataListeners) listener(change);
@@ -2473,17 +2566,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     // the interval covers one that draws nothing.
     const stopData = process.onData(wake);
     let exited = false;
+    const isExited = () => exited;
     const stopExit = process.onExit(() => {
       exited = true;
       wake();
     });
     yield* Effect.gen(function* () {
-      while (!exited && session.process === process && session.status === "running") {
+      while (!isExited() && session.process === process && session.status === "running") {
         const next = Deferred.makeUnsafe<void>();
         changed = next;
         if ((yield* canonicalInput(process)) !== true) return;
         yield* Deferred.await(next).pipe(Effect.timeoutOption("1 second"));
-        if (!exited) yield* Effect.sleep(rawInputProbeSpacing);
+        if (!isExited()) yield* Effect.sleep(rawInputProbeSpacing);
       }
     }).pipe(
       Effect.timeoutOption(rawInputWait),
@@ -2512,6 +2606,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           threadId: event.threadId,
           terminalId: event.terminalId,
         });
+      }
+      const perSession = sessionEventListeners.get(toSessionKey(event.threadId, event.terminalId));
+      if (perSession !== undefined) {
+        for (const listener of perSession) {
+          yield* listener(event).pipe(Effect.ignoreCause({ log: true }));
+        }
       }
       for (const listener of terminalEventListeners) {
         yield* listener(event).pipe(Effect.ignoreCause({ log: true }));
@@ -3164,6 +3264,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     },
   );
 
+  const MAX_COALESCED_OUTPUT_CHARS = 64 * 1024;
+
   // Runs for every output burst; a span each would flood the trace file.
   const drainProcessEvents = Effect.fnUntraced(function* (
     session: TerminalSessionState,
@@ -3188,17 +3290,40 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
         session.pendingProcessEvents[session.pendingProcessEventIndex] = undefined;
         session.pendingProcessEventIndex += 1;
-        if (session.pendingProcessEventIndex * 2 >= session.pendingProcessEvents.length) {
-          session.pendingProcessEvents = session.pendingProcessEvents.slice(
-            session.pendingProcessEventIndex,
-          );
-          session.pendingProcessEventIndex = 0;
-        }
 
         if (nextEvent.type === "output") {
+          let data = nextEvent.data;
+          let chunks: string[] | undefined;
+          let mergedLength = data.length;
+          while (session.pendingProcessEventIndex < session.pendingProcessEvents.length) {
+            const candidate = session.pendingProcessEvents[session.pendingProcessEventIndex];
+            if (
+              candidate?.type !== "output" ||
+              mergedLength + candidate.data.length > MAX_COALESCED_OUTPUT_CHARS
+            ) {
+              break;
+            }
+            if (chunks === undefined) {
+              chunks = [data];
+            }
+            chunks.push(candidate.data);
+            mergedLength += candidate.data.length;
+            session.pendingProcessEvents[session.pendingProcessEventIndex] = undefined;
+            session.pendingProcessEventIndex += 1;
+          }
+          if (chunks !== undefined) {
+            data = chunks.join("");
+          }
+          if (session.pendingProcessEventIndex * 2 >= session.pendingProcessEvents.length) {
+            session.pendingProcessEvents = session.pendingProcessEvents.slice(
+              session.pendingProcessEventIndex,
+            );
+            session.pendingProcessEventIndex = 0;
+          }
+
           const sanitized = sanitizeTerminalHistoryChunk(
             session.pendingHistoryControlSequence,
-            nextEvent.data,
+            data,
           );
           session.pendingHistoryControlSequence = sanitized.pendingControlSequence;
           if (sanitized.visibleText.length > 0) {
@@ -3218,7 +3343,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             terminalId: session.terminalId,
             sequence: eventStamp.sequence,
             history: sanitized.visibleText.length > 0 ? session.history : null,
-            data: nextEvent.data,
+            data,
           } as const;
         }
 
@@ -4213,6 +4338,30 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       return stop;
     });
 
+  const subscribeSession = (
+    threadId: string,
+    terminalId: string,
+    listener: (event: TerminalEvent) => Effect.Effect<void>,
+    registerCleanup?: (stop: () => void) => void,
+  ) =>
+    Effect.sync(() => {
+      const key = toSessionKey(threadId, terminalId);
+      let listeners = sessionEventListeners.get(key);
+      if (listeners === undefined) {
+        listeners = new Set();
+        sessionEventListeners.set(key, listeners);
+      }
+      listeners.add(listener);
+      const stop = () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          sessionEventListeners.delete(key);
+        }
+      };
+      registerCleanup?.(stop);
+      return stop;
+    });
+
   // Subscribe after taking the lock so contention cannot accumulate an unbounded replay.
   // Snapshot listeners run under that lock and must not block.
   const streamSession = (
@@ -4249,7 +4398,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       let deliverLive = false;
       let snapshotFloor: number | null = null;
 
-      yield* subscribe(
+      yield* subscribeSession(
+        input.threadId,
+        input.terminalId,
         (event) => {
           if (event.threadId !== input.threadId || event.terminalId !== input.terminalId) {
             return Effect.void;
@@ -4780,8 +4931,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           }
         }
         // Controls embedded in an unfinished CSI have already run before the clear.
-        if (session.pendingHistoryControlSequence.startsWith("\u001b[")) {
-          session.pendingHistoryControlSequence = session.pendingHistoryControlSequence.replace(
+        const pendingHistoryControlSequence = String(session.pendingHistoryControlSequence);
+        if (pendingHistoryControlSequence.startsWith("\u001b[")) {
+          session.pendingHistoryControlSequence = pendingHistoryControlSequence.replace(
             /[\x00-\x0f]/g,
             "",
           );
@@ -4792,7 +4944,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         const eventStamp = advanceEventSequence(session);
         resetSessionGeneration(session);
         const pendingControlSequence = unfinishedSequenceReplay(
-          session.pendingHistoryControlSequence,
+          String(session.pendingHistoryControlSequence),
         );
         // A drain waits for the key to go idle, which never happens while the shell keeps
         // printing; every reader of the file flushes it first.

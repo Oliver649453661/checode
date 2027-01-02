@@ -13,6 +13,11 @@ export interface SourceFileDocument {
 const documentCache = new Map<string, SourceFileDocument>();
 let cachedCharacterCount = 0;
 
+export function clearSourceFileDocumentCache(): void {
+  documentCache.clear();
+  cachedCharacterCount = 0;
+}
+
 function removeOldestCachedDocument(): void {
   const oldestKey = documentCache.keys().next().value;
   if (typeof oldestKey !== "string") {
@@ -20,7 +25,7 @@ function removeOldestCachedDocument(): void {
   }
   const document = documentCache.get(oldestKey);
   documentCache.delete(oldestKey);
-  cachedCharacterCount -= (document?.contents.length ?? 0) + (document?.rowsJson.length ?? 0);
+  cachedCharacterCount -= document?.contents.length ?? 0;
 }
 
 export function prepareSourceFileDocument(contents: string): SourceFileDocument {
@@ -33,12 +38,17 @@ export function prepareSourceFileDocument(contents: string): SourceFileDocument 
 
   const normalizedContents = contents.replace(/\r\n?/g, "\n");
   const lines = normalizedContents.split("\n");
-  const document = {
+  // Compute rowsJson lazily so WebView / JS-rendered paths never serialize native row payloads.
+  let memoizedRowsJson: string | undefined;
+  const document: SourceFileDocument = {
     contents: normalizedContents,
     lines,
-    rowsJson: JSON.stringify(buildNativeSourceRows(lines)),
-  } satisfies SourceFileDocument;
-  const characterCount = document.contents.length + document.rowsJson.length;
+    get rowsJson() {
+      memoizedRowsJson ??= JSON.stringify(buildNativeSourceRows(lines));
+      return memoizedRowsJson;
+    },
+  };
+  const characterCount = document.contents.length;
 
   if (characterCount <= MAX_CACHED_CHARACTERS) {
     while (

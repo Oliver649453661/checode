@@ -2,8 +2,8 @@
 
 import type { QuitConfirmationMode, QuitShortcutHintEvent } from "@cheche/contracts";
 
-export const QUIT_HOLD_DURATION_MS = 1200;
-export const QUIT_DOUBLE_PRESS_MS = 500;
+const QUIT_HOLD_DURATION_MS = 1200;
+const QUIT_DOUBLE_PRESS_MS = 500;
 // Auto-repeat keydowns prove the hold: macOS drops a letter keyUp while Command is down,
 // so a release-based timer would quit anyway. Once held, quitting waits for Q keyUp or a
 // quiet grace period so trailing repeats cannot reach the next app.
@@ -138,8 +138,8 @@ export function makeQuitShortcutHandler(options: QuitShortcutOptions): QuitShort
       if (mode === "hold" && armed && Date.now() - heldSince >= QUIT_HOLD_DURATION_MS) {
         armed = false;
         quitOnRelease = true;
-        options.concealWindow();
         quitAfterQuietPeriod();
+        options.concealWindow();
       }
       return;
     }
@@ -199,6 +199,10 @@ export function makeQuitShortcutHandler(options: QuitShortcutOptions): QuitShort
 
   return Object.assign(handle, {
     cancel: () => {
+      if (quitOnRelease) {
+        quitNow();
+        return;
+      }
       release();
       lastPressAt = 0;
     },

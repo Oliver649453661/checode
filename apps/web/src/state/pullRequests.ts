@@ -42,6 +42,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
@@ -49,15 +50,15 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
-  UNDATED_PULL_REQUEST_UPDATED_AT,
   mergePullRequestLists,
   type EnvironmentPullRequestStat,
   type MergedPullRequestList,
 } from "../components/pullRequest/pullRequestList.logic";
 import {
+  UNDATED_PULL_REQUEST_UPDATED_AT,
   readPullRequestDetailSnapshot,
   writePullRequestDetailSnapshot,
-} from "../components/pullRequest/pullRequestDetail.logic";
+} from "../components/pullRequest/pullRequestSnapshotStorage";
 import { pullRequestChecksState } from "../components/pullRequest/pullRequestPresentation";
 import { useGuideRunStore } from "../components/pullRequest/guide/guideRunStore";
 import { formatEnvironmentQueryError } from "./query";
@@ -613,7 +614,7 @@ const savedPullRequestSummariesAtom = Atom.make((get) => {
 
 const savedPullRequestSummaryAtom = Atom.family((key: string) =>
   Atom.make((get) => get(savedPullRequestSummariesAtom).get(key) ?? null).pipe(
-    Atom.withEquality((previous, next) => JSON.stringify(previous) === JSON.stringify(next)),
+    Atom.withEquality(Equal.equals),
     Atom.setIdleTTL(5 * 60_000),
   ),
 );
@@ -702,7 +703,7 @@ const sharedPullRequestSummaries = Atom.family((key: string) => {
       withDraft,
       get(pullRequestPendingEditsFor(environmentId, reference)),
     );
-  }).pipe(Atom.withEquality((previous, next) => JSON.stringify(previous) === JSON.stringify(next)));
+  }).pipe(Atom.withEquality(Equal.equals));
 });
 
 /** Reconciles list, detail, checks and linked-summary answers with the thread's saved link. */
@@ -799,7 +800,7 @@ const threadPullRequestBadges = Atom.family((key: string) => {
       (link) =>
         get(linkedThreadPullRequestSummaryAtom(environmentId, projectId, link)) ?? link.snapshot,
     ),
-  ).pipe(Atom.withEquality((previous, next) => JSON.stringify(previous) === JSON.stringify(next)));
+  ).pipe(Atom.withEquality(Equal.equals));
 });
 
 export function useSharedThreadPullRequestBadge(

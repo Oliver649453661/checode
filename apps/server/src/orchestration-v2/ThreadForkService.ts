@@ -11,12 +11,48 @@ import {
   OrchestrationV2ThreadProjection,
   ThreadGroup,
   ThreadId,
+  sideChatContextThreadId,
 } from "@cheche/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import type { ProjectionTimelinePageOptions, ProjectionTimelinePage } from "./ProjectionStore.ts";
+
+/** Resolve the reply on the timeline, including the original owner of an inherited reply. */
+export const latestForkReply = Effect.fn("ThreadForkService.latestForkReply")(function* <E>(
+  store: {
+    readonly getTimelinePage: (
+      threadId: ThreadId,
+      options: ProjectionTimelinePageOptions,
+    ) => Effect.Effect<ProjectionTimelinePage, E>;
+  },
+  threadId: ThreadId,
+) {
+  let beforePosition = Number.POSITIVE_INFINITY;
+  for (;;) {
+    const page = yield* store.getTimelinePage(threadId, {
+      view: "messages",
+      beforePosition,
+      limit: 12,
+    });
+    const reply = page.items.findLast(
+      ({ item }) =>
+        item.type === "assistant_message" && item.status === "completed" && !item.streaming,
+    );
+    if (reply)
+      return reply.item.runId === null
+        ? null
+        : {
+            sourceThreadId: reply.sourceThreadId,
+            runId: reply.item.runId,
+          };
+    const earlier = page.items[0]?.position;
+    if (!page.hasEarlier || earlier === undefined || earlier >= beforePosition) return null;
+    beforePosition = earlier;
+  }
+});
 
 export interface ThreadForkPlanV2 {
   readonly targetThread: OrchestrationV2AppThread;
@@ -112,12 +148,13 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         group: _group,
         ...inherited
       } = input.sourceProjection.thread;
+      const contextThreadId = input.sideChat ? null : sideChatContextThreadId(sourceLineage);
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
         ...(input.group === undefined ? {} : { group: input.group }),
-        // PR context follows the conversation; watching remains the source thread's responsibility.
+        // PR context follows the conversation; watches and review ownership stay with the source.
         pullRequests: input.sourceProjection.thread.pullRequests?.map(
-          ({ watch: _watch, ...link }) => link,
+          ({ watch: _watch, reviewTarget: _reviewTarget, ...link }) => link,
         ),
         createdBy: input.createdBy,
         creationSource: input.creationSource,
@@ -130,7 +167,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         lineage: {
           parentThreadId: input.sourceProjection.thread.id,
           relationshipToParent: "fork",
-          rootThreadId: input.sourceProjection.thread.lineage.rootThreadId,
+          rootThreadId: sourceLineage.rootThreadId,
+          ...(contextThreadId === null ? {} : { sideChatContextThreadId: contextThreadId }),
           ...(input.sideChat ? { sideChat: true } : {}),
         },
         forkedFrom:

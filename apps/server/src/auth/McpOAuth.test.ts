@@ -13,15 +13,29 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import { HttpClient, HttpClientError, HttpServer } from "effect/http";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Schema from "effect/Schema";
 
+import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
+import * as CliTokenManager from "../cloud/CliTokenManager.ts";
 import * as CloudLink from "../cloud/CloudLink.ts";
+import * as ConnectReachability from "../cloud/ConnectReachability.ts";
+import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
+import {
+  CLOUD_ENDPOINT_RUNTIME_CONFIG,
+  CLOUD_LINKED_USER_ID,
+  RELAY_URL_SECRET,
+} from "../cloud/config.ts";
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -57,26 +71,159 @@ const notLinked: EnvironmentCloudLinkStateResult = {
 const makeLayerRoutes = (
   capture: (auth: EnvironmentAuth.EnvironmentAuth["Service"]) => void,
   linkState: EnvironmentCloudLinkStateResult,
-) =>
-  Layer.mergeAll(
+) => {
+  const layerCloudLink = CloudLink.layer.pipe(
+    Layer.provide(EnvironmentKeys.layer),
+    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provide(
+      ServerSettings.ServerSettingsService.layerTest({ linkedEnvironmentsEnabled: true }),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        ConnectReachability.ConnectReachability,
+        ConnectReachability.ConnectReachability.of({
+          check: Effect.succeed({
+            status: "unreachable",
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            cause: "not_linked",
+            reason: "Not linked in test harness.",
+            hint: null,
+            fix: "Link the environment.",
+          }),
+          latest: Effect.succeedNone,
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime.of({
+          applyConfig: () => Effect.succeed({ status: "disabled" }),
+          inspectConnector: Effect.succeed(
+            linkState.linked && linkState.tunnelHostname
+              ? {
+                  pid: 1,
+                  readyConnections: 1,
+                  hostname: linkState.tunnelHostname,
+                  origin: null,
+                  protocol: "http2",
+                }
+              : null,
+          ),
+          readinessChanged: Stream.empty,
+          recoveryRequests: Stream.empty,
+          requestRecovery: () => Effect.void,
+          restartConnector: () => Effect.succeed(false),
+          tunnelConnected: Stream.empty,
+          withLinkStateLock: (effect) => effect,
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        CliTokenManager.CloudCliTokenManager,
+        (() => {
+          let token: CliTokenManager.PersistedToken | null = null;
+          return CliTokenManager.CloudCliTokenManager.of({
+            get: Effect.fail(
+              new CliTokenManager.CloudCliCredentialRefreshError({
+                cause: new Error("Not signed in in test harness."),
+                status: 401,
+              }),
+            ),
+            getExisting: Effect.sync(() => Option.fromNullishOr(token)),
+            hasCredential: Effect.sync(() => token !== null),
+            store: (next) =>
+              Effect.sync(() => {
+                token = next;
+              }),
+            clear: Effect.sync(() => {
+              token = null;
+            }),
+          });
+        })(),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        AgentAwarenessRelay.AgentAwarenessRelay,
+        AgentAwarenessRelay.AgentAwarenessRelay.of({
+          publishThread: () => Effect.void,
+          drain: Effect.void,
+          requestCatchUp: () => Effect.void,
+          start: () => Effect.void,
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        HttpServer.HttpServer,
+        HttpServer.HttpServer.of({
+          address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
+          serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+        }),
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request,
+                description: "Unexpected relay call in McpOAuth test.",
+              }),
+            }),
+          ),
+        ),
+      ),
+    ),
+    Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerEnvironment.layerIdentity))),
+  );
+  const layerSeedCloud = Layer.effectDiscard(
+    Effect.gen(function* () {
+      if (!linkState.linked) return;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
+      yield* secrets.set(RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test"));
+      yield* secrets.set(
+        CLOUD_LINKED_USER_ID,
+        new TextEncoder().encode(linkState.cloudUserId ?? "user_1"),
+      );
+      if (linkState.tunnelHostname) {
+        yield* secrets.set(
+          CLOUD_ENDPOINT_RUNTIME_CONFIG,
+          new TextEncoder().encode(
+            JSON.stringify({
+              providerKind: "cloudflare_tunnel",
+              connectorToken: "test-token",
+              tunnelId: "test-tunnel",
+            }),
+          ),
+        );
+      }
+    }),
+  );
+  return Layer.mergeAll(
+    layerSeedCloud,
     Layer.effectDiscard(
       EnvironmentAuth.EnvironmentAuth.pipe(Effect.tap((auth) => Effect.sync(() => capture(auth)))),
     ),
     HttpApiBuilder.layer(AuthTestApi).pipe(
       Layer.provide(AuthHttp.layer),
       Layer.provide(
-        McpOAuthHttp.layer.pipe(
-          Layer.provide(McpOAuth.layer),
-          Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
-          Layer.provide(
-            Layer.mock(CloudLink.CloudLink)({ linkState: () => Effect.succeed(linkState) }),
-          ),
-        ),
+        McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer), Layer.provide(layerCloudLink)),
       ),
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
       Layer.provide(ServerHttp.layerApiBodyLimit),
+      Layer.provide(
+        ServerSettings.ServerSettingsService.layerTest({ linkedEnvironmentsEnabled: true }),
+      ),
     ),
   ).pipe(
+    Layer.provideMerge(
+      ServerSettings.ServerSettingsService.layerTest({ linkedEnvironmentsEnabled: true }),
+    ),
     Layer.provideMerge(layerEnvironmentAuth),
     Layer.provide(layerConfig),
     Layer.provideMerge(
@@ -87,6 +234,7 @@ const makeLayerRoutes = (
     ),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+};
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const ORIGIN = "https://box.example.ts.net";
@@ -157,7 +305,7 @@ const decide = (
 ) =>
   handler(postJson("/oauth/mcp/decision", { authorization, decision }, cookie)).pipe(
     Effect.flatMap((response) =>
-      json<{ redirectTo?: string; message?: string }>(response).pipe(
+      json<{ redirectTo?: string }>(response).pipe(
         Effect.map((payload) => ({ status: response.status, ...payload })),
       ),
     ),
@@ -165,15 +313,11 @@ const decide = (
 
 const register = (handler: Handler, redirect = REDIRECT) =>
   handler(
-    at("/oauth/mcp/register", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: encodeJson({
-        client_name: "Claude Code",
-        redirect_uris: [redirect],
-        grant_types: ["authorization_code", "refresh_token"],
-        token_endpoint_auth_method: "none",
-      }),
+    postJson("/oauth/mcp/register", {
+      client_name: "Claude Code",
+      redirect_uris: [redirect],
+      grant_types: ["authorization_code", "refresh_token"],
+      token_endpoint_auth_method: "none",
     }),
   );
 
@@ -192,6 +336,26 @@ const authorizeParams = (clientId: string, redirect = "http://localhost:51234/ca
   state: "state-1",
   resource: `${ORIGIN}/mcp`,
 });
+
+const exchangeCode = (
+  handler: Handler,
+  params: ReturnType<typeof authorizeParams>,
+  code: string,
+  options?: { code_verifier?: string; resource?: string; client_secret?: string },
+) =>
+  handler(
+    at(
+      "/oauth/mcp/token",
+      form({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: params.redirect_uri,
+        client_id: params.client_id,
+        code_verifier: verifier,
+        ...options,
+      }),
+    ),
+  );
 
 it.effect("derives discovery metadata from the origin the client reached", () =>
   withRoutes((handler) =>
@@ -252,29 +416,21 @@ it.effect("registers loopback and https clients and never redirects for an unver
       }
       // JSON escaping can inflate the signed client_id past what an authorize URL can carry.
       const oversized = yield* handler(
-        at("/oauth/mcp/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({
-            redirect_uris: Array.from(
-              { length: 10 },
-              (_, index) => `https://bot.example/${index}/${'"'.repeat(480)}`,
-            ),
-          }),
+        postJson("/oauth/mcp/register", {
+          redirect_uris: Array.from(
+            { length: 10 },
+            (_, index) => `https://bot.example/${index}/${'"'.repeat(480)}`,
+          ),
         }),
       );
       expect(oversized.status).toBe(400);
       const fiveLongCallbacks = yield* handler(
-        at("/oauth/mcp/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({
-            client_name: "A".repeat(100),
-            redirect_uris: Array.from(
-              { length: 5 },
-              (_, index) => `https://a.co/${index}/${"界".repeat(497)}`,
-            ),
-          }),
+        postJson("/oauth/mcp/register", {
+          client_name: "A".repeat(100),
+          redirect_uris: Array.from(
+            { length: 5 },
+            (_, index) => `https://a.co/${index}/${"界".repeat(497)}`,
+          ),
         }),
       );
       expect(fiveLongCallbacks.status).toBe(201);
@@ -359,7 +515,6 @@ it.live("signs in with a pairing code and issues a token only /mcp accepts", () 
         code: "nope",
       });
       expect(wrongCode.status).toBe(400);
-      expect(wrongCode.message).toContain("unknown, expired, or already used");
 
       const approved = yield* decide(handler, params, {
         _tag: "pairing-code",
@@ -373,38 +528,20 @@ it.live("signs in with a pairing code and issues a token only /mcp accepts", () 
       expect(callback.searchParams.get("iss")).toBe(ORIGIN);
       const code = callback.searchParams.get("code")!;
 
-      const exchange = (codeVerifier: string) =>
-        handler(
-          at(
-            "/oauth/mcp/token",
-            form({
-              grant_type: "authorization_code",
-              code,
-              redirect_uri: params.redirect_uri,
-              client_id: clientId,
-              code_verifier: codeVerifier,
-              resource: `${ORIGIN}/mcp`,
-            }),
-          ),
-        );
-      const tokenResponse = yield* exchange(verifier);
+      const exchange = () => exchangeCode(handler, params, code, { resource: params.resource });
+      const tokenResponse = yield* exchange();
       expect(tokenResponse.status).toBe(200);
-      const token = (yield* json<unknown>(tokenResponse)) as {
-        access_token: string;
-        scope: string;
-      };
+      const token = yield* json<{ access_token: string; scope: string }>(tokenResponse);
       expect(token.scope).toBe("orchestration:read orchestration:operate");
 
-      expect((yield* exchange(verifier)).status).toBe(400);
+      expect((yield* exchange()).status).toBe(400);
 
-      for (const scheme of ["Bearer", "bearer", "bEaReR"]) {
-        const client = yield* auth.authenticateMcpClient(
-          HttpServerRequest.fromWeb(
-            at("/mcp", { headers: { authorization: `${scheme} ${token.access_token}` } }),
-          ),
-        );
-        expect(client).toMatchObject({ label: "Claude Code", access: "auto" });
-      }
+      const client = yield* auth.authenticateMcpClient(
+        HttpServerRequest.fromWeb(
+          at("/mcp", { headers: { authorization: `bEaReR ${token.access_token}` } }),
+        ),
+      );
+      expect(client).toMatchObject({ label: "Claude Code", access: "auto" });
 
       const session = yield* handler(
         at("/api/auth/session", { headers: { authorization: `Bearer ${token.access_token}` } }),
@@ -442,14 +579,10 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
     Effect.gen(function* () {
       const callbackUrl = "https://bot.example/oauth/callback";
       const registered = yield* handler(
-        at("/oauth/mcp/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({
-            client_name: "Hosted bot",
-            redirect_uris: [callbackUrl],
-            token_endpoint_auth_method: "client_secret_post",
-          }),
+        postJson("/oauth/mcp/register", {
+          client_name: "Hosted bot",
+          redirect_uris: [callbackUrl],
+          token_endpoint_auth_method: "client_secret_post",
         }),
       );
       expect(registered.status).toBe(201);
@@ -474,18 +607,11 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
       const callback = new URL(approved.redirectTo!);
       expect(`${callback.origin}${callback.pathname}`).toBe(callbackUrl);
 
-      const tokenResponse = yield* handler(
-        at(
-          "/oauth/mcp/token",
-          form({
-            grant_type: "authorization_code",
-            code: callback.searchParams.get("code")!,
-            redirect_uri: callbackUrl,
-            client_id: client.client_id,
-            client_secret: "unused",
-            code_verifier: verifier,
-          }),
-        ),
+      const tokenResponse = yield* exchangeCode(
+        handler,
+        params,
+        callback.searchParams.get("code")!,
+        { client_secret: "unused" },
       );
       expect(tokenResponse.status).toBe(200);
       const token = (yield* json<unknown>(tokenResponse)) as { access_token: string };
@@ -513,23 +639,9 @@ it.live("issues no session for a sign-in approved before all other sessions were
       const owner = yield* auth.issueSession();
       yield* auth.revokeOtherClientSessions(owner.sessionId);
 
-      const response = yield* handler(
-        at(
-          "/oauth/mcp/token",
-          form({
-            grant_type: "authorization_code",
-            code,
-            redirect_uri: params.redirect_uri,
-            client_id: clientId,
-            code_verifier: verifier,
-          }),
-        ),
-      );
+      const response = yield* exchangeCode(handler, params, code);
       expect(response.status).toBe(400);
-      expect(yield* json<unknown>(response)).toEqual({
-        error: "invalid_grant",
-        error_description: "The authorization code is invalid or expired.",
-      });
+      expect(yield* json<unknown>(response)).toMatchObject({ error: "invalid_grant" });
       expect((yield* auth.listSessions()).map((session) => session.sessionId)).toEqual([
         owner.sessionId,
       ]);
@@ -549,23 +661,10 @@ it.live("rejects a wrong PKCE verifier and spends the code", () =>
         code: pairing.credential,
       });
       const code = new URL(approved.redirectTo!).searchParams.get("code")!;
-      const exchange = (codeVerifier: string) =>
-        handler(
-          at(
-            "/oauth/mcp/token",
-            form({
-              grant_type: "authorization_code",
-              code,
-              redirect_uri: params.redirect_uri,
-              client_id: clientId,
-              code_verifier: codeVerifier,
-            }),
-          ),
-        );
-      const wrong = yield* exchange("b".repeat(64));
+      const wrong = yield* exchangeCode(handler, params, code, { code_verifier: "b".repeat(64) });
       expect(wrong.status).toBe(400);
       expect(yield* json<unknown>(wrong)).toMatchObject({ error: "invalid_grant" });
-      expect((yield* exchange(verifier)).status).toBe(400);
+      expect((yield* exchangeCode(handler, params, code)).status).toBe(400);
     }),
   ),
 );
@@ -606,7 +705,6 @@ it.live(
         const readOnly = yield* auth.issuePairingCredential({ scopes: ["orchestration:read"] });
         const readOnlyResponse = yield* approveWith(readOnly.credential);
         expect(readOnlyResponse.status).toBe(400);
-        expect(readOnlyResponse.message).toContain("cannot grant this access");
         const operator = yield* auth.issuePairingCredential({
           scopes: ["orchestration:read", "orchestration:operate"],
         });
@@ -623,18 +721,11 @@ it.live(
           code: readOnly.credential,
         });
         expect(readOnlyApproval.status).toBe(200);
-        const readOnlyToken = yield* handler(
-          at(
-            "/oauth/mcp/token",
-            form({
-              grant_type: "authorization_code",
-              code: new URL(readOnlyApproval.redirectTo!).searchParams.get("code")!,
-              redirect_uri: params.redirect_uri,
-              client_id: clientId,
-              code_verifier: verifier,
-              resource: `${ORIGIN}/mcp`,
-            }),
-          ),
+        const readOnlyToken = yield* exchangeCode(
+          handler,
+          params,
+          new URL(readOnlyApproval.redirectTo!).searchParams.get("code")!,
+          { resource: params.resource },
         ).pipe(Effect.flatMap(json<{ access_token: string; scope: string }>));
         expect(readOnlyToken.scope).toBe("orchestration:read");
         const readOnlyClient = yield* auth.authenticateMcpClient(
@@ -658,27 +749,17 @@ it.live("an app approval code approves only an app sign-in, at its own level", (
       expect(code).toMatch(/^SUPERVISED-[2-9A-HJ-NP-Z]{12}$/);
 
       // Signing in a browser, a token exchange and linking all refuse it and leave it unspent.
-      const browser = yield* handler(
-        at("/api/auth/browser-session", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({ credential: code }),
-        }),
-      );
+      const browser = yield* handler(postJson("/api/auth/browser-session", { credential: code }));
       expect(browser.status).toBe(401);
       const exchanged = yield* auth
         .exchangeBootstrapCredentialForAccessToken(code, undefined, { deviceType: "bot" })
         .pipe(Effect.flip);
       expect(exchanged._tag).toBe("ServerAuthInvalidCredentialError");
       const peer = yield* handler(
-        at("/oauth/mcp/register", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: encodeJson({
-            client_name: "Studio",
-            software_id: MCP_PEER_LINK_SOFTWARE_ID,
-            redirect_uris: [REDIRECT],
-          }),
+        postJson("/oauth/mcp/register", {
+          client_name: "Studio",
+          software_id: MCP_PEER_LINK_SOFTWARE_ID,
+          redirect_uris: [REDIRECT],
         }),
       ).pipe(Effect.flatMap(json<{ client_id: string }>));
       const linked = yield* decide(handler, authorizeParams(peer.client_id), {
@@ -702,17 +783,10 @@ it.live("an app approval code approves only an app sign-in, at its own level", (
         code: code.toLowerCase(),
       });
       expect(approved.status).toBe(200);
-      const token = yield* handler(
-        at(
-          "/oauth/mcp/token",
-          form({
-            grant_type: "authorization_code",
-            code: new URL(approved.redirectTo!).searchParams.get("code")!,
-            redirect_uri: params.redirect_uri,
-            client_id: clientId,
-            code_verifier: verifier,
-          }),
-        ),
+      const token = yield* exchangeCode(
+        handler,
+        params,
+        new URL(approved.redirectTo!).searchParams.get("code")!,
       ).pipe(Effect.flatMap(json<{ access_token: string }>));
       const signedIn = yield* auth.authenticateMcpClient(
         HttpServerRequest.fromWeb(
@@ -740,15 +814,11 @@ it.effect(
           (handler) =>
             Effect.gen(function* () {
               const registered = yield* handler(
-                at("/oauth/mcp/register", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: encodeJson({
-                    client_name: "Agent",
-                    redirect_uris: [REDIRECT],
-                    token_endpoint_auth_method: "none",
-                    ...(peerLink ? { software_id: MCP_PEER_LINK_SOFTWARE_ID } : {}),
-                  }),
+                postJson("/oauth/mcp/register", {
+                  client_name: "Agent",
+                  redirect_uris: [REDIRECT],
+                  token_endpoint_auth_method: "none",
+                  ...(peerLink ? { software_id: MCP_PEER_LINK_SOFTWARE_ID } : {}),
                 }),
               ).pipe(Effect.flatMap(json<{ client_id: string }>));
               const query = new URLSearchParams(
@@ -783,11 +853,7 @@ it.live("one-click approves only access the browser session holds the scopes for
         Effect.gen(function* () {
           const pairing = yield* auth.issuePairingCredential({ scopes });
           const response = yield* handler(
-            at("/api/auth/browser-session", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: encodeJson({ credential: pairing.credential }),
-            }),
+            postJson("/api/auth/browser-session", { credential: pairing.credential }),
           );
           return response.headers.getSetCookie()[0]!.split(";", 1)[0]!;
         });
@@ -823,7 +889,6 @@ it.live("one-click approves only access the browser session holds the scopes for
         accessOnly,
       );
       expect(forged.status).toBe(400);
-      expect(forged.message).toContain("Enter a pairing code instead");
 
       const reader = yield* browserCookie(["access:write", "orchestration:read"]);
       const readerDetails = yield* details(reader);

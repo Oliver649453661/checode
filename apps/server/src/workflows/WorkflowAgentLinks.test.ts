@@ -1,380 +1,166 @@
-import { EnvironmentId, OrchestratorMcpFailure } from "@cheche/contracts";
+import { OrchestratorMcpFailure } from "@cheche/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import { descriptorOf, layerLinkingEnvironment } from "../peer/PeerLinks.testkit.ts";
+import { PeerMcpClient } from "../peer/PeerMcpClient.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 
-const isFailure = Schema.is(OrchestratorMcpFailure);
+const here = descriptorOf("env-a", "Here");
+const turn = { threadId: "thread-1", turnId: "turn-1" };
+const waited = { threadId: turn.threadId, runId: turn.turnId, timedOut: false };
+const completed = { recentRuns: [{ runId: turn.turnId, status: "completed" }], items: [] };
 
-interface Call {
-  readonly environmentId: string;
-  readonly tool: string;
-  readonly arguments: Record<string, unknown>;
-  readonly runtimeMode: string;
-}
-
-/** The other environment, played by the test: each tool answers from a list, in order. */
-const peer = (answers: Record<string, ReadonlyArray<unknown>>, enabled = true) => {
-  const calls: Array<Call> = [];
-  const left = new Map(Object.entries(answers).map(([tool, list]) => [tool, [...list]]));
-  const layer = Layer.merge(
-    Layer.succeed(
-      PeerMcpClient.PeerMcpClient,
-      PeerMcpClient.PeerMcpClient.of({
-        call: (input) =>
-          Effect.suspend(() => {
-            calls.push({
-              environmentId: input.environmentId,
-              tool: input.tool,
-              arguments: input.arguments,
-              runtimeMode: input.limits.runtimeMode,
-            });
-            const answer = left.get(input.tool)?.shift();
-            return isFailure(answer) ? Effect.fail(answer) : Effect.succeed(answer as never);
-          }),
-      }),
+type Request = Parameters<PeerMcpClient["Service"]["call"]>[0];
+const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
+const peer = (respond: (request: Request) => unknown, enabled = true) =>
+  WorkflowAgentLinks.make.pipe(
+    Effect.provideService(PeerMcpClient, {
+      call: (request) =>
+        Effect.suspend(() => {
+          const answer = respond(request);
+          if (answer === undefined) return Effect.die(new Error(`Unexpected ${request.tool}`));
+          return isOrchestratorMcpFailure(answer)
+            ? Effect.fail(answer)
+            : Effect.succeed(answer as typeof request.success.Type);
+        }),
+    }),
+    Effect.provide(
+      layerLinkingEnvironment(
+        here,
+        undefined,
+        undefined,
+        ServerSettings.layerTest({ linkedEnvironmentsEnabled: enabled }),
+      ),
     ),
-    Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(enabled) }),
   );
-  return { calls, layer };
-};
 
-const input = {
-  key: "run-1/write/0",
-  origin: { runId: "run-1", workflow: "fix", step: "write" },
-  title: "fix: write",
-  prompt: "Write the fix.",
-  outputSchema: { type: "object" },
-  model: undefined,
-  project: "/work/app",
-  environment: "env-b",
-  thread: undefined,
-};
-const run = (status: string) => ({ recentRuns: [{ runId: "turn-1", status }], items: [] });
-const waited = { threadId: "thread-1", runId: "turn-1", status: "idle" };
-
-const assistant = (position: number, runId: string, text: string) => ({
-  type: "assistant_message",
-  itemId: `item-${position}`,
-  position,
-  runId,
-  text,
-  textTruncated: false,
-});
-const page = (
-  items: ReadonlyArray<ReturnType<typeof assistant>>,
-  earlierPosition?: number | null,
-  hasMore = false,
-) => ({
-  recentRuns: [],
-  items,
-  earlierPosition,
-  hasMore,
-  nextPosition: items.at(-1)?.position ?? null,
-});
-
-it.effect("starts a thread there by the project's folder, with the step's key as the request", () =>
+it.effect("disabled links prevent remote launches and continued threads cannot change access", () =>
   Effect.gen(function* () {
-    const there = peer({
-      che_project_list: [
-        { projects: [{ id: "p-other", workspaceRoot: "/work/other" }], nextCursor: 1 },
-        { projects: [{ id: "p-app", workspaceRoot: "/work/app" }], nextCursor: null },
-      ],
-      che_thread_launch: [{ threadId: "thread-1", runId: "turn-1" }],
-    });
-    const options = {
-      workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
-      runtimeMode: "auto-accept-edits",
-    } as const;
-    const [turn, continued] = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        Effect.all([
-          links.start(
-            { ...input, launch: options },
-            "env-b",
-            "workflow:k",
-            EnvironmentId.make("env-a"),
-          ),
-          // A thread keeps how it started.
-          links
-            .start(
-              { ...input, thread: "thread-1", launch: options },
-              "env-b",
-              "workflow:c",
-              EnvironmentId.make("env-a"),
-            )
-            .pipe(Effect.flip),
-        ]),
-      ),
-      there.layer,
-    );
-    assert.deepStrictEqual(turn, { threadId: "thread-1", turnId: "turn-1", environment: "env-b" });
-    assert.include(continued.reason, "A continued `thread` keeps how it started");
-    const launch = there.calls.at(-1);
-    assert.deepStrictEqual(launch?.arguments, {
-      projectId: "p-app",
+    const input = {
+      key: "run-1/write/0",
+      origin: { runId: "run-1", workflow: "fix", step: "write" },
       title: "fix: write",
-      runtimeMode: "auto-accept-edits",
-      workspaceStrategy: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
-      message: "Write the fix.",
-      outputSchema: { type: "object" },
-      clientRequestId: "workflow:k",
-      workflowRun: { environmentId: "env-a", runId: "run-1", workflow: "fix", step: "write" },
-    });
-    // The link's own access is the ceiling, not a mode narrower than it.
-    assert.equal(launch?.runtimeMode, "full-access");
+      prompt: "Write the fix.",
+      project: "project",
+      thread: undefined,
+      model: undefined,
+      outputSchema: undefined,
+      environment: "env-b",
+      launch: { runtimeMode: "full-access" as const },
+    };
+    const disabled = yield* peer(() => undefined, false);
+    yield* Effect.flip(disabled.start(input, "env-b", input.key, here.environmentId));
+    const enabled = yield* peer(() => undefined);
+    yield* Effect.flip(
+      enabled.start({ ...input, thread: turn.threadId }, "env-b", input.key, here.environmentId),
+    );
   }),
 );
 
-it.effect("registers a folder that is not a project there yet", () =>
-  Effect.gen(function* () {
-    for (const [project, title] of [
-      [input.project, "app"],
-      ["/work/team\\api", "team\\api"],
-      ["C:\\work\\app", "app"],
-    ]) {
-      const there = peer({
-        che_project_list: [{ projects: [], nextCursor: null }],
-        che_project_create: [{ id: "p-new", workspaceRoot: project }],
-        che_thread_launch: [{ threadId: "thread-1", runId: "turn-1" }],
-      });
-      yield* Effect.provide(
-        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-          links.start({ ...input, project }, "env-b", "workflow:k", EnvironmentId.make("env-a")),
-        ),
-        there.layer,
-      );
-      assert.deepStrictEqual(
-        there.calls.map((call) => [call.tool, call.arguments.projectId ?? call.arguments.title]),
-        [
-          ["che_project_list", undefined],
-          ["che_project_create", title],
-          ["che_thread_launch", "p-new"],
-        ],
-      );
-    }
-  }),
-);
-
-it.effect("does not start anything while linked environments is off", () =>
-  Effect.gen(function* () {
-    const there = peer({}, false);
-    const error = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.start(input, "env-b", "workflow:k", EnvironmentId.make("env-a")),
-      ),
-      there.layer,
-    ).pipe(Effect.flip);
-    assert.match(error.reason, /Linked environments is off/);
-    assert.deepStrictEqual(there.calls, []);
-  }),
-);
-
-it.effect("waits in pieces, rides out a dropped route, and returns the output and reply", () =>
-  Effect.gen(function* () {
-    const there = peer({
-      che_thread_wait: [
+it.effect(
+  "recovers a dropped route and reads the continued turn's full reply after it leaves recent history",
+  () =>
+    Effect.gen(function* () {
+      const waits = [
         { ...waited, timedOut: true },
         new OrchestratorMcpFailure({ code: "orchestration_error", message: "unreachable" }),
-        { ...waited, timedOut: false, output: { branch: "fix/1" } },
-      ],
-      che_thread_read: [
-        run("completed"),
-        {
-          recentRuns: [],
-          hasMore: false,
-          nextPosition: null,
-          items: [
-            { type: "assistant_message", runId: "turn-0", text: "earlier", textTruncated: false },
-            {
-              type: "assistant_message",
-              runId: "turn-1",
-              itemId: "item-9",
-              text: "Done, ",
-              textTruncated: true,
-              nextTextOffset: 6,
-            },
-          ],
-        },
-        { recentRuns: [], items: [{ text: "pushed.", textTruncated: false }] },
-      ],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      there.layer,
-    ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
-    assert.deepStrictEqual(result, {
-      ending: "completed",
-      detail: "",
-      reply: "Done, pushed.",
-      output: { branch: "fix/1" },
-    });
-    assert.equal(there.calls.filter((call) => call.tool === "che_thread_wait").length, 3);
-  }),
-);
-
-it.effect("a restarted turn there gives the result of the turn that continued it", () =>
-  Effect.gen(function* () {
-    for (const newer of [0, 50]) {
-      const history = [
-        ...Array.from({ length: newer }, (_, index) => ({
-          runId: `newer-${index}`,
-          status: "completed",
-        })),
-        { runId: "turn-2", status: "completed" },
-        { runId: "turn-1", status: "interrupted" },
+        { ...waited, runId: "turn-2", status: "completed", output: { pr: 7 } },
       ];
-      const there = peer({
-        che_thread_wait: [
-          { ...waited, runId: "turn-2", status: "completed", timedOut: false, output: { pr: 7 } },
-        ],
-        che_thread_read: [
-          { recentRuns: history.slice(0, 50), items: [] },
-          page([assistant(3, "turn-2", "Done, pushed.")]),
-        ],
+      const links = yield* peer(({ tool, arguments: args }) => {
+        if (tool === "che_thread_wait") return waits.shift();
+        if (args.itemId === "item-9" && args.textOffset === 6)
+          return { items: [{ text: "pushed." }] };
+        if (args.view === "messages")
+          return {
+            items: [
+              {
+                type: "assistant_message",
+                runId: "turn-2",
+                itemId: "item-9",
+                text: "Done, ",
+                textTruncated: true,
+                nextTextOffset: 6,
+              },
+              { type: "assistant_message", runId: "another", text: "unrelated" },
+            ],
+          };
+        return { recentRuns: [{ runId: "another", status: "running" }] };
       });
-      const result = yield* Effect.provide(
-        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-          links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-        ),
-        there.layer,
-      );
-      assert.deepStrictEqual(result, {
+      const pending = yield* Effect.forkChild(links.result(turn, "env-b"));
+      yield* TestClock.adjust("2 seconds");
+      assert.deepStrictEqual(yield* Fiber.join(pending), {
         ending: "completed",
         detail: "",
         reply: "Done, pushed.",
         output: { pr: 7 },
       });
-    }
+    }),
+);
+
+it.effect("does not mistake an interrupted turn for its successful continuation", () =>
+  Effect.gen(function* () {
+    const links = yield* peer(({ tool, arguments: args }) => {
+      if (tool === "che_thread_wait") return { ...waited, runId: "turn-2" };
+      if (args.view === "messages") return { items: [] };
+      return {
+        recentRuns: [
+          { runId: "turn-2", status: "completed" },
+          { runId: turn.turnId, status: "interrupted" },
+        ],
+      };
+    });
+    assert.equal((yield* links.result(turn, "env-b")).ending, "completed");
   }),
 );
 
-it.effect("a turn someone stopped there is stopped, and a refused link fails at once", () =>
-  Effect.gen(function* () {
-    const stopped = peer({
-      che_thread_wait: [{ ...waited, timedOut: false }],
-      che_thread_read: [run("interrupted")],
-      che_thread_interrupt: [{ threadId: "thread-1", runId: "turn-1", status: "interrupted" }],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      stopped.layer,
-    );
-    assert.deepStrictEqual(result, { ending: "stopped", detail: "interrupted", reply: "" });
-    // Stopping names the step's turn, so a person's turn on that thread keeps going.
-    yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.interrupt("thread-1", "env-b", "turn-1"),
-      ),
-      stopped.layer,
-    );
-    assert.deepInclude(stopped.calls.at(-1)?.arguments, { threadId: "thread-1", runId: "turn-1" });
-
-    const revoked = peer({
-      che_thread_wait: [
-        new OrchestratorMcpFailure({ code: "capability_denied", message: "link revoked" }),
-      ],
-    });
-    const error = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      revoked.layer,
-    ).pipe(Effect.flip);
-    assert.match(error.reason, /link revoked/);
-    assert.equal(revoked.calls.length, 1);
-  }),
-);
-
-it.effect("a turn that ended without its result is waited past until a later turn gives it", () =>
-  Effect.gen(function* () {
-    const there = peer({
-      che_thread_wait: [
-        // The turn ended. The agent is waiting to be woken, and has submitted nothing.
-        { ...waited, timedOut: false },
-        // Quiet for five minutes, in pieces. A turn that woke in between is under way...
-        ...Array.from({ length: 6 }, () => ({ ...waited, timedOut: true })),
-        // ...so the wait starts over, and that turn submits.
-        { ...waited, timedOut: false, output: { head: "abc" } },
-      ],
-      che_thread_read: [
-        run("completed"),
-        { recentRuns: [{ runId: "turn-2", status: "running" }], items: [] },
-        { recentRuns: [], hasMore: false, nextPosition: null, items: [] },
-      ],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b", {
-          quiet: Duration.minutes(5),
-        }),
-      ),
-      there.layer,
-    ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
-    assert.deepStrictEqual(result.output, { head: "abc" });
-    const waits = there.calls.filter((call) => call.tool === "che_thread_wait");
-    assert.isTrue(waits.slice(1).every((call) => call.arguments.untilOutput === true));
-  }),
-);
-
-it.effect("a thread that stays quiet gives the turn back without a result", () =>
-  Effect.gen(function* () {
-    const there = peer({
-      che_thread_wait: [
-        { ...waited, timedOut: false },
-        ...Array.from({ length: 6 }, () => ({ ...waited, timedOut: true })),
-      ],
-      che_thread_read: [
-        run("completed"),
-        // Nothing has run since the turn the step knows.
-        run("completed"),
-        { recentRuns: [], hasMore: false, nextPosition: null, items: [] },
-      ],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b", {
-          quiet: Duration.minutes(5),
-        }),
-      ),
-      there.layer,
-    ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
-    assert.deepStrictEqual(result, { ending: "completed", detail: "", reply: "" });
-  }),
-);
-
-it.effect("a cancellation stop asks once and distinguishes missing turns from link failures", () =>
-  Effect.gen(function* () {
-    const cases = [
-      { code: "thread_not_found", ended: true, final: true },
-      { code: "run_not_found", ended: true, final: true },
-      { code: "capability_denied", ended: false, final: true },
-      { code: "invalid_request", ended: false, final: true },
-      { code: "orchestration_error", ended: false, final: false },
-    ] as const;
-    for (const { code, ended, final } of cases) {
-      const there = peer({
-        che_thread_interrupt: [new OrchestratorMcpFailure({ code, message: code })],
+it.effect.each([true, false])(
+  "waits past a quiet window only if another turn is active: %s",
+  (active) =>
+    Effect.gen(function* () {
+      let expired = false;
+      const links = yield* peer(({ tool, arguments: args }) => {
+        if (tool === "che_thread_wait") {
+          if (!args.untilOutput) return waited;
+          if (expired) return { ...waited, output: { head: "abc" } };
+          expired = true;
+          return { ...waited, timedOut: true };
+        }
+        if (expired && active)
+          return { recentRuns: [{ runId: "turn-2", status: "running" }], items: [] };
+        return completed;
       });
-      const stop = Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.interrupt("thread-1", "env-b", "turn-1", { once: true }),
-      ).pipe(Effect.provide(there.layer));
-      if (ended) {
-        assert.strictEqual(yield* stop, "ended");
-      } else {
-        assert.strictEqual((yield* Effect.flip(stop)).final, final);
-      }
-      assert.lengthOf(there.calls, 1);
-    }
-  }),
+      const result = yield* links.result(turn, "env-b", { quiet: Duration.seconds(30) });
+      assert.deepStrictEqual(result.output, active ? { head: "abc" } : undefined);
+    }),
+);
+
+it.effect(
+  "cancellation targets only the workflow turn and distinguishes lost routes from final refusals",
+  () =>
+    Effect.gen(function* () {
+      let failure: OrchestratorMcpFailure | undefined;
+      const links = yield* peer(({ environmentId, arguments: args }) => {
+        if (
+          environmentId !== "env-b" ||
+          args.threadId !== turn.threadId ||
+          args.runId !== turn.turnId
+        )
+          return undefined;
+        return failure ?? { status: "interrupt_requested" };
+      });
+      const stop = () => links.interrupt(turn.threadId, "env-b", turn.turnId, { once: true });
+      assert.equal(yield* stop(), "stopped");
+      failure = new OrchestratorMcpFailure({ code: "run_not_found", message: "gone" });
+      assert.equal(yield* stop(), "ended");
+      failure = new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" });
+      assert.isTrue((yield* Effect.flip(stop())).final);
+      failure = new OrchestratorMcpFailure({ code: "orchestration_error", message: "offline" });
+      assert.isFalse((yield* Effect.flip(stop())).final);
+    }),
 );

@@ -20,44 +20,103 @@ export interface TimelineMinimapItem {
   readonly assistantText: string | null;
 }
 
-export function deriveTimelineMinimapItems(
-  rows: ReadonlyArray<MessagesTimelineRow>,
-): TimelineMinimapItem[] {
-  const items: TimelineMinimapItem[] = [];
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index];
-    if (row?.kind !== "message" || row.message.role !== "user") {
-      continue;
-    }
-
-    items.push({
-      id: row.id,
-      rowIndex: index,
-      userText: isAttachmentOnlyBootstrapPrompt(row.message.text) ? "" : row.message.text,
-      assistantText: resolveFinalAssistantTextForTurn(rows, index),
-    });
-  }
-  return items;
+export interface TimelineMinimapProjection {
+  readonly items: TimelineMinimapItem[];
+  readonly rowIndices: number[];
 }
 
-function resolveFinalAssistantTextForTurn(
-  rows: ReadonlyArray<MessagesTimelineRow>,
-  userRowIndex: number,
-) {
-  let finalAssistantText: string | null = null;
-  for (let index = userRowIndex + 1; index < rows.length; index += 1) {
-    const row = rows[index];
-    if (row?.kind !== "message") {
-      continue;
+type MessageRow = Extract<MessagesTimelineRow, { kind: "message" }>;
+
+interface MinimapTurnSource {
+  readonly userRow: MessageRow;
+  readonly rowIndex: number;
+  assistantRow: MessageRow | null;
+}
+
+const EMPTY_MINIMAP_PROJECTION: TimelineMinimapProjection = Object.freeze({
+  items: [],
+  rowIndices: [],
+});
+
+/** Single-pass minimap derivation that preserves references when only work rows update. */
+export function createTimelineMinimapProjector() {
+  let previousRows: ReadonlyArray<MessagesTimelineRow> | null = null;
+  let previousSources: MinimapTurnSource[] = [];
+  let previousResult: TimelineMinimapProjection = EMPTY_MINIMAP_PROJECTION;
+
+  return (rows: ReadonlyArray<MessagesTimelineRow>): TimelineMinimapProjection => {
+    if (rows === previousRows) return previousResult;
+    const sources: MinimapTurnSource[] = [];
+    let currentSource: MinimapTurnSource | null = null;
+    let sameSources = true;
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (row?.kind !== "message") continue;
+      if (row.message.role === "user") {
+        const turnIndex = sources.length;
+        const prior = previousSources[turnIndex];
+        if (!prior || prior.userRow !== row || prior.rowIndex !== index) sameSources = false;
+        currentSource = { userRow: row, rowIndex: index, assistantRow: null };
+        sources.push(currentSource);
+      } else if (row.message.role === "assistant" && currentSource !== null) {
+        currentSource.assistantRow = row;
+      }
     }
-    if (row.message.role === "user") {
-      break;
+    if (sameSources && sources.length === previousSources.length) {
+      for (let i = 0; i < sources.length; i += 1) {
+        if (sources[i]!.assistantRow !== previousSources[i]!.assistantRow) {
+          sameSources = false;
+          break;
+        }
+      }
+      if (sameSources) {
+        previousRows = rows;
+        return previousResult;
+      }
     }
-    if (row.message.role === "assistant") {
-      finalAssistantText = row.message.text ?? null;
+    if (sources.length === 0) {
+      previousRows = rows;
+      previousSources = sources;
+      previousResult = EMPTY_MINIMAP_PROJECTION;
+      return previousResult;
     }
-  }
-  return finalAssistantText;
+    const items: TimelineMinimapItem[] = [];
+    const rowIndices: number[] = [];
+    let allItemsUnchanged = sources.length === previousResult.items.length;
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i]!;
+      const priorSource = previousSources[i];
+      const priorItem = previousResult.items[i];
+      const userText =
+        priorSource?.userRow === source.userRow && priorItem !== undefined
+          ? priorItem.userText
+          : isAttachmentOnlyBootstrapPrompt(source.userRow.message.text)
+            ? ""
+            : source.userRow.message.text;
+      const assistantText = source.assistantRow ? (source.assistantRow.message.text ?? null) : null;
+      const item =
+        priorItem !== undefined &&
+        priorItem.id === source.userRow.id &&
+        priorItem.rowIndex === source.rowIndex &&
+        priorItem.userText === userText &&
+        priorItem.assistantText === assistantText
+          ? priorItem
+          : {
+              id: source.userRow.id,
+              rowIndex: source.rowIndex,
+              userText,
+              assistantText,
+            };
+      if (item !== priorItem) allItemsUnchanged = false;
+      items.push(item);
+      rowIndices.push(source.rowIndex);
+    }
+    previousRows = rows;
+    previousSources = sources;
+    if (allItemsUnchanged) return previousResult;
+    previousResult = { items, rowIndices };
+    return previousResult;
+  };
 }
 
 // Elements whose children run together; every other element is separated by a space.

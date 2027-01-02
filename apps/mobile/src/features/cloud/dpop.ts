@@ -10,6 +10,11 @@ import * as ExpoCrypto from "expo-crypto";
 import { msg } from "gt-react-native";
 
 import { m } from "../../i18n/messages";
+import {
+  DPOP_PROOF_KEY_STORAGE_KEY,
+  isKeystoreDecryptionError,
+  readSecureItem,
+} from "../../persistence/mobile-secure-storage";
 import * as SecureStore from "expo-secure-store";
 import { DpopProof } from "@cheche/client-runtime/relay";
 import { DpopPublicJwk } from "@cheche/shared/dpopCommon";
@@ -75,8 +80,6 @@ export interface DpopProofKeyPair {
   readonly privateJwk: DpopPrivateJwk;
   readonly publicJwk: DpopPublicJwk;
 }
-
-const DPOP_PROOF_KEY_STORAGE_KEY = "checode.cloud.dpop-proof-key";
 
 interface NativeDpopKeys {
   /** A 32-byte private scalar followed by its 65-byte uncompressed public point. */
@@ -147,9 +150,23 @@ export const generateDpopProofKeyPair = Effect.fn("dpop.generateDpopProofKeyPair
 const loadStoredDpopProofKeyPair = Effect.fn("dpop.loadStoredDpopProofKeyPair")(
   function* (): Effect.fn.Return<DpopProofKeyPair | null, CloudDpopError> {
     const stored = yield* Effect.tryPromise({
-      try: () => SecureStore.getItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
+      try: () => readSecureItem(DPOP_PROOF_KEY_STORAGE_KEY),
       catch: cloudDpopError(m(msg("Could not read the DPoP proof key."))),
-    });
+    }).pipe(
+      Effect.catchIf(
+        (error) => isKeystoreDecryptionError(error.cause),
+        () =>
+          Effect.logWarning("Resetting unreadable Android Keystore DPoP proof key.").pipe(
+            Effect.andThen(
+              Effect.tryPromise({
+                try: () => SecureStore.deleteItemAsync(DPOP_PROOF_KEY_STORAGE_KEY),
+                catch: cloudDpopError(m(msg("Could not read the DPoP proof key."))),
+              }).pipe(Effect.ignore),
+            ),
+            Effect.as(null),
+          ),
+      ),
+    );
     if (!stored) return null;
     const storedPrivateJwk = yield* decodeDpopPrivateJwkJson(stored).pipe(
       Effect.mapError(cloudDpopError(m(msg("Stored DPoP proof key is invalid.")))),

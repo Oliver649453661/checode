@@ -407,14 +407,13 @@ function LiveWorkEntryActivityIcon(props: {
   readonly className: string;
 }) {
   const { isWorking, latestRunId } = use(TimelineRowActivityCtx);
-  const animated = isWorking && props.runId === latestRunId;
+  const live = isWorking && props.runId === latestRunId;
   return (
     <ToolActivityIconView
       icon={props.icon}
       fallbackName={props.fallbackName}
       className={props.className}
-      muted={!animated}
-      animated={animated}
+      muted={!live}
     />
   );
 }
@@ -523,7 +522,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         data-v2-item-type="error"
         data-v2-item-visibility={workEntry.projectedItem?.visibility}
         wrapLabel
-        icon={<WorkActivityIcon name="circle-alert" className="size-4 text-primary" />}
+        icon={<WorkActivityIcon name="circle-alert" className="size-4.5 text-primary" />}
         label={
           <span
             className={cn("text-sm font-medium", warning ? "text-warning" : "text-destructive")}
@@ -673,7 +672,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             )
           : Boolean(viewedImage || workEntry.questionAnswer || inspectorHasDetail(item));
   const iconWrapperClass = cn(
-    "flex size-4 items-center justify-center",
+    "flex size-4.5 items-center justify-center",
     showWarningIndicator || showDestructiveRowStyle
       ? "text-primary"
       : showFailedIndicator
@@ -732,13 +731,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               runId={workEntry.runId}
               icon={entryToolIcon}
               fallbackName={entryIconName}
-              className="block size-4 shrink-0"
+              className="block size-4.5 shrink-0"
             />
           ) : (
             <ToolActivityIconView
               icon={entryToolIcon}
               fallbackName={entryIconName}
-              className="block size-4 shrink-0"
+              className="block size-4.5 shrink-0"
               muted
             />
           )}
@@ -842,7 +841,10 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           {showFailedIndicator &&
           !showDestructiveRowStyle &&
           !toolIconAcceptsTint(entryToolIcon) ? (
-            <WorkActivityIcon name="x" className={cn("size-3 shrink-0", failedToolIconClassName)} />
+            <WorkActivityIcon
+              name="x"
+              className={cn("size-3.5 shrink-0", failedToolIconClassName)}
+            />
           ) : null}
           {canExpandProjectedItem ? (
             <span
@@ -854,7 +856,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             >
               <ChevronRightIcon
                 className={cn(
-                  "size-3 shrink-0 text-icon-muted opacity-70 transition-transform duration-200",
+                  "size-3.5 shrink-0 text-muted-foreground/80 transition-transform duration-200 group-hover/timeline-row:text-foreground group-focus-within/timeline-row:text-foreground motion-reduce:transition-none",
                   expanded && "rotate-90",
                 )}
               />

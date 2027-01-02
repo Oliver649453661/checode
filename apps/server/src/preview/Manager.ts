@@ -1,4 +1,5 @@
 import {
+  type BrowserProfile,
   type PreviewCloseInput,
   type PreviewEvent,
   type PreviewError,
@@ -34,6 +35,7 @@ export class PreviewManager extends Context.Service<
   {
     readonly open: (
       input: PreviewOpenInput & {
+        readonly hostDefaultProfile?: BrowserProfile | undefined;
         readonly automationOwner?: string;
         readonly openerTabId?: string;
         /** Runs before the `opened` event publishes, so subscribers find state keyed by the tab. */
@@ -41,7 +43,10 @@ export class PreviewManager extends Context.Service<
       },
     ) => Effect.Effect<PreviewSessionSnapshot, PreviewError>;
     readonly reportStatus: (
-      input: PreviewReportStatusInput & { readonly serverControlled?: boolean },
+      input: PreviewReportStatusInput &
+        Pick<PreviewSessionSnapshot, "httpStatus" | "authNotice"> & {
+          readonly serverControlled?: boolean;
+        },
     ) => Effect.Effect<void, PreviewError>;
     /** Records that a server tab runs headless. It stays headless until it closes. */
     readonly markHeadless: (
@@ -192,6 +197,11 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const open: PreviewManager["Service"]["open"] = Effect.fn("PreviewManager.open")(
     function* (input) {
       const runtime = input.runtime;
+      const preferred =
+        runtime === "server" && (input.preferHostDefault || input.profileId === undefined)
+          ? input.hostDefaultProfile
+          : undefined;
+      const profileId = preferred?.id ?? input.profileId;
       // Persisted client surfaces must not bind to a different tab after a server restart.
       const tabId = `${newPreviewTabId()}${runtime === "server" ? `_${serverEpoch}` : ""}`;
       const updatedAt = yield* currentIsoTimestamp;
@@ -204,7 +214,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         canGoBack: false,
         canGoForward: false,
         viewport: input.viewport ?? FILL_PREVIEW_VIEWPORT,
-        ...(input.profileId === undefined ? {} : { profileId: input.profileId }),
+        ...(profileId === undefined ? {} : { profileId }),
+        ...(preferred ? { profileLabel: preferred.name } : {}),
         ...(runtime === undefined ? {} : { runtime }),
         ...(input.colorScheme === undefined ? {} : { colorScheme: input.colorScheme }),
         ...(input.zoomFactor === undefined ? {} : { zoomFactor: input.zoomFactor }),
@@ -251,8 +262,15 @@ export const make = Effect.gen(function* PreviewManagerMake() {
         if (session.snapshot.runtime === "server" && !input.serverControlled)
           return yield* new PreviewControlRequiredError({ tabId: input.tabId });
         const updatedAt = yield* currentIsoTimestamp;
+        // Only the current main document can contribute navigation metadata.
+        const { httpStatus: _status, authNotice: _notice, ...previous } = session.snapshot;
+        const documentLoaded = input.serverControlled && input.navStatus._tag === "Success";
         const snapshot: PreviewSessionSnapshot = {
-          ...session.snapshot,
+          ...previous,
+          ...(documentLoaded && input.httpStatus !== undefined
+            ? { httpStatus: input.httpStatus }
+            : {}),
+          ...(documentLoaded && input.authNotice ? { authNotice: input.authNotice } : {}),
           navStatus: input.navStatus,
           canGoBack: input.canGoBack,
           canGoForward: input.canGoForward,

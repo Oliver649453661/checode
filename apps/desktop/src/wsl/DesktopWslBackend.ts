@@ -69,9 +69,7 @@ export const layer = Layer.effect(
     const reconcileMutex = yield* Semaphore.make(1);
 
     const preflightErrorRef = yield* Ref.make(Option.none<string>());
-    const ownershipRefusedRef = yield* Ref.make(
-      Option.none<DesktopBackendPool.BackendInstanceId>(),
-    );
+    const launchRefusedRef = yield* Ref.make(Option.none<DesktopBackendPool.BackendInstanceId>());
 
     const findExistingWslInstance = pool.list.pipe(
       Effect.map((instances) => instances.find((instance) => isWslInstanceId(instance.id))),
@@ -121,9 +119,14 @@ export const layer = Layer.effect(
           label: Effect.succeed(buildLabel(input.distro)),
           configResolve: configuration.resolveWsl({ port: allocatedPort, distro: input.distro }),
           onPreflightFailed: (failure) =>
-            Ref.set(preflightErrorRef, Option.some(failure.reason)).pipe(Effect.as(false)),
+            Ref.set(preflightErrorRef, Option.some(failure.reason)).pipe(
+              Effect.andThen(
+                Ref.set(launchRefusedRef, failure.fatal ? Option.some(targetId) : Option.none()),
+              ),
+              Effect.as(false),
+            ),
           onStateDirOwned: () =>
-            Ref.set(ownershipRefusedRef, Option.some(targetId)).pipe(
+            Ref.set(launchRefusedRef, Option.some(targetId)).pipe(
               Effect.andThen(
                 Ref.set(
                   preflightErrorRef,
@@ -134,7 +137,7 @@ export const layer = Layer.effect(
               ),
             ),
           onReady: () =>
-            Ref.set(ownershipRefusedRef, Option.none()).pipe(
+            Ref.set(launchRefusedRef, Option.none()).pipe(
               Effect.andThen(Ref.set(preflightErrorRef, Option.none())),
             ),
         })
@@ -159,14 +162,11 @@ export const layer = Layer.effect(
       if (!settings.localEnvironmentEnabled) return;
       const existing = yield* findExistingWslInstance;
       const existingId = Option.map(existing, (instance) => instance.id);
-      if ((!settings.wslBackendEnabled || settings.wslOnly) && Option.isNone(existingId)) {
-        return;
-      }
-      const available =
-        settings.wslBackendEnabled && !settings.wslOnly ? yield* wslEnvironment.isAvailable : false;
-
       // In wsl-only mode WSL is already primary; do not start a second backend on the same distro.
-      const shouldRun = settings.wslBackendEnabled && available && !settings.wslOnly;
+      const shouldRun =
+        settings.wslBackendEnabled &&
+        !settings.wslOnly &&
+        (yield* wslEnvironment.recheckAvailability);
       const targetId = shouldRun
         ? Option.some(resolveTargetInstanceId(settings.wslDistro))
         : Option.none<DesktopBackendPool.BackendInstanceId>();
@@ -177,14 +177,18 @@ export const layer = Layer.effect(
       if (
         Option.isSome(targetId) &&
         Option.isSome(existing) &&
-        targetId.value === existing.value.id
+        (targetId.value === existing.value.id ||
+          (targetId.value !== WSL_DEFAULT_DISTRO_ID &&
+            existing.value.id !== WSL_DEFAULT_DISTRO_ID &&
+            targetId.value.toLowerCase() === existing.value.id.toLowerCase()))
       ) {
         const existingInstance = existing.value;
         const snapshot = yield* existingInstance.snapshot;
         const isIdle =
           !snapshot.ready && Option.isNone(snapshot.activePid) && !snapshot.restartScheduled;
         if (isIdle) {
-          const refused = yield* Ref.get(ownershipRefusedRef);
+          // A fatal refusal needs a changed target or explicit disable/re-enable, unlike a transient exit.
+          const refused = yield* Ref.get(launchRefusedRef);
           if (Option.isSome(refused) && refused.value === existingInstance.id) return;
           yield* logWslBackendInfo("retrying idle WSL backend", { id: existingInstance.id });
           yield* Ref.set(preflightErrorRef, Option.none());
@@ -194,7 +198,7 @@ export const layer = Layer.effect(
       }
 
       yield* Ref.set(preflightErrorRef, Option.none());
-      yield* Ref.set(ownershipRefusedRef, Option.none());
+      yield* Ref.set(launchRefusedRef, Option.none());
 
       if (Option.isSome(existingId)) {
         yield* logWslBackendInfo("tearing down WSL backend", { id: existingId.value });

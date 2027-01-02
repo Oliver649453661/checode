@@ -8,6 +8,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { DesktopAppActivationRequest } from "@cheche/contracts";
+import { isNonSystemWindowsDrivePath } from "@cheche/shared/DataHome";
 import { resolveDesktopAppControlAddress } from "@cheche/shared/desktopAppControl";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import * as NetService from "@cheche/shared/Net";
@@ -122,10 +123,14 @@ const fakeDesktop = Effect.fn(function* (
   );
 });
 
+const defaultTempDir = isNonSystemWindowsDrivePath(import.meta.dirname)
+  ? import.meta.dirname.slice(0, 3)
+  : NodeOS.tmpdir();
+
 const withTempDirectory = <A, E, R>(
   prefix: string,
   use: (root: string) => Effect.Effect<A, E, R>,
-  tempDir = NodeOS.tmpdir(),
+  tempDir = defaultTempDir,
 ) =>
   Effect.acquireUseRelease(
     Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(tempDir, prefix))),
@@ -138,14 +143,7 @@ describe("che server command safety", () => {
     withTempDirectory("che-cli-unknown-", (root) =>
       Effect.gen(function* () {
         const baseDir = NodePath.join(root, "home");
-        for (const word of [
-          "account",
-          "login",
-          "clients",
-          "conenct",
-          "package.json",
-          "C:new-project",
-        ]) {
+        for (const word of ["conenct", "package.json", "C:new-project"]) {
           const error = yield* runCli([word, "--base-dir", baseDir]).pipe(
             Effect.provideService(HostProcess.Platform, "linux"),
             Effect.flip,

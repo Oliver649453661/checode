@@ -3,6 +3,8 @@ import {
   ProviderDriverKind,
   settingsSecretLiteral,
   type ServerProviderModel,
+  type ServerSettings,
+  resolveBackgroundCompactionEnabled,
 } from "@cheche/contracts";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
@@ -31,7 +33,6 @@ import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
 import {
   resolveEffectiveProviderBinary,
   resolveManagedProviderExecutable,
-  withInAppProviderEnvironment,
 } from "@cheche/shared/DataHome";
 import { AgentScope } from "@cheche/shared/AgentScope";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -44,7 +45,7 @@ import { ProviderDriverError } from "@cheche/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@cheche/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
-import { openCodeHome } from "./home.ts";
+import { openCodeEnvironment, openCodeHome } from "./home.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -85,7 +86,10 @@ import {
   hasCliTerminalAuthRuntime,
   makeCliTerminalAuthController,
 } from "@cheche/provider-core/server/cliTerminalAuth";
-import { mergeProviderInstanceEnvironment } from "@cheche/provider-core/server/instanceEnvironment";
+import {
+  mergeEnvironmentVariables,
+  resolveInAppProviderEnvironment,
+} from "@cheche/provider-core/server/instanceEnvironment";
 import { providerProbeEnvironment } from "@cheche/provider-core/server/snapshotProbe";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
@@ -148,7 +152,9 @@ export const openCodeUpdateFor = (generation: ProbedOpenCode["generation"]) =>
         const home =
           openCodeNativeHome(context.realCommandPath) ??
           openCodeNativeHome(context.resolvedCommandPath);
-        return home ? { HOME: home } : {};
+        return home
+          ? mergeEnvironmentVariables(context.env, { HOME: home }, context.platform)
+          : context.env;
       },
     },
     // mise's `opencode` follows releases into 2.x, so it would upgrade 1.x across that line.
@@ -298,8 +304,11 @@ export const OpenCodeDriver: ProviderDriver<
     const host = yield* ProviderHost.ProviderHost;
     const homeDirectory = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;
-    const mergedEnv = yield* mergeProviderInstanceEnvironment(environment);
-    const processEnv = withInAppProviderEnvironment(host.paths.baseDir, mergedEnv);
+    const hostEnvironment = yield* HostProcess.Environment;
+    const processEnv = openCodeEnvironment(
+      yield* resolveInAppProviderEnvironment(host.paths.baseDir, environment, hostEnvironment),
+      platform,
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -440,12 +449,25 @@ export const OpenCodeDriver: ProviderDriver<
           }),
       ),
     );
+    const backgroundCompaction = (current: ServerSettings) =>
+      resolveBackgroundCompactionEnabled(current, instanceId);
     const openCode2Server = yield* OpenCode2Server.make({
       binaryPath: () => effectiveConfig.binaryPath,
       serverUrl: effectiveConfig.serverUrl,
       serverPassword: effectiveConfig.serverPassword,
       directory: host.paths.cwd,
       environment: processEnv,
+      backgroundCompaction: {
+        current: Effect.gen(function* () {
+          const runtime = Option.getOrUndefined(yield* runtimeProbe.lastSuccess);
+          const enabled = yield* host.settings.get.pipe(
+            Effect.map(backgroundCompaction),
+            Effect.orElseSucceed(() => false),
+          );
+          return { version: runtime?.version, enabled };
+        }),
+        changes: host.settings.changes.pipe(Stream.map(backgroundCompaction)),
+      },
     }).pipe(
       Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
       Effect.provideService(
@@ -630,20 +652,33 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.provideService(Digest.Digest, digest),
     );
     let unsupportedUsageVersion: string | undefined;
-    const checkUsageLimits = Effect.gen(function* () {
-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
-      const runtime = yield* runtimeProbe.get;
-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
-        return yield* legacyUsageLimits;
-      const limits = yield* openCode2Server.withConnection((connection) =>
-        connection.usageLimits(machineDirectory(connection)),
-      );
-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
-      const legacy = yield* legacyUsageLimits;
-      return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
-    }).pipe(
+    const readUsageLimits = Effect.fn("OpenCodeDriver.readUsageLimits")(
+      function* (passive: boolean) {
+        if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
+        const runtime = passive
+          ? Option.getOrUndefined(yield* runtimeProbe.lastSuccess)
+          : yield* runtimeProbe.get;
+        if (!runtime) return undefined;
+        if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
+          return yield* legacyUsageLimits;
+        const borrow = passive
+          ? openCode2Server.withRunningConnection
+          : openCode2Server.withConnection;
+        const result = yield* borrow((connection) =>
+          connection
+            .usageLimits(machineDirectory(connection))
+            .pipe(Effect.map((limits) => ({ limits }))),
+        );
+        if (result === undefined) return undefined;
+        const { limits } = result;
+        if (limits === undefined) unsupportedUsageVersion = runtime.version;
+        if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+        // Without a Console workspace the server reports nothing, but a local Go key still has usage.
+        const legacy = yield* legacyUsageLimits;
+        return limits !== undefined && legacy.unavailable?.reason === "unsupported"
+          ? limits
+          : legacy;
+      },
       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
       // so cold starts and CHECODE_OPENCODE_PROBE_TIMEOUT_MS overrides are not cut off at 10s.
       Effect.catch(() =>
@@ -657,6 +692,7 @@ export const OpenCodeDriver: ProviderDriver<
         })),
       ),
     );
+    const checkUsageLimits = readUsageLimits(false);
     const checkProvider = Effect.all(
       {
         // A configured loopback server reports its running version. Probe the local
@@ -820,6 +856,7 @@ export const OpenCodeDriver: ProviderDriver<
       checkProvider,
       checkUsageLimits,
       recoverUsageOnInterval: true,
+      refreshUsageOnInterval: readUsageLimits(true),
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: Effect.fn("enrichSnapshot")(function ({
         settings,

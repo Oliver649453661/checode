@@ -8,7 +8,16 @@ import {
   markdownWithTextDirection,
 } from "../lib/markdownDocument";
 import { useGT } from "gt-react-native";
-import { isValidElement, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import {
+  isValidElement,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { Platform, Share, StyleSheet, useWindowDimensions, View } from "react-native";
 import {
   EnrichedMarkdownText,
@@ -232,6 +241,68 @@ function codeBlockElement(
   return undefined;
 }
 
+const STREAMING_MARKDOWN_COALESCE_MS = 32;
+
+/**
+ * Coalesces rapid append-only markdown deltas during live LLM streaming to ~30fps so
+ * JS remark-parse and native md4c layout do not re-run 100+ times/sec per token.
+ * Non-streaming renders, replacements, and test runs pass through immediately.
+ */
+function useCoalescedStreamingMarkdown(markdown: string, streaming = false): string {
+  const [rendered, setRendered] = useState(markdown);
+  const lastUpdateAtRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestMarkdownRef = useRef(markdown);
+  const isAppend =
+    streaming &&
+    !(typeof process !== "undefined" && process.env.VITEST === "true") &&
+    rendered.length > 0 &&
+    markdown.length > rendered.length &&
+    markdown.startsWith(rendered);
+
+  // Sync non-append replacements/recycles during render to avoid a second commit on every recycled cell.
+  if (!isAppend && rendered !== markdown) {
+    setRendered(markdown);
+  }
+
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps latest streamed text readable by the active coalesce timer
+  useLayoutEffect(() => {
+    latestMarkdownRef.current = markdown;
+  }, [markdown]);
+
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- coalesces rapid streaming markdown appends onto a single non-rearming 32ms cadence
+  useEffect(() => {
+    if (!isAppend || rendered === markdown) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      return;
+    }
+    if (timerRef.current !== null) return;
+    const elapsed = Date.now() - lastUpdateAtRef.current;
+    const delay = Math.max(0, STREAMING_MARKDOWN_COALESCE_MS - elapsed);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      lastUpdateAtRef.current = Date.now();
+      setRendered(latestMarkdownRef.current);
+    }, delay);
+  }, [markdown, rendered, isAppend]);
+
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- clears any pending coalesce timer on unmount
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  return isAppend ? rendered : markdown;
+}
+
 export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
   const { renderImage, resolveImageSource, fileEmbedLabel } = props;
   const gt = useGT();
@@ -270,17 +341,18 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
     }),
     [gt],
   );
+  const coalescedMarkdown = useCoalescedStreamingMarkdown(props.markdown, props.streaming === true);
   const { markdown, fileHrefs } = useMemo(() => {
     if (!fileEmbedLabel) {
       return {
         markdown: markdownWithTextDirection(
-          markdownForNativeRendering(props.markdown, ENRICHED_INLINE_FILE_LINK_REGEX),
+          markdownForNativeRendering(coalescedMarkdown, ENRICHED_INLINE_FILE_LINK_REGEX),
         ),
         fileHrefs: new Set<string>(),
       };
     }
     const content = markdownWithInlineFileLinks(
-      markdownForNativeParsing(props.markdown),
+      markdownForNativeParsing(coalescedMarkdown),
       ENRICHED_INLINE_FILE_LINK_REGEX,
     );
     const files = markdownWithFileEmbeds(content, fileEmbedLabel);
@@ -288,7 +360,7 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
       ...files,
       markdown: markdownWithTextDirection(markdownWithTableBreaks(files.markdown)),
     };
-  }, [props.markdown, fileEmbedLabel]);
+  }, [coalescedMarkdown, fileEmbedLabel]);
   const [parsedLinkUrls, setParsedLinkUrls] = useState<ReadonlyArray<string>>([]);
   const onLinksChange = (links: MarkdownLinkOccurrence[]) => {
     const urls = [...new Set(links.map((link) => link.url))];
@@ -302,14 +374,16 @@ export function MobileEnrichedMarkdownText(props: SelectableMarkdownTextProps) {
     () => enrichedTextLinkRegex(props.skills, props.models),
     [props.skills, props.models],
   );
+  const textLinkGlobalRegex = useMemo(
+    () => (textLinkRegex ? new RegExp(textLinkRegex.source, "gu") : null),
+    [textLinkRegex],
+  );
   // Recognized text links are added as the text is drawn, so
   // onLinksChange never reports them. Joined so a streaming tick keeps the value.
   const textLinkKey = useMemo(
     () =>
-      textLinkRegex
-        ? [...new Set(markdown.match(new RegExp(textLinkRegex.source, "gu")) ?? [])].join("\n")
-        : "",
-    [markdown, textLinkRegex],
+      textLinkGlobalRegex ? [...new Set(markdown.match(textLinkGlobalRegex) ?? [])].join("\n") : "",
+    [markdown, textLinkGlobalRegex],
   );
   const linkUrls = textLinkKey
     ? [...new Set([...parsedLinkUrls, ...textLinkKey.split("\n")])]

@@ -6,6 +6,7 @@ import {
   epubPreviewRequest,
   epubPreviewUrl,
   hostPreviewMimeTypeFromExtension,
+  isKnownBinaryFile,
   isWorkspaceFontPreviewPath,
   isWorkspaceImagePreviewPath,
   isWorkspacePreviewEntryPath,
@@ -62,6 +63,9 @@ describe("workspace file previews", () => {
     );
   });
   it.each([
+    ["meeting.docm", "docx", "application/vnd.ms-word.document.macroenabled.12"],
+    ["data/Q4.XLSM", "xlsx", "application/vnd.ms-excel.sheet.macroenabled.12"],
+    ["slides.pptm", "pptx", "application/vnd.ms-powerpoint.presentation.macroenabled.12"],
     [
       "quarterly-report.DOCX",
       "docx",
@@ -85,10 +89,25 @@ describe("workspace file previews", () => {
       expect(filePreviewKind({ name, mimeType: genericMime })).toBe(kind);
     }
     expect(isWorkspacePreviewEntryPath(name)).toBe(true);
-    expect(hostPreviewMimeTypeFromExtension(`.${kind}`)).toBe(mimeType);
+    expect(hostPreviewMimeTypeFromExtension(name.slice(name.lastIndexOf(".")))).toBe(mimeType);
     expect(filePreviewKind({ name: "download", mimeType })).toBe(kind);
     expect(filePreviewKind({ name, mimeType: "application/zip" })).toBe("archive");
   });
+
+  it.each([".apk", ".aab", ".ipa", ".exe", ".msi", ".whl", ".nupkg"])(
+    "classifies known binary extension %s as non-text",
+    (extension) => {
+      const upper = `dist/release${extension.toUpperCase()}`;
+      expect(isKnownBinaryFile(upper)).toBe(true);
+      expect(isKnownBinaryFile(`dir${extension}/README`)).toBe(false);
+      expect(isKnownBinaryFile(`${upper}?download=1`)).toBe(false);
+      expect(filePreviewKind({ name: upper, mimeType: "" })).toBe("unsupported");
+      expect(filePreviewKind({ name: upper, mimeType: "text/plain" })).toBe("unsupported");
+      expect(filePreviewKind({ name: upper, mimeType: "application/octet-stream" })).toBe(
+        "unsupported",
+      );
+    },
+  );
 
   it.each(["photo.heic"])("recognizes image preview path %s", (path) => {
     expect(isWorkspaceImagePreviewPath(path)).toBe(true);

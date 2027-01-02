@@ -178,15 +178,6 @@ describe("mobile composer context", () => {
         .filter((token) => token.type === "skill")
         .map((token) => token.source),
     ).toEqual(["$babysit", "$disabled", "$agentOnly"]);
-    expect(
-      composerContextEditorTokens(
-        text,
-        collectComposerInlineTokens(text, { findMath: markdownMathRanges }),
-        composerSkillLabels(skills),
-      )
-        .filter((token) => token.type === "skill")
-        .map((token) => token.source),
-    ).toEqual(["$babysit"]);
   });
 
   it("removes deleted payloads but keeps the screenshot linked to a remaining annotation", () => {

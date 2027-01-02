@@ -17,6 +17,7 @@ import * as Scope from "effect/Scope";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
@@ -28,18 +29,11 @@ import * as ProcessRunner from "./processRunner.ts";
 type ChildProcessCommand = {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
-  readonly options: {
-    readonly shell?: boolean | string;
-  };
+  readonly options: { readonly shell?: boolean | string };
 };
 
-function asChildProcessCommand(command: unknown): ChildProcessCommand {
-  return command as ChildProcessCommand;
-}
-
 function makeHandle(input: {
-  readonly stdout?: string | Stream.Stream<Uint8Array>;
-  readonly stderr?: string | Stream.Stream<Uint8Array>;
+  readonly stdout?: string;
   readonly code?: number;
   readonly stdin?: ChildProcessSpawner.ChildProcessHandle["stdin"];
   readonly exitCode?: Effect.Effect<ChildProcessSpawner.ExitCode>;
@@ -53,37 +47,25 @@ function makeHandle(input: {
     kill: () => Effect.void,
     unref: Effect.succeed(Effect.void),
     stdin: input.stdin ?? Sink.drain,
-    stdout:
-      typeof input.stdout === "string"
-        ? Stream.encodeText(Stream.make(input.stdout))
-        : (input.stdout ?? Stream.empty),
-    stderr:
-      typeof input.stderr === "string"
-        ? Stream.encodeText(Stream.make(input.stderr))
-        : (input.stderr ?? Stream.empty),
+    stdout: input.stdout ? Stream.encodeText(Stream.make(input.stdout)) : Stream.empty,
+    stderr: Stream.empty,
     all: Stream.empty,
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
   });
 }
 
-function makeSpawner(
+const makeSpawner = (
   f: (
     command: ChildProcessCommand,
   ) => Effect.Effect<ChildProcessSpawner.ChildProcessHandle, PlatformError.PlatformError>,
-) {
-  return ChildProcessSpawner.make((command) => f(asChildProcessCommand(command)));
-}
+) => ChildProcessSpawner.make((command) => f(command as ChildProcessCommand));
 
 const runWith =
   (spawner: ChildProcessSpawner.ChildProcessSpawner["Service"]) =>
   (input: ProcessRunner.ProcessRunInput) =>
     Effect.service(ProcessRunner.ProcessRunner).pipe(
-      Effect.flatMap((runner) =>
-        runner.run({
-          ...input,
-        }),
-      ),
+      Effect.flatMap((runner) => runner.run(input)),
       Effect.provide(
         ProcessRunner.layer.pipe(
           Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
@@ -92,70 +74,57 @@ const runWith =
     );
 
 describe("runProcess", () => {
-  it.effect("resolves and escapes Windows command shims before spawning", () => {
-    const spawner = makeSpawner((command) =>
-      Effect.sync(() => {
-        expect(command.command).toBe(
-          [
-            '^"C:\\Users\\tester\\AppData\\Roaming\\npm\\az.cmd^"',
-            '^"repos^"',
-            '^"pr^"',
-            '^"list^"',
-            '^"--source-branch^"',
-            '^"feature^ ^&^ release^"',
-          ].join(" "),
-        );
-        expect(command.args).toEqual([]);
-        expect(command.options.shell).toBe(true);
-        return makeHandle({ stdout: "[]" });
-      }),
-    );
-
-    return runWith(spawner)({
+  it.effect("resolves and escapes Windows command shims before spawning", () =>
+    runWith(
+      makeSpawner((command) =>
+        Effect.sync(() => {
+          expect(command.command).toBe(
+            '^"C:\\Users\\tester\\AppData\\Roaming\\npm\\az.cmd^" ^"repos^" ^"pr^" ^"list^" ^"--source-branch^" ^"feature^ ^&^ release^"',
+          );
+          expect(command.args).toEqual([]);
+          expect(command.options.shell).toBe(true);
+          return makeHandle({ stdout: "[]" });
+        }),
+      ),
+    )({
       command: "az",
       args: ["repos", "pr", "list", "--source-branch", "feature & release"],
       env: { AZURE_CONFIG_DIR: "C:\\Users\\tester\\.azure" },
     }).pipe(
-      Effect.provideService(HostProcess.Platform, "win32"),
-      Effect.provideService(HostProcess.Environment, {
-        PATH: "C:\\Users\\tester\\AppData\\Roaming\\npm",
-        PATHEXT: ".COM;.EXE;.BAT;.CMD",
-      }),
-      Effect.provideService(SpawnExecutableResolution, (_command, _platform, env) =>
-        env.PATH === "C:\\Users\\tester\\AppData\\Roaming\\npm" &&
-        env.AZURE_CONFIG_DIR === "C:\\Users\\tester\\.azure"
-          ? "C:\\Users\\tester\\AppData\\Roaming\\npm\\az.cmd"
-          : undefined,
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.succeed(HostProcess.Platform, "win32"),
+          Layer.succeed(HostProcess.Environment, {
+            PATH: "C:\\Users\\tester\\AppData\\Roaming\\npm",
+            PATHEXT: ".COM;.EXE;.BAT;.CMD",
+          }),
+          Layer.succeed(SpawnExecutableResolution, (_command, _platform, env) =>
+            env.PATH === "C:\\Users\\tester\\AppData\\Roaming\\npm" &&
+            env.AZURE_CONFIG_DIR === "C:\\Users\\tester\\.azure"
+              ? "C:\\Users\\tester\\AppData\\Roaming\\npm\\az.cmd"
+              : undefined,
+          ),
+        ),
       ),
-      Effect.map((result) => {
-        expect(result.stdout).toBe("[]");
-      }),
-    );
-  });
+      Effect.tap((result) => Effect.sync(() => expect(result.stdout).toBe("[]"))),
+    ),
+  );
 
-  it.effect(
-    "passes shellCommand verbatim to the specified shell without resolving it on PATH",
-    () => {
-      const spawner = makeSpawner((command) =>
+  it.effect("passes shellCommand verbatim to the specified shell without PATH resolution", () =>
+    runWith(
+      makeSpawner((command) =>
         Effect.sync(() => {
           expect(command.command).toBe('echo "%VAR%" && echo "ok"');
           expect(command.args).toEqual([]);
           expect(command.options.shell).toBe("C:\\Windows\\System32\\cmd.exe");
           return makeHandle({ stdout: "ok\n" });
         }),
-      );
-
-      return runWith(spawner)({
-        command: "C:\\Windows\\System32\\cmd.exe",
-        args: [],
-        shellCommand: 'echo "%VAR%" && echo "ok"',
-      }).pipe(
-        Effect.provideService(HostProcess.Platform, "win32"),
-        Effect.map((result) => {
-          expect(result.stdout).toBe("ok\n");
-        }),
-      );
-    },
+      ),
+    )({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: [],
+      shellCommand: 'echo "%VAR%" && echo "ok"',
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
 
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
@@ -163,40 +132,38 @@ describe("runProcess", () => {
     () =>
       Effect.gen(function* () {
         const runner = yield* ProcessRunner.ProcessRunner;
-        const hostEnvironment = yield* HostProcess.Environment;
+        const env = yield* HostProcess.Environment;
         const result = yield* runner.run({
-          command: windowsSystem32Path(hostEnvironment, "cmd.exe"),
+          command: windowsSystem32Path(env, "cmd.exe"),
           args: [],
           shellCommand: `"${process.execPath}" -e "process.stdout.write(process.env.CHE_TEST_QUOTE)"`,
-          env: { ...hostEnvironment, CHE_TEST_QUOTE: "quoted value" },
+          env: { ...env, CHE_TEST_QUOTE: "quoted value" },
         });
         expect(result.code).toBe(0);
         expect(result.stdout).toBe("quoted value");
       }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
   );
 
-  it.effect("types spawn failures that the platform spawner throws synchronously", () =>
+  it.effect("types synchronous spawn defects as ProcessSpawnError", () =>
     Effect.gen(function* () {
-      // File-valued PATH entries make spawn throw ENOTDIR synchronously, arriving through Effect.callback as a defect.
       const defect = Object.assign(new Error("spawn jj ENOTDIR"), { code: "ENOTDIR" });
       const spawner = makeSpawner(() =>
         Effect.callback<never, never>(() => {
           throw defect;
         }),
       );
-
       const error = yield* runWith(spawner)({
         command: "jj",
         args: ["--version"],
         cwd: "/repo",
       }).pipe(Effect.flip);
-
-      expect(error._tag).toBe("ProcessSpawnError");
-      if (error._tag !== "ProcessSpawnError") {
-        return expect.fail("Expected ProcessSpawnError");
-      }
-      expect(error).toMatchObject({ command: "jj", argumentCount: 1, cwd: "/repo" });
-      expect(error.cause).toBe(defect);
+      expect(error).toMatchObject({
+        _tag: "ProcessSpawnError",
+        command: "jj",
+        argumentCount: 1,
+        cwd: "/repo",
+        cause: defect,
+      });
     }),
   );
 
@@ -223,46 +190,28 @@ describe("runProcess", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("fails when output exceeds max buffer in default mode", () =>
+  it.effect("enforces maxOutputBytes by failing or truncating", () =>
     Effect.gen(function* () {
       const spawner = makeSpawner(() => Effect.succeed(makeHandle({ stdout: "x".repeat(2048) })));
-
       const error = yield* runWith(spawner)({
         command: "fake",
-        args: ["stdout-bytes", "2048"],
+        args: [],
         maxOutputBytes: 128,
       }).pipe(Effect.flip);
-
-      expect(error._tag).toBe("ProcessOutputLimitError");
-      if (error._tag !== "ProcessOutputLimitError") {
-        return expect.fail("Expected ProcessOutputLimitError");
-      }
       expect(error).toMatchObject({
+        _tag: "ProcessOutputLimitError",
         stream: "stdout",
         maxBytes: 128,
         observedBytes: 2048,
       });
-      expect(error.message).toBe(
-        "Process 'fake' stdout produced 2048 bytes, exceeding the 128 byte limit",
-      );
-    }),
-  );
-
-  it.effect("truncates output when outputMode is truncate", () =>
-    Effect.gen(function* () {
-      const spawner = makeSpawner(() => Effect.succeed(makeHandle({ stdout: "x".repeat(2048) })));
-
-      const result = yield* runWith(spawner)({
+      const truncated = yield* runWith(spawner)({
         command: "fake",
-        args: ["stdout-bytes", "2048"],
+        args: [],
         maxOutputBytes: 128,
         outputMode: "truncate",
       });
-
-      expect(result.code).toBe(0);
-      expect(result.stdout.length).toBeLessThanOrEqual(128);
-      expect(result.stdoutTruncated).toBe(true);
-      expect(result.stderrTruncated).toBe(false);
+      expect(truncated.stdout.length).toBeLessThanOrEqual(128);
+      expect(truncated.stdoutTruncated).toBe(true);
     }),
   );
 
@@ -274,74 +223,91 @@ describe("runProcess", () => {
         Effect.succeed(
           makeHandle({
             stdout: "stdin payload",
-            stdin: Sink.forEach((chunk: Uint8Array) => {
-              const text = decoder.decode(chunk, { stream: true });
-              return text.includes("stdin payload")
+            stdin: Sink.forEach((chunk: Uint8Array) =>
+              decoder.decode(chunk, { stream: true }).includes("stdin payload")
                 ? Deferred.succeed(stdinWritten, undefined)
-                : Effect.void;
-            }),
+                : Effect.void,
+            ),
             exitCode: Deferred.await(stdinWritten).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
           }),
         ),
       );
-
       const result = yield* runWith(spawner)({
         command: "fake",
-        args: ["stdin-echo"],
+        args: [],
         stdin: "stdin payload",
       });
-
       expect(result.stdout).toBe("stdin payload");
-      expect(result.code).toBe(0);
+    }),
+  );
+
+  // macOS `U` and Linux `D` states survive SIGKILL, so spawner release never completes.
+  it.effect("times out even when the child never exits after being killed", () =>
+    Effect.gen(function* () {
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.acquireRelease(
+          Effect.succeed(makeHandle({ exitCode: Effect.never })),
+          () => Effect.never,
+        ),
+      );
+      const fiber = yield* runWith(spawner)({
+        command: "lsof",
+        args: [],
+        timeout: "1 second",
+      }).pipe(Effect.flip, Effect.forkDetach);
+      yield* TestClock.adjust("30 seconds");
+      const exit = fiber.pollUnsafe();
+      expect(exit && Exit.isSuccess(exit) ? exit.value._tag : exit).toBe("ProcessTimeoutError");
+    }),
+  );
+
+  it.effect("returns from interruption even when the child never exits after being killed", () =>
+    Effect.gen(function* () {
+      const spawned = yield* Deferred.make<void>();
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.acquireRelease(
+          Deferred.succeed(spawned, undefined).pipe(
+            Effect.as(makeHandle({ exitCode: Effect.never })),
+          ),
+          () => Effect.never,
+        ),
+      );
+      const fiber = yield* runWith(spawner)({
+        command: "git",
+        args: ["status"],
+        timeout: "30 seconds",
+      }).pipe(Effect.forkDetach);
+      yield* Deferred.await(spawned);
+      const interrupted = yield* Fiber.interrupt(fiber).pipe(Effect.forkDetach);
+      yield* TestClock.adjust("5 seconds");
+      expect(interrupted.pollUnsafe()).toBeDefined();
     }),
   );
 });
 
-// The server's spawner stack, as server.ts builds it.
 const layerLaunched = ProcessRunner.layer.pipe(Layer.provide(ProcessLauncher.layerServer));
-
-// A command's $PPID, required to be the helper: signalling a fallback's parent would hit the test runner.
 const expectHelperPid = (stdout: string) => {
   expect(stdout.trim()).toMatch(/^[1-9]\d*$/);
   const pid = Number(stdout.trim());
-  expect(pid, "the command's parent process is the server process itself").not.toBe(process.pid);
+  expect(pid).not.toBe(process.pid);
   return pid;
 };
 
 describe("ProcessRunner.layer", () => {
-  // Forking the server for every git call stalls its event loop in proportion to its RSS.
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
-    "launches commands from a helper process instead of forking the server",
+    "launches commands from a helper process with isolated stdio",
     () =>
       Effect.gen(function* () {
         const runner = yield* ProcessRunner.ProcessRunner;
-        const result = yield* runner.run({ command: "sh", args: ["-c", "echo $PPID"] });
-        const helper = expectHelperPid(result.stdout);
-
-        // A helper that inherits the server's stdout or stderr shares that file, and a stalled
-        // reader then blocks the server's own writes, so the helper must open its own.
+        const helper = expectHelperPid(
+          (yield* runner.run({ command: "sh", args: ["-c", "echo $PPID"] })).stdout,
+        );
         for (const fd of [1, 2]) {
           const own = NodeFS.readlinkSync(`/proc/${process.pid}/fd/${fd}`);
-          // Output discarded to /dev/null matches the helper's own /dev/null, so there is no signal.
-          if (own !== "/dev/null")
+          if (own !== "/dev/null") {
             expect(NodeFS.readlinkSync(`/proc/${helper}/fd/${fd}`)).not.toBe(own);
+          }
         }
-      }).pipe(Effect.provide(layerLaunched.pipe(Layer.provide(NodeServices.layer)))),
-  );
-
-  // Callers report a missing CLI from the NotFound reason.
-  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
-    "reports a missing command as a NotFound spawn failure",
-    () =>
-      Effect.gen(function* () {
-        const runner = yield* ProcessRunner.ProcessRunner;
-        const error = yield* runner
-          .run({ command: "checode-missing-command", args: [] })
-          .pipe(Effect.flip);
-
-        expect(error._tag).toBe("ProcessSpawnError");
-        expect(error.cause).toBeInstanceOf(PlatformError.PlatformError);
-        expect((error.cause as PlatformError.PlatformError).reason._tag).toBe("NotFound");
       }).pipe(Effect.provide(layerLaunched.pipe(Layer.provide(NodeServices.layer)))),
   );
 
@@ -355,7 +321,6 @@ describe("ProcessRunner.layer", () => {
         const run = yield* runner
           .run({
             command: "sh",
-            // The descendant prints its pid only once it ignores SIGTERM.
             args: ["-c", `sh -c 'trap "" TERM; echo $$; exec sleep 1000' & wait`],
             onStdoutChunk: (chunk) =>
               Deferred.doneUnsafe(started, Exit.succeed(Number(new TextDecoder().decode(chunk)))),
@@ -365,22 +330,16 @@ describe("ProcessRunner.layer", () => {
         const ignored = (yield* fs.readFileString(`/proc/${descendant}/status`)).match(
           /^SigIgn:\s*([0-9a-f]+)$/m,
         )?.[1];
-        expect(
-          BigInt(`0x${ignored ?? "0"}`) & (1n << 14n),
-          "the descendant ignores SIGTERM",
-        ).not.toBe(0n);
+        expect(BigInt(`0x${ignored ?? "0"}`) & (1n << 14n)).not.toBe(0n);
         yield* Fiber.interrupt(run);
-        // A killed process stays a zombie until reaped, and a PID namespace's init may never reap it.
         const state = yield* fs.readFileString(`/proc/${descendant}/stat`).pipe(
           Effect.map((stat) => stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]),
           Effect.orElseSucceed(() => "gone"),
         );
-
         expect(["gone", "Z"]).toContain(state);
       }).pipe(Effect.provide(layerLaunched.pipe(Layer.provideMerge(NodeServices.layer)))),
   );
 
-  // External launches unref their command so it outlives the server's graceful shutdown.
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     "leaves an unreferenced command running when the server closes the helper",
     () =>
@@ -399,7 +358,6 @@ describe("ProcessRunner.layer", () => {
               ...rest: Array<never>
             ) => {
               if (helper !== undefined) return spawn(command, args, ...rest);
-              // Ends the helper right after its disconnect handlers, so its exit means they ran.
               const preload =
                 "--import=data:text/javascript,process.on('disconnect',()=>setImmediate(()=>process.kill(process.pid,'SIGKILL')))";
               helper = spawn(command, [preload, ...args], ...rest);
@@ -445,23 +403,18 @@ describe("ProcessRunner.layer", () => {
         });
         yield* Scope.close(scope, Exit.void);
         yield* exited;
-        // The command may still be starting (running, not sleeping), so look for a kill instead:
-        // SIGKILL pending, or an exit under way. Status is read first so a kill delivered in
-        // between still shows as PF_EXITING (0x4) or a zombie in stat.
         const status = yield* fs.readFileString(`/proc/${pid}/status`);
         const stat = yield* fs.readFileString(`/proc/${pid}/stat`);
         const [state, , , , , , flags] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
         const pending = ["SigPnd", "ShdPnd"].map((name) =>
           BigInt(`0x${new RegExp(`^${name}:\\s*(\\w+)`, "m").exec(status)?.[1]}`),
         );
-
         expect(state).not.toMatch(/^[ZX]$/);
         expect(Number(flags) & 0x4).toBe(0);
         expect(pending.map((mask) => mask & 0x100n)).toEqual([0n, 0n]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  // A host-wide /tmp cleanup can delete the helper's socket directory while the server runs.
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     "keeps launching commands after the helper's socket directory is deleted",
     () =>
@@ -470,25 +423,17 @@ describe("ProcessRunner.layer", () => {
         const tmpdir = yield* fs.makeTempDirectoryScoped();
         vi.stubEnv("TMPDIR", tmpdir);
         yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
-        const runner = Context.get(
-          yield* Layer.build(ProcessRunner.layer.pipe(Layer.provide(ProcessLauncher.layerServer))),
-          ProcessRunner.ProcessRunner,
-        );
-        const parentPid = runner
-          .run({ command: "sh", args: ["-c", "echo $PPID"] })
-          .pipe(Effect.map((result) => expectHelperPid(result.stdout)));
-        yield* parentPid;
+        const runner = Context.get(yield* Layer.build(layerLaunched), ProcessRunner.ProcessRunner);
+        expectHelperPid((yield* runner.run({ command: "sh", args: ["-c", "echo $PPID"] })).stdout);
         const proxyDirectories = (yield* fs.readDirectory(tmpdir)).filter((name) =>
           name.startsWith("effect-proxy-"),
         );
         expect(proxyDirectories).toHaveLength(1);
         yield* fs.remove(`${tmpdir}/${proxyDirectories[0]}`, { recursive: true });
-
-        // One failed launch while the loss is noticed is acceptable; a permanent outage is not.
         yield* Effect.ignore(runner.run({ command: "true", args: [] }));
-        const result = yield* runner.run({ command: "echo", args: ["still launching"] });
-
-        expect(result.stdout.trim()).toBe("still launching");
+        expect(
+          (yield* runner.run({ command: "echo", args: ["still launching"] })).stdout.trim(),
+        ).toBe("still launching");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

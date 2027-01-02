@@ -102,7 +102,14 @@ export function resolveRemoteOperateAccess(input: {
   return sessionGrantsScope(input.session, AuthProvidersManageScope) ? "granted" : "denied";
 }
 
-/** Send providerInstances even when empty; omission preserves the stored map for older clients. */
+export function backgroundCompactionOverride(config: unknown): boolean | undefined {
+  return typeof config === "object" &&
+    config !== null &&
+    "backgroundCompactionEnabled" in config &&
+    typeof config.backgroundCompactionEnabled === "boolean"
+    ? config.backgroundCompactionEnabled
+    : undefined;
+}
 
 /** Older servers save an instance without the fields their schema lacks (e.g. `usageAccess`). */
 export function providerInstanceFieldsDropped(
@@ -110,6 +117,9 @@ export function providerInstanceFieldsDropped(
   saved: ProviderInstanceConfig | undefined,
 ): boolean {
   if (saved === undefined) return false;
+  const compaction = backgroundCompactionOverride(sent.config);
+  if (compaction !== undefined && backgroundCompactionOverride(saved.config) !== compaction)
+    return true;
   return Object.entries(sent).some(
     ([key, value]) =>
       key !== "config" &&
@@ -118,6 +128,7 @@ export function providerInstanceFieldsDropped(
   );
 }
 
+/** Send providerInstances even when empty; omission preserves the stored map for older clients. */
 export function buildProviderInstanceOverridePatch(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,
   projectIds: readonly ProjectId[],

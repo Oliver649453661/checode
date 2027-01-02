@@ -114,6 +114,8 @@ export const WINDOWS_POLICY_VALUES = {
   WebhookTasks: { type: "boolean", path: ["limits", "webhookTasks"] },
   Telemetry: { type: "boolean", path: ["limits", "telemetry"] },
   BrowserCookieImport: { type: "boolean", path: ["limits", "browserCookieImport"] },
+  BrowserPasswordImport: { type: "boolean", path: ["limits", "browserPasswordImport"] },
+  BrowserAgentCookieAccess: { type: "boolean", path: ["limits", "browserAgentCookieAccess"] },
   PreviewTunnel: { type: "boolean", path: ["limits", "previewTunnel"] },
   WorktreeLayoutCommands: { type: "boolean", path: ["limits", "worktreeLayoutCommands"] },
   ProviderInstances: { type: "json", path: ["limits", "providers", "instances"] },

@@ -31,8 +31,19 @@ interface SavedPosition {
   readonly line: TopLine | null;
 }
 
+const MAX_POSITIONS_BY_SCOPE_KEY = 200;
 // Session-only, like the panel's folds.
 const positionByScopeKey = new Map<string, SavedPosition>();
+
+function writePositionByScopeKey(scopeKey: string, position: SavedPosition): void {
+  positionByScopeKey.delete(scopeKey);
+  positionByScopeKey.set(scopeKey, position);
+  while (positionByScopeKey.size > MAX_POSITIONS_BY_SCOPE_KEY) {
+    const oldest = positionByScopeKey.keys().next().value;
+    if (oldest === undefined) break;
+    positionByScopeKey.delete(oldest);
+  }
+}
 
 // The first line under the sticky file header, by one hit test in the file's shadow root.
 function topLine(viewer: Viewer): TopLine | null {
@@ -64,7 +75,7 @@ function topLine(viewer: Viewer): TopLine | null {
  * ref and `flush` its post-render handler; the position waits until the content can reach it,
  * loading more files while any remain, and clamps once nothing is left to load.
  */
-export function createCodeViewScrollRestore() {
+function createCodeViewScrollRestore() {
   let scopeKey: string | null = null;
   let settled = true;
   let loadMore: (() => void) | null = null;
@@ -121,7 +132,7 @@ export function createCodeViewScrollRestore() {
       if (pending !== null && !userScrolled && scrollTop === 0) return;
       if (pending !== null) userScrolled = true;
       if (scrollTop === 0) positionByScopeKey.delete(scopeKey);
-      else positionByScopeKey.set(scopeKey, { scrollTop, line: null });
+      else writePositionByScopeKey(scopeKey, { scrollTop, line: null });
     },
     /** Before the viewer unmounts, while the rows the user left are still laid out. */
     leave() {
@@ -130,12 +141,11 @@ export function createCodeViewScrollRestore() {
       if (scopeKey === null || !saved || !viewer || viewer.getScrollTop() !== saved.scrollTop)
         return;
       const line = topLine(viewer);
-      if (line !== null) positionByScopeKey.set(scopeKey, { ...saved, line });
+      if (line !== null) writePositionByScopeKey(scopeKey, { ...saved, line });
     },
     /** Something else positions the viewer, such as a file reveal or collapsing every file. */
     discard() {
       pending = null;
-      userScrolled = false;
       userScrolled = false;
       if (scopeKey !== null) positionByScopeKey.delete(scopeKey);
     },

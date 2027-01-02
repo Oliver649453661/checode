@@ -33,12 +33,12 @@ it("references projects by their host folder, leaving out other machines, archiv
       description: "/work/Shared code",
     },
   ];
-  expect(matchComposerProjectItems({ projects, environmentId, query: " COMMON " })).toEqual(
-    expected,
-  );
-  expect(matchComposerProjectItems({ projects, environmentId, query: "shared" })).toEqual(expected);
-  expect(matchComposerProjectItems({ projects, environmentId, query: "" })).toEqual([]);
-  expect(matchComposerProjectItems({ projects, environmentId, query: "missing" })).toEqual([]);
+  const matchProjects = (query: string) =>
+    matchComposerProjectItems({ projects, environmentId, query });
+  expect(matchProjects(" COMMON ")).toEqual(expected);
+  expect(matchProjects("shared")).toEqual(expected);
+  expect(matchProjects("")).toEqual([]);
+  expect(matchProjects("missing")).toEqual([]);
 });
 
 function shell(
@@ -152,14 +152,14 @@ describe("matchComposerEnvironmentItems", () => {
   ] as const;
 
   it("offers the other machines matching the query, never the composer's own", () => {
-    expect(
+    const matchEnvs = (query: string) =>
       matchComposerEnvironmentItems({
         environments,
         linkedEnvironments: new Map(),
         environmentId: EnvironmentId.make("env-here"),
-        query: "  vps ",
-      }),
-    ).toEqual([
+        query,
+      });
+    expect(matchEnvs("  vps ")).toEqual([
       {
         id: "environment:env-vps",
         type: "environment",
@@ -169,21 +169,7 @@ describe("matchComposerEnvironmentItems", () => {
         description: "Machine",
       },
     ]);
-    expect(
-      matchComposerEnvironmentItems({
-        environments,
-        linkedEnvironments: new Map(),
-        environmentId: EnvironmentId.make("env-here"),
-        query: "lap",
-      }),
-    ).toEqual([]);
-    expect(
-      matchComposerEnvironmentItems({
-        environments,
-        linkedEnvironments: new Map(),
-        environmentId: EnvironmentId.make("env-here"),
-        query: "",
-      }),
-    ).toEqual([]);
+    expect(matchEnvs("lap")).toEqual([]);
+    expect(matchEnvs("")).toEqual([]);
   });
 });

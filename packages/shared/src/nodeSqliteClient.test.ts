@@ -20,15 +20,24 @@ import { vi } from "vite-plus/test";
 import * as SqliteClient from "./nodeSqliteClient.ts";
 
 const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
-const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promise<void>>());
-const silentWorkers = vi.hoisted(() => ({ on: false, readyOnTerminate: false }));
+const silentWorkers = vi.hoisted(() => ({ on: false }));
 const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefined }));
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
+const checkpointWorkerOverrides = vi.hoisted(() => ({
+  frames: undefined as number | undefined,
+  maxAgeMs: undefined as number | undefined,
+}));
 
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
   class RecordedWorker extends actual.Worker {
     constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      // Worker timers run outside the test clock. Shorten the interval and await worker replies.
+      const data = args[1]?.workerData;
+      if (data?.frames !== undefined) {
+        data.frames = checkpointWorkerOverrides.frames ?? data.frames;
+        data.maxAgeMs = checkpointWorkerOverrides.maxAgeMs ?? 25;
+      }
       super(
         ...((silentWorkers.on
           ? ["setInterval(() => {}, 1 << 30);", { eval: true }]
@@ -37,13 +46,7 @@ vi.mock("node:worker_threads", async (importOriginal) => {
             : args) as ConstructorParameters<typeof actual.Worker>),
       );
       startedWorkers.push(this);
-      workerExits.set(this, new Promise((resolve) => this.once("exit", () => resolve())));
       if (args[1]?.workerData?.frames !== undefined) checkpointWorkers.push(this);
-    }
-    override terminate() {
-      // A "ready" already queued when termination starts reaches the parent before "exit".
-      if (silentWorkers.readyOnTerminate) this.emit("message", { type: "ready" });
-      return super.terminate();
     }
   }
   return { ...actual, Worker: RecordedWorker };
@@ -204,10 +207,14 @@ it.effect("coalesces savepoints with queries and preserves nested rollback", () 
 
           yield* sql.withTransaction(sql`UPDATE counters SET value = 4 WHERE id = 1`);
           yield* sql`UPDATE counters SET value = 5 WHERE id = 1`;
-          const unsent = yield* sql
-            .withTransaction(sql.unsafe("SELECT ?", [Symbol("uncloneable")]))
-            .pipe(Effect.exit);
-          assert.isTrue(Exit.isFailure(unsent));
+          {
+            using unref = vi.spyOn(worker, "unref");
+            const unsent = yield* sql
+              .withTransaction(sql.unsafe("SELECT ?", [Symbol("uncloneable")]))
+              .pipe(Effect.exit);
+            assert.isTrue(Exit.isFailure(unsent));
+            assert.equal(unref.mock.calls.length, 1);
+          }
         }),
       );
       assert.deepEqual(yield* sql`SELECT value FROM counters WHERE id = 1`, [{ value: 5 }]);
@@ -619,12 +626,9 @@ it.effect("finishes masked database cleanup after its caller is interrupted", ()
 // oxlint-disable-next-line checode/no-real-time-wait-in-tests -- a zero-delay macrotask boundary that lets the worker's queued messages land, not a wait for time
 const eventLoopTurn = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
-it.effect.each([
-  { reservation: false, masked: false },
-  { reservation: false, masked: true },
-])(
-  "preserves caller cancellation while waiting (reservation=$reservation, masked=$masked)",
-  ({ reservation, masked }) =>
+it.effect.each([false, true])(
+  "preserves caller cancellation while waiting (masked=$masked)",
+  (masked) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`CREATE TABLE entries(value INTEGER)`;
@@ -638,18 +642,11 @@ it.effect.each([
       );
       yield* Deferred.await(held);
       const entered = yield* Deferred.make<void>();
-      const body = sql`INSERT INTO entries VALUES (1)`.pipe(
-        Effect.andThen(Deferred.succeed(entered, undefined)),
+      const acquire = sql.withTransaction(
+        sql`INSERT INTO entries VALUES (1)`.pipe(
+          Effect.andThen(Deferred.succeed(entered, undefined)),
+        ),
       );
-      const acquire = reservation
-        ? Effect.scoped(
-            Effect.gen(function* () {
-              const connection = yield* sql.reserve;
-              yield* connection.executeUnprepared("INSERT INTO entries VALUES (1)", [], undefined);
-              yield* Deferred.succeed(entered, undefined);
-            }),
-          )
-        : sql.withTransaction(body);
       const waiter = yield* Effect.forkChild(masked ? Effect.uninterruptible(acquire) : acquire, {
         startImmediately: true,
       });
@@ -670,6 +667,130 @@ it.effect.each([
         masked ? [[1], [2]] : [[2]],
       );
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+// Start before the writer opens so its startup reply shares the fake clock. Workers keep real timers.
+const fakeCheckpointNotifications = Effect.acquireRelease(
+  Effect.sync(() => vi.useFakeTimers({ toFake: ["setTimeout"] })),
+  () => Effect.sync(() => vi.useRealTimers()),
+);
+
+it.effect("notifies the checkpoint worker once per 50 ms window, including the trailing one", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* fakeCheckpointNotifications;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      using notifications = vi.spyOn(checkpointWorkers.at(-1)!, "postMessage");
+      for (let write = 0; write < 20; write++) {
+        yield* sql`UPDATE counters SET value = ${write} WHERE id = 1`;
+      }
+      // The first reply opened one window, and the other replies share its timer.
+      assert.equal(notifications.mock.calls.length, 0);
+      vi.advanceTimersByTime(49);
+      assert.equal(notifications.mock.calls.length, 0);
+      // A reply at 49 ms must not push the deadline out: a debounced timer would fire at 99 ms.
+      yield* sql`UPDATE counters SET value = 20 WHERE id = 1`;
+      vi.advanceTimersByTime(1);
+      assert.equal(notifications.mock.calls.length, 1);
+      yield* sql`UPDATE counters SET value = 21 WHERE id = 1`;
+      vi.advanceTimersByTime(50);
+      assert.equal(notifications.mock.calls.length, 2);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("drains a small WAL after a reader releases frame zero without another write", () =>
+  Effect.gen(function* () {
+    const { filename, other } = yield* makeTempDatabase;
+    other.exec("PRAGMA wal_checkpoint(TRUNCATE); BEGIN; SELECT * FROM counters");
+    yield* fakeCheckpointNotifications;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const worker = checkpointWorkers.at(-1)!;
+      const pinned = yield* Queue.unbounded<number>();
+      const drained = yield* Queue.unbounded<number>();
+      const onMessage = (message: { type: string; log: number; checkpointed: number }) => {
+        if (message.type !== "checked" || message.log <= 0) return;
+        Queue.offerUnsafe(message.checkpointed === 0 ? pinned : drained, message.checkpointed);
+      };
+      worker.on("message", onMessage);
+      try {
+        yield* sql`UPDATE counters SET value = 1`;
+        // Release one writer notification. Only the worker's timer can produce the next reply.
+        vi.advanceTimersByTime(50);
+        yield* Queue.take(pinned);
+        yield* Queue.take(pinned);
+        other.exec("COMMIT");
+        assert.equal(yield* Queue.take(drained), 1);
+      } finally {
+        worker.off("message", onMessage);
+      }
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("checkpoints at the frame threshold without spinning after a pinned attempt", () =>
+  Effect.gen(function* () {
+    const { filename, other } = yield* makeTempDatabase;
+    other.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    yield* fakeCheckpointNotifications;
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        checkpointWorkerOverrides.frames = 4;
+        checkpointWorkerOverrides.maxAgeMs = 60_000;
+      }),
+      () =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const worker = checkpointWorkers.at(-1)!;
+          const checked = yield* Queue.unbounded<{
+            readonly log: number;
+            readonly checkpointed: number;
+          }>();
+          const onMessage = (message: { type: string; log: number; checkpointed: number }) => {
+            if (message.type !== "checked") return;
+            Queue.offerUnsafe(checked, { log: message.log, checkpointed: message.checkpointed });
+          };
+          worker.on("message", onMessage);
+          try {
+            for (const value of [1, 2, 3]) {
+              yield* sql`UPDATE counters SET value = ${value}`;
+              vi.advanceTimersByTime(50);
+              assert.deepEqual(yield* Queue.take(checked), { log: value, checkpointed: 0 });
+            }
+            yield* sql`UPDATE counters SET value = 4`;
+            vi.advanceTimersByTime(50);
+            assert.deepEqual(yield* Queue.take(checked), { log: 4, checkpointed: 4 });
+
+            other.exec("BEGIN; SELECT * FROM counters");
+            for (const value of [5, 6, 7, 8]) {
+              yield* sql`UPDATE counters SET value = ${value}`;
+            }
+            vi.advanceTimersByTime(50);
+            assert.deepEqual(yield* Queue.take(checked), { log: 4, checkpointed: 0 });
+
+            other.exec("COMMIT");
+            for (const value of [9, 10, 11]) {
+              yield* sql`UPDATE counters SET value = ${value}`;
+            }
+            vi.advanceTimersByTime(50);
+            assert.deepEqual(yield* Queue.take(checked), { log: 7, checkpointed: 0 });
+
+            yield* sql`UPDATE counters SET value = 12`;
+            vi.advanceTimersByTime(50);
+            assert.deepEqual(yield* Queue.take(checked), { log: 8, checkpointed: 8 });
+          } finally {
+            worker.off("message", onMessage);
+          }
+        }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true }))),
+      () =>
+        Effect.sync(() => {
+          checkpointWorkerOverrides.frames = undefined;
+          checkpointWorkerOverrides.maxAgeMs = undefined;
+        }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("keeps writes moving while an outside reader pins the WAL, then trims the WAL", () =>
@@ -727,6 +848,90 @@ it.effect("keeps writes moving while an outside reader pins the WAL, then trims 
       yield* sql`DELETE FROM blobs WHERE rowid = 2`;
       assert.isAtMost(yield* walSize, limit);
       assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[23]]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("counts UTF-8 bytes when deciding whether to cache statements with large bindings", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE utf8_payloads(body TEXT, raw BLOB)`;
+      const worker = startedWorkers.filter((entry) => !checkpointWorkers.includes(entry)).at(-1)!;
+      using messages = vi.spyOn(worker, "postMessage");
+      const lastCached = () =>
+        (messages.mock.calls.at(-1)?.[0] as { readonly cached?: boolean } | undefined)?.cached;
+
+      // 30K ASCII chars = 30,000 UTF-8 bytes <= 64 KiB -> cached.
+      yield* sql`INSERT INTO utf8_payloads(body) VALUES (${"a".repeat(30_000)})`;
+      assert.isTrue(lastCached());
+
+      // 21,845 CJK chars = 65,535 UTF-8 bytes <= 64 KiB -> cached.
+      yield* sql`INSERT INTO utf8_payloads(body) VALUES (${"中".repeat(21_845)})`;
+      assert.isTrue(lastCached());
+
+      // 21,846 CJK chars = 65,538 UTF-8 bytes > 64 KiB (even though length < 64 KiB) -> uncached.
+      yield* sql`INSERT INTO utf8_payloads(body) VALUES (${"中".repeat(21_846)})`;
+      assert.isFalse(lastCached());
+
+      // Combined blob (40 KiB) + 10K CJK chars (30,000 UTF-8 bytes) > 64 KiB -> uncached.
+      yield* sql`INSERT INTO utf8_payloads(body, raw) VALUES (${"中".repeat(10_000)}, ${new Uint8Array(40 * 1024)})`;
+      assert.isFalse(lastCached());
+
+      // Named parameter object with 25K CJK chars (75,000 UTF-8 bytes) > 64 KiB -> uncached.
+      yield* sql.unsafe("INSERT INTO utf8_payloads(body) VALUES ($body)", [
+        { $body: "中".repeat(25_000) },
+      ]);
+      assert.isFalse(lastCached());
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("executes sql.batch in one worker round trip and recovers from batch errors", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE batch_items(id INTEGER PRIMARY KEY, label TEXT UNIQUE)`;
+      const worker = startedWorkers.filter((entry) => !checkpointWorkers.includes(entry)).at(-1)!;
+      using messages = vi.spyOn(worker, "postMessage");
+
+      const [first, second, updated, selected] = yield* sql.batch([
+        sql<{
+          readonly id: number;
+        }>`INSERT INTO batch_items(id, label) VALUES (1, 'a') RETURNING id`,
+        sql<{
+          readonly id: number;
+        }>`INSERT INTO batch_items(id, label) VALUES (2, 'b') RETURNING id`,
+        sql`UPDATE batch_items SET label = 'b2' WHERE id = 2`,
+        sql<{ readonly id: number; readonly label: string }>`
+          SELECT id, label FROM batch_items ORDER BY id ASC
+        `,
+      ]);
+      assert.equal(messages.mock.calls.length, 1);
+      assert.deepEqual(first, [{ id: 1 }]);
+      assert.deepEqual(second, [{ id: 2 }]);
+      assert.deepEqual(updated, []);
+      assert.deepEqual(selected, [
+        { id: 1, label: "a" },
+        { id: 2, label: "b2" },
+      ]);
+
+      // A constraint failure inside a batch leaves the statement cache and connection usable.
+      const error = yield* sql
+        .batch([
+          sql`INSERT INTO batch_items(id, label) VALUES (3, 'c')`,
+          sql`INSERT INTO batch_items(id, label) VALUES (4, 'a')`,
+        ])
+        .pipe(Effect.flip);
+      assert.equal(error.reason._tag, "UniqueViolation");
+      assert.deepEqual(
+        yield* sql<{
+          readonly id: number;
+        }>`INSERT INTO batch_items(id, label) VALUES (5, 'd') RETURNING id`,
+        [{ id: 5 }],
+      );
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

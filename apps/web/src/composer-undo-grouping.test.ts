@@ -31,7 +31,6 @@ function composer(text = "") {
   dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
   const api = {
     text: () => state.doc.textContent,
-    wait: (ms: number) => ((clock += ms), api),
     type: (s: string, gap = 80) => {
       for (const ch of s) {
         clock += gap;
@@ -57,18 +56,6 @@ function composer(text = "") {
       clock += 80;
       const at = state.selection.from;
       dispatch(markAsClipboardEdit(state.tr.delete(at - n, at), "cut"));
-      return api;
-    },
-    rewrite: (next: string) => {
-      clock += 80;
-      dispatch(
-        state.tr.replaceWith(
-          0,
-          state.doc.content.size,
-          schema.node("paragraph", null, [schema.text(next)]),
-        ),
-      );
-      dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
       return api;
     },
     compose: (s: string) => {

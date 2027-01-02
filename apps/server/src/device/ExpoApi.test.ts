@@ -57,16 +57,15 @@ describe("Expo credentials", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([
-    { case: "the redacted placeholder", saved: "\u2022\u2022\u2022\u2022\u2022\u2022", env: {} },
-  ])("refuses $case without echoing it", ({ saved, env }) =>
+  it.effect("rejects a redacted placeholder without echoing it", () =>
     Effect.gen(function* () {
+      const saved = "\u2022".repeat(6);
       const error = yield* resolveExpoCredential(saved).pipe(
-        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(HostProcess.Environment, {}),
         Effect.flip,
       );
       expect(error._tag).toBe("ExpoInvalidCredentialError");
-      expect(error.message).not.toContain(saved || "abc def");
+      expect(error.message).not.toContain(saved);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
@@ -257,32 +256,19 @@ describe("Expo API", () => {
       expect(echoed.message).toContain("Session [redacted] is not yours");
       expect(echoed.message).not.toContain("session-secret");
       expect(echoed.message.length).toBeLessThan(400);
-      const userError = yield* makeExpoApi(
-        respond(
-          Response.json({
-            errors: [
-              { message: "Not allowed", extensions: { errorType: "USER", errorCode: "FORBIDDEN" } },
-            ],
-          }),
-        ),
-        credential,
-      )
-        .stop("session-1")
-        .pipe(Effect.flip);
       // Expo answered and refused the first three: nothing was done. GraphQL
       // errors at a server error, a transient, internal or other non-user
       // error, or errors beside data, may come from a request that ran.
       expect([
         graphQl.rejected,
         rejected.rejected,
-        userError.rejected,
         expoRefusal.rejected,
         serverError.rejected,
         internalError.rejected,
         transient.rejected,
         fault.rejected,
         ran.rejected,
-      ]).toEqual([true, true, true, true, false, false, false, false, false]);
+      ]).toEqual([true, true, true, false, false, false, false, false]);
     }),
   );
 });

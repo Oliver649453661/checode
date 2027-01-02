@@ -3,7 +3,10 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { ProviderDriverKind } from "@cheche/contracts";
-import { findOffPathProviderExecutable } from "@cheche/shared/DataHome";
+import {
+  findOffPathProviderExecutable,
+  resolveManagedProviderExecutable,
+} from "@cheche/shared/DataHome";
 import * as HostProcess from "@cheche/shared/HostProcess";
 import { parseCmdShimJsEntry } from "@cheche/shared/SpawnCli";
 import { SpawnExecutableResolution } from "@cheche/shared/shell";
@@ -40,6 +43,11 @@ const PACKAGE_ENTRY_CANDIDATES = [
 const PNPM_LAUNCHER_TARGET = /^@"%~dp0\\([^"%\r\n]+)"[ \t]+%\*[ \t]*\r?$/m;
 const CLAUDE_PACKAGE_EXECUTABLE_SUFFIX =
   "\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe";
+/**
+ * npm's cmd-shim for a package bin run by node ends `"%_prog%"  "%dp0%\\node_modules\\<pkg>\\<bin>.js" %*`.
+ * Third-party wrappers around Claude Code install this way; the SDK runs such script entries through node.
+ */
+const NPM_NODE_LAUNCHER_TARGET = /"%_prog%"[ \t]+"%dp0%\\([^"%\r\n]+\.(?:m|c)?js)"[ \t]+%\*/;
 
 function readLauncherTarget(shimPath: string): string | undefined {
   let contents: string;
@@ -48,12 +56,16 @@ function readLauncherTarget(shimPath: string): string | undefined {
   } catch {
     return undefined;
   }
-  const target = PNPM_LAUNCHER_TARGET.exec(contents)?.[1];
-  if (target === undefined) return undefined;
-  const executable = NodePath.win32.join(NodePath.win32.dirname(shimPath), target);
-  return executable.toLowerCase().endsWith(CLAUDE_PACKAGE_EXECUTABLE_SUFFIX)
-    ? executable
-    : undefined;
+  const shimDirectory = NodePath.win32.dirname(shimPath);
+  const pnpmTarget = PNPM_LAUNCHER_TARGET.exec(contents)?.[1];
+  if (pnpmTarget !== undefined) {
+    const executable = NodePath.win32.join(shimDirectory, pnpmTarget);
+    return executable.toLowerCase().endsWith(CLAUDE_PACKAGE_EXECUTABLE_SUFFIX)
+      ? executable
+      : undefined;
+  }
+  const scriptTarget = NPM_NODE_LAUNCHER_TARGET.exec(contents)?.[1];
+  return scriptTarget === undefined ? undefined : NodePath.win32.join(shimDirectory, scriptTarget);
 }
 
 export type ExecutableFileCheck = (filePath: string) => boolean;
@@ -89,10 +101,10 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
 
     // Priority 1 (when default): CheCode's in-app managed Claude runtime under `<baseDir>/providers`.
     if (isDefaultClaude && (baseDir !== undefined || isFile === isExistingFile)) {
-      const managed = resolveManagedRecipeExecutable(
-        ProviderDriverKind.make("claudeAgent"),
-        baseDir,
-      );
+      const managed =
+        baseDir !== undefined
+          ? resolveManagedProviderExecutable(baseDir, "claude")
+          : resolveManagedRecipeExecutable(ProviderDriverKind.make("claudeAgent"), baseDir);
       if (managed && isFile(managed)) {
         return managed;
       }
@@ -108,23 +120,26 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
       onPath ??
       (isDefaultClaude ? findOffPathProviderExecutable("claude", local, isFile) : undefined) ??
       binaryPath;
-    if (platform !== "win32" || !isWindowsClaudeLauncherShimPath(resolved)) return resolved;
+    const extension = NodePath.win32.extname(resolved).toLowerCase();
+    if (platform !== "win32" || !WINDOWS_SHIM_EXTENSIONS.has(extension)) return resolved;
 
-    const shimDirectory = NodePath.win32.dirname(resolved);
-    for (const entrySegments of PACKAGE_ENTRY_CANDIDATES) {
-      const candidate = NodePath.win32.join(shimDirectory, ...entrySegments);
-      if (isFile(candidate)) {
-        return candidate;
-      }
-    }
     const launcherTarget = readLauncherTarget(resolved);
     if (launcherTarget !== undefined && isFile(launcherTarget)) {
       return launcherTarget;
     }
-
     const parsedShimJs = parseCmdShimJsEntry(resolved);
     if (parsedShimJs && isFile(parsedShimJs)) {
       return parsedShimJs;
+    }
+    // Global npm keeps every package in one directory, so only a claude launcher may fall back to stock entries.
+    if (NodePath.win32.basename(resolved).toLowerCase() === `claude${extension}`) {
+      const shimDirectory = NodePath.win32.dirname(resolved);
+      for (const entrySegments of PACKAGE_ENTRY_CANDIDATES) {
+        const candidate = NodePath.win32.join(shimDirectory, ...entrySegments);
+        if (isFile(candidate)) {
+          return candidate;
+        }
+      }
     }
     if (isDefaultClaude) {
       const native = findOffPathProviderExecutable(
@@ -142,11 +157,13 @@ export const resolveClaudeSdkExecutablePath = Effect.fn("resolveClaudeSdkExecuta
   },
 );
 
-/**
- * Returns an effect reading the real path of the installed Claude binary.
- * Updates repoint the installed link/record to a new version file, so comparing this
- * detects when a live CLI process was started from an older version.
- */
+// Windows installers replace the executable in place instead of repointing a symlink.
+async function programIdentity(file: string): Promise<string> {
+  const program = await NodeFS.promises.realpath(file);
+  const { ino, size, mtimeMs } = await NodeFS.promises.stat(program);
+  return [program, ino, size, mtimeMs].join("\0");
+}
+
 export const claudeProgramReader = Effect.fn("claudeProgramReader")(function* (
   binaryPath: string,
   environment: NodeJS.ProcessEnv,
@@ -164,7 +181,7 @@ export const claudeProgramReader = Effect.fn("claudeProgramReader")(function* (
           baseDir,
         );
         if (managed && isExistingFile(managed)) {
-          return await NodeFS.promises.realpath(managed);
+          return await programIdentity(managed);
         }
       }
       const resolved =
@@ -172,7 +189,7 @@ export const claudeProgramReader = Effect.fn("claudeProgramReader")(function* (
         (isDefaultClaude
           ? findOffPathProviderExecutable("claude", { env: environment, platform })
           : undefined);
-      return resolved === undefined ? undefined : await NodeFS.promises.realpath(resolved);
+      return resolved === undefined ? undefined : await programIdentity(resolved);
     } catch {
       return undefined;
     }

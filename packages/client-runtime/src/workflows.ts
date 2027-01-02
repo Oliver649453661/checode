@@ -19,7 +19,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { markdownLinkDestinationScanner } from "@cheche/shared/markdownLinks";
 import { formatDuration } from "@cheche/shared/orchestrationTimingCopy";
-import { parseUrl } from "@cheche/shared/url";
+import { isWebUrl, parseUrl } from "@cheche/shared/url";
 
 export interface WorkflowQuestionChoice {
   readonly value: string;
@@ -49,11 +49,6 @@ function field(value: unknown, key: string): unknown {
 
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.trim() !== "" ? value : null;
-
-const isWebUrl = (url: string) => {
-  const protocol = parseUrl(url)?.protocol;
-  return protocol === "https:" || protocol === "http:";
-};
 
 /**
  * What a question shows. `request` is whatever the workflow handed `ask`, so a part that is

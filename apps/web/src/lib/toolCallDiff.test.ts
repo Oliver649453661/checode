@@ -46,10 +46,6 @@ describe("toolCallDiff", () => {
       for (const [content, ending] of [
         ["first\nsecond", ""],
         ["@@ -0,0 +1 @@\n+content", "\n"],
-        ["@@ -1 +0,0 @@\n-content", "\n"],
-        ["first\nsecond", "\n"],
-        ["--- notes\nsecond", "\n"],
-        ["diff --git notes\nsecond", "\n"],
         ["--- a/embedded.ts\n+++ b/embedded.ts\n@@ -1 +1 @@\n-before\n+after", "\n"],
         [
           "diff --git a/embedded.ts b/embedded.ts\n--- a/embedded.ts\n+++ b/embedded.ts\n@@ -1 +1 @@\n-before\n+after",

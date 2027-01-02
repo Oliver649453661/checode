@@ -11,7 +11,7 @@ const MAX_RECENT_THREAD_SHORTCUTS = 3;
 const NEW_TASK_SHORTCUT_ID = "new-task";
 const NEW_TASK_SHORTCUT_HREF = "/new";
 
-const SHORTCUT_ICON = "shortcut_icon";
+const SHORTCUT_ICON = "ic_launcher";
 
 const THREAD_SHORTCUT_HREF_PATTERN = /^\/threads\/[^/?#]+\/[^/?#]+$/;
 

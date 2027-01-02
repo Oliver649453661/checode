@@ -1,3 +1,4 @@
+import { IssueBlockedBadge } from "./IssueBadges";
 import type { IssueListEntry } from "@cheche/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { ExternalLinkIcon } from "lucide-react";
@@ -52,6 +53,7 @@ export function IssueDetailGhost({ seed }: { seed?: IssueListEntry | null }) {
           {/* Leaves room for the edit button, so the title wraps the same once loaded. */}
           <h2 className="pr-7 text-base font-semibold leading-snug">{seed.title}</h2>
           <PullRequestMetaLine className="text-xs text-muted-foreground">
+            <IssueBlockedBadge issue={seed} />
             <PullRequestActorLabel actor={seed.author} />
             <span>
               <T>

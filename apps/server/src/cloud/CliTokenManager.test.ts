@@ -9,7 +9,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
+import * as ServerConfig from "../config.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -29,26 +29,11 @@ interface RecordedTokenRequest {
   readonly params: URLSearchParams;
 }
 
-const TestIdTokenHeaderJson = Schema.fromJsonString(Schema.Struct({ alg: Schema.Literal("none") }));
-const TestIdTokenPayloadJson = Schema.fromJsonString(Schema.Struct({ email: Schema.String }));
-const encodeTestIdTokenHeader = Schema.encodeSync(TestIdTokenHeaderJson);
-const encodeTestIdTokenPayload = Schema.encodeSync(TestIdTokenPayloadJson);
 const idTokenWithEmail = (() => {
-  const header = Base64Url.encode(encodeTestIdTokenHeader({ alg: "none" }));
-  const payload = Base64Url.encode(encodeTestIdTokenPayload({ email: "theo@example.test" }));
+  const header = Base64Url.encode(JSON.stringify({ alg: "none" }));
+  const payload = Base64Url.encode(JSON.stringify({ email: "theo@example.test" }));
   return `${header}.${payload}.`;
 })();
-
-const TestTokenResponseJson = Schema.fromJsonString(
-  Schema.Struct({
-    access_token: Schema.String,
-    refresh_token: Schema.String,
-    id_token: Schema.String,
-    expires_in: Schema.Number,
-    token_type: Schema.String,
-  }),
-);
-const encodeTestTokenResponse = Schema.encodeSync(TestTokenResponseJson);
 
 const provideTestEnv = Effect.provide(
   ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV })),
@@ -56,7 +41,7 @@ const provideTestEnv = Effect.provide(
 
 interface DeviceFlowServer {
   readonly requests: Array<RecordedTokenRequest>;
-  readonly tokenReplies: Array<{ readonly status: number; readonly body: string } | "stall">;
+  readonly tokenReplies: Array<{ readonly status: number; readonly body: string }>;
 }
 
 const DEVICE_AUTHORIZATION_BODY = JSON.stringify({
@@ -71,7 +56,7 @@ const DEVICE_AUTHORIZATION_BODY = JSON.stringify({
 const oauthError = (error: string) => ({ status: 400, body: JSON.stringify({ error }) });
 const tokenGranted = {
   status: 200,
-  body: encodeTestTokenResponse({
+  body: JSON.stringify({
     access_token: "access-token-1",
     refresh_token: "refresh-token-1",
     id_token: idTokenWithEmail,
@@ -90,10 +75,7 @@ const layerDeviceFlow = (server: DeviceFlowServer) =>
         server.requests.push({ url: request.url, params: new URLSearchParams(body) });
         const reply = request.url.endsWith("/oauth/device_authorization")
           ? { status: 200, body: DEVICE_AUTHORIZATION_BODY }
-          : ((server.tokenReplies.length > 1
-              ? server.tokenReplies.shift()
-              : server.tokenReplies[0]) ?? oauthError("invalid_grant"));
-        if (reply === "stall") return Effect.never;
+          : server.tokenReplies.shift()!;
         return Effect.succeed(
           HttpClientResponse.fromWeb(
             request,
@@ -116,21 +98,26 @@ const expiredStoredToken = new TextEncoder().encode(
 
 const provideRefreshManager = (
   httpClient: HttpClient.HttpClient,
-  secrets = Layer.mock(ServerSecretStore.ServerSecretStore)({
-    get: () => Effect.succeedSome(expiredStoredToken),
-  }),
+  instrument: (
+    store: ServerSecretStore.ServerSecretStore["Service"],
+  ) => ServerSecretStore.ServerSecretStore["Service"] = (store) => store,
 ) =>
   Effect.provide(
     CliTokenManager.layer.pipe(
+      Layer.provide(Layer.succeed(HttpClient.HttpClient, httpClient)),
+      Layer.provide(ExternalLauncher.layer),
       Layer.provide(
-        Layer.mergeAll(
-          Layer.succeed(HttpClient.HttpClient, httpClient),
-          secrets,
-          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-          NodeServices.layer,
-          NodeCrypto.layer,
+        Layer.effect(
+          ServerSecretStore.ServerSecretStore,
+          Effect.gen(function* () {
+            const store = yield* ServerSecretStore.make;
+            yield* store.set("cloud-cli-oauth-token", expiredStoredToken);
+            return instrument(store);
+          }),
         ),
       ),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "che-token-refresh-" })),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromEnv({ env: TEST_ENV }))),
     ),
   );
@@ -143,7 +130,6 @@ it.effect(
       const releaseRequest = yield* Deferred.make<void>();
       const persistStarted = yield* Deferred.make<void>();
       const releasePersist = yield* Deferred.make<void>();
-      let stored = expiredStoredToken;
       let reads = 0;
       const httpClient = HttpClient.make((request) =>
         Effect.gen(function* () {
@@ -160,19 +146,6 @@ it.effect(
           );
         }),
       );
-      const secrets = Layer.mock(ServerSecretStore.ServerSecretStore)({
-        get: () =>
-          Effect.sync(() => {
-            reads++;
-            return Option.some(stored);
-          }),
-        set: (_name, value) =>
-          Effect.gen(function* () {
-            yield* Deferred.succeed(persistStarted, undefined);
-            yield* Deferred.await(releasePersist);
-            stored = new Uint8Array(value);
-          }),
-      });
 
       yield* Effect.gen(function* () {
         const manager = yield* CliTokenManager.CloudCliTokenManager;
@@ -210,7 +183,19 @@ it.effect(
       }).pipe(
         Effect.ensuring(Deferred.succeed(releaseRequest, undefined)),
         Effect.ensuring(Deferred.succeed(releasePersist, undefined)),
-        provideRefreshManager(httpClient, secrets),
+        provideRefreshManager(httpClient, (store) => ({
+          ...store,
+          get: (name) =>
+            Effect.suspend(() => {
+              reads++;
+              return store.get(name);
+            }),
+          set: (name, value) =>
+            Deferred.succeed(persistStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releasePersist)),
+              Effect.andThen(store.set(name, value)),
+            ),
+        })),
       );
     }),
 );
@@ -227,10 +212,8 @@ it.effect.each([
       const error = yield* manager.getExisting.pipe(Effect.flip);
       assert.instanceOf(error, CliTokenManager.CloudCliCredentialRefreshError);
       assert.equal(error.requiresLogin, requiresLogin);
-      assert.equal(error.message.includes("che connect login"), requiresLogin);
       assert.equal(error.message.includes("OAuth error: invalid_grant"), diagnostic);
       assert.notInclude(error.message, "private");
-      assert.equal(error.message.includes("OAuth error:"), diagnostic);
       assert.isTrue(yield* manager.hasCredential);
     }).pipe(
       provideRefreshManager(

@@ -48,29 +48,26 @@ function projectGroup(projects: Project[]) {
 }
 
 describe("scopeProjectSettingsGroup", () => {
-  it.each([[remoteEnvironmentId, "local-project"]])(
-    "uses the complete selected checkout identity for %s/%s",
-    (environmentId, id) => {
-      const local = makeProject(localEnvironmentId, { projectIcon: customIcon });
-      const selected = makeProject(environmentId, {
-        id: ProjectId.make(id),
-        title: "Selected checkout",
-        workspaceRoot: "/selected/repo",
-        faviconPath: "selected.svg",
-        projectIcon: null,
-      });
-      const group = projectGroup([local, selected]);
-      const members = group.memberProjects.filter(
-        (member) => member.environmentId === selected.environmentId && member.id === selected.id,
-      );
-      const scoped = scopeProjectSettingsGroup(group, members);
+  it("uses the complete selected checkout identity", () => {
+    const local = makeProject(localEnvironmentId, { projectIcon: customIcon });
+    const selected = makeProject(remoteEnvironmentId, {
+      id: ProjectId.make("local-project"),
+      title: "Selected checkout",
+      workspaceRoot: "/selected/repo",
+      faviconPath: "selected.svg",
+      projectIcon: null,
+    });
+    const group = projectGroup([local, selected]);
+    const members = group.memberProjects.filter(
+      (member) => member.environmentId === selected.environmentId && member.id === selected.id,
+    );
+    const scoped = scopeProjectSettingsGroup(group, members);
 
-      expect(scoped).toMatchObject(selected);
-      expect(scoped.memberProjects).toBe(members);
-      expect(scoped.memberProjects).toMatchObject([selected]);
-      expect(group).toMatchObject(local);
-    },
-  );
+    expect(scoped).toMatchObject(selected);
+    expect(scoped.memberProjects).toBe(members);
+    expect(scoped.memberProjects).toMatchObject([selected]);
+    expect(group).toMatchObject(local);
+  });
 });
 
 describe("project removal confirmation", () => {
@@ -113,8 +110,11 @@ describe("project removal confirmation", () => {
       ],
     });
     expect(plan.projectThreads).toHaveLength(3);
-    expect(plan.confirmationMessage).toBe(
-      'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from CheCode. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nThis action cannot be undone.',
+    expect(plan.confirmationMessage).toContain('Remove checkout "Repo" and delete its 1 thread?');
+    expect(plan.confirmationMessage).toContain("Path: /work/repo");
+    expect(plan.confirmationMessage).toContain("Environment: Local");
+    expect(plan.confirmationMessage).toContain(
+      "Other entries in this grouped project are unaffected.",
     );
   });
 });

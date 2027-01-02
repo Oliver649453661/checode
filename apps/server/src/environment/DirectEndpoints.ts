@@ -23,8 +23,11 @@ import { formatHostForUrl, isTailnetHost, isWildcardHost } from "@cheche/shared/
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 import {
+  isBenchmarkingAddress,
   isLoopbackHost,
+  isOverlayVpnInterface,
   isPrivateNetworkAddress,
+  isTailscaleInterface,
   isVirtualInterface,
   WINDOWS_HOST_ADAPTER_MAC,
 } from "../startupAccess.ts";
@@ -45,15 +48,10 @@ export class DirectEndpoints extends Context.Service<
 // Credentials travel over HTTP; public IPs leak them and hostnames can resolve differently per client.
 // Wildcard binds stay IPv4: the private-network listener check accepts only IPv4 peers.
 const isAdvertisableAddress = (address: string): boolean =>
-  NodeNet.isIPv4(address) && !address.startsWith("127.") && isPrivateNetworkAddress(address);
-
-// macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
-const isTailscaleInterface = (
-  name: string,
-  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
-): boolean =>
-  /^tailscale/i.test(name) ||
-  entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address));
+  NodeNet.isIPv4(address) &&
+  !address.startsWith("127.") &&
+  !isBenchmarkingAddress(address) &&
+  isPrivateNetworkAddress(address);
 
 export function resolveBoundEndpoints(input: {
   readonly platform: NodeJS.Platform;
@@ -68,6 +66,11 @@ export function resolveBoundEndpoints(input: {
   const tailscaleAddresses = new Set(
     Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
       isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
+    ),
+  );
+  const overlayVpnAddresses = new Set(
+    Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
+      isOverlayVpnInterface(name, entries) ? entries.map((entry) => entry.address) : [],
     ),
   );
   const addresses = isWildcardHost(input.host)
@@ -90,7 +93,7 @@ export function resolveBoundEndpoints(input: {
           isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
       );
   return [...new Set(addresses)]
-    .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))
+    .filter((address) => !input.onCloudVm || overlayVpnAddresses.has(address))
     .map((address) => ({
       kind: tailscaleAddresses.has(address) ? "tailnet" : "lan",
       httpBaseUrl: `http://${formatHostForUrl(address)}:${input.port}/`,

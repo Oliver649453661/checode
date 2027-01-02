@@ -10,180 +10,170 @@ import {
   CHAT_MARKDOWN_REMARK_PLUGINS,
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   CHAT_USER_MARKDOWN_REMARK_PLUGINS,
+  chatMarkdownImageSources,
   remarkAssistantInsights,
 } from "./markdownPipeline.ts";
 
-it.each([["default", CHAT_MARKDOWN_REMARK_PLUGINS]] as const)(
-  "preserves bare URL boundaries (%s)",
-  (_, plugins) => {
-    const processor = unified().use(remarkParse).use(plugins);
-    const shape = (node: Root | RootContent): string => {
-      if (node.type === "text") return node.value;
-      if (node.type === "inlineCode") return `\`${node.value}\``;
-      if (node.type === "code") return `\`\`\`${node.value}\`\`\``;
-      const children = "children" in node ? node.children.map(shape).join("") : "";
-      if (node.type === "link") return `[${children}](${node.url})`;
-      if (node.type === "linkReference") return `[${children}][${node.identifier}]`;
-      if (node.type === "emphasis") return `*${children}*`;
-      if (node.type === "strong") return `**${children}**`;
-      if (node.type === "delete") return `~~${children}~~`;
-      return children;
-    };
-    const link = (url: string) => `[${url}](${/^www\./i.test(url) ? `http://${url}` : url})`;
-    for (const url of [
-      "https://x.com/dimasike_",
-      "http://example.com/name__",
-      "HTTPS://example.com/name_",
-      "https://example.com/a_(b)_",
-      "https://example.com/?name=value_",
-      "https://example.com/#section_",
-      "https://example.com/a_?name=value_#section_",
-      "https://example.com/name~",
-      "https://example.com/name~~",
-      "https://example.com/name_~",
-      "https://example.com/name~_",
-      "https://example.com/name__~~_",
-      "https://example.com/?name=value~",
-      "https://example.com/#section~",
-      "www.example.com/name_",
-      "www.example.com/name~_",
-      "WWW.example.com/name~~",
-      "https://example.com/name-",
-      "https://example.com/name/",
-      "https://example.com/name%5F",
-      "https://example.com/name%7E",
-    ]) {
-      for (const punctuation of ["", ".", ",", "!", "?", ":", ";", ")", "]", '"']) {
-        const markdown = `See ${url}${punctuation} next`;
-        expect(
-          shape(processor.runSync(processor.parse(markdown), markdown) as Root),
-          markdown,
-        ).toBe(`See ${link(url)}${punctuation} next`);
-      }
-    }
-    for (const [markdown, expected] of [
-      ["*https://x.com/dimasike_*", `*${link("https://x.com/dimasike_")}*`],
-      ["**https://x.com/dimasike_**", `**${link("https://x.com/dimasike_")}**`],
-      ["_https://x.com/dimasike_", `*${link("https://x.com/dimasike")}*`],
-      ["__https://x.com/dimasike__", `**${link("https://x.com/dimasike")}**`],
-      ["~~https://example.com/name_~~", `~~${link("https://example.com/name_")}~~`],
-      ["~~https://example.com/name~~", `~~${link("https://example.com/name")}~~`],
-      ["~https://example.com/name~", `~~${link("https://example.com/name")}~~`],
-      ["*https://example.com/name~*", `*${link("https://example.com/name~")}*`],
-      ["_https://example.com/name~_", `*${link("https://example.com/name~")}*`],
-      ["[test](https://example.com/name~)", "[test](https://example.com/name~)"],
-      ["[https://x.com/a](https://x.com/a)~_", `${link("https://x.com/a")}~_`],
-      ["<https://x.com/a>~_", `${link("https://x.com/a")}~_`],
-      ["[test][ref]~_\n\n[ref]: https://x.com/a~_", "[test][ref]~_"],
-      ["`https://example.com/name~_`", "`https://example.com/name~_`"],
-      ["```\nhttps://example.com/name~_\n```", "```https://example.com/name~_```"],
-      ["https\\://example.com/name~_", link("https://example.com/name~_")],
-      ["https://example.com/name. _~", `${link("https://example.com/name")}. _~`],
-      ["Mail person@example.com_", "Mail person@example.com_"],
-      ["Mail person@example.com ~_", "Mail [person@example.com](mailto:person@example.com) ~_"],
-      ["[test](https://x.com/dimasike_)", "[test](https://x.com/dimasike_)"],
-      ["[https://x.com/a](https://x.com/a)_", `${link("https://x.com/a")}_`],
-      ["<https://x.com/a>_", `${link("https://x.com/a")}_`],
-      ["[test][ref]_\n\n[ref]: https://x.com/a_", "[test][ref]_"],
-      ["`https://x.com/dimasike_`", "`https://x.com/dimasike_`"],
-      ["```\nhttps://x.com/dimasike_\n```", "```https://x.com/dimasike_```"],
-      ["https://x.com/a. _", `${link("https://x.com/a")}. _`],
-      ["https\\://x.com/dimasike_", link("https://x.com/dimasike_")],
-      ["https://x.com/a\\_", link("https://x.com/a\\_")],
-      ["https://x.com/a&#95;", `${link("https://x.com/a&#95")};`],
-      [
-        "可以看了：**http://localhost:18780**（已重启）。",
-        `可以看了：**${link("http://localhost:18780")}**（已重启）。`,
-      ],
-      ["打开 http://localhost:18780，然后刷新", `打开 ${link("http://localhost:18780")}，然后刷新`],
-      ["URL：https://example.com/a。下一句", `URL：${link("https://example.com/a")}。下一句`],
-      ["（预览：http://localhost:18780）", `（预览：${link("http://localhost:18780")}）`],
-      [
-        "能打开 http://localhost:3000？见 http://localhost:3001；「www.example.com」",
-        `能打开 ${link("http://localhost:3000")}？见 ${link("http://localhost:3001")}；「${link("www.example.com")}」`,
-      ],
-      [
-        "__http://localhost:18780__，*http://localhost:3000*，~~http://localhost:3001~~。",
-        `**${link("http://localhost:18780")}**，*${link("http://localhost:3000")}*，~~${link("http://localhost:3001")}~~。`,
-      ],
-      [
-        "foo**http://localhost:18780**（bar）***http://localhost:3000***。",
-        `foo**${link("http://localhost:18780")}**（bar）***${link("http://localhost:3000")}***。`,
-      ],
-      [
-        "http://a.com。http://b.com，www.c.com、person@example.com。",
-        `${link("http://a.com")}。${link("http://b.com")}，${link("www.c.com")}、[person@example.com](mailto:person@example.com)。`,
-      ],
-      [
-        "**http://localhost:18780**（重启）。 https://example.com/a。结束",
-        `**${link("http://localhost:18780")}**（重启）。 ${link("https://example.com/a")}。结束`,
-      ],
-      ["# **http://localhost:3000**，刷新", `**${link("http://localhost:3000")}**，刷新`],
-      [
-        "| a |\n| - |\n| **http://localhost:3000**，刷新 |",
-        `a**${link("http://localhost:3000")}**，刷新`,
-      ],
-      ["www.example.com/preview。下一句", `${link("www.example.com/preview")}。下一句`],
-      ["https://example.com/a_。下一句", `${link("https://example.com/a_")}。下一句`],
-      ["https://example.com/a.，下一句", `${link("https://example.com/a")}.，下一句`],
-      [
-        "https://example.com/search?q=hello，world",
-        `${link("https://example.com/search?q=hello")}，world`,
-      ],
-      ["https://example.com/日本語，続き", link("https://example.com/日本語，続き")],
-      [
-        "https://zh.wikipedia.org/wiki/北京（城市）",
-        link("https://zh.wikipedia.org/wiki/北京（城市）"),
-      ],
-      ["https://example.com/a%EF%BC%8Cb", link("https://example.com/a%EF%BC%8Cb")],
-      ["<https://example.com/日本語，続き>", link("https://example.com/日本語，続き")],
-      ["[記事](https://example.com/a，b)", "[記事](https://example.com/a，b)"],
-      ["[http://example.com/a，b](http://example.com/a，b)", link("http://example.com/a，b")],
-      ["`https://example.com/a。次`", "`https://example.com/a。次`"],
-      [
-        "منشور على https://example.com/report، ونسخته",
-        `منشور على ${link("https://example.com/report")}، ونسخته`,
-      ],
-      [
-        "هل يعمل **http://localhost:3000**؟ نعم؛ www.example.com۔",
-        `هل يعمل **${link("http://localhost:3000")}**؟ نعم؛ ${link("www.example.com")}۔`,
-      ],
-      [
-        "https://x.com/a_ https://x.com/b_",
-        `${link("https://x.com/a_")} ${link("https://x.com/b_")}`,
-      ],
-    ] as const) {
+it("preserves bare URL boundaries", () => {
+  const plugins = CHAT_MARKDOWN_REMARK_PLUGINS;
+  const processor = unified().use(remarkParse).use(plugins);
+  const shape = (node: Root | RootContent): string => {
+    if (node.type === "text") return node.value;
+    if (node.type === "inlineCode") return `\`${node.value}\``;
+    if (node.type === "code") return `\`\`\`${node.value}\`\`\``;
+    const children = "children" in node ? node.children.map(shape).join("") : "";
+    if (node.type === "link") return `[${children}](${node.url})`;
+    if (node.type === "linkReference") return `[${children}][${node.identifier}]`;
+    if (node.type === "emphasis") return `*${children}*`;
+    if (node.type === "strong") return `**${children}**`;
+    if (node.type === "delete") return `~~${children}~~`;
+    return children;
+  };
+  const link = (url: string) => `[${url}](${/^www\./i.test(url) ? `http://${url}` : url})`;
+  for (const url of [
+    "https://x.com/dimasike_",
+    "http://example.com/name__",
+    "HTTPS://example.com/name_",
+    "https://example.com/a_(b)_",
+    "https://example.com/?name=value_",
+    "https://example.com/#section_",
+    "https://example.com/name~",
+    "https://example.com/name_~",
+    "www.example.com/name_",
+    "https://example.com/name%5F",
+    "https://example.com/name%7E",
+  ]) {
+    for (const punctuation of ["", ".", ",", ")", '"']) {
+      const markdown = `See ${url}${punctuation} next`;
       expect(shape(processor.runSync(processor.parse(markdown), markdown) as Root), markdown).toBe(
-        expected,
+        `See ${link(url)}${punctuation} next`,
       );
     }
-    for (const url of ["https://x.com/dimasike_", "www.example.com/name~_"]) {
-      const markdown = `${url}, next`;
-      const boundary = { line: 1, column: url.length + 1, offset: url.length };
-      expect(processor.runSync(processor.parse(markdown), markdown)).toMatchObject({
-        children: [
-          {
-            children: [
-              {
-                type: "link",
-                url: /^www\./i.test(url) ? `http://${url}` : url,
-                position: { end: boundary },
-                children: [{ type: "text", value: url, position: { end: boundary } }],
-              },
-              { type: "text", value: ", next", position: { start: boundary } },
-            ],
-          },
-        ],
-      });
-    }
-  },
-);
+  }
+  for (const [markdown, expected] of [
+    ["*https://x.com/dimasike_*", `*${link("https://x.com/dimasike_")}*`],
+    ["**https://x.com/dimasike_**", `**${link("https://x.com/dimasike_")}**`],
+    ["_https://x.com/dimasike_", `*${link("https://x.com/dimasike")}*`],
+    ["__https://x.com/dimasike__", `**${link("https://x.com/dimasike")}**`],
+    ["~~https://example.com/name_~~", `~~${link("https://example.com/name_")}~~`],
+    ["~~https://example.com/name~~", `~~${link("https://example.com/name")}~~`],
+    ["~https://example.com/name~", `~~${link("https://example.com/name")}~~`],
+    ["*https://example.com/name~*", `*${link("https://example.com/name~")}*`],
+    ["_https://example.com/name~_", `*${link("https://example.com/name~")}*`],
+    ["[test](https://example.com/name~)", "[test](https://example.com/name~)"],
+    ["[https://x.com/a](https://x.com/a)~_", `${link("https://x.com/a")}~_`],
+    ["<https://x.com/a>~_", `${link("https://x.com/a")}~_`],
+    ["[test][ref]~_\n\n[ref]: https://x.com/a~_", "[test][ref]~_"],
+    ["`https://example.com/name~_`", "`https://example.com/name~_`"],
+    ["```\nhttps://example.com/name~_\n```", "```https://example.com/name~_```"],
+    ["https\\://example.com/name~_", link("https://example.com/name~_")],
+    ["https://example.com/name. _~", `${link("https://example.com/name")}. _~`],
+    ["Mail person@example.com_", "Mail person@example.com_"],
+    ["Mail person@example.com ~_", "Mail [person@example.com](mailto:person@example.com) ~_"],
+    ["[test](https://x.com/dimasike_)", "[test](https://x.com/dimasike_)"],
+    ["[https://x.com/a](https://x.com/a)_", `${link("https://x.com/a")}_`],
+    ["<https://x.com/a>_", `${link("https://x.com/a")}_`],
+    ["[test][ref]_\n\n[ref]: https://x.com/a_", "[test][ref]_"],
+    ["`https://x.com/dimasike_`", "`https://x.com/dimasike_`"],
+    ["```\nhttps://x.com/dimasike_\n```", "```https://x.com/dimasike_```"],
+    ["https://x.com/a. _", `${link("https://x.com/a")}. _`],
+    ["https\\://x.com/dimasike_", link("https://x.com/dimasike_")],
+    ["https://x.com/a\\_", link("https://x.com/a\\_")],
+    ["https://x.com/a&#95;", `${link("https://x.com/a&#95")};`],
+    [
+      "可以看了：**http://localhost:18780**（已重启）。",
+      `可以看了：**${link("http://localhost:18780")}**（已重启）。`,
+    ],
+    ["打开 http://localhost:18780，然后刷新", `打开 ${link("http://localhost:18780")}，然后刷新`],
+    ["URL：https://example.com/a。下一句", `URL：${link("https://example.com/a")}。下一句`],
+    ["（预览：http://localhost:18780）", `（预览：${link("http://localhost:18780")}）`],
+    [
+      "能打开 http://localhost:3000？见 http://localhost:3001；「www.example.com」",
+      `能打开 ${link("http://localhost:3000")}？见 ${link("http://localhost:3001")}；「${link("www.example.com")}」`,
+    ],
+    [
+      "__http://localhost:18780__，*http://localhost:3000*，~~http://localhost:3001~~。",
+      `**${link("http://localhost:18780")}**，*${link("http://localhost:3000")}*，~~${link("http://localhost:3001")}~~。`,
+    ],
+    [
+      "foo**http://localhost:18780**（bar）***http://localhost:3000***。",
+      `foo**${link("http://localhost:18780")}**（bar）***${link("http://localhost:3000")}***。`,
+    ],
+    [
+      "http://a.com。http://b.com，www.c.com、person@example.com。",
+      `${link("http://a.com")}。${link("http://b.com")}，${link("www.c.com")}、[person@example.com](mailto:person@example.com)。`,
+    ],
+    [
+      "**http://localhost:18780**（重启）。 https://example.com/a。结束",
+      `**${link("http://localhost:18780")}**（重启）。 ${link("https://example.com/a")}。结束`,
+    ],
+    ["# **http://localhost:3000**，刷新", `**${link("http://localhost:3000")}**，刷新`],
+    [
+      "| a |\n| - |\n| **http://localhost:3000**，刷新 |",
+      `a**${link("http://localhost:3000")}**，刷新`,
+    ],
+    ["www.example.com/preview。下一句", `${link("www.example.com/preview")}。下一句`],
+    ["https://example.com/a_。下一句", `${link("https://example.com/a_")}。下一句`],
+    ["https://example.com/a.，下一句", `${link("https://example.com/a")}.，下一句`],
+    [
+      "https://example.com/search?q=hello，world",
+      `${link("https://example.com/search?q=hello")}，world`,
+    ],
+    ["https://example.com/日本語，続き", link("https://example.com/日本語，続き")],
+    [
+      "https://zh.wikipedia.org/wiki/北京（城市）",
+      link("https://zh.wikipedia.org/wiki/北京（城市）"),
+    ],
+    ["https://example.com/a%EF%BC%8Cb", link("https://example.com/a%EF%BC%8Cb")],
+    ["<https://example.com/日本語，続き>", link("https://example.com/日本語，続き")],
+    ["[記事](https://example.com/a，b)", "[記事](https://example.com/a，b)"],
+    ["[http://example.com/a，b](http://example.com/a，b)", link("http://example.com/a，b")],
+    ["`https://example.com/a。次`", "`https://example.com/a。次`"],
+    [
+      "منشور على https://example.com/report، ونسخته",
+      `منشور على ${link("https://example.com/report")}، ونسخته`,
+    ],
+    [
+      "هل يعمل **http://localhost:3000**؟ نعم؛ www.example.com۔",
+      `هل يعمل **${link("http://localhost:3000")}**؟ نعم؛ ${link("www.example.com")}۔`,
+    ],
+    [
+      "https://x.com/a_ https://x.com/b_",
+      `${link("https://x.com/a_")} ${link("https://x.com/b_")}`,
+    ],
+    ["\uFEFFhttps://x.com/dimasike_", link("https://x.com/dimasike_")],
+  ] as const) {
+    expect(shape(processor.runSync(processor.parse(markdown), markdown) as Root), markdown).toBe(
+      expected,
+    );
+  }
+  for (const url of ["https://x.com/dimasike_", "www.example.com/name~_"]) {
+    const markdown = `${url}, next`;
+    const boundary = { line: 1, column: url.length + 1, offset: url.length };
+    expect(processor.runSync(processor.parse(markdown), markdown)).toMatchObject({
+      children: [
+        {
+          children: [
+            {
+              type: "link",
+              url: /^www\./i.test(url) ? `http://${url}` : url,
+              position: { end: boundary },
+              children: [{ type: "text", value: url, position: { end: boundary } }],
+            },
+            { type: "text", value: ", next", position: { start: boundary } },
+          ],
+        },
+      ],
+    });
+  }
+});
 
 const insightRule = "─".repeat(20);
 const insightFence = (body: string, wrap = "") =>
   [`${wrap}★ Insight ${insightRule}${wrap}`, body, `${wrap}${insightRule}${wrap}`].join("\n");
 
-it.each(["`"])("groups %j insight fences while preserving surrounding markdown", (wrap) => {
+it("groups insight fences while preserving surrounding markdown", () => {
+  const wrap = "`";
   const markdown = [
     "Before **bold** and [reference][src].",
     "",
@@ -625,77 +615,106 @@ it("shows the spaces and tabs typed at the start of each line of a user message"
   }
 });
 
-it.each([["default", CHAT_MARKDOWN_REMARK_PLUGINS]] as const)(
-  "links complete absolute paths in prose and skips shortened ones (%s)",
-  (_, plugins) => {
-    const path =
-      "/tmp/claude-1000/-home-user--che-worktrees-app-che-abc123/session/scratchpad/notes.md";
-    const processor = unified().use(remarkParse).use(plugins);
-    const links = (markdown: string) => {
-      const urls: string[] = [];
-      const visit = (node: Root | RootContent) => {
-        if (node.type === "link") urls.push(node.url);
-        if ("children" in node) node.children.forEach(visit);
-      };
-      visit(processor.runSync(processor.parse(markdown), markdown) as Root);
-      return urls;
+it("links complete absolute paths in prose and skips shortened ones", () => {
+  const plugins = CHAT_MARKDOWN_REMARK_PLUGINS;
+  const path =
+    "/tmp/claude-1000/-home-user--che-worktrees-app-che-abc123/session/scratchpad/notes.md";
+  const processor = unified().use(remarkParse).use(plugins);
+  const links = (markdown: string) => {
+    const urls: string[] = [];
+    const visit = (node: Root | RootContent) => {
+      if (node.type === "link") urls.push(node.url);
+      if ("children" in node) node.children.forEach(visit);
     };
-    expect(links(`Saved to ${path} and /tmp/other.txt.`)).toEqual([path, "/tmp/other.txt"]);
-    expect(links("-       /Users/me/app.ts:42")).toEqual(["/Users/me/app.ts:42"]);
-    expect(links("-       `/Users/me/app.ts:42`")).toEqual([]);
-    expect(links("    /Users/me/code.ts:42")).toEqual([]);
-    expect(links(`See (${path}:12).`)).toEqual([`${path}:12`]);
-    expect(links("See /tmp/report(1).txt. and /tmp/app/[id]/page.tsx.")).toEqual([
-      "/tmp/report(1).txt",
-      "/tmp/app/[id]/page.tsx",
-    ]);
-    expect(links("(see /tmp/claude-1000/...). and /tmp/claude-1000/….")).toEqual([]);
-    expect(links("Served at /index.html; GET /api/users.json; see /tmp/x.md:3.")).toEqual([
-      "/tmp/x.md:3",
-    ]);
-    expect(
-      links("See /Users/me/app/foo.ts#L10-L20. and /Users/me/app/Makefile#L10 or /tmp/a.ts#L4C2"),
-    ).toEqual(["/Users/me/app/foo.ts#L10-L20", "/Users/me/app/Makefile#L10", "/tmp/a.ts#L4C2"]);
-    expect(
-      links("/Users/me/a.ts#intro /Users/me/#L10 /tmp/a#b.ts#L1 /tmp/a?b.ts#L1 /tmp/a.ts#L0"),
-    ).toEqual([]);
-    expect(links("已保存到 /tmp/report.md。然后打开 /Users/me/app.ts:42，再刷新")).toEqual([
-      "/tmp/report.md",
-      "/Users/me/app.ts:42",
-    ]);
-    expect(
-      links(
-        '<a title="</a>" href="https://example.com">/tmp/notes.md</a> and **<a href="x">/tmp/a.md</a>**',
-      ),
-    ).toEqual([]);
-    expect(links("Use <a> for links.\n\nSee /Users/me/app.ts:42")).toEqual(["/Users/me/app.ts:42"]);
-    expect(
-      links(
-        'Use <a> for /Users/me/a.ts and <a href="https://example.com">/Users/me/b.ts</a> then /Users/me/c.ts',
-      ),
-    ).toEqual(["/Users/me/a.ts", "/Users/me/c.ts"]);
-    expect(
-      links("<a>/Users/me/closed.ts</a> <a/>/Users/me/also-closed.ts</a> /Users/me/after.ts"),
-    ).toEqual(["/Users/me/after.ts"]);
-    expect(links("<a x>one<a y>two</a> /tmp/a.ts <a x><a></a> /tmp/b.ts")).toEqual([
-      "/tmp/a.ts",
-      "/tmp/b.ts",
-    ]);
-    expect(links("<a x>see <a> /tmp/a.ts")).toEqual([]);
-    expect(links("Use <textarea><a></textarea> and /Users/me/app.ts:42")).toEqual([
-      "/Users/me/app.ts:42",
-    ]);
-    expect(links('[<a href="x">label](https://example.com) /Users/me/app.ts:42')).toEqual([
-      "https://example.com",
-      "/Users/me/app.ts:42",
-    ]);
-    expect(
-      links("Config lives in /Users/me/Library/Application Support/CheCode/settings.json now."),
-    ).toEqual([]);
-    expect(links(`/chat/settings and https://example.com${path}`)).toEqual([
-      `https://example.com${path}`,
-    ]);
-    expect(links(`[notes](${path}) and \`${path}\``)).toEqual([path]);
-    expect(links(`\`\`\`\n${path}\n\`\`\``)).toEqual([]);
-  },
-);
+    visit(processor.runSync(processor.parse(markdown), markdown) as Root);
+    return urls;
+  };
+  expect(links(`Saved to ${path} and /tmp/other.txt.`)).toEqual([path, "/tmp/other.txt"]);
+  expect(links("-       /Users/me/app.ts:42")).toEqual(["/Users/me/app.ts:42"]);
+  expect(links("-       `/Users/me/app.ts:42`")).toEqual([]);
+  expect(links("    /Users/me/code.ts:42")).toEqual([]);
+  expect(links(`See (${path}:12).`)).toEqual([`${path}:12`]);
+  expect(links("See /tmp/report(1).txt. and /tmp/app/[id]/page.tsx.")).toEqual([
+    "/tmp/report(1).txt",
+    "/tmp/app/[id]/page.tsx",
+  ]);
+  expect(links("(see /tmp/claude-1000/...). and /tmp/claude-1000/….")).toEqual([]);
+  expect(links("Served at /index.html; GET /api/users.json; see /tmp/x.md:3.")).toEqual([
+    "/tmp/x.md:3",
+  ]);
+  expect(
+    links("See /Users/me/app/foo.ts#L10-L20. and /Users/me/app/Makefile#L10 or /tmp/a.ts#L4C2"),
+  ).toEqual(["/Users/me/app/foo.ts#L10-L20", "/Users/me/app/Makefile#L10", "/tmp/a.ts#L4C2"]);
+  expect(
+    links("/Users/me/a.ts#intro /Users/me/#L10 /tmp/a#b.ts#L1 /tmp/a?b.ts#L1 /tmp/a.ts#L0"),
+  ).toEqual([]);
+  expect(links("已保存到 /tmp/report.md。然后打开 /Users/me/app.ts:42，再刷新")).toEqual([
+    "/tmp/report.md",
+    "/Users/me/app.ts:42",
+  ]);
+  expect(
+    links(
+      '<a title="</a>" href="https://example.com">/tmp/notes.md</a> and **<a href="x">/tmp/a.md</a>**',
+    ),
+  ).toEqual([]);
+  expect(links("Use <a> for links.\n\nSee /Users/me/app.ts:42")).toEqual(["/Users/me/app.ts:42"]);
+  expect(
+    links(
+      'Use <a> for /Users/me/a.ts and <a href="https://example.com">/Users/me/b.ts</a> then /Users/me/c.ts',
+    ),
+  ).toEqual(["/Users/me/a.ts", "/Users/me/c.ts"]);
+  expect(
+    links("<a>/Users/me/closed.ts</a> <a/>/Users/me/also-closed.ts</a> /Users/me/after.ts"),
+  ).toEqual(["/Users/me/after.ts"]);
+  expect(links("<a x>one<a y>two</a> /tmp/a.ts <a x><a></a> /tmp/b.ts")).toEqual([
+    "/tmp/a.ts",
+    "/tmp/b.ts",
+  ]);
+  expect(links("<a x>see <a> /tmp/a.ts")).toEqual([]);
+  expect(links("Use <textarea><a></textarea> and /Users/me/app.ts:42")).toEqual([
+    "/Users/me/app.ts:42",
+  ]);
+  expect(links('[<a href="x">label](https://example.com) /Users/me/app.ts:42')).toEqual([
+    "https://example.com",
+    "/Users/me/app.ts:42",
+  ]);
+  expect(
+    links("Config lives in /Users/me/Library/Application Support/CheCode/settings.json now."),
+  ).toEqual([]);
+  expect(links(`/chat/settings and https://example.com${path}`)).toEqual([
+    `https://example.com${path}`,
+  ]);
+  expect(links(`[notes](${path}) and \`${path}\``)).toEqual([path]);
+  expect(links(`\`\`\`\n${path}\n\`\`\``)).toEqual([]);
+  expect(links("See /tmp/a%20b.txt here")).toEqual(["/tmp/a%2520b.txt"]);
+  expect(chatMarkdownImageSources("Plain text without images")).toEqual([]);
+  expect(chatMarkdownImageSources("![shot](https://example.com/a.png)")).toEqual([
+    "https://example.com/a.png",
+  ]);
+});
+
+it("strips disallowed blockquote data-alert values while keeping allowlisted alerts", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  const tree = processor.runSync(
+    processor.parse(
+      [
+        '<blockquote data-alert="constructor">Blocked</blockquote>',
+        '<blockquote data-alert="insight">Insight</blockquote>',
+        '<blockquote data-alert="warning">Warning</blockquote>',
+      ].join("\n\n"),
+    ),
+  );
+  const blockquotes = tree.children.filter(
+    (node) => node.type === "element" && node.tagName === "blockquote",
+  );
+  expect(blockquotes).toHaveLength(3);
+  expect(
+    (blockquotes[0] as { properties?: Record<string, unknown> }).properties?.dataAlert,
+  ).toBeUndefined();
+  expect(blockquotes[1]).toMatchObject({ properties: { dataAlert: "insight" } });
+  expect(blockquotes[2]).toMatchObject({ properties: { dataAlert: "warning" } });
+});

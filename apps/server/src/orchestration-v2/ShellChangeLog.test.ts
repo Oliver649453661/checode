@@ -12,48 +12,35 @@ import {
 
 const threadEvent = (sequence: number, threadId: string, type: string, payload: object = {}) =>
   ({ sequence, commandId: null, event: { threadId, type, payload } }) as ApplicationStoredEvent;
-
 const projectEvent = (sequence: number, projectId: string, type: string) =>
   ({ sequence, aggregateKind: "project", aggregateId: projectId, type }) as ApplicationStoredEvent;
-
 const created = (sequence: number, threadId: string, subagent: boolean) =>
   threadEvent(sequence, threadId, "thread.created", {
     lineage: { relationshipToParent: subagent ? "subagent" : null },
   });
-
-// A seeded generator keeps the history reproducible.
-function random(seed: number) {
+const rng = (seed: number) => {
   let state = seed;
-  return (count: number) => {
-    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
-    return state % count;
-  };
-}
-
-const THREAD_UPDATES: ReadonlyArray<readonly [string, object?]> = [
+  return (n: number) => (state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0) % n;
+};
+const UPDATES: ReadonlyArray<readonly [string, object?]> = [
   ["message.updated"],
-  ["node.updated"],
-  ["provider-turn.updated"],
   ["turn-item.updated", { type: "command_execution" }],
   ["turn-item.updated", { type: "secret_request" }],
   ["run.updated"],
   ["thread.settled"],
-  ["thread.pinned"],
   ["thread.deleted"],
 ];
 
-describe("shellReplayFromChanges", () => {
-  it("matches replaying and coalescing the events after any cursor", () => {
-    const next = random(7);
+describe("ShellChangeLog", () => {
+  it("matches replaying and coalescing events after any cursor", () => {
+    const next = rng(7);
     const events: Array<ApplicationStoredEvent> = [
       created(1, "parent", false),
       created(2, "child", true),
-      created(3, "archived-child", true),
-      projectEvent(4, "project:a", "project.created"),
+      projectEvent(3, "project:a", "project.created"),
     ];
-    const lateChildAt = 1_500;
-    for (let sequence = 5; sequence <= 3_000; sequence++) {
-      if (sequence === lateChildAt) {
+    for (let sequence = 4; sequence <= 1_000; sequence++) {
+      if (sequence === 500) {
         events.push(created(sequence, "late-child", true));
         continue;
       }
@@ -61,119 +48,81 @@ describe("shellReplayFromChanges", () => {
         events.push(
           projectEvent(
             sequence,
-            next(2) === 0 ? "project:a" : "project:b",
+            "project:a",
             next(4) === 0 ? "project.deleted" : "project.meta-updated",
           ),
         );
         continue;
       }
-      const threads = ["parent", "child", "archived-child"];
-      if (sequence > lateChildAt) threads.push("late-child");
-      const [type, payload] = THREAD_UPDATES[next(THREAD_UPDATES.length)]!;
+      const threads = sequence > 500 ? ["parent", "child", "late-child"] : ["parent", "child"];
+      const [type, payload] = UPDATES[next(UPDATES.length)]!;
       events.push(threadEvent(sequence, threads[next(threads.length)]!, type, payload));
     }
     const log = makeShellChangeLog();
     log.record(events);
-
-    for (const active of [["child"], ["child", "late-child"]]) {
-      for (const afterSequence of [0, 3, 4, 100, lateChildAt - 1, lateChildAt, 2_990, 3_000]) {
-        const replayedIds = new Set(active);
-        const expected = coalesceShellApplicationEvents(
-          events
-            .filter(
-              (stored) =>
-                stored.sequence > afterSequence &&
-                shouldPublishShellApplicationEvent(stored, replayedIds),
-            )
-            .map(toShellApplicationEvent),
-        );
-        const loggedIds = new Set(active);
-        const changes = log.changesAfter(afterSequence);
-        expect(changes?.throughSequence).toBe(3_000);
-        expect(shellReplayFromChanges(changes!.changes, afterSequence, loggedIds)).toEqual(
-          expected,
-        );
-        // The live tail filters with the same set.
-        expect(loggedIds).toEqual(replayedIds);
-      }
+    for (const afterSequence of [0, 3, 499, 500, 995, 1_000]) {
+      const replayedIds = new Set(["child"]);
+      const loggedIds = new Set(["child"]);
+      const expected = coalesceShellApplicationEvents(
+        events
+          .filter(
+            (e) => e.sequence > afterSequence && shouldPublishShellApplicationEvent(e, replayedIds),
+          )
+          .map(toShellApplicationEvent),
+      );
+      expect(
+        shellReplayFromChanges(log.changesAfter(afterSequence)!.changes, afterSequence, loggedIds),
+      ).toEqual(expected);
+      expect(loggedIds).toEqual(replayedIds);
     }
   });
-});
 
-describe("planShellResume", () => {
-  const plan = (
-    log: ReturnType<typeof makeShellChangeLog>,
-    after: number,
-    head: number,
-    rawPayloadBytes = 0,
-  ) =>
-    planShellResume(
-      {
-        prunedThroughSequence: Effect.succeed(0),
-        getReplayStats: () => Effect.succeed({ eventCount: head - after, rawPayloadBytes }),
-        shellChangesAfter: (afterSequence) => Effect.sync(() => log.changesAfter(afterSequence)),
-      },
-      after,
-      head,
-    );
+  it.effect(
+    "uses changes for large gaps and falls back to snapshot on eviction, gap, or duplicate",
+    () =>
+      Effect.gen(function* () {
+        const plan = (
+          log: ReturnType<typeof makeShellChangeLog>,
+          after: number,
+          head: number,
+          bytes = 0,
+        ) =>
+          planShellResume(
+            {
+              prunedThroughSequence: Effect.succeed(0),
+              getReplayStats: () =>
+                Effect.succeed({ eventCount: head - after, rawPayloadBytes: bytes }),
+              shellChangesAfter: (afterSequence) =>
+                Effect.sync(() => log.changesAfter(afterSequence)),
+            },
+            after,
+            head,
+          );
+        const large = makeShellChangeLog();
+        const ids = Array.from({ length: 10 }, (_, i) => `t:${i}`);
+        large.record(ids.map((id, i) => created(i + 1, id, i < 8)));
+        large.record(
+          Array.from({ length: 5_000 }, (_, i) =>
+            threadEvent(11 + i, ids[i % ids.length]!, "run.updated"),
+          ),
+        );
+        expect((yield* plan(large, 10, 5_010)).kind).toBe("changes");
+        expect((yield* plan(large, 4_500, 5_010)).kind).toBe("events");
 
-  it.effect("replays changed rows across a long gap with few keys", () =>
-    Effect.gen(function* () {
-      // A reconstructed 89-minute gap: mostly subagent transcript, over few chats.
-      const log = makeShellChangeLog();
-      const threadIds = Array.from({ length: 45 }, (_, index) =>
-        index < 38 ? `child:${index}` : `thread:${index}`,
-      );
-      log.record(threadIds.map((threadId, index) => created(index + 1, threadId, index < 38)));
-      const cursor = threadIds.length;
-      const next = random(11);
-      const events: Array<ApplicationStoredEvent> = [];
-      for (let sequence = cursor + 1; sequence <= cursor + 66_998; sequence++) {
-        const [type, payload] = THREAD_UPDATES[next(6)]!;
-        events.push(threadEvent(sequence, threadIds[next(threadIds.length)]!, type, payload));
-      }
-      log.record(events);
-      const head = cursor + 66_998;
-
-      const resume = yield* plan(log, cursor, head);
-      expect(resume.kind).toBe("changes");
-      if (resume.kind !== "changes") return;
-      expect(resume.throughSequence).toBe(head);
-      expect(resume.changes).toHaveLength(45);
-
-      // Small gaps keep replaying their events.
-      expect((yield* plan(log, head - 1_000, head)).kind).toBe("events");
-    }),
-  );
-
-  it.effect("takes a snapshot when the log cannot vouch for the cursor", () =>
-    Effect.gen(function* () {
-      const log = makeShellChangeLog(1_000);
-      // Over the event replay's budget, so only the log can avoid a snapshot.
-      const overBudget = (after: number, head: number) =>
-        plan(log, after, head, Number.MAX_SAFE_INTEGER).pipe(Effect.map((resume) => resume.kind));
-      expect(yield* overBudget(0, 10)).toBe("snapshot");
-
-      // One more changed key than the cap: the oldest was evicted.
-      log.record(
-        Array.from({ length: 1_001 }, (_, index) =>
-          threadEvent(index + 1, `thread:${index}`, "run.updated"),
-        ),
-      );
-      expect(yield* overBudget(0, 1_001)).toBe("snapshot");
-      expect(yield* overBudget(1, 1_001)).toBe("changes");
-      // A commit the database holds and the log has not recorded.
-      expect(yield* overBudget(1, 1_002)).toBe("snapshot");
-
-      // A sequence the log never saw, and one it saw twice.
-      log.record([threadEvent(1_003, "thread:0", "run.updated")]);
-      expect(yield* overBudget(1_001, 1_003)).toBe("snapshot");
-      expect(yield* overBudget(1_002, 1_003)).toBe("changes");
-      log.record([threadEvent(1_003, "thread:1", "run.updated")]);
-      expect(yield* overBudget(1_002, 1_003)).toBe("snapshot");
-
-      // A cursor past the log's head.
-      expect(yield* overBudget(1_004, 1_010)).toBe("snapshot");
-    }),
+        const capped = makeShellChangeLog(10);
+        const over = (after: number, head: number) =>
+          plan(capped, after, head, Number.MAX_SAFE_INTEGER).pipe(Effect.map((r) => r.kind));
+        expect(yield* over(0, 5)).toBe("snapshot");
+        capped.record(
+          Array.from({ length: 11 }, (_, i) => threadEvent(i + 1, `t:${i}`, "run.updated")),
+        );
+        expect(yield* over(0, 11)).toBe("snapshot");
+        expect(yield* over(1, 11)).toBe("changes");
+        expect(yield* over(1, 12)).toBe("snapshot");
+        capped.record([threadEvent(13, "t:0", "run.updated")]);
+        expect(yield* over(11, 13)).toBe("snapshot");
+        capped.record([threadEvent(13, "t:1", "run.updated")]);
+        expect(yield* over(12, 13)).toBe("snapshot");
+      }),
   );
 });

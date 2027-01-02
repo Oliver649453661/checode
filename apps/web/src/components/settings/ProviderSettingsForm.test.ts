@@ -7,6 +7,8 @@ import {
 } from "@cheche/contracts";
 import * as Schema from "effect/Schema";
 
+import { m } from "~/i18n/messages";
+import { sourceControlClients } from "@cheche/client-runtime/source-control-clients";
 import { providerClients } from "./providerDriverMeta";
 import {
   deriveProviderSettingsFields,
@@ -32,6 +34,27 @@ describe("ProviderSettingsForm helpers", () => {
       { key: "token", secret: true, acceptsSecretReference: undefined },
       { key: "apiKey", secret: true, acceptsSecretReference: true },
     ]);
+  });
+
+  it("keeps the Bitbucket credentials masked and localizes both Pipelines scope requirements", () => {
+    const settingsSchema = sourceControlClients.get("bitbucket").settings!;
+    const translated: string[] = [];
+    const fields = deriveProviderSettingsFields({ settingsSchema }, undefined, (message) => {
+      const text = m(message);
+      if (typeof text === "string") translated.push(text);
+      return text;
+    });
+    const tokens = fields.filter(
+      (field) => field.key === "apiToken" || field.key === "accessToken",
+    );
+    expect(tokens.map((field) => [field.key, field.control, field.secret])).toEqual([
+      ["accessToken", "password", true],
+      ["apiToken", "password", true],
+    ]);
+    expect(translated).toContain(tokens[0]?.description);
+    expect(translated).toContain(tokens[1]?.description);
+    expect(tokens[0]?.description).toContain("Pipelines");
+    expect(tokens[1]?.description).toMatch(/read:pipeline:bitbucket.*write:pipeline:bitbucket/);
   });
 
   it("preserves unknown config keys while omitting empty configurable fields", () => {

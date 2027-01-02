@@ -1,18 +1,20 @@
-import {
+import type {
+  MessageId,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2DomainEvent,
   OrchestrationV2PlanArtifact,
+  OrchestrationV2StoredEvent,
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2ThreadTextDelta,
   OrchestrationV2TurnItem,
-  type MessageId,
-  type OrchestrationV2ThreadProjection,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2ThreadTextDelta,
-  type PlanId,
-  type TurnItemId,
+  PlanId,
+  ThreadId,
+  TurnItemId,
 } from "@cheche/contracts";
 import type * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { omitLocalVisibleTurnItems } from "@cheche/shared/orchestrationV2BoundedSnapshot";
@@ -22,11 +24,29 @@ import {
   buildBoundedThreadProjection,
   type BoundedProjectionResult,
 } from "./threadHistoryPaging.ts";
+import { estimateCachedJsonBytes } from "./estimateJsonBytes.ts";
 import {
   capProjectionCheckpointFilesForWire,
   compactProjectionItemBodiesForWire,
   projectThreadProjectionForWire,
 } from "./WireProjection.ts";
+import type { EventSinkV2Error, EventSinkV2Shape } from "./EventSink.ts";
+
+export function streamThreadEvents(
+  eventSink: Pick<EventSinkV2Shape, "stream" | "streamThreadEvents">,
+  input: {
+    readonly threadId: ThreadId;
+    readonly afterSequence?: number;
+    readonly eventType?: OrchestrationV2DomainEvent["type"];
+    readonly throughSequence?: number;
+    readonly bounded?: boolean;
+  },
+): Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error> {
+  const { threadId, ...rest } = input;
+  return eventSink.streamThreadEvents !== undefined
+    ? eventSink.streamThreadEvents(threadId, rest)
+    : eventSink.stream(input);
+}
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
 
@@ -45,8 +65,12 @@ export function threadReplayEncodedBytes(
 ): number {
   let total = 0;
   for (const item of items) {
-    const encoded = JSON.stringify(item);
-    total += Buffer.byteLength(encoded ?? "", "utf8");
+    if (item !== null && typeof item === "object") {
+      total += estimateCachedJsonBytes(item);
+    } else {
+      const encoded = JSON.stringify(item);
+      total += Buffer.byteLength(encoded ?? "", "utf8");
+    }
     if (total > limit) break;
   }
   return total;
@@ -139,10 +163,6 @@ export function decideThreadResume(input: {
 
 const LIVE_TEXT_DELTA_MEMORY = 32;
 
-const sameConversationMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
-const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
-const samePlanArtifact = Schema.toEquivalence(OrchestrationV2PlanArtifact);
-
 type StreamableTextTurnItem = Extract<
   OrchestrationV2TurnItem,
   { readonly type: "assistant_message" | "reasoning" | "proposed_plan" }
@@ -185,53 +205,87 @@ function turnItemText(item: StreamableTextTurnItem): string {
   return item.type === "proposed_plan" ? item.markdown : item.text;
 }
 
-function sameTurnItemExceptStreamingFields(
-  previous: StreamableTextTurnItem,
-  next: StreamableTextTurnItem,
-): boolean {
-  if (previous.type !== next.type || Object.keys(previous).length !== Object.keys(next).length) {
+function hasTextPrefix(previous: string, next: string): boolean {
+  const prevLength = previous.length;
+  if (next.length < prevLength) return false;
+  if (prevLength === 0 || next === previous) return true;
+  if (next.length === prevLength) return false;
+  return next.slice(0, prevLength) === previous;
+}
+
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right || (Number.isNaN(left) && Number.isNaN(right))) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) {
     return false;
   }
-  if (previous.type === "proposed_plan" && next.type === "proposed_plan") {
-    return sameTurnItem(
-      {
-        ...previous,
-        markdown: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, markdown: "", updatedAt: previous.updatedAt },
+  if (DateTime.isDateTime(left)) {
+    return (
+      DateTime.isDateTime(right) &&
+      left._tag === right._tag &&
+      DateTime.toEpochMillis(left) === DateTime.toEpochMillis(right)
     );
   }
-  if (previous.type === "assistant_message" && next.type === "assistant_message") {
-    return sameTurnItem(
-      {
-        ...previous,
-        text: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, text: "", updatedAt: previous.updatedAt },
-    );
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!sameValue(left[index], right[index])) return false;
+    }
+    return true;
   }
-  if (previous.type === "reasoning" && next.type === "reasoning") {
-    return sameTurnItem(
-      {
-        ...previous,
-        text: "",
-        updatedAt: previous.updatedAt,
-        streaming: next.streaming,
-        status: next.status,
-        completedAt: next.completedAt,
-      },
-      { ...next, text: "", updatedAt: previous.updatedAt },
-    );
+  if (Array.isArray(right)) return false;
+  const leftObj = left as Readonly<Record<string, unknown>>;
+  const rightObj = right as Readonly<Record<string, unknown>>;
+  let leftCount = 0;
+  for (const key in leftObj) {
+    if (!Object.hasOwn(leftObj, key)) continue;
+    leftCount += 1;
+    if (!Object.hasOwn(rightObj, key) || !sameValue(leftObj[key], rightObj[key])) {
+      return false;
+    }
   }
-  return false;
+  let rightCount = 0;
+  for (const key in rightObj) {
+    if (Object.hasOwn(rightObj, key)) rightCount += 1;
+  }
+  return leftCount === rightCount;
+}
+
+function sameObjectExcept(
+  previous: Readonly<Record<string, unknown>>,
+  next: Readonly<Record<string, unknown>>,
+  skipA: string,
+  skipB?: string,
+  skipC?: string,
+  skipD?: string,
+  skipE?: string,
+): boolean {
+  let prevCount = 0;
+  for (const key in previous) {
+    if (!Object.hasOwn(previous, key)) continue;
+    prevCount += 1;
+    if (key === skipA || key === skipB || key === skipC || key === skipD || key === skipE) {
+      continue;
+    }
+    if (!Object.hasOwn(next, key) || !sameValue(previous[key], next[key])) {
+      return false;
+    }
+  }
+  let nextCount = 0;
+  for (const key in next) {
+    if (!Object.hasOwn(next, key)) continue;
+    nextCount += 1;
+    if (
+      key !== skipA &&
+      key !== skipB &&
+      key !== skipC &&
+      key !== skipD &&
+      key !== skipE &&
+      !Object.hasOwn(previous, key)
+    ) {
+      return false;
+    }
+  }
+  return prevCount === nextCount;
 }
 
 function matchMessageDelta(
@@ -246,13 +300,8 @@ function matchMessageDelta(
     !previous.streaming ||
     previous.id !== next.id ||
     previous.role !== next.role ||
-    next.text.length < previous.text.length ||
-    !next.text.startsWith(previous.text) ||
-    Object.keys(previous).length !== Object.keys(next).length ||
-    !sameConversationMessage(
-      { ...previous, text: "", updatedAt: previous.updatedAt, streaming: next.streaming },
-      { ...next, text: "", updatedAt: previous.updatedAt },
-    )
+    !hasTextPrefix(previous.text, next.text) ||
+    !sameObjectExcept(previous, next, "text", "updatedAt", "streaming")
   ) {
     return null;
   }
@@ -276,6 +325,7 @@ function matchTurnItemDelta(
   if (
     previous === undefined ||
     !isStreamableTextTurnItem(next) ||
+    previous.id !== next.id ||
     previous.type !== next.type ||
     !previous.streaming ||
     previous.status !== "running" ||
@@ -301,9 +351,16 @@ function matchTurnItemDelta(
   const previousText = turnItemText(previous);
   const nextText = turnItemText(next);
   if (
-    nextText.length < previousText.length ||
-    !nextText.startsWith(previousText) ||
-    !sameTurnItemExceptStreamingFields(previous, next)
+    !hasTextPrefix(previousText, nextText) ||
+    !sameObjectExcept(
+      previous,
+      next,
+      previous.type === "proposed_plan" ? "markdown" : "text",
+      "updatedAt",
+      "streaming",
+      "status",
+      "completedAt",
+    )
   ) {
     return null;
   }
@@ -327,11 +384,10 @@ function matchPlanDelta(
   if (
     previous === undefined ||
     !isStreamableProposedPlan(next) ||
+    previous.id !== next.id ||
     previous.status !== next.status ||
-    next.markdown.length < previous.markdown.length ||
-    !next.markdown.startsWith(previous.markdown) ||
-    Object.keys(previous).length !== Object.keys(next).length ||
-    !samePlanArtifact({ ...previous, markdown: "" }, { ...next, markdown: "" })
+    !hasTextPrefix(previous.markdown, next.markdown) ||
+    !sameObjectExcept(previous, next, "markdown")
   ) {
     return null;
   }

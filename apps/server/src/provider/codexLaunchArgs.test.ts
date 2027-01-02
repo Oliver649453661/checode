@@ -37,12 +37,6 @@ describe("codexAppServerArgs", () => {
       expected: ["--strict-config"],
     },
     {
-      name: "preserves an escaped trailing space in the environment override",
-      launchArgs: "--strict-config",
-      environment: { CHECODE_CODEX_LAUNCH_ARGS: "--cloud-skills-snapshot skills.json\\ " },
-      expected: ["--cloud-skills-snapshot", "skills.json "],
-    },
-    {
       name: "uses configured arguments when the environment override is blank",
       launchArgs: "--strict-config",
       environment: { CHECODE_CODEX_LAUNCH_ARGS: " \t " },

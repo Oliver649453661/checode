@@ -72,6 +72,7 @@ describe("pull request review drafts", () => {
     const sharedStorage = createMemoryStorage();
     vi.stubGlobal("localStorage", sharedStorage);
     vi.stubGlobal("window", new EventTarget());
+    vi.useFakeTimers();
     vi.resetModules();
     try {
       const thisTab = await import("./pullRequestReviewStore");
@@ -81,9 +82,11 @@ describe("pull request review drafts", () => {
       otherTab.usePullRequestReviewStore.getState().addComment("review-b", comment("from-b"));
       otherTab.usePullRequestReviewStore.getState().setSummary("review-b", "Summary B");
       otherTab.usePullRequestReviewStore.getState().setCommentBody("review-b", "Comment B");
+      await vi.runAllTimersAsync();
       window.dispatchEvent(Object.assign(new Event("storage"), { key: storageKey }));
 
       thisTab.usePullRequestReviewStore.getState().setCommentBody("review-a", "Comment A");
+      await vi.runAllTimersAsync();
 
       const saved = JSON.parse(String(sharedStorage.getItem(storageKey))) as {
         state: unknown;
@@ -104,6 +107,7 @@ describe("pull request review drafts", () => {
       }).toEqual({ drafts: {}, summaries: {}, commentBodies: {} });
       expect(sharedStorage.getItem(storageKey)).toBeNull();
     } finally {
+      vi.useRealTimers();
       vi.unstubAllGlobals();
       vi.resetModules();
     }

@@ -15,11 +15,11 @@ import { randomUuidV4 } from "./randomUuid.ts";
 
 // Other providers may never consume these references.
 const MAX_KEPT_HTML_RENDERS = 64;
-const MAX_KEPT_TOOL_RESULTS = 64;
+const MAX_KEPT_TOOL_RESULTS = 512;
 // Screenshots make kept results large; a thread keeps at most this much until its turn ends.
 const MAX_KEPT_TOOL_RESULT_BYTES = 32 * 1024 * 1024;
 // A request whose call never comes back for its answer stays until the session ends.
-const MAX_KEPT_APPROVAL_REQUESTS = 8;
+const MAX_KEPT_APPROVAL_REQUESTS = 64;
 
 // Antigravity truncates long HTML arguments to a marked tail of at most 8,000 characters.
 const BOUNDED_TEXT_MARKER = "[Earlier output truncated]\n\n";
@@ -235,15 +235,21 @@ const matchingToolResultIndex = (
  * with it, so an input-only lookup can never hand the dropped call's sibling output to another call.
  */
 const withinByteLimit = (kept: ReadonlyArray<KeptToolResult>): ReadonlyArray<KeptToolResult> => {
+  let bytes = 0;
+  for (const entry of kept) bytes += entry.outputJson.length;
+  if (bytes <= MAX_KEPT_TOOL_RESULT_BYTES) return kept;
   let rest = kept;
-  let bytes = rest.reduce((total, entry) => total + entry.outputJson.length, 0);
   while (bytes > MAX_KEPT_TOOL_RESULT_BYTES && rest.length > 0) {
     const oldest = rest[0]!;
-    const dropped = rest.filter(
-      (entry) => entry.toolName === oldest.toolName && entry.inputHash === oldest.inputHash,
-    );
-    rest = rest.filter((entry) => !dropped.includes(entry));
-    bytes -= dropped.reduce((total, entry) => total + entry.outputJson.length, 0);
+    const remaining: Array<KeptToolResult> = [];
+    for (const entry of rest) {
+      if (entry.toolName === oldest.toolName && entry.inputHash === oldest.inputHash) {
+        bytes -= entry.outputJson.length;
+      } else {
+        remaining.push(entry);
+      }
+    }
+    rest = remaining;
   }
   return rest;
 };

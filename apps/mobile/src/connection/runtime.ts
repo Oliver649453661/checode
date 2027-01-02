@@ -5,13 +5,12 @@ import {
   BoundedThreadSnapshotLoader,
   ThreadHistoryController,
 } from "@cheche/client-runtime/state/threads";
-import { Platform } from "react-native";
 import * as Layer from "effect/Layer";
-import { Atom } from "effect/reactivity";
 
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
+import { directDpopNetwork } from "../native/nativeWebSocket";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
 import * as ConnectionPlatform from "./platform";
@@ -27,18 +26,11 @@ const layerSnapshotLoader = Layer.mergeAll(
   ThreadHistoryController.layer,
 );
 
-type ConnectionLayerSource =
-  | typeof Connection.layer
-  | typeof layerSnapshotLoader
-  | typeof Runtime.layer
-  | typeof ConnectionPlatform.layer
-  | typeof BackgroundActivity.layerObserver
-  | typeof BackgroundActivity.layerReporter;
-
 const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
-      routeOrder: Platform.OS === "android" ? "saved" : "responsive",
+      routeOrder: "mobile",
+      directDpopNetwork,
       omitKeybindings: true,
       sparseSettings: true,
       usageLimitSources: true,
@@ -67,10 +59,7 @@ const layerConnection = BackgroundActivity.layerReporter.pipe(
   Layer.provideMerge(layerProvidedClientConnection),
 );
 
-export const connectionAtomRuntime: Atom.AtomRuntime<
-  Layer.Success<ConnectionLayerSource>,
-  Layer.Error<ConnectionLayerSource>
-> = hotSwappableAtomRuntime({
+export const connectionAtomRuntime = hotSwappableAtomRuntime({
   id: "che.mobile.connection-runtime",
   hotModule: typeof module === "undefined" ? undefined : module.hot,
   registry: appAtomRegistry,

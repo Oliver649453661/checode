@@ -7,6 +7,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import * as ApnsProviderTokens from "./ApnsProviderTokens.ts";
+import { apnsProviderTokenCacheKey } from "./apnsJwt.ts";
 
 const { privateKey } = NodeCrypto.generateKeyPairSync("ec", {
   namedCurve: "prime256v1",
@@ -55,6 +56,51 @@ describe("ApnsProviderTokens", () => {
       const first = yield* tokens.getJwt({ ...signingInput, issuedAtUnixSeconds: WINDOW + 10 });
       const next = yield* tokens.getJwt({ ...signingInput, issuedAtUnixSeconds: WINDOW * 2 });
       expect(next).not.toBe(first);
+      ApnsProviderTokens.__resetApnsProviderTokenCacheForTest();
+    }).pipe(Effect.provide(ApnsProviderTokens.layer));
+  });
+
+  it("derives stable fingerprints across repeated lookups and equivalent key wrappers", () => {
+    const first = apnsProviderTokenCacheKey(signingInput);
+    const repeated = apnsProviderTokenCacheKey(signingInput);
+    const samePemDifferentWrapper = apnsProviderTokenCacheKey({
+      ...signingInput,
+      privateKey: Redacted.make(privateKey),
+    });
+    const differentPem = apnsProviderTokenCacheKey({
+      ...signingInput,
+      privateKey: Redacted.make(`${privateKey}\n# rotated`),
+    });
+
+    expect(repeated).toBe(first);
+    expect(samePemDifferentWrapper).toBe(first);
+    expect(differentPem).not.toBe(first);
+  });
+
+  it.effect("stays deterministic when rotating through more keys than the cache capacity", () => {
+    ApnsProviderTokens.__resetApnsProviderTokenCacheForTest();
+    return Effect.gen(function* () {
+      const tokens = yield* ApnsProviderTokens.ApnsProviderTokens;
+      const expectedFirst = yield* tokens.getJwt({
+        ...signingInput,
+        keyId: "key-0",
+        issuedAtUnixSeconds: WINDOW + 10,
+      });
+
+      for (let index = 1; index <= 20; index += 1) {
+        yield* tokens.getJwt({
+          ...signingInput,
+          keyId: `key-${index}`,
+          issuedAtUnixSeconds: WINDOW + 10,
+        });
+      }
+
+      const recomputedFirst = yield* tokens.getJwt({
+        ...signingInput,
+        keyId: "key-0",
+        issuedAtUnixSeconds: WINDOW + 10,
+      });
+      expect(recomputedFirst).toBe(expectedFirst);
       ApnsProviderTokens.__resetApnsProviderTokenCacheForTest();
     }).pipe(Effect.provide(ApnsProviderTokens.layer));
   });

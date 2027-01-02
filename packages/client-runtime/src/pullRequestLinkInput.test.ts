@@ -15,7 +15,8 @@ const project = {
 };
 
 describe("resolveLinkPullRequestInput", () => {
-  it.each(["git.cafe"])("canonicalizes both GitCafe routes on %s", (host) => {
+  it("canonicalizes both GitCafe routes on git.cafe", () => {
+    const host = "git.cafe";
     for (const [repository, route] of [
       ["web", "pull"],
       ["web", "pulls"],

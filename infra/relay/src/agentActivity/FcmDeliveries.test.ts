@@ -1,6 +1,6 @@
 import { EnvironmentId, ThreadId } from "@cheche/contracts";
 import type { RelayAgentActivityState } from "@cheche/contracts/relay";
-import { describe, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as NodeCryptoLayer from "@effect/platform-node/NodeCrypto";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -87,8 +87,11 @@ function harness() {
   const sent: Array<Parameters<FcmClient.FcmClient["Service"]["send"]>[0]> = [];
   const queued: FcmDeliveries.FcmDeliveryJob[] = [];
   const marked: Array<Parameters<LiveActivities.LiveActivities["Service"]["markDelivery"]>[0]> = [];
+  const linkLookups: string[] = [];
+  const deliveryUserLookups: string[] = [];
   const current = {
     target: { ...target },
+    otherTargets: [] as LiveActivities.TargetRow[],
     state: { ...state } as RelayAgentActivityState | null,
     otherStates: [] as RelayAgentActivityState[],
     mutedEnvironments: [] as string[],
@@ -108,25 +111,39 @@ function harness() {
     }),
     Layer.succeed(FcmClient.FcmClient, {
       send: (input) =>
-        Effect.suspend(() =>
-          current.deliveryFailure
-            ? Effect.fail(current.deliveryFailure)
+        Effect.suspend(() => {
+          const failure = current.deliveryFailure;
+          current.deliveryFailure = null;
+          return failure
+            ? Effect.fail(failure)
             : Effect.sync(() => {
                 sent.push(input);
                 return { unregistered: false };
-              }),
-        ),
+              });
+        }),
     }),
     Layer.succeed(LiveActivities.LiveActivities, {
       register: () => Effect.void,
-      listTargets: () => Effect.sync(() => [current.target]),
+      listTargets: () => Effect.sync(() => [current.target, ...current.otherTargets]),
       listDeliveryTargetsForEnvironment: () =>
         Effect.die("unused listDeliveryTargetsForEnvironment"),
       listIdleArmedTargets: () => Effect.succeed([]),
       markDelivery: (input) =>
         Effect.sync(() => {
           marked.push(input);
-          current.target.last_aggregate_json = input.aggregate ? encodeJson(input.aggregate) : null;
+          const nextJson = input.aggregate ? encodeJson(input.aggregate) : null;
+          if (
+            current.target.user_id === input.userId &&
+            current.target.device_id === input.deviceId
+          ) {
+            current.target = { ...current.target, last_aggregate_json: nextJson };
+          } else {
+            current.otherTargets = current.otherTargets.map((candidate) =>
+              candidate.user_id === input.userId && candidate.device_id === input.deviceId
+                ? { ...candidate, last_aggregate_json: nextJson }
+                : candidate,
+            );
+          }
         }),
 
       invalidateDeliveryToken: () => Effect.void,
@@ -158,8 +175,9 @@ function harness() {
     Layer.succeed(EnvironmentLinks.EnvironmentLinks, {
       upsert: () => Effect.void,
       listDeliveryUsersForEnvironment: (input) =>
-        Effect.sync(() =>
-          current.linked && !current.revokedEnvironments.includes(input.environmentId)
+        Effect.sync(() => {
+          deliveryUserLookups.push(input.environmentId);
+          return current.linked && !current.revokedEnvironments.includes(input.environmentId)
             ? [
                 {
                   userId: "user",
@@ -169,16 +187,17 @@ function harness() {
                   ),
                 },
               ]
-            : [],
-        ),
+            : [];
+        }),
       listForUser: () => Effect.succeed([]),
       findActiveManagedForEnvironment: () => Effect.succeed([]),
       updateLiveActivityPreference: () => Effect.die("unexpected Live Activity preference update"),
       setHoldWebhooksWhileOffline: () => Effect.void,
       revokeForUser: () => Effect.succeed(false),
       getForUser: (input) =>
-        Effect.sync(() =>
-          current.linked && !current.revokedEnvironments.includes(input.environmentId)
+        Effect.sync(() => {
+          linkLookups.push(input.environmentId);
+          return current.linked && !current.revokedEnvironments.includes(input.environmentId)
             ? {
                 environmentId: EnvironmentId.make(input.environmentId),
                 label: "Desktop",
@@ -190,15 +209,22 @@ function harness() {
                   providerKind: "manual",
                 },
               }
-            : null,
-        ),
+            : null;
+        }),
     }),
     Layer.succeed(RelayDb.RelayDb, {} as RelayDb.RelayDb["Service"]),
   );
   return {
     sent,
     queued,
+    firstQueued: () => {
+      const [job] = queued;
+      assert(job, "no FCM job was queued");
+      return job;
+    },
     marked,
+    linkLookups,
+    deliveryUserLookups,
     current,
     layer: FcmDeliveries.layer.pipe(Layer.provide(layerServices)),
     job: {
@@ -236,9 +262,10 @@ describe("Android delivery routing", () => {
         const delivery = yield* FcmDeliveries.FcmDeliveries;
         yield* delivery.process(h.job);
         h.current.state = { ...state, phase: firstPhase };
-        h.current.otherStates = [{ ...secondState, phase: secondPhase }];
+        const second = { ...secondState, phase: secondPhase };
+        h.current.otherStates = [second];
         yield* delivery.process({ ...h.job, state: h.current.state });
-        yield* delivery.process({ ...h.job, state: h.current.otherStates[0] });
+        yield* delivery.process({ ...h.job, state: second });
         yield* delivery.process({ ...h.job, state: h.current.state });
         const alerts = h.sent.filter((message) => message.alert);
         expect(alerts).toHaveLength(1);
@@ -264,7 +291,7 @@ describe("Android delivery routing", () => {
         h.current.otherStates = [];
         h.current.state = { ...state, phase };
         yield* delivery.enqueue({ target, state: null });
-        yield* delivery.process(h.queued[0]);
+        yield* delivery.process(h.firstQueued());
         expect(h.sent.at(-1)?.alert).toBe(false);
         yield* delivery.process({ ...h.job, state: h.current.state });
         expect(h.sent.filter((message) => message.alert)).toHaveLength(1);
@@ -281,32 +308,29 @@ describe("Android delivery routing", () => {
     return Effect.gen(function* () {
       const delivery = yield* FcmDeliveries.FcmDeliveries;
       yield* delivery.enqueue({ target, state: null, replay: true });
-      yield* delivery.process(h.queued[0]);
+      yield* delivery.process(h.firstQueued());
       yield* delivery.process({ ...h.job, state: h.current.state });
       expect(h.sent.every((message) => !message.alert)).toBe(true);
       expect(h.marked[0]?.aggregate?.activities).toHaveLength(2);
     }).pipe(Effect.provide(h.layer));
   });
 
-  it.effect.each(["mutedEnvironments"] as const)(
-    "excludes %s when forming cross-environment groups",
-    (restriction) => {
-      const h = harness();
-      const other = { ...secondState, environmentId: EnvironmentId.make("other-env") };
-      h.current.target.last_aggregate_json = encodeJson(aggregateFor([state, other]));
-      h.current.state = { ...state, phase: "waiting_for_approval" };
-      h.current.otherStates = [{ ...other, phase: "waiting_for_input" }];
-      h.current[restriction] = [other.environmentId];
-      return Effect.gen(function* () {
-        const delivery = yield* FcmDeliveries.FcmDeliveries;
-        yield* delivery.process({ ...h.job, state: h.current.state });
-        expect(h.sent[0]?.data).toMatchObject({
-          alert_title: "Fix notifications",
-          alert_body: "Approval: Project",
-        });
-      }).pipe(Effect.provide(h.layer));
-    },
-  );
+  it.effect("excludes mutedEnvironments when forming cross-environment groups", () => {
+    const h = harness();
+    const other = { ...secondState, environmentId: EnvironmentId.make("other-env") };
+    h.current.target.last_aggregate_json = encodeJson(aggregateFor([state, other]));
+    h.current.state = { ...state, phase: "waiting_for_approval" };
+    h.current.otherStates = [{ ...other, phase: "waiting_for_input" }];
+    h.current.mutedEnvironments = [other.environmentId];
+    return Effect.gen(function* () {
+      const delivery = yield* FcmDeliveries.FcmDeliveries;
+      yield* delivery.process({ ...h.job, state: h.current.state });
+      expect(h.sent[0]?.data).toMatchObject({
+        alert_title: "Fix notifications",
+        alert_body: "Approval: Project",
+      });
+    }).pipe(Effect.provide(h.layer));
+  });
 
   it.effect(
     "queues Android devices and sends the latest aggregate instead of a stale running state",
@@ -316,7 +340,7 @@ describe("Android delivery routing", () => {
         const delivery = yield* FcmDeliveries.FcmDeliveries;
         yield* delivery.enqueue({ target, state });
         h.current.state = { ...state, phase: "completed" };
-        yield* delivery.process(h.queued[0]);
+        yield* delivery.process(h.firstQueued());
         expect(h.sent).toHaveLength(0);
         yield* delivery.process({ ...h.job, state: h.current.state });
         expect(h.sent[0]?.data).toMatchObject({
@@ -442,6 +466,37 @@ describe("Android delivery routing", () => {
     for (const value of Object.values(data))
       expect(new TextDecoder().decode(new TextEncoder().encode(value))).toBe(value);
   });
+
+  it.effect(
+    "reuses fetched link info for the job environment and skips redundant silent pushes",
+    () => {
+      const h = harness();
+      const notifyOnlyEnv = EnvironmentId.make("notify-only-env");
+      const notifyOnlyRunning: RelayAgentActivityState = {
+        ...secondState,
+        environmentId: notifyOnlyEnv,
+        phase: "running",
+      };
+      h.current.notificationOnlyEnvironments = [notifyOnlyEnv];
+      h.current.otherStates = [secondState, notifyOnlyRunning];
+      return Effect.gen(function* () {
+        const delivery = yield* FcmDeliveries.FcmDeliveries;
+        yield* delivery.process(h.job);
+        expect(h.sent).toHaveLength(1);
+
+        h.linkLookups.length = 0;
+        h.deliveryUserLookups.length = 0;
+        h.current.state = { ...state, phase: "waiting_for_approval" };
+        yield* delivery.process({ ...h.job, state: h.current.state });
+        expect(h.linkLookups).toEqual(["env"]);
+        expect(h.deliveryUserLookups).toEqual(["env"]);
+        expect(h.sent).toHaveLength(2);
+
+        yield* delivery.process({ ...h.job, state: notifyOnlyRunning });
+        expect(h.sent).toHaveLength(2);
+      }).pipe(Effect.provide(h.layer));
+    },
+  );
 });
 
 describe("delivery policy regressions", () => {
@@ -460,40 +515,49 @@ describe("delivery policy regressions", () => {
   });
 });
 
-describe("FCM queue message isolation", () => {
+describe("FCM queue batches", () => {
+  const message = (
+    outcomes: Map<string, "ack" | "retry">,
+    id: string,
+    body: unknown,
+  ): Cloudflare.Queues.Message<unknown> => ({
+    id,
+    body,
+    timestamp: DateTime.toDateUtc(DateTime.makeUnsafe(0)),
+    attempts: 1,
+    ack: () => {
+      if (!outcomes.has(id)) outcomes.set(id, "ack");
+    },
+    retry: () => {
+      if (!outcomes.has(id)) outcomes.set(id, "retry");
+    },
+  });
+
   it.effect.each(["invalid-job", "fcm-rejection"] as const)(
-    "retries only the %s message and delivers the rest of its batch",
+    "retries only the %s message and delivers other devices in the batch",
     (failure) => {
       const h = harness();
+      const second = { ...state, threadId: ThreadId.make("second-thread") };
+      h.current.otherStates = [second];
+      h.current.otherTargets = [{ ...target, device_id: "tablet", push_token: "tablet-token" }];
+      if (failure === "fcm-rejection") {
+        h.current.deliveryFailure = new FcmClient.FcmClientError({
+          operation: "send",
+          status: 400,
+        });
+      }
       const outcomes = new Map<string, "ack" | "retry">();
-      const message = (id: string, body: unknown): Cloudflare.Queues.Message<unknown> => ({
-        id,
-        body,
-        timestamp: DateTime.toDateUtc(DateTime.makeUnsafe(0)),
-        attempts: 1,
-        ack: () => {
-          if (!outcomes.has(id)) outcomes.set(id, "ack");
-        },
-        retry: () => {
-          if (!outcomes.has(id)) outcomes.set(id, "retry");
-        },
-      });
       const batch = [
-        message("failed", failure === "invalid-job" ? {} : h.job),
-        message("healthy", h.job),
+        message(outcomes, "failed", failure === "invalid-job" ? {} : h.job),
+        message(outcomes, "healthy", {
+          ...h.job,
+          deviceId: "tablet",
+          token: "tablet-token",
+          state: second,
+        }),
       ];
       return Effect.gen(function* () {
-        yield* Stream.fromIterable(batch).pipe(
-          Stream.tap((item) =>
-            Effect.sync(() => {
-              h.current.deliveryFailure =
-                item.id === "failed" && failure === "fcm-rejection"
-                  ? new FcmClient.FcmClientError({ operation: "send", status: 400 })
-                  : null;
-            }),
-          ),
-          Stream.runForEach(FcmDeliveryQueueConsumer.processMessage),
-        );
+        yield* FcmDeliveryQueueConsumer.processBatch(Stream.fromIterable(batch));
         // Cloudflare ignores Alchemy's final batch acknowledgements for already-retried messages.
         for (const item of batch) item.ack();
         expect([...outcomes]).toEqual([
@@ -505,4 +569,90 @@ describe("FCM queue message isolation", () => {
       }).pipe(Effect.provide(h.layer));
     },
   );
+
+  it.effect(
+    "aborts and retries remaining jobs for the same device after a failure so alerts are not swallowed",
+    () => {
+      const h = harness();
+      const approval = {
+        ...state,
+        phase: "waiting_for_approval" as const,
+        updatedAt: "1970-01-01T00:00:01.000Z",
+      };
+      h.current.target.last_aggregate_json = encodeJson(aggregateFor([state]));
+      h.current.state = approval;
+      h.current.deliveryFailure = new FcmClient.FcmClientError({
+        operation: "send",
+        status: 503,
+      });
+
+      const outcomes = new Map<string, "ack" | "retry">();
+      const batch = [
+        message(outcomes, "approval", { ...h.job, state: approval, queuedAt: 1 }),
+        message(outcomes, "replay", { ...h.job, state: null, replay: true, queuedAt: 2 }),
+      ];
+      return Effect.gen(function* () {
+        yield* FcmDeliveryQueueConsumer.processBatch(Stream.fromIterable(batch));
+        for (const item of batch) item.ack();
+        expect([...outcomes]).toEqual([
+          ["approval", "retry"],
+          ["replay", "retry"],
+        ]);
+        expect(h.sent).toHaveLength(0);
+        expect(h.marked).toHaveLength(0);
+
+        const retryOutcomes = new Map<string, "ack" | "retry">();
+        const retried = [
+          message(retryOutcomes, "approval", { ...h.job, state: approval, queuedAt: 1 }),
+          message(retryOutcomes, "replay", { ...h.job, state: null, replay: true, queuedAt: 2 }),
+        ];
+        yield* FcmDeliveryQueueConsumer.processBatch(Stream.fromIterable(retried));
+        expect([...retryOutcomes]).toEqual([
+          ["approval", "ack"],
+          ["replay", "ack"],
+        ]);
+        expect(h.sent.filter((item) => item.alert)).toHaveLength(1);
+      }).pipe(Effect.provide(h.layer));
+    },
+  );
+
+  it.effect("runs the newest thread job before a replay queued between its jobs", () => {
+    const h = harness();
+    const waiting = { ...state, phase: "waiting_for_approval" as const };
+    const latest = { ...waiting, updatedAt: "1970-01-01T00:00:01.000Z" };
+    h.current.state = latest;
+    const outcomes = new Map<string, "ack" | "retry">();
+    const batch = [
+      message(outcomes, "first", { ...h.job, state: waiting, queuedAt: 1 }),
+      message(outcomes, "replay", { ...h.job, state: null, replay: true, queuedAt: 2 }),
+      message(outcomes, "latest", { ...h.job, state: latest, queuedAt: 3 }),
+    ];
+    return Effect.gen(function* () {
+      yield* FcmDeliveryQueueConsumer.processBatch(Stream.fromIterable(batch));
+      expect(h.sent.filter((sent) => sent.alert)).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("sends only the newest state's job for a device and thread", () => {
+    const h = harness();
+    const completed = {
+      ...state,
+      phase: "completed" as const,
+      updatedAt: "1970-01-01T00:00:01.000Z",
+    };
+    h.current.state = completed;
+    const outcomes = new Map<string, "ack" | "retry">();
+    const batch = [
+      message(outcomes, "running", { ...h.job, queuedAt: 1 }),
+      message(outcomes, "completed", { ...h.job, state: completed, queuedAt: 2 }),
+      // Enqueued last but carries the older state, as when publishes race.
+      message(outcomes, "stale", { ...h.job, queuedAt: 3 }),
+    ];
+    return Effect.gen(function* () {
+      yield* FcmDeliveryQueueConsumer.processBatch(Stream.fromIterable(batch));
+      expect([...outcomes.values()]).toEqual(["ack", "ack", "ack"]);
+      expect(h.sent).toHaveLength(1);
+      expect(h.sent[0]?.alert).toBe(true);
+    }).pipe(Effect.provide(h.layer));
+  });
 });

@@ -1,20 +1,13 @@
-import { msg, T, useMessages } from "gt-react";
-import { useSyncExternalStore } from "react";
+import { msg, useMessages } from "gt-react";
+import { lazy, Suspense, useSyncExternalStore } from "react";
 
 import { confirmDialogsFor } from "../confirmDialog";
 import { useOwnerWindow } from "../lib/ownerWindow";
-import {
-  AlertDialog,
-  AlertDialogClose,
-  AlertDialogAction,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogPopup,
-  AlertDialogTitle,
-} from "./ui/alert-dialog";
-import { Button } from "./ui/button";
 import type { MessageResolver } from "../i18n/messages";
+
+const LazyConfirmDialogPopup = lazy(() =>
+  import("./ConfirmDialogPopup").then((module) => ({ default: module.ConfirmDialogPopup })),
+);
 
 type ConfirmationCopy = {
   readonly title: string;
@@ -57,46 +50,13 @@ export function ConfirmDialogHost() {
   const queue = confirmDialogsFor(useOwnerWindow());
   const state = useSyncExternalStore(queue.subscribe, queue.read, queue.read);
 
-  const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message, m);
-  const confirmVariant = state.status === "idle" ? "default" : state.variant;
-  const focusConfirm = state.status !== "idle" && state.initialFocus === "confirm";
-  const onCancel = () => queue.respond(state, false);
-  const onConfirm = () => queue.respond(state, true);
+  if (state.status === "idle") return null;
+
+  const copy = resolveConfirmDialogCopy(state.message, m);
 
   return (
-    <AlertDialog
-      open={state.status === "confirming"}
-      onOpenChange={(open) => {
-        if (!open) onCancel();
-      }}
-      onOpenChangeComplete={(open) => {
-        if (!open) queue.completeClose(state);
-      }}
-    >
-      <AlertDialogPopup>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{copy.title}</AlertDialogTitle>
-          {copy.description ? (
-            <AlertDialogDescription className="whitespace-pre-line">
-              {copy.description}
-            </AlertDialogDescription>
-          ) : null}
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>
-            <T>Cancel</T>
-          </AlertDialogClose>
-          {focusConfirm && confirmVariant === "default" ? (
-            <AlertDialogAction onClick={onConfirm}>
-              <T>Confirm</T>
-            </AlertDialogAction>
-          ) : (
-            <Button variant={confirmVariant} onClick={onConfirm}>
-              <T>Confirm</T>
-            </Button>
-          )}
-        </AlertDialogFooter>
-      </AlertDialogPopup>
-    </AlertDialog>
+    <Suspense fallback={null}>
+      <LazyConfirmDialogPopup state={state} title={copy.title} description={copy.description} />
+    </Suspense>
   );
 }

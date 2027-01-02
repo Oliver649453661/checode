@@ -19,12 +19,9 @@ describe("CursorTransportFailure", () => {
     },
   );
 
-  it.each(["The error was " + diagnostic])(
-    "preserves prose, code and non-transport errors: %s",
-    (message) => {
-      expect(failureFor([...message])).toBeUndefined();
-    },
-  );
+  it("preserves prose, code and non-transport errors", () => {
+    expect(failureFor([...("The error was " + diagnostic)])).toBeUndefined();
+  });
 
   it("does not retain a previous failure after new output", () => {
     const reply = new CursorTransportFailure();

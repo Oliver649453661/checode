@@ -17,10 +17,10 @@ import {
 } from "@cheche/shared/databaseMigrationLog";
 import * as DatabaseMigrationProgress from "./DatabaseMigrationProgress.ts";
 
-import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { BUILD_MIGRATION_HEAD, migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
-const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+const newerMigrationId = BUILD_MIGRATION_HEAD + 1;
 const betaTail = [
   [112, "CleanupAndIndexes"],
   [113, "TaskFolderAndReceiptIndexes"],
@@ -230,16 +230,50 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("still starts after a newer build recorded a later V2 migration", () =>
+  it.effect("rejects unknown migrations but permits a lower partial target", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations();
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 55 }), []);
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
         VALUES (${newerMigrationId}, 'NewerV2Migration')
       `;
 
-      assert.deepStrictEqual(yield* runMigrations(), []);
+      const failure = yield* Effect.flip(runMigrations());
+      assert.equal(failure._tag, "MigrationError");
+      assert.include(failure.message, `${newerMigrationId}_NewerV2Migration`);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("seeks the provider thread that owns a native id, past malformed payloads", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 141 });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id)
+        VALUES
+          ('owned', 'thread-a', 'codex', 'idle', '2026-01-01', '{"nativeThreadRef":{"nativeId":"n1"}}', 'codex', 'codex'),
+          ('broken', 'thread-b', 'codex', 'idle', '2026-01-01', 'not json', 'codex', 'codex')
+      `;
+      yield* runMigrations({ toMigrationInclusive: 146 });
+      const rows = yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT 1 FROM orchestration_v2_projection_provider_threads
+        WHERE driver = 'codex'
+          AND provider_instance_id = 'codex'
+          AND thread_id IS NOT 'thread-c'
+          AND (
+            CASE
+              WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId')
+            END
+          ) = 'n1'
+        LIMIT 1
+      `;
+      const details = rows.map((row) => row.detail).join("\n");
+      assert.include(details, "orchestration_v2_projection_provider_threads_native_id_idx");
+      assert.include(details, "<expr>=?");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -296,6 +330,133 @@ describe("runMigrations", () => {
       `;
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("indexes live run forks and remote app-owned subagents past malformed JSON", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 146 });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+          interaction_mode, created_at, updated_at, payload_json
+        ) VALUES
+          ('thread:live-fork', 'project:1', 'fork', 'codex', 'codex', 'full-access', 'default',
+            '2026-01-01', '2026-01-01', '{"forkedFrom":{"type":"run","threadId":"thread:src"}}'),
+          ('thread:broken', 'project:1', 'broken', 'codex', 'codex', 'full-access', 'default',
+            '2026-01-01', '2026-01-01', '{')
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, provider, origin, driver, provider_instance_id,
+          status, updated_at, payload_json
+        ) VALUES
+          ('sub:remote', 'thread:live-fork', 'node:1', 'codex', 'app_owned', 'codex', 'codex',
+            'running', '2026-01-01', '{"remoteChild":{"environmentId":"env:1"}}'),
+          ('sub:broken', 'thread:live-fork', 'node:1', 'codex', 'app_owned', 'codex', 'codex',
+            'running', '2026-01-01', '{')
+      `;
+      yield* runMigrations({ toMigrationInclusive: 147 });
+      const forkPlan = (yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT CASE WHEN json_valid(payload_json)
+          THEN json_extract(payload_json, '$.forkedFrom.threadId') END
+        FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL
+          AND (CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.forkedFrom.type') END) = 'run'
+      `)
+        .map((row) => row.detail)
+        .join("\n");
+      assert.include(forkPlan, "USING INDEX orchestration_v2_projection_threads_run_fork_idx");
+      const remote = yield* sql`
+        SELECT subagent.thread_id FROM orchestration_v2_projection_subagents AS subagent
+          INDEXED BY orchestration_v2_projection_subagents_remote_idx
+        WHERE subagent.origin = 'app_owned'
+          AND subagent.child_thread_id IS NULL
+          AND (CASE WHEN json_valid(subagent.payload_json)
+            THEN json_type(subagent.payload_json, '$.remoteChild') = 'object'
+            ELSE 0 END)
+      `;
+      assert.deepEqual(remote, [{ thread_id: "thread:live-fork" }]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "indexes pending and settled outbox rows, compactions, pending merge-backs, and project active threads",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 147 });
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+            interaction_mode, created_at, updated_at, payload_json
+          ) VALUES
+            ('thread:ok', 'project:1', 'ok', 'codex', 'codex', 'full-access', 'default',
+              '2026-01-01', '2026-01-02', '{"lineage":{}}'),
+            ('thread:side', 'project:1', 'side', 'codex', 'codex', 'full-access', 'default',
+              '2026-01-01', '2026-01-03', '{"lineage":{"sideChat":true}}'),
+            ('thread:bad-json', 'project:1', 'bad', 'codex', 'codex', 'full-access', 'default',
+              '2026-01-01', '2026-01-01', '{')
+        `;
+        yield* runMigrations({ toMigrationInclusive: 148 });
+        yield* sql`
+          SELECT candidate.effect_id
+          FROM orchestration_v2_effect_outbox AS candidate
+            INDEXED BY orchestration_v2_effect_outbox_pending_type_idx
+          WHERE candidate.status = 'pending'
+            AND candidate.effect_type IN ('provider-turn.start')
+            AND candidate.available_at <= '2026-01-01'
+          ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC
+          LIMIT 1
+        `;
+        yield* sql`
+          SELECT rowid FROM orchestration_v2_effect_outbox
+            INDEXED BY orchestration_v2_effect_outbox_settled_completed_idx
+          WHERE status IN ('succeeded', 'cancelled')
+            AND completed_at < '2026-01-01'
+          LIMIT 500
+        `;
+        yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_turn_items AS compaction
+            INDEXED BY orchestration_v2_projection_turn_items_compaction_idx
+          WHERE compaction.thread_id = 'thread:ok'
+            AND compaction.type = 'compaction'
+            AND compaction.status = 'completed'
+            AND compaction.provider_thread_id IS NULL
+            AND compaction.ordinal > 1
+        `;
+
+        const mergePlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT transfer.source_thread_id
+          FROM orchestration_v2_projection_context_transfers AS transfer
+          JOIN orchestration_v2_projection_threads AS target
+            ON target.thread_id = transfer.target_thread_id
+          WHERE transfer.type = 'merge_back'
+            AND transfer.status = 'pending'
+            AND target.deleted_at IS NULL
+        `;
+        assert.include(
+          mergePlan.map((row) => row.detail).join("\n"),
+          "orchestration_v2_projection_context_transfers_pending_merge_idx",
+        );
+
+        const active = yield* sql`
+          SELECT t.thread_id
+          FROM orchestration_v2_projection_threads AS t
+            INDEXED BY orchestration_v2_projection_threads_project_active_shell_idx
+          WHERE t.deleted_at IS NULL
+            AND t.archived_at IS NULL
+            AND CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.lineage.sideChat') END IS NOT 1
+            AND t.project_id = 'project:1'
+          ORDER BY t.updated_at DESC
+          LIMIT 20
+        `;
+        assert.deepEqual(active, [{ thread_id: "thread:ok" }, { thread_id: "thread:bad-json" }]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });
 

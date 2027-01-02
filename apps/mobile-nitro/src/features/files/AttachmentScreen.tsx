@@ -1,4 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
+import {
+  downloadError,
+  downloadWithRetry,
+  filePreviewResponseSize,
+} from "@cheche/client-runtime/file-preview";
 import { formatAttachmentSize } from "@cheche/client-runtime/state/attachments";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@cheche/shared/delimitedPreview";
 import {
@@ -10,14 +15,14 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRoute } from "nitro-ui-navigation";
 import { ScrollView, ScrollViewContent, View } from "nitro-ui-renderer";
 
 import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { copyText } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { useAssetUrl } from "../../state/assets.ts";
+import { refreshAssetUrl, useShownAssetUrl, useUnloadedAssetUrl } from "../../state/assets.ts";
 import { formatQueryError } from "../../state/forge.ts";
 import { type MenuItem, NavigationBar } from "../../ui/NavigationBar.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
@@ -33,27 +38,41 @@ import { PdfFilePreview } from "./PdfFilePreview.tsx";
 import { SourceView } from "./SourceView.tsx";
 import { SvgFilePreview } from "./SvgFilePreview.tsx";
 import { VideoFilePreview } from "./VideoFilePreview.tsx";
-import { isZipFile, ZipArchiveView } from "./ZipArchiveView.tsx";
+import { isZipFile } from "./zipFile.ts";
+import { ZipArchiveView } from "./ZipArchiveView.tsx";
 
 class AttachmentTextError extends Schema.TaggedError<AttachmentTextError>()("AttachmentTextError", {
   message: Schema.String,
   cause: Schema.Defect(),
 }) {}
 
-async function readAttachmentText(url: string, ranged: boolean, signal: AbortSignal) {
+async function readText(url: string, ranged: boolean, fresh: boolean, signal: AbortSignal) {
   const response = await fetch(url, {
     signal,
-    ...(ranged ? { headers: { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } } : {}),
+    headers: {
+      ...(ranged ? { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } : {}),
+      ...(fresh ? { "Cache-Control": "no-cache" } : {}),
+    },
   });
-  if (!response.ok)
-    throw new Error(mNow(msg("The file could not be loaded. Reconnect and try again.")));
-  return decodeFilePreviewText(new Uint8Array(await response.arrayBuffer()));
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  // Android keeps the start of a cut download, and can return only that part the next time.
+  const size = Math.min(filePreviewResponseSize(response) ?? 0, FILE_TEXT_PREVIEW_MAX_BYTES + 1);
+  if (!response.ok || bytes.byteLength < size)
+    throw downloadError(
+      response,
+      new Error(mNow(msg("The file could not be loaded. Reconnect and try again."))),
+    );
+  return decodeFilePreviewText(bytes);
 }
 
 const attachmentTextAtom = Atom.family((key: { readonly url: string; readonly ranged: boolean }) =>
   Atom.make(
     Effect.tryPromise({
-      try: (signal) => readAttachmentText(key.url, key.ranged, signal),
+      // Not with a new address: that one changes `key.url`, which starts another read.
+      try: (signal) =>
+        downloadWithRetry((_, isRetry) => readText(key.url, key.ranged, isRetry, signal), {
+          signal,
+        }),
       catch: (cause) =>
         new AttachmentTextError({
           message: cause instanceof Error ? cause.message : mNow(msg("Could not read this file.")),
@@ -73,13 +92,15 @@ export function ThreadAttachmentScreen() {
   const locale = useFormattingLocale();
   const params = useRoute().params as DetailRoutes["ThreadAttachment"];
   const { attachment } = params;
-  const url = useAssetUrl(params.environmentId, {
+  const resource = {
     _tag: "attachment",
     attachmentId: attachment.id,
     fileName: attachment.name,
     mimeType: attachment.mimeType,
     disposition: "inline",
-  });
+  } as const;
+  const { state, refused } = useShownAssetUrl(params.environmentId, resource);
+  const url = state._tag === "Success" ? state.url : null;
   const kind = filePreviewKind({ name: attachment.name, mimeType: attachment.mimeType });
   const isSvg = /\.svg$/i.test(attachment.name) || attachment.mimeType === "image/svg+xml";
   const isZip = isZipFile({ name: attachment.name, mimeType: attachment.mimeType });
@@ -91,7 +112,12 @@ export function ThreadAttachmentScreen() {
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
-      {textual ? (
+      {refused ? (
+        <>
+          <NavigationBar title={{ text: attachment.name, subtitle }} />
+          <ListMessage icon="exclamationmark.triangle" title={m(msg("Could not open file"))} />
+        </>
+      ) : textual ? (
         url === null ? (
           <>
             <NavigationBar title={{ text: attachment.name, subtitle }} />
@@ -120,7 +146,12 @@ export function ThreadAttachmentScreen() {
             }}
           />
           {isZip ? (
-            <ZipArchiveView name={attachment.name} url={url} sizeBytes={attachment.sizeBytes} />
+            <ZipArchiveView
+              name={attachment.name}
+              url={url}
+              sizeBytes={attachment.sizeBytes}
+              refresh={() => refreshAssetUrl(params.environmentId, resource).catch(() => null)}
+            />
           ) : kind === "image" ? (
             <FittedImage url={url} />
           ) : kind === "pdf" || /\.pdf$/i.test(attachment.name) ? (
@@ -165,8 +196,14 @@ function AttachmentText(props: {
   const wordWrap = wordWrapOverride ?? defaultWordWrap;
   const setWordWrap = (update: (current: boolean) => boolean) =>
     setWordWrapOverride((current) => update(current ?? defaultWordWrap));
-  const result = useAtomValue(attachmentTextAtom({ url: props.url, ranged: props.ranged }));
+  const { url: loadedUrl, setLoaded } = useUnloadedAssetUrl(props.url);
+  const result = useAtomValue(
+    attachmentTextAtom({ url: loadedUrl ?? props.url, ranged: props.ranged }),
+  );
   const content = AsyncResult.getOrElse(result, () => null);
+  useEffect(() => {
+    setLoaded(content !== null);
+  }, [content, setLoaded]);
   const delimiter = filePreviewDelimiter({ name: props.name, mimeType: props.mimeType });
   const table =
     content && delimiter

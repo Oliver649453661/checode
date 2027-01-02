@@ -39,7 +39,7 @@ import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { confirmAlert, shareFile } from "../../ui/uikit.ts";
-import { type PostToPage, WebView } from "../../ui/WebView.tsx";
+import { type PostToPage, type RunScript, WebView } from "../../ui/WebView.tsx";
 import { useScreenSize, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { useHtmlRenderTheme } from "./htmlRenderTheme.ts";
 import { mcpAppRelayDocument } from "./mcpAppRelayDocument.ts";
@@ -260,7 +260,7 @@ export function McpAppFrame(props: {
   const currentHost = useRef<{ readonly id: string; readonly host: McpAppHost } | null>(null);
 
   // Each keyed WebView owns its document host; per-render values are read through `latest`.
-  const attach = (post: PostToPage) => {
+  const attach = (_post: PostToPage, runScript: RunScript) => {
     const requireCurrentDocument = () => {
       if (currentHost.current?.host !== documentHost) {
         throw new McpAppHostRefusal({ message: "The app document was closed." });
@@ -310,7 +310,11 @@ export function McpAppFrame(props: {
     const documentHost: McpAppHost = makeMcpAppHost({
       app,
       hostVersion: hostVersion(),
-      post: (message) => post({ cheHost: message }),
+      // Android's postToPage event has no source; the relay only trusts its own window.
+      post: (message) =>
+        runScript(
+          `window.postMessage(JSON.parse(${JSON.stringify(JSON.stringify({ cheHost: message }))}),"*");`,
+        ),
       hostContext,
       callTool: async ({ name, arguments: args }) => {
         const { environmentId, input } = scope();

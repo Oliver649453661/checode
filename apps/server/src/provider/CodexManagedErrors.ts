@@ -79,6 +79,14 @@ function sharingCode(value: unknown) {
   return isManagedCode(code) ? code : undefined;
 }
 
+export function isCodexRejectedAudioInput(failure: { code: string | null; message: string }) {
+  return (
+    (failure.code === "badRequest" && failure.message.includes("The audio input is too long")) ||
+    failure.message.includes(".audio_url': string too long") ||
+    failure.message.includes("Audio input is not supported by this model")
+  );
+}
+
 export function classifyCodexManagedError(value: unknown) {
   const error = unwrapError(value);
   const messages =

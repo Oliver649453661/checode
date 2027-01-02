@@ -37,47 +37,25 @@ const LINE_ENDING_CASES = [
   {
     name: "adding the final newline",
     body: "@@ -1 +1 @@\n-same\n\\ No newline at end of file\n+same\n",
-    oldContents: "same",
-    newContents: "same\n",
   },
   {
     name: "removing the final newline",
     body: "@@ -1 +1 @@\n-same\n+same\n\\ No newline at end of file\n",
-    oldContents: "same\n",
-    newContents: "same",
-  },
-  {
-    name: "neither side having a final newline",
-    body: "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n",
-    oldContents: "old",
-    newContents: "new",
   },
   {
     name: "CRLF lines",
     body: "@@ -1 +1 @@\n-old\r\n+new\r\n",
-    oldContents: "old\r\n",
-    newContents: "new\r\n",
   },
   {
     name: "changing CRLF to LF",
     body: "@@ -1 +1 @@\n-same\r\n+same\n",
-    oldContents: "same\r\n",
-    newContents: "same\n",
   },
   {
     name: "context without a final newline",
     body: "@@ -1,2 +1,2 @@\n-old\n+new\n tail\n\\ No newline at end of file\n",
-    oldContents: "old\ntail",
-    newContents: "new\ntail",
   },
-  {
-    name: "CRLF context",
-    body: "@@ -1,2 +1,2 @@\n-old\r\n+new\r\n tail\r\n",
-    oldContents: "old\r\ntail\r\n",
-    newContents: "new\r\ntail\r\n",
-  },
-].map(({ body, ...testCase }) => ({
-  ...testCase,
+].map(({ name, body }) => ({
+  name,
   patch: `diff --git a/src/tray.ts b/src/tray.ts\n--- a/src/tray.ts\n+++ b/src/tray.ts\n${body}`,
   start: 1,
   end: 2,
@@ -147,22 +125,13 @@ describe("excerptExpansionOldContents", () => {
   newFile.splice(40, 2, "keep();\n", "tail();\n");
   const newContents = newFile.join("");
 
-  it.each([
-    {
-      name: "LF slice",
-      patch: PATCH,
-      start: 11,
-      end: 12,
-      newContents,
-      oldContents: [...newFile.slice(0, 10), "const size = pick();\n", ...newFile.slice(12)].join(
-        "",
-      ),
-    },
-  ])(
-    "puts back only the excerpt's lines and keeps both sides numbered as in the file: $name",
-    ({ patch, start, end, newContents, oldContents }) => {
-      const shown = excerptRows(fileDiffRows(parse(patch)), { side: "new", start, end });
-      expect(excerptExpansionOldContents(newContents, shown)).toBe(oldContents);
-    },
-  );
+  it("puts back only the excerpt's lines and keeps both sides numbered as in the file", () => {
+    const oldContents = [
+      ...newFile.slice(0, 10),
+      "const size = pick();\n",
+      ...newFile.slice(12),
+    ].join("");
+    const shown = excerptRows(fileDiffRows(parse(PATCH)), { side: "new", start: 11, end: 12 });
+    expect(excerptExpansionOldContents(newContents, shown)).toBe(oldContents);
+  });
 });

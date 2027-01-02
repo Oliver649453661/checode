@@ -9,7 +9,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { selectEnvironmentQueryData } from "@cheche/client-runtime/state/runtime";
 import type { EnvironmentId, IssueState, ThreadIssueLink } from "@cheche/contracts";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -28,15 +28,22 @@ const linkedIssueRef = ({ projectId, tracker, host, scope, key }: ThreadIssueLin
   key,
 });
 
+const environmentIssuesSupportedAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(environmentPresentations.serverConfigsAtom).get(environmentId)?.environment.capabilities
+        .issues === true,
+  ).pipe(Atom.withLabel(`environment-issues-supported:${environmentId}`)),
+);
+const emptyIssuesSupportedAtom = Atom.make(false);
+
 export function useLinkedIssueDetail(
   environmentId: EnvironmentId,
   link: ThreadIssueLink | undefined,
   mountScope?: "sidebar" | "thread-details" | "linked-items" | "sidebar-tooltip",
 ) {
   const issuesSupported = useAtomValue(
-    environmentPresentations.serverConfigsAtom,
-    (configs) =>
-      link !== undefined && configs.get(environmentId)?.environment.capabilities.issues === true,
+    link !== undefined ? environmentIssuesSupportedAtom(environmentId) : emptyIssuesSupportedAtom,
   );
   return useEnvironmentQuery(
     link && issuesSupported
@@ -45,42 +52,44 @@ export function useLinkedIssueDetail(
   ).data;
 }
 
+const SIDEBAR_PENDING_DETAILS = 4;
 const emptySidebarIssueState = Atom.make<IssueState | null>(null);
+
+const sidebarLinkedIssueStateFamily = Atom.family((key: string) => {
+  const [environmentId, links] = JSON.parse(key) as [EnvironmentId, ReadonlyArray<ThreadIssueLink>];
+  return Atom.make((get): IssueState | null => {
+    if (!get(environmentIssuesSupportedAtom(environmentId))) return null;
+    let pending = 0;
+    let missing = false;
+    let first: IssueState | undefined;
+    let incomplete: IssueState | undefined;
+    // Stay subscribed through the first open issue; closing it resumes the scan.
+    for (const link of links) {
+      const result = get(
+        issueEnvironment.detail({ environmentId, input: linkedIssueRef(link) }, "sidebar"),
+      );
+      const state = selectEnvironmentQueryData(result)?.state;
+      if (state?.category === "open") return state;
+      if (!state) {
+        missing = true;
+        if (AsyncResult.isInitial(result) && ++pending === SIDEBAR_PENDING_DETAILS) return null;
+      } else {
+        if (!first) first = state;
+        if (!incomplete && state.closeReason && state.closeReason !== "completed")
+          incomplete = state;
+      }
+    }
+    return missing ? null : (incomplete ?? first ?? null);
+  });
+});
 
 export function useSidebarLinkedIssueState(
   environmentId: EnvironmentId,
   links: ReadonlyArray<ThreadIssueLink> | undefined,
 ) {
-  const issuesSupported = useAtomValue(
-    environmentPresentations.serverConfigsAtom,
-    (configs) =>
-      Boolean(links?.length) &&
-      configs.get(environmentId)?.environment.capabilities.issues === true,
-  );
-  const aggregate =
-    links?.length && issuesSupported
-      ? Atom.make((get): IssueState | null => {
-          const states = links.map(
-            (link) =>
-              selectEnvironmentQueryData(
-                get(
-                  issueEnvironment.detail(
-                    { environmentId, input: linkedIssueRef(link) },
-                    "sidebar",
-                  ),
-                ),
-              )?.state,
-          );
-          const open = states.find((state) => state?.category === "open");
-          if (open !== undefined) return open;
-          if (states.includes(undefined)) return null;
-          return (
-            states.find((state) => state?.closeReason && state.closeReason !== "completed") ??
-            states[0] ??
-            null
-          );
-        })
-      : emptySidebarIssueState;
+  const aggregate = links?.length
+    ? sidebarLinkedIssueStateFamily(JSON.stringify([environmentId, links.map(linkedIssueRef)]))
+    : emptySidebarIssueState;
   return useAtomValue(aggregate);
 }
 

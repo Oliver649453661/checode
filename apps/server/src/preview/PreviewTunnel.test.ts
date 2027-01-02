@@ -1,27 +1,19 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import { expect, it } from "@effect/vitest";
-import {
-  AuthOrchestrationReadScope,
-  AuthSessionId,
-  AuthTerminalOperateScope,
-  DEFAULT_SERVER_SETTINGS,
-  type ManagedPolicySummary,
-  type ServerSettings,
-} from "@cheche/contracts";
+import { AuthOrchestrationReadScope, AuthTerminalOperateScope } from "@cheche/contracts";
 import * as NodeNet from "node:net";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as PubSub from "effect/PubSub";
-import * as Ref from "effect/Ref";
-import * as Stream from "effect/Stream";
+import * as Redacted from "effect/Redacted";
 import { HttpRouter, HttpServer } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as SessionStore from "../auth/SessionStore.ts";
-import { ServerSettingsService } from "../serverSettings.ts";
+import { layerEnvironmentAuth } from "../peer/PeerLinks.testkit.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as PreviewTunnel from "./PreviewTunnel.ts";
 
 const listen = (onConnection: (socket: NodeNet.Socket) => void) =>
@@ -47,78 +39,51 @@ const listen = (onConnection: (socket: NodeNet.Socket) => void) =>
       ),
   ).pipe(Effect.map(({ server }) => ({ port: (server.address() as NodeNet.AddressInfo).port })));
 
-/** Settings the route reads; `set` publishes a change as the real service does. */
-const makeSettings = Effect.fn(function* (
-  enablePreviewTunnel = true,
-  managedPolicy?: ManagedPolicySummary,
-  /** Applied right after the first read, as a change landing while a tunnel dials. */
-  afterFirstRead?: Partial<ServerSettings>,
+const serveTunnel = Effect.fnUntraced(function* (
+  mode: "operator" | "reader" | "setting" | "policy" = "operator",
 ) {
-  const current = yield* Ref.make<ServerSettings>({
-    ...DEFAULT_SERVER_SETTINGS,
-    enablePreviewTunnel,
-  });
-  const changes = yield* PubSub.unbounded<ServerSettings>();
-  const set = (patch: Partial<ServerSettings>) =>
-    Ref.updateAndGet(current, (settings) => ({ ...settings, ...patch })).pipe(
-      Effect.flatMap((settings) => PubSub.publish(changes, settings)),
-    );
-  let pendingChange = afterFirstRead;
-  return {
-    set,
-    layer: Layer.mock(ServerSettingsService, {
-      managedPolicy,
-      getSettings: Ref.get(current).pipe(
-        Effect.tap(() => {
-          const change = pendingChange;
-          pendingChange = undefined;
-          return change ? set(change) : Effect.void;
-        }),
+  const services = yield* Layer.build(
+    HttpRouter.serve(PreviewTunnel.routeLayer, { disableListenLog: true }).pipe(
+      Layer.provideMerge(NodeHttpServer.layerTest),
+      Layer.provide(PreviewTunnel.layer),
+      Layer.provideMerge(
+        ServerSettings.layer.pipe(
+          Layer.provide(
+            ManagedPolicy.layerTest(
+              mode === "policy"
+                ? { schemaVersion: 1, organization: "Example", limits: { previewTunnel: false } }
+                : undefined,
+            ),
+          ),
+          Layer.provide(Sqlite.layerMemory),
+        ),
       ),
-      streamChanges: Stream.fromPubSub(changes),
-      subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
-    }),
+      Layer.provideMerge(layerEnvironmentAuth("che-preview-tunnel-")),
+    ),
+  );
+  const settings = Context.get(services, ServerSettings.ServerSettingsService);
+  yield* settings.updateSettings({ enablePreviewTunnel: mode !== "setting" });
+  const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+  const session = yield* auth.issueSession({
+    scopes:
+      mode === "reader"
+        ? [AuthOrchestrationReadScope]
+        : [AuthOrchestrationReadScope, AuthTerminalOperateScope],
+  });
+  const { ticket } = yield* auth.issueWebSocketTicket(session, { use: "media" });
+  const origin = new URL(
+    HttpServer.formatAddress(Context.get(services, HttpServer.HttpServer).address),
+  );
+  return {
+    port: Number(origin.port),
+    revoke: auth.revokeSession(session.sessionId),
+    disable: settings.updateSettings({ enablePreviewTunnel: false }),
+    open: (port: number) =>
+      openTunnel(
+        `ws://${origin.host}/api/preview/tunnel?port=${port}&wsTicket=${encodeURIComponent(Redacted.value(ticket))}`,
+      ),
   };
 });
-
-/** Serves the tunnel route; `wsTicket=reader` authenticates without terminal:operate. */
-const serveTunnel = (
-  sessionInvalidated: Effect.Effect<void> = Effect.never,
-  settings?: Layer.Layer<ServerSettingsService>,
-) =>
-  Effect.gen(function* () {
-    const settingsLayer = settings ?? (yield* makeSettings()).layer;
-    const services = yield* Layer.build(
-      HttpRouter.serve(PreviewTunnel.routeLayer, { disableListenLog: true }).pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
-        Layer.provide(PreviewTunnel.layer.pipe(Layer.provide(settingsLayer))),
-        Layer.provide(
-          Layer.mock(SessionStore.SessionStore, {
-            cookieName: "che_session",
-            legacyCookieName: undefined,
-            awaitInvalidation: () => sessionInvalidated,
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(EnvironmentAuth.EnvironmentAuth, {
-            authenticateWebSocketUpgrade: (request) =>
-              Effect.succeed({
-                sessionId: AuthSessionId.make("tunnel-test"),
-                subject: "tunnel-test",
-                method: "bearer-access-token",
-                scopes: request.url.includes("wsTicket=reader")
-                  ? [AuthOrchestrationReadScope]
-                  : [AuthOrchestrationReadScope, AuthTerminalOperateScope],
-              }),
-          }),
-        ),
-      ),
-    );
-    const origin = new URL(
-      HttpServer.formatAddress(Context.get(services, HttpServer.HttpServer).address),
-    );
-    return { origin: `ws://${origin.host}`, port: Number(origin.port) };
-  });
 
 const openTunnel = (url: string) =>
   Effect.acquireRelease(
@@ -126,21 +91,24 @@ const openTunnel = (url: string) =>
     (socket) => Effect.sync(() => socket.terminate()),
   );
 
-/** How the route turned down a tunnel: its status, and whether it marked the port as the reason. */
 const refusal = (client: NodeWS.WebSocket) =>
   Effect.promise(
     () =>
-      new Promise<{ status: number | undefined; portRefused: boolean }>((resolve, reject) => {
-        client.on("unexpected-response", (_request, response) =>
-          resolve({
-            status: response.statusCode,
-            portRefused:
-              response.headers[PreviewTunnel.PREVIEW_TUNNEL_PORT_REFUSED_HEADER] !== undefined,
-          }),
-        );
-        client.on("open", () => reject(new Error("tunnel opened")));
-        client.on("error", reject);
-      }),
+      new Promise<{ status: number | undefined; portRefused: boolean; disabled: boolean }>(
+        (resolve, reject) => {
+          client.on("unexpected-response", (_request, response) =>
+            resolve({
+              status: response.statusCode,
+              portRefused:
+                response.headers[PreviewTunnel.PREVIEW_TUNNEL_PORT_REFUSED_HEADER] !== undefined,
+              disabled:
+                response.headers[PreviewTunnel.PREVIEW_TUNNEL_DISABLED_HEADER] !== undefined,
+            }),
+          );
+          client.on("open", () => reject(new Error("tunnel opened")));
+          client.on("error", reject);
+        },
+      ),
   );
 
 it.effect("pipes bytes both ways between the WebSocket and the loopback port", () =>
@@ -154,7 +122,7 @@ it.effect("pipes bytes both ways between the WebSocket and the loopback port", (
       });
     });
     const tunnel = yield* serveTunnel();
-    const client = yield* openTunnel(`${tunnel.origin}/api/preview/tunnel?port=${upstream.port}`);
+    const client = yield* tunnel.open(upstream.port);
     const clientReceived: number[] = [];
     const done = Promise.withResolvers<void>();
     client.on("error", done.reject);
@@ -169,97 +137,40 @@ it.effect("pipes bytes both ways between the WebSocket and the loopback port", (
   }),
 );
 
-it.effect.each([
-  { case: "the server's own port", target: "self", ticket: "operator", portRefused: true },
-  {
-    case: "a session without terminal:operate",
-    target: "listed",
-    ticket: "reader",
-    portRefused: false,
-  },
-] as const)("refuses $case with 403 before dialling", ({ target, ticket, portRefused }) =>
-  Effect.gen(function* () {
-    let dialled = 0;
-    const countDial = (socket: NodeNet.Socket) => {
-      dialled++;
-      socket.destroy();
-    };
-    const listed = yield* listen(countDial);
-    const tunnel = yield* serveTunnel();
-    const port = { listed: listed.port, self: tunnel.port }[target];
-    const client = yield* openTunnel(
-      `${tunnel.origin}/api/preview/tunnel?port=${port}&wsTicket=${ticket}`,
-    );
-    const response = yield* refusal(client);
-    expect(response).toEqual({ status: 403, portRefused });
-    expect(dialled).toBe(0);
-  }),
+it.effect.each(["self", "reader", "setting", "policy"] as const)(
+  "refuses %s before dialling",
+  (mode) =>
+    Effect.gen(function* () {
+      let dialled = 0;
+      const countDial = (socket: NodeNet.Socket) => {
+        dialled++;
+        socket.destroy();
+      };
+      const listed = yield* listen(countDial);
+      const tunnel = yield* serveTunnel(mode === "self" ? "operator" : mode);
+      const client = yield* tunnel.open(mode === "self" ? tunnel.port : listed.port);
+      expect(yield* refusal(client)).toEqual({
+        status: 403,
+        portRefused: mode === "self",
+        disabled: mode === "setting" || mode === "policy",
+      });
+      expect(dialled).toBe(0);
+    }),
 );
 
-it.effect("closes an open tunnel when its session is revoked", () =>
-  Effect.gen(function* () {
-    const upstreamClosed = Promise.withResolvers<void>();
-    const upstream = yield* listen((socket) => socket.on("close", () => upstreamClosed.resolve()));
-    const revoked = yield* Deferred.make<void>();
-    const tunnel = yield* serveTunnel(Deferred.await(revoked));
-    const client = yield* openTunnel(`${tunnel.origin}/api/preview/tunnel?port=${upstream.port}`);
-    yield* Effect.promise(() => new Promise((resolve) => client.once("open", resolve)));
-    const clientClosed = new Promise((resolve) => client.once("close", resolve));
-    yield* Deferred.succeed(revoked, undefined);
-    yield* Effect.promise(() => Promise.all([clientClosed, upstreamClosed.promise]));
-  }),
-);
-
-it.effect.each([
-  { case: "the setting", enabled: false, policy: undefined },
-  {
-    case: "a policy, whatever the setting",
-    enabled: true,
-    policy: {
-      organization: "Example Corp",
-      lockedSettings: [],
-      limits: { previewTunnel: false },
-    } satisfies ManagedPolicySummary,
-  },
-])("refuses every tunnel with 403 when $case turns it off", ({ enabled, policy }) =>
-  Effect.gen(function* () {
-    let dialled = 0;
-    const listed = yield* listen((socket) => {
-      dialled++;
-      socket.destroy();
-    });
-    const settings = yield* makeSettings(enabled, policy);
-    const tunnel = yield* serveTunnel(Effect.never, settings.layer);
-    const client = yield* openTunnel(`${tunnel.origin}/api/preview/tunnel?port=${listed.port}`);
-    const status = yield* Effect.promise(
-      () =>
-        new Promise<{ status: number | undefined; disabled: boolean }>((resolve, reject) => {
-          client.on("unexpected-response", (_request, response) =>
-            resolve({
-              status: response.statusCode,
-              disabled:
-                response.headers[PreviewTunnel.PREVIEW_TUNNEL_DISABLED_HEADER] !== undefined,
-            }),
-          );
-          client.on("open", () => reject(new Error("tunnel opened")));
-          client.on("error", reject);
-        }),
-    );
-    expect(status).toEqual({ status: 403, disabled: true });
-    expect(dialled).toBe(0);
-  }),
-);
-
-it.effect("closes an open tunnel when the setting turns it off", () =>
-  Effect.gen(function* () {
-    const upstreamClosed = Promise.withResolvers<void>();
-    const upstream = yield* listen((socket) => socket.on("close", () => upstreamClosed.resolve()));
-    const settings = yield* makeSettings();
-    const tunnel = yield* serveTunnel(Effect.never, settings.layer);
-    const client = yield* openTunnel(`${tunnel.origin}/api/preview/tunnel?port=${upstream.port}`);
-    yield* Effect.promise(() => new Promise((resolve) => client.once("open", resolve)));
-    const clientClosed = new Promise((resolve) => client.once("close", resolve));
-    yield* settings.set({ enablePreviewTunnel: false });
-    yield* Effect.promise(() => Promise.all([clientClosed, upstreamClosed.promise]));
-  }),
+it.effect.each(["revoke", "disable"] as const)(
+  "closes both ends of an open tunnel on %s",
+  (action) =>
+    Effect.gen(function* () {
+      const upstreamClosed = Promise.withResolvers<void>();
+      const upstream = yield* listen((socket) =>
+        socket.on("close", () => upstreamClosed.resolve()),
+      );
+      const tunnel = yield* serveTunnel();
+      const client = yield* tunnel.open(upstream.port);
+      yield* Effect.promise(() => new Promise((resolve) => client.once("open", resolve)));
+      const clientClosed = new Promise((resolve) => client.once("close", resolve));
+      yield* tunnel[action];
+      yield* Effect.promise(() => Promise.all([clientClosed, upstreamClosed.promise]));
+    }),
 );

@@ -127,29 +127,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
-    it.effect("creates, lists, and revokes client pairing links", () =>
+    it.effect("hides approval codes and credentials and rejects revoked pairing links", () =>
       Effect.gen(function* () {
-        const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-
-        const created = yield* environmentAuth.createPairingLink({
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const created = yield* auth.createPairingLink({
           scopes: ["orchestration:read"],
           subject: "one-time-token",
           label: "CI phone",
         });
-        // An app approval code is never listed.
-        yield* environmentAuth.issuePairingCredential({ access: "auto" });
-        const listedBeforeRevoke = yield* environmentAuth.listPairingLinks();
-        const revoked = yield* environmentAuth.revokePairingLink(created.id);
-        const listedAfterRevoke = yield* environmentAuth.listPairingLinks();
-
-        expect(created.scopes).toEqual(["orchestration:read"]);
-        expect(created.credential.length).toBeGreaterThan(0);
-        expect(listedBeforeRevoke).toHaveLength(1);
-        expect(listedBeforeRevoke[0]?.id).toBe(created.id);
-        expect(listedBeforeRevoke[0]?.label).toBe("CI phone");
-        expect(listedBeforeRevoke[0]).not.toHaveProperty("credential");
-        expect(revoked).toBe(true);
-        expect(listedAfterRevoke).toHaveLength(0);
+        yield* auth.issuePairingCredential({ access: "auto" });
+        const links = yield* auth.listPairingLinks();
+        expect(links.map((link) => link.id)).toEqual([created.id]);
+        expect(links[0]).not.toHaveProperty("credential");
+        yield* auth.revokePairingLink(created.id);
+        const denied = yield* Effect.flip(
+          auth.createBrowserSession(created.credential, { deviceType: "mobile" }),
+        );
+        expect(denied._tag).toBe("ServerAuthInvalidCredentialError");
       }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
   },

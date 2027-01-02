@@ -1,4 +1,8 @@
 import {
+  pullRequestArtifactPage,
+  type PullRequestArtifactSelection,
+} from "@cheche/client-runtime/state/pull-requests";
+import {
   parsePullRequestAnchor,
   pullRequestLinkCommit,
   resolvePullRequestReviewAnchor,
@@ -135,9 +139,6 @@ import {
   buildAskAboutGuideStopHandoff,
   buildAskAboutPullRequestHandoff,
   buildExplainPullRequestHandoff,
-  buildFixFindingHandoff,
-  buildFixFindingsHandoff,
-  buildPullRequestCommentContext,
   buildPullRequestContext,
   buildResolveConflictsPrompt,
   latestPullRequestReviewOutcomes,
@@ -171,6 +172,11 @@ import {
   shouldRefreshPullRequestActivity,
   shouldRefreshPullRequestActivityRead,
 } from "./pullRequestDetail.logic";
+import {
+  buildFixFindingHandoff,
+  buildFixFindingsHandoff,
+  buildPullRequestCommentContext,
+} from "./pullRequestDetailMarkdown.logic";
 import { resolvePickableEnvironments } from "./pullRequestProjectAssignment.logic";
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import {
@@ -305,11 +311,13 @@ const TABS: ReadonlyArray<{ value: PullRequestDetailTab; label: string | Msg }> 
   { value: "guide", label: msg({ context: "pull request tab" })`Guide` },
   { value: "timeline", label: msg({ context: "pull request tab" })`Timeline` },
   { value: "code", label: msg({ context: "pull request tab" })`Code` },
+  { value: "artifacts", label: msg({ context: "pull request tab" })`Artifacts` },
 ];
 
 // Defer the diff viewer's worker pool until Code is approached.
 const loadCodeTab = () => import("./PullRequestCodeTab");
 const PullRequestCodeTab = lazy(loadCodeTab);
+const PullRequestArtifactsTab = lazy(() => import("./PullRequestArtifactsTab"));
 
 function reportCheckoutCommandError(error: Error) {
   toastManager.add({
@@ -521,10 +529,38 @@ export function PullRequestDetailPanel({
     observedAt,
   } = usePullRequestDetail(environmentId, reference, matchingListEntry, { loadActivity });
   const codeTabAvailable = detail === null || detail.capabilities.diff;
+  const hostClient = sourceControlClients.get(detail?.provider);
+  const seenHeadKey = `${environmentId}:${pullRequestKey}`;
+  const [storedSeenHead, setSeenHead] = useState<ReturnType<typeof seenPullRequestHead> | null>(
+    null,
+  );
+  // A stored answer paints first, so only a settled read counts as shown.
+  const seenHead = seenPullRequestHead(
+    storedSeenHead,
+    seenHeadKey,
+    detailQuery.isPending ? undefined : detail?.headSha,
+  );
+  if (seenHead !== storedSeenHead) setSeenHead(seenHead);
+  const shownHeadSha = seenHead.sha ?? detail?.headSha;
+  const unseenHeadSha =
+    detail?.state === "open" && detail.headSha !== shownHeadSha ? detail.headSha : undefined;
+  const [artifactSelection, setArtifactSelection] = useState<
+    (PullRequestArtifactSelection & { scope: string }) | null
+  >(null);
+  const artifactPage = pullRequestArtifactPage(
+    { environmentId, input: reference },
+    detail && shownHeadSha !== detail.headSha ? { ...detail, headSha: shownHeadSha } : detail,
+    artifactSelection?.scope === tabScopeKey ? artifactSelection : null,
+  );
   const isTabAvailable = (value: PullRequestDetailTab) =>
-    (value !== "code" || codeTabAvailable) && (value !== "guide" || reviewGuidesEnabled);
+    (value !== "code" || codeTabAvailable) &&
+    (value !== "guide" || reviewGuidesEnabled) &&
+    (value !== "artifacts" || artifactPage !== null);
   // An unavailable tab falls back without overwriting the saved selection.
-  const tab = isTabAvailable(requestedTab) ? requestedTab : "summary";
+  const tab =
+    detail === null || isTabAvailable(effectiveTabBeforeDetail)
+      ? effectiveTabBeforeDetail
+      : "summary";
   const selectTab = (next: PullRequestDetailTab) => {
     if (tabOnPage) useGuideRunStore.getState().showPageDetailTab(guideKey, next);
     else setTab(next);
@@ -739,7 +775,6 @@ export function PullRequestDetailPanel({
     detail === null
       ? null
       : (sourceControlClients.parseChangeRequestUrl(detail.url)?.link.repositoryUrl ?? null);
-  const hostClient = sourceControlClients.get(detail?.provider);
   const openOnHostText = openOnHostLabel(hostClient, resolve);
   const markdownContext = pullRequestMarkdownContext(
     detail?.provider ?? null,
@@ -808,20 +843,6 @@ export function PullRequestDetailPanel({
     refreshNativeStack();
   };
   const [refreshToken, setRefreshToken] = useState(0);
-  const seenHeadKey = `${environmentId}:${pullRequestKey}`;
-  const [storedSeenHead, setSeenHead] = useState<ReturnType<typeof seenPullRequestHead> | null>(
-    null,
-  );
-  // A stored answer paints first, so only a settled read counts as shown.
-  const seenHead = seenPullRequestHead(
-    storedSeenHead,
-    seenHeadKey,
-    detailQuery.isPending ? undefined : detail?.headSha,
-  );
-  if (seenHead !== storedSeenHead) setSeenHead(seenHead);
-  const shownHeadSha = seenHead.sha ?? detail?.headSha;
-  const unseenHeadSha =
-    detail?.state === "open" && detail.headSha !== shownHeadSha ? detail.headSha : undefined;
   const [activityRevision, setActivityRevision] = useState<{
     readonly key: string;
     readonly updatedAt: string;
@@ -869,8 +890,10 @@ export function PullRequestDetailPanel({
     setIsInvalidating(false);
     return invalidated._tag === "Success";
   };
+  const refreshArtifacts = useRef<(() => void) | null>(null);
   const refreshFromHost = async () => {
     await refetchFromHost();
+    refreshArtifacts.current?.();
   };
   const timelineAnchor =
     revealAnchor?.kind !== "timeline"
@@ -1026,7 +1049,7 @@ export function PullRequestDetailPanel({
       toastManager.add({ type: "success", title: m(msg("Branch deleted")) });
     }
     if (pullRequestActionNeedsHostRefresh(action)) {
-      void refreshFromHost();
+      void refetchFromHost();
     } else {
       // The action command already showed the reply in the detail or re-read it.
       activityQuery.refresh();
@@ -2348,6 +2371,23 @@ export function PullRequestDetailPanel({
           />
         ) : detail ? (
           <PullRequestMarkdownContext value={markdownContext}>
+            {mountedTabs.has("artifacts") && artifactPage && !backgroundThread ? (
+              <Suspense
+                fallback={tab === "artifacts" && <DiffPanelLoadingState label={gt`Loading…`} />}
+              >
+                <PullRequestArtifactsTab
+                  key={`${tabScopeKey}:${shownHeadSha}`}
+                  active={tab === "artifacts"}
+                  refreshRef={refreshArtifacts}
+                  artifactPage={artifactPage}
+                  onSelect={(selection) =>
+                    setArtifactSelection({ ...selection, scope: tabScopeKey })
+                  }
+                  cwd={detail.workspaceRoot}
+                  host={{ url: artifactPage.url, openLabel: openOnHostText, threadRef }}
+                />
+              </Suspense>
+            ) : null}
             {mountedTabs.has("summary") ? (
               <div className={cn("absolute inset-0", tab !== "summary" && "invisible")}>
                 <PullRequestSummaryTab

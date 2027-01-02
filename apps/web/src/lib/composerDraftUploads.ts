@@ -2,12 +2,12 @@ import type { ScopedProjectRef, ScopedThreadRef } from "@cheche/contracts";
 import { scopedThreadKey } from "@cheche/client-runtime/environment";
 
 import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
-import { releaseDraftAttachments } from "./attachmentUploadQueue";
+import { releaseRegisteredDraftAttachments } from "./draftAttachmentCleanup";
 
 export function releaseComposerDraftUploads(target: ScopedThreadRef | DraftId): void {
   const draft = useComposerDraftStore.getState().getComposerDraft(target);
   if (draft) {
-    releaseDraftAttachments([...draft.images, ...draft.files]);
+    releaseRegisteredDraftAttachments([...draft.images, ...draft.files]);
   }
 }
 
@@ -22,13 +22,13 @@ export function releaseProjectDraftUploads(
       session.projectId === projectRef.projectId
     ) {
       const draft = store.draftsByThreadKey[draftKey];
-      releaseDraftAttachments(draft ? [...draft.images, ...draft.files] : []);
+      releaseRegisteredDraftAttachments(draft ? [...draft.images, ...draft.files] : []);
     }
   }
   for (const threadRef of projectThreadRefs) {
     const draft = store.draftsByThreadKey[scopedThreadKey(threadRef)];
     if (draft) {
-      releaseDraftAttachments([...draft.images, ...draft.files]);
+      releaseRegisteredDraftAttachments([...draft.images, ...draft.files]);
     }
   }
 }

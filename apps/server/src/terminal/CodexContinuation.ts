@@ -2,6 +2,7 @@ import {
   CodexSettings,
   ForkTerminalError,
   ProviderDriverKind,
+  type ProviderInstanceId,
   RunId,
   ThreadId,
   linkOriginIsFenced,
@@ -19,6 +20,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ChildProcessSpawner } from "effect/process";
 import { ProviderSessionManagerV2 } from "../orchestration-v2/ProviderSessionManager.ts";
+import * as Layer from "effect/Layer";
+import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -33,6 +36,8 @@ import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceReg
 import * as ServerConfig from "../config.ts";
 import {
   codexHomeLaunchArgs,
+  codexHomeConfig,
+  normalizeCodexEnvironment,
   resolveCodexHomeLayout,
   resolveCodexInstanceHomeLayout,
 } from "../provider/Drivers/CodexHomeLayout.ts";
@@ -45,6 +50,26 @@ const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
 const isForkTerminalError = Schema.is(ForkTerminalError);
 const fail = (detail: string) => new ForkTerminalError({ detail });
 const encodeBinding = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+export const resolveCodexContinuationLaunch = Effect.fn("CodexContinuation.resolveLaunch")(
+  function* (input: {
+    readonly config: CodexSettings;
+    readonly instanceId: ProviderInstanceId;
+    readonly stateDir: string | undefined;
+    readonly environment: NodeJS.ProcessEnv;
+  }) {
+    const path = yield* Path.Path;
+    const environment = normalizeCodexEnvironment(input.environment, yield* HostProcess.Platform);
+    const config = codexHomeConfig(input.config, environment);
+    const layout = yield* input.stateDir === undefined
+      ? resolveCodexHomeLayout(config)
+      : resolveCodexInstanceHomeLayout(input.stateDir, input.instanceId, config);
+    const args = codexExecLaunchArgs(
+      codexHomeLaunchArgs(path, layout, resolveCodexLaunchArgs(config.launchArgs, environment)),
+    );
+    return { layout, args, environment };
+  },
+);
 
 export const makeCodexContinuation = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -67,7 +92,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
   const localAppxCache = new Map<string, WindowsAppxLocationsCacheEntry>();
   const resolveTerminalShell = Effect.fn("CodexContinuation.resolveTerminalShell")(function* (
     config: CodexSettings,
-    instanceEnvironment: Parameters<typeof mergeProviderInstanceEnvironment>[0],
+    environment: NodeJS.ProcessEnv,
   ) {
     const configuredBinaryPath = expandHomePath(config.binaryPath, home);
     if (
@@ -78,11 +103,10 @@ export const makeCodexContinuation = Effect.gen(function* () {
     ) {
       return configuredBinaryPath;
     }
-    const mergedEnv = yield* mergeProviderInstanceEnvironment(instanceEnvironment, hostEnvironment);
     const installation = Option.getOrUndefined(optionalInstallation);
     const discovered = yield* resolveLocalCodexExecutable({
       platform,
-      environment: mergedEnv,
+      environment,
       homePath: config.homePath,
       ...(installation ? { managedDirectory: installation.managedDirectory } : {}),
       cache: localDiscoveryCache,
@@ -156,24 +180,12 @@ export const makeCodexContinuation = Effect.gen(function* () {
       const policy = yield* policies.resolve({ thread, modelSelection: run.modelSelection });
       const cwd = policy.cwd;
       if (!cwd) return yield* fail("The original working directory is unavailable.");
-      const mergedEnv = yield* mergeProviderInstanceEnvironment(
-        instance.environment,
-        yield* HostProcess.Environment,
-      );
-      const environmentHome = mergedEnv.CODEX_HOME;
-      const homeConfig =
-        !config.homePath.trim() && environmentHome?.trim()
-          ? { ...config, homePath: environmentHome }
-          : config;
-      const layout = yield* (
-        Option.isSome(optionalServerConfig)
-          ? resolveCodexInstanceHomeLayout(
-              optionalServerConfig.value.stateDir,
-              source.providerInstanceId,
-              homeConfig,
-            )
-          : resolveCodexHomeLayout(homeConfig)
-      ).pipe(Effect.provideService(Path.Path, path));
+      const { layout, args, environment } = yield* resolveCodexContinuationLaunch({
+        config,
+        instanceId: source.providerInstanceId,
+        stateDir: Option.getOrUndefined(optionalServerConfig)?.stateDir,
+        environment: yield* mergeProviderInstanceEnvironment(instance.environment, hostEnvironment),
+      }).pipe(Effect.provideService(Path.Path, path));
       const binding = yield* digest
         .digest(
           Digest.sha256,
@@ -225,10 +237,10 @@ export const makeCodexContinuation = Effect.gen(function* () {
         providerSession,
         original,
         config,
-        instanceEnvironment: instance.environment,
+        environment,
+        args,
         policy,
         cwd,
-        layout,
         boundary,
         receipt,
         sourceTurns,
@@ -266,10 +278,10 @@ export const makeCodexContinuation = Effect.gen(function* () {
         providerSession,
         original,
         config,
-        instanceEnvironment,
+        environment,
+        args,
         policy,
         cwd,
-        layout,
         boundary,
         receipt,
         sourceTurns,
@@ -315,10 +327,7 @@ export const makeCodexContinuation = Effect.gen(function* () {
           : policy.runtimeMode === "full-access"
             ? "danger-full-access"
             : "workspace-write";
-      const args = codexExecLaunchArgs(
-        codexHomeLaunchArgs(path, layout, resolveCodexLaunchArgs(config.launchArgs)),
-      );
-      const shell = yield* resolveTerminalShell(config, instanceEnvironment ?? []);
+      const shell = yield* resolveTerminalShell(config, environment);
       const opened = yield* terminals.openProgram(
         {
           threadId,
@@ -355,4 +364,8 @@ export const makeCodexContinuation = Effect.gen(function* () {
     ),
   );
   return { inspect, open };
-}).pipe(Effect.provide(RuntimePolicy.layerFromProjectStore));
+}).pipe(
+  Effect.provide(
+    RuntimePolicy.layerFromProjectStore.pipe(Layer.provide(AgentSourceControlEnvironment.layer)),
+  ),
+);

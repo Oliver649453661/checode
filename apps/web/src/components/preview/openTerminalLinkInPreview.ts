@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@cheche/contracts";
+import { INCOGNITO_BROWSER_PROFILE_ID, type ScopedThreadRef } from "@cheche/contracts";
 import { isAtomCommandInterrupted } from "@cheche/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 
@@ -64,6 +64,7 @@ export async function openTerminalLinkInPreview<E>(
       url: input.url,
       viewport: defaults.viewport,
       profileId: defaults.profileId,
+      ...(runtime === "server" ? { preferHostDefault: true } : {}),
       ...(runtime === undefined
         ? {}
         : { runtime, zoomFactor: defaults.zoomFactor, colorScheme: defaults.appearance }),
@@ -82,7 +83,8 @@ export async function openTerminalLinkInPreview<E>(
     input.fallbackToBrowser();
     return;
   }
-  recordVisitForThread(input.threadRef, input.url);
+  if (result.value.profileId !== INCOGNITO_BROWSER_PROFILE_ID)
+    recordVisitForThread(input.threadRef, input.url);
   applyPreviewServerSnapshot(input.threadRef, result.value);
   useRightPanelStore.getState().openBrowser(input.threadRef, result.value.tabId);
 }

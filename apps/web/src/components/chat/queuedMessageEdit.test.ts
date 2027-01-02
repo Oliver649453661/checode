@@ -77,25 +77,19 @@ describe("queued message file edits", () => {
     useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
   });
 
-  it.each([{ images: [image], label: "mixed" }])(
-    "preserves a generic file in a $label save",
-    async ({ images }) => {
-      const attachments = await prepareQueuedEditAttachments({
-        existingAttachments: [],
-        images,
-        files: [file],
-        uploadFiles: async () => [uploadedFile],
-        readImage: async () => "data:image/png;base64,aW1hZ2U=",
-      });
-      expect(attachments.at(-1)).toEqual(uploadedFile);
-      expect(attachments.length).toBe(images.length + 1);
-      if (images.length > 0)
-        expect(attachments[0]).toMatchObject({
-          type: "image",
-          dataUrl: "data:image/png;base64,aW1hZ2U=",
-        });
-    },
-  );
+  it("preserves a generic file in a mixed save", async () => {
+    const attachments = await prepareQueuedEditAttachments({
+      existingAttachments: [],
+      images: [image],
+      files: [file],
+      uploadFiles: async () => [uploadedFile],
+      readImage: async () => "data:image/png;base64,aW1hZ2U=",
+    });
+    expect(attachments).toEqual([
+      expect.objectContaining({ type: "image", dataUrl: "data:image/png;base64,aW1hZ2U=" }),
+      uploadedFile,
+    ]);
+  });
 
   it("keeps the mentions and reply of a kept edit in the thread draft", () => {
     const store = useComposerDraftStore.getState();

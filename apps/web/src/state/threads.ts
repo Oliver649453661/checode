@@ -15,7 +15,12 @@ import {
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
 } from "@cheche/client-runtime/state/threads";
-import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@cheche/contracts";
+import {
+  isListedThreadLineage,
+  type EnvironmentId,
+  type OrchestrationV2ThreadShell,
+  type ThreadId,
+} from "@cheche/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -75,7 +80,13 @@ export function useEnvironmentThread(
 }
 
 const isRunning = (status: string) =>
-  status === "preparing" || status === "queued" || status === "starting" || status === "running";
+  status === "preparing" || status === "starting" || status === "running";
+
+export const MAX_KEEPALIVE_RUNNING_THREADS = 4;
+
+type KeepAliveThreadShell = Pick<OrchestrationV2ThreadShell, "id" | "status"> & {
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"];
+};
 
 type KeptThreads = ReadonlyMap<EnvironmentId, ReadonlySet<ThreadId>>;
 
@@ -128,7 +139,7 @@ export function createRunningThreadKeepAliveAtom<E>(input: {
   readonly environmentIdsAtom: Atom.Atom<ReadonlyArray<EnvironmentId>>;
   readonly threadsAtom: (
     environmentId: EnvironmentId,
-  ) => Atom.Atom<ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "status">>>;
+  ) => Atom.Atom<ReadonlyArray<KeepAliveThreadShell>>;
   readonly stateAtom: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -138,7 +149,10 @@ export function createRunningThreadKeepAliveAtom<E>(input: {
     let previous: ReadonlyArray<ThreadId> = [];
     return Atom.make((get) => {
       const running = get(input.threadsAtom(environmentId)).flatMap((thread) =>
-        isRunning(thread.status) ? [thread.id] : [],
+        isRunning(thread.status) &&
+        (thread.lineage === undefined || isListedThreadLineage(thread.lineage))
+          ? [thread.id]
+          : [],
       );
       if (arrayElementsEqual(previous, running)) return previous;
       previous = running;
@@ -149,17 +163,35 @@ export function createRunningThreadKeepAliveAtom<E>(input: {
   return Atom.make((get): KeptThreads => {
     const previous = Option.getOrUndefined(get.self<KeptThreads>());
     const kept = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
+    let remainingBudget = MAX_KEEPALIVE_RUNNING_THREADS;
     for (const environmentId of get(input.environmentIdsAtom)) {
-      const threadIds = new Set(get(runningThreadIdsAtom(environmentId)));
-      for (const threadId of previous?.get(environmentId) ?? []) {
+      const runningIds = get(runningThreadIdsAtom(environmentId));
+      const runningSet = new Set(runningIds);
+      const previousIds = previous?.get(environmentId);
+      const threadIds = new Set<ThreadId>();
+      if (previousIds !== undefined) {
+        for (const threadId of previousIds) {
+          if (remainingBudget <= 0) break;
+          if (runningSet.has(threadId)) {
+            threadIds.add(threadId);
+            remainingBudget -= 1;
+            continue;
+          }
+          const stateAtom = input.stateAtom(environmentId, threadId);
+          // A get dependency would hold stopped streams open until another change rebuilds this atom.
+          if (isDetailDone(get.once(stateAtom))) continue;
+          threadIds.add(threadId);
+          remainingBudget -= 1;
+          get.subscribe(stateAtom, (state) => {
+            if (isDetailDone(state)) get.refreshSelf();
+          });
+        }
+      }
+      for (const threadId of runningIds) {
+        if (remainingBudget <= 0) break;
         if (threadIds.has(threadId)) continue;
-        const stateAtom = input.stateAtom(environmentId, threadId);
-        // A get dependency would hold stopped streams open until another change rebuilds this atom.
-        if (isDetailDone(get.once(stateAtom))) continue;
         threadIds.add(threadId);
-        get.subscribe(stateAtom, (state) => {
-          if (isDetailDone(state)) get.refreshSelf();
-        });
+        remainingBudget -= 1;
       }
       for (const threadId of threadIds) get.mount(input.stateAtom(environmentId, threadId));
       kept.set(environmentId, threadIds);

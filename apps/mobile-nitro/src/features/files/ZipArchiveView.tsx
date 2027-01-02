@@ -1,4 +1,9 @@
-import { filePreviewResponseSize, readFilePreviewSize } from "@cheche/client-runtime/file-preview";
+import {
+  downloadError,
+  downloadWithRetry,
+  filePreviewResponseSize,
+  readFilePreviewSize,
+} from "@cheche/client-runtime/file-preview";
 import { formatAttachmentSize } from "@cheche/client-runtime/state/attachments";
 import {
   ARCHIVE_ENTRY_MAX_BYTES,
@@ -7,24 +12,53 @@ import {
 } from "@cheche/client-runtime/zip/bounded-zip";
 import { isZipError } from "@cheche/client-runtime/zip/error";
 import { zipErrorText } from "@cheche/client-runtime/zip/error-messages";
+import {
+  buildZipTree,
+  flattenZipTree,
+  zipFolderLabel,
+  type ZipEntry,
+  type ZipTreeNode,
+  type ZipTreeRow,
+} from "@cheche/client-runtime/zip/tree";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@cheche/shared/delimitedPreview";
 import {
   decodeFilePreviewText,
   filePreviewKind,
   hostPreviewMimeTypeFromExtension,
 } from "@cheche/shared/filePreview";
+import * as Base64 from "effect/encoding/Base64";
 import { msg, part, plural } from "gt-i18n";
-import { useEffect, useRef, useState } from "react";
-import { ScrollView, ScrollViewContent, Text, TextInput, View } from "nitro-ui-renderer";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  createListDataSource,
+  List,
+  type ListItem,
+  type ListRenderers,
+  ScrollView,
+  ScrollViewContent,
+  Text,
+  TextInput,
+  View,
+} from "nitro-ui-renderer";
 
 import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { copyText } from "../../platform/native.ts";
+import { useUnloadedAssetUrl } from "../../state/assets.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { fileIconName, Icon } from "../../ui/Icon.tsx";
 import { ImageGalleryView } from "../../ui/ImageGalleryView.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
-import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { shareFile, shareUrl } from "../../ui/uikit.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
@@ -33,38 +67,7 @@ import { DelimitedFilePreview } from "./DelimitedFilePreview.tsx";
 import { FilePasswordPrompt } from "./FilePasswordPrompt.tsx";
 import { SourceView } from "./SourceView.tsx";
 import { SvgFilePreview } from "./SvgFilePreview.tsx";
-import {
-  buildZipTree,
-  flattenZipTree,
-  zipDownloadTimeLeft,
-  zipFolderLabel,
-  type ZipEntry,
-} from "./zipTree.ts";
-
-export function isZipFile(file: { readonly name: string; readonly mimeType?: string }) {
-  const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase();
-  return (
-    mime === "application/zip" ||
-    mime === "application/x-zip-compressed" ||
-    file.name.toLowerCase().endsWith(".zip")
-  );
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i]!;
-    const b = i + 1 < bytes.length ? bytes[i + 1]! : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2]! : 0;
-    const triple = (a << 16) | (b << 8) | c;
-    out += alphabet[(triple >> 18) & 63];
-    out += alphabet[(triple >> 12) & 63];
-    out += i + 1 < bytes.length ? alphabet[(triple >> 6) & 63] : "=";
-    out += i + 2 < bytes.length ? alphabet[triple & 63] : "=";
-  }
-  return out;
-}
+import { zipDownloadTimeLeft } from "./zipFile.ts";
 
 interface ZipArchive {
   readonly entries: ReadonlyArray<ZipEntry>;
@@ -72,7 +75,12 @@ interface ZipArchive {
 }
 
 type ArchiveState =
-  | { readonly status: "loading"; readonly receivedBytes: number; readonly timeLeft: string | null }
+  | {
+      readonly status: "loading";
+      readonly receivedBytes: number;
+      readonly totalBytes: number;
+      readonly timeLeft: string | null;
+    }
   | { readonly status: "locked"; readonly bytes: ArrayBuffer; readonly incorrect: boolean }
   | { readonly status: "ready"; readonly archive: ZipArchive }
   | {
@@ -138,20 +146,68 @@ async function openArchive(
   }
 }
 
+const PROGRESS_THROTTLE_MS = 100;
+const PROGRESS_MIN_DELTA_BYTES = 64 * 1024;
+
+async function readZipBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  onProgress: (receivedBytes: number) => void,
+): Promise<ArrayBuffer | "too-large"> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let lastReportedAt = 0;
+  let lastReportedBytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      if (received > limit) return "too-large";
+      chunks.push(value);
+      const now = Date.now();
+      if (
+        lastReportedAt === 0 ||
+        now - lastReportedAt >= PROGRESS_THROTTLE_MS ||
+        received - lastReportedBytes >= PROGRESS_MIN_DELTA_BYTES
+      ) {
+        lastReportedAt = now;
+        lastReportedBytes = received;
+        onProgress(received);
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  if (received !== lastReportedBytes) onProgress(received);
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
 /** apps/mobile's ZipArchiveView: downloads, unlocks, searches, and previews entries inside a ZIP archive. */
 export function ZipArchiveView(props: {
   readonly name: string;
   readonly url: string | null;
   readonly sizeBytes?: number;
+  readonly refresh?: () => Promise<string | null>;
 }) {
   const [revision, setRevision] = useState(0);
   const [loadAnyway, setLoadAnyway] = useState(false);
+  const file = useUnloadedAssetUrl(props.url);
   return (
     <ZipArchiveSession
-      key={`${props.url ?? ""}:${revision}:${loadAnyway}`}
+      key={`${file.url ?? ""}:${revision}:${loadAnyway}`}
       name={props.name}
-      url={props.url}
+      url={file.url}
+      onLoad={() => file.setLoaded(true)}
       {...(props.sizeBytes === undefined ? {} : { sizeBytes: props.sizeBytes })}
+      {...(props.refresh === undefined ? {} : { refresh: props.refresh })}
       limit={loadAnyway ? Infinity : ARCHIVE_MAX_BYTES}
       onLoadAnyway={() => setLoadAnyway(true)}
       onRetry={() => setRevision((value) => value + 1)}
@@ -163,7 +219,9 @@ function ZipArchiveSession(props: {
   readonly name: string;
   readonly url: string | null;
   readonly sizeBytes?: number;
+  readonly refresh?: () => Promise<string | null>;
   readonly limit: number;
+  readonly onLoad: () => void;
   readonly onLoadAnyway: () => void;
   readonly onRetry: () => void;
 }) {
@@ -174,20 +232,29 @@ function ZipArchiveSession(props: {
   const [state, setState] = useState<ArchiveState>({
     status: "loading",
     receivedBytes: 0,
+    totalBytes: sizeBytes,
     timeLeft: null,
   });
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [selectedEntry, setSelectedEntry] = useState<ZipEntry | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
+  const handleLoad = useEffectEvent(props.onLoad);
+  const refreshUrl = useEffectEvent(() => props.refresh?.() ?? Promise.resolve(null));
+  const archiveEntries = state.status === "ready" ? state.archive.entries : null;
+  const tree = useMemo(
+    () => (archiveEntries === null ? null : buildZipTree(archiveEntries)),
+    [archiveEntries],
+  );
 
   useEffect(() => {
     const url = props.url;
     if (!url) return;
     const abort = new AbortController();
     controllerRef.current = abort;
-    const startedAt = Date.now();
-    void (async () => {
+    let downloadUrl = url;
+    const load = async (newUrl: string | null, isRetry: boolean) => {
+      const startedAt = Date.now();
       const tooLarge = (sizeBytes?: number) => ({
         status: "failed" as const,
         title: mNow(msg("This file is too large to preview.")),
@@ -197,68 +264,57 @@ function ZipArchiveSession(props: {
         sizeBytes,
       });
       if (sizeBytes > props.limit) return tooLarge(sizeBytes);
-      const response = await fetch(url, { signal: abort.signal });
+      downloadUrl = (isRetry ? newUrl : null) ?? downloadUrl;
+      const response = await fetch(downloadUrl, {
+        signal: abort.signal,
+        ...(isRetry ? { headers: { "Cache-Control": "no-cache" } } : {}),
+      });
       const headerSize = filePreviewResponseSize(response);
       const knownSize = headerSize ?? (sizeBytes > 0 ? sizeBytes : undefined);
       if (response.status === 413 || (headerSize ?? 0) > props.limit) {
         void response.body?.cancel().catch(() => undefined);
         return tooLarge(knownSize);
       }
-      if (!response.ok) {
-        return {
-          status: "failed" as const,
-          title: mNow(msg("Couldn't download this ZIP")),
-          detail: mNow(msg("Check the connection to this environment and try again.")),
-          retry: true,
-        };
-      }
+      if (!response.ok)
+        throw downloadError(
+          response,
+          new Error(`The ZIP download failed with ${response.status}.`),
+        );
       let buffer: ArrayBuffer;
       if (response.body && typeof response.body.getReader === "function") {
-        const reader = response.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let received = 0;
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            received += value.byteLength;
-            if (received > props.limit) return tooLarge();
-            chunks.push(value);
-            setState({
-              status: "loading",
-              receivedBytes: received,
-              timeLeft: zipDownloadTimeLeft(
-                {
-                  receivedBytes: received,
-                  totalBytes: sizeBytes,
-                  elapsedMs: Date.now() - startedAt,
-                },
-                mNow,
-              ),
-            });
-          }
-        } finally {
-          void reader.cancel().catch(() => {});
-        }
-        const merged = new Uint8Array(received);
-        let offset = 0;
-        for (const chunk of chunks) {
-          merged.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        buffer = merged.buffer;
+        const totalBytes = knownSize ?? 0;
+        const body = await readZipBody(response.body, props.limit, (received) =>
+          setState({
+            status: "loading",
+            receivedBytes: received,
+            totalBytes,
+            timeLeft: zipDownloadTimeLeft(
+              {
+                receivedBytes: received,
+                totalBytes,
+                elapsedMs: Date.now() - startedAt,
+              },
+              mNow,
+            ),
+          }),
+        );
+        if (body === "too-large") return tooLarge();
+        buffer = body;
       } else {
         buffer = await response.arrayBuffer();
         if (buffer.byteLength > props.limit) return tooLarge(buffer.byteLength);
       }
       abort.signal.throwIfAborted();
+      if (buffer.byteLength < (knownSize ?? 0)) throw new Error("The ZIP download was cut.");
       return openArchive(buffer, abort.signal);
-    })()
+    };
+    void downloadWithRetry(load, { signal: abort.signal, refresh: refreshUrl })
       .then((next) => {
         if (abort.signal.aborted) return;
         setState(next);
+        if (next.status !== "failed") handleLoad();
         if (next.status === "failed" && next.canLoadAnyway && next.sizeBytes === undefined) {
-          void readFilePreviewSize(url, abort.signal).then((size) => {
+          void readFilePreviewSize(downloadUrl, abort.signal).then((size) => {
             if (!abort.signal.aborted && size !== undefined) setState({ ...next, sizeBytes: size });
           });
         }
@@ -287,7 +343,8 @@ function ZipArchiveSession(props: {
   }
 
   if (state.status === "loading") {
-    const fraction = sizeBytes > 0 ? Math.min(1, state.receivedBytes / sizeBytes) : 0;
+    const totalBytes = state.totalBytes;
+    const fraction = totalBytes > 0 ? Math.min(1, state.receivedBytes / totalBytes) : 0;
     return (
       <View
         layout={{
@@ -302,12 +359,12 @@ function ZipArchiveSession(props: {
         <ActivityIndicator />
         <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
           {state.receivedBytes > 0
-            ? sizeBytes > 0
-              ? `${formatAttachmentSize(state.receivedBytes, m, locale)} / ${formatAttachmentSize(sizeBytes, m, locale)}`
+            ? totalBytes > 0
+              ? `${formatAttachmentSize(state.receivedBytes, m, locale)} / ${formatAttachmentSize(totalBytes, m, locale)}`
               : formatAttachmentSize(state.receivedBytes, m, locale)
             : m(msg("Opening ZIP..."))}
         </Text>
-        {sizeBytes > 0 && state.receivedBytes > 0 ? (
+        {totalBytes > 0 && state.receivedBytes > 0 ? (
           <View
             layout={{
               width: "100%",
@@ -357,7 +414,7 @@ function ZipArchiveSession(props: {
         onSubmit={(password) => {
           const signal = controllerRef.current?.signal ?? new AbortController().signal;
           const bytes = state.bytes;
-          setState({ status: "loading", receivedBytes: 0, timeLeft: null });
+          setState({ status: "loading", receivedBytes: 0, totalBytes: sizeBytes, timeLeft: null });
           void openArchive(bytes, signal, password).then((next) => {
             if (!signal.aborted) setState(next);
           });
@@ -397,7 +454,6 @@ function ZipArchiveSession(props: {
   }
 
   const { archive } = state;
-  const rows = flattenZipTree(buildZipTree(archive.entries), collapsed, query);
   const toggleFolder = (path: string) =>
     setCollapsed((current) => {
       const next = new Set(current);
@@ -406,119 +462,225 @@ function ZipArchiveSession(props: {
     });
 
   return (
-    <ScrollPage paddingBottom={28}>
-      <View
-        key="search"
-        layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 12, paddingBottom: 8 }}
+    <ZipArchiveList
+      archive={archive}
+      tree={tree!}
+      query={query}
+      collapsed={collapsed}
+      onQueryChange={setQuery}
+      onToggleFolder={toggleFolder}
+      onSelectEntry={setSelectedEntry}
+    />
+  );
+}
+
+type ZipListRows = {
+  entry: {
+    readonly row: ZipTreeRow;
+    readonly collapsed: boolean;
+    readonly detail: string;
+  };
+  empty: {
+    readonly title: string;
+    readonly detail: string;
+  };
+};
+
+interface ZipListHandlers {
+  readonly onToggleFolder: (path: string) => void;
+  readonly onSelectEntry: (entry: ZipEntry) => void;
+}
+
+const ZipListHandlersContext = createContext<React.RefObject<ZipListHandlers> | null>(null);
+
+function ZipEntryRowView(props: ZipListRows["entry"]) {
+  const theme = useTheme();
+  const handlers = useContext(ZipListHandlersContext);
+  const { row, collapsed, detail } = props;
+  const { node, depth } = row;
+  const entry = node.entry;
+  const folder = entry ? null : zipFolderLabel(node.label);
+  return (
+    <Pressable
+      onPress={() =>
+        entry ? handlers?.current.onSelectEntry(entry) : handlers?.current.onToggleFolder(node.path)
+      }
+      layout={{
+        minHeight: 44,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingLeft: 12 + depth * 18,
+        paddingRight: 16,
+        paddingTop: 8,
+        paddingBottom: 8,
+      }}
+    >
+      <View layout={{ width: 14, alignItems: "center" }}>
+        {entry ? null : (
+          <Icon
+            name={collapsed ? "chevron.right" : "chevron.down"}
+            size={11}
+            color={theme.iconMuted}
+          />
+        )}
+      </View>
+      <Icon name={entry ? fileIconName(node.path) : "folder"} size={16} color={theme.iconMuted} />
+      <Text
+        fontSize={14}
+        color={theme.foreground}
+        numberOfLines={1}
+        iosRenderer="label"
+        layout={{ flex: 1 }}
       >
-        <View
-          layout={{
-            height: 38,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingLeft: 12,
-            paddingRight: 12,
-          }}
-          style={{ background: theme.subtle, cornerRadius: 10 }}
-        >
-          <Icon name="magnifyingglass" size={14} color={theme.iconMuted} />
-          <TextInput
-            defaultValue={query}
-            placeholder={m(
+        {folder ? `${folder.prefix}${folder.name}` : node.label}
+      </Text>
+      <Text fontSize={12} color={theme.muted}>
+        {detail}
+      </Text>
+    </Pressable>
+  );
+}
+
+const zipListRenderers: ListRenderers<ZipListRows> = {
+  entry: ({ item }) => <ZipEntryRowView {...item.data} />,
+  empty: ({ item }) => <ListMessage icon="archivebox" {...item.data} />,
+};
+
+function ZipArchiveList(props: {
+  readonly archive: ZipArchive;
+  readonly tree: ReadonlyArray<ZipTreeNode>;
+  readonly query: string;
+  readonly collapsed: ReadonlySet<string>;
+  readonly onQueryChange: (query: string) => void;
+  readonly onToggleFolder: (path: string) => void;
+  readonly onSelectEntry: (entry: ZipEntry) => void;
+}) {
+  const { archive, tree, query, collapsed } = props;
+  const theme = useTheme();
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const insets = useSafeArea("left", "right");
+  const rows = useMemo(() => flattenZipTree(tree, collapsed, query), [tree, collapsed, query]);
+  const handlersRef = useRef<ZipListHandlers>({
+    onToggleFolder: props.onToggleFolder,
+    onSelectEntry: props.onSelectEntry,
+  });
+  useLayoutEffect(() => {
+    handlersRef.current = {
+      onToggleFolder: props.onToggleFolder,
+      onSelectEntry: props.onSelectEntry,
+    };
+  });
+
+  const [dataSource] = useState(() =>
+    createListDataSource<ZipListRows>({
+      isContentEqualByType: {
+        entry: (left, right) =>
+          left.data.row.node === right.data.row.node &&
+          left.data.row.depth === right.data.row.depth &&
+          left.data.collapsed === right.data.collapsed &&
+          left.data.detail === right.data.detail,
+        empty: (left, right) =>
+          left.data.title === right.data.title && left.data.detail === right.data.detail,
+      },
+    }),
+  );
+
+  const listItems = useMemo<Array<ListItem<ZipListRows>>>(() => {
+    if (rows.length === 0) {
+      return [
+        {
+          type: "empty",
+          key: "empty",
+          data: {
+            title: query.trim()
+              ? m(msg`No files match “${{ query: query.trim() }}”`)
+              : m(msg("This ZIP is empty")),
+            detail: query.trim()
+              ? m(msg("The filter checks file names and folder paths."))
+              : m(msg("It has no files.")),
+          },
+        },
+      ];
+    }
+    return rows.map((row) => {
+      const { node } = row;
+      const entry = node.entry;
+      const isCollapsed = collapsed.has(node.path);
+      const detail = entry
+        ? formatAttachmentSize(entry.sizeBytes, m, locale)
+        : isCollapsed
+          ? m(
               msg`${plural(
-                { count: archive.fileCount },
+                { count: node.fileCount },
                 {
-                  one: part`Filter ${{ count: archive.fileCount }} file`,
-                  other: part`Filter ${{ count: archive.fileCount }} files`,
+                  one: part`${{ count: node.fileCount }} file`,
+                  other: part`${{ count: node.fileCount }} files`,
                 },
               )}`,
-            )}
-            onTextChanged={(change) => setQuery(change.text)}
-            layout={{ flex: 1, height: 36 }}
-          />
-        </View>
-      </View>
+            )
+          : "";
+      return {
+        type: "entry",
+        key: `${entry ? "f" : "d"}:${node.path}`,
+        data: { row, collapsed: isCollapsed, detail },
+      };
+    });
+  }, [collapsed, locale, m, query, rows]);
 
-      {rows.length === 0 ? (
-        <ListMessage
-          key="empty"
-          icon="archivebox"
-          title={
-            query.trim()
-              ? m(msg`No files match “${{ query: query.trim() }}”`)
-              : m(msg("This ZIP is empty"))
-          }
-          detail={
-            query.trim()
-              ? m(msg("The filter checks file names and folder paths."))
-              : m(msg("It has no files."))
-          }
+  useEffect(() => {
+    dataSource.replaceData(listItems);
+  }, [dataSource, listItems]);
+
+  return (
+    <ZipListHandlersContext.Provider value={handlersRef}>
+      <View layout={{ flex: 1 }}>
+        <View
+          layout={{
+            paddingLeft: 16 + insets.left,
+            paddingRight: 16 + insets.right,
+            paddingTop: 12,
+            paddingBottom: 8,
+          }}
+        >
+          <View
+            layout={{
+              height: 38,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingLeft: 12,
+              paddingRight: 12,
+            }}
+            style={{ background: theme.subtle, cornerRadius: 10 }}
+          >
+            <Icon name="magnifyingglass" size={14} color={theme.iconMuted} />
+            <TextInput
+              defaultValue={query}
+              placeholder={m(
+                msg`${plural(
+                  { count: archive.fileCount },
+                  {
+                    one: part`Filter ${{ count: archive.fileCount }} file`,
+                    other: part`Filter ${{ count: archive.fileCount }} files`,
+                  },
+                )}`,
+              )}
+              onTextChanged={(change) => props.onQueryChange(change.text)}
+              layout={{ flex: 1, height: 36 }}
+            />
+          </View>
+        </View>
+        <List
+          dataSource={dataSource}
+          renderers={zipListRenderers}
+          estimatedItemSize={44}
+          contentPadding={{ left: insets.left, right: insets.right, top: 0, bottom: 28 }}
+          layout={{ flex: 1 }}
         />
-      ) : (
-        rows.map((row) => {
-          const { node, depth } = row;
-          const entry = node.entry;
-          const isCollapsed = collapsed.has(node.path);
-          const folder = entry ? null : zipFolderLabel(node.label);
-          return (
-            <Pressable
-              key={`${entry ? "f" : "d"}:${node.path}`}
-              onPress={() => (entry ? setSelectedEntry(entry) : toggleFolder(node.path))}
-              layout={{
-                minHeight: 44,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                paddingLeft: 12 + depth * 18,
-                paddingRight: 16,
-                paddingTop: 8,
-                paddingBottom: 8,
-              }}
-            >
-              <View layout={{ width: 14, alignItems: "center" }}>
-                {entry ? null : (
-                  <Icon
-                    name={isCollapsed ? "chevron.right" : "chevron.down"}
-                    size={11}
-                    color={theme.iconMuted}
-                  />
-                )}
-              </View>
-              <Icon
-                name={entry ? fileIconName(node.path) : "folder"}
-                size={16}
-                color={theme.iconMuted}
-              />
-              <Text
-                fontSize={14}
-                color={theme.foreground}
-                numberOfLines={1}
-                iosRenderer="label"
-                layout={{ flex: 1 }}
-              >
-                {folder ? `${folder.prefix}${folder.name}` : node.label}
-              </Text>
-              <Text fontSize={12} color={theme.muted}>
-                {entry
-                  ? formatAttachmentSize(entry.sizeBytes, m, locale)
-                  : isCollapsed
-                    ? m(
-                        msg`${plural(
-                          { count: node.fileCount },
-                          {
-                            one: part`${{ count: node.fileCount }} file`,
-                            other: part`${{ count: node.fileCount }} files`,
-                          },
-                        )}`,
-                      )
-                    : ""}
-              </Text>
-            </Pressable>
-          );
-        })
-      )}
-    </ScrollPage>
+      </View>
+    </ZipListHandlersContext.Provider>
   );
 }
 
@@ -603,10 +765,7 @@ function ZipEntryPreview(props: {
           )}
         />
       ) : kind === "image" && !isSvg ? (
-        <ImageGalleryView
-          urls={[`data:${entry.mimeType};base64,${bytesToBase64(entry.bytes)}`]}
-          layout={{ flex: 1 }}
-        />
+        <ZipImagePreview bytes={entry.bytes} mimeType={entry.mimeType} />
       ) : decoded !== null ? (
         isSvg && rendered ? (
           <SvgFilePreview svg={decoded.text} />
@@ -651,4 +810,12 @@ function ZipEntryPreview(props: {
       )}
     </View>
   );
+}
+
+function ZipImagePreview(props: { readonly bytes: Uint8Array; readonly mimeType: string }) {
+  const urls = useMemo(
+    () => [`data:${props.mimeType};base64,${Base64.encode(props.bytes)}`],
+    [props.bytes, props.mimeType],
+  );
+  return <ImageGalleryView urls={urls} layout={{ flex: 1 }} />;
 }

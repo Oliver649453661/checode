@@ -2,7 +2,7 @@
 // @effect-diagnostics globalTimers:off -- Bound calls into the user's desktop session.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { Message, sessionBus, type MessageBus, type MessageLike } from "dbus-next";
+import type { MessageBus, MessageLike } from "dbus-next";
 import * as Schema from "effect/Schema";
 import type { DesktopCaptureExtensionState } from "@cheche/contracts";
 
@@ -34,7 +34,7 @@ const decodeMetadata = Schema.decodeUnknownSync(Schema.fromJsonString(Metadata))
 
 type SetupPaths = { readonly bundle: string; readonly dataHome: string };
 
-export async function installGnomeCaptureBundle({ bundle, dataHome }: SetupPaths) {
+async function installGnomeCaptureBundle({ bundle, dataHome }: SetupPaths) {
   const metadata = decodeMetadata(
     await NodeFSP.readFile(NodePath.join(bundle, "metadata.json"), "utf8"),
   );
@@ -85,12 +85,17 @@ export async function installGnomeCaptureBundle({ bundle, dataHome }: SetupPaths
 }
 
 export class GnomeCaptureSetup {
-  private readonly disconnected: Promise<never>;
+  private disconnected: Promise<never> | undefined;
   private readonly paths: SetupPaths;
-  private readonly bus: MessageBus;
+  private bus: MessageBus | undefined;
+  private closed = false;
   private failure: Error | undefined;
-  constructor(paths: SetupPaths, bus: MessageBus = sessionBus()) {
+  constructor(paths: SetupPaths, bus?: MessageBus) {
     this.paths = paths;
+    if (bus) this.attachBus(bus);
+  }
+
+  private attachBus(bus: MessageBus): MessageBus {
     this.bus = bus;
     this.disconnected = new Promise((_, reject) =>
       bus.on("error", (error: Error) => {
@@ -99,19 +104,25 @@ export class GnomeCaptureSetup {
       }),
     );
     void this.disconnected.catch(() => undefined);
+    return bus;
   }
 
   close() {
-    this.bus.disconnect();
+    if (this.closed) return;
+    this.closed = true;
+    this.bus?.disconnect();
   }
 
   private async call(message: Omit<MessageLike, "destination" | "path">) {
     if (this.failure) throw this.failure;
+    const { Message, sessionBus } = await import("dbus-next");
+    if (this.closed) throw new Error("GNOME capture setup closed.");
+    const bus = this.bus ?? this.attachBus(sessionBus());
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const reply = await Promise.race([
-        this.bus.call(new Message({ destination: SHELL, path: SHELL_PATH, ...message })),
-        this.disconnected,
+        bus.call(new Message({ destination: SHELL, path: SHELL_PATH, ...message })),
+        this.disconnected!,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () =>

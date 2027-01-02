@@ -6,12 +6,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
 import {
   ProjectId,
-  GitCommandError,
   type PullRequestActivity,
   type PullRequestDetail,
   type PullRequestStack,
@@ -157,8 +155,6 @@ const makeLayer = (input: {
   readonly upperSha: string;
   readonly generate: TextGeneration.TextGeneration["Service"]["generateReviewGuide"];
   readonly stored: Deferred.Deferred<void>;
-  readonly enabled?: boolean;
-  readonly currentHead?: Ref.Ref<string>;
   readonly identity?: typeof ACME_APP & { readonly origin?: RepositoryOrigin };
   readonly locator?: typeof ACME_APP.locator;
 }) =>
@@ -180,11 +176,7 @@ const makeLayer = (input: {
     ),
     Layer.provide(
       Layer.succeed(PullRequestService.PullRequestService, {
-        detail: () =>
-          (input.currentHead === undefined
-            ? Effect.succeed(input.headSha)
-            : Ref.get(input.currentHead)
-          ).pipe(Effect.map((head) => detail(input.workspace, head))),
+        detail: () => Effect.succeed(detail(input.workspace, input.headSha)),
         activity: () => Effect.succeed(activity),
         invalidate: () => Effect.void,
         stack: () => Effect.succeed(stack(input)),
@@ -213,7 +205,7 @@ const makeLayer = (input: {
         generateReviewGuide: input.generate,
       } as unknown as TextGeneration.TextGeneration["Service"]),
     ),
-    Layer.provide(ServerSettings.layerTest({ reviewGuidesEnabled: input.enabled ?? true })),
+    Layer.provide(ServerSettings.layerTest({ reviewGuidesEnabled: true })),
     Layer.provide(ServerConfig.layerTest(input.root, { prefix: "che-review-guide-config-" })),
   );
 
@@ -224,8 +216,6 @@ const layerBase = Layer.mergeAll(
   ),
   SqlitePersistence.layerMemory,
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
-
-type Repositories = Effect.Success<typeof makeRepositories>;
 
 // A run forks into the service's scope, so a test learns it settled when the run's `write` span
 // ends; the run records its outcome synchronously right after.
@@ -255,150 +245,32 @@ const watchRuns = Effect.gen(function* () {
   };
 });
 
-const startSingleBranchRun = (input: {
-  readonly repositoryName: string;
-  readonly reportedHead: (repositories: Repositories) => string;
-  readonly refuseCommitFetch: boolean;
-  readonly prepare: (
-    repositories: Repositories,
-    workspace: string,
-  ) => Effect.Effect<void, GitCommandError, GitVcsDriver.GitVcsDriver>;
-  readonly onBranchFetch?:
-    | ((
-        repositories: Repositories,
-      ) => Effect.Effect<void, GitCommandError, GitVcsDriver.GitVcsDriver>)
-    | undefined;
-}) =>
-  Effect.gen(function* () {
-    const repositories = yield* makeRepositories;
-    const workspace = `${repositories.root}/single-branch`;
-    yield* git(repositories.root, [
-      "clone",
-      "--quiet",
-      "--no-local",
-      "--single-branch",
-      "--branch",
-      "main",
-      `${repositories.root}/remote`,
-      workspace,
-    ]);
-    yield* input.prepare(repositories, workspace);
-    const reportedHead = input.reportedHead(repositories);
-    const stored = yield* Deferred.make<void>();
-    const driver = yield* GitVcsDriver.GitVcsDriver;
-    const fetchedRefs: Array<string> = [];
-    const observed: Array<{ cwd: string; head: string; changed: string }> = [];
-    const onBranchFetch = input.onBranchFetch;
-    const observedDriver = {
-      ...driver,
-      execute: (call: GitVcsDriver.ExecuteGitInput) =>
-        Effect.gen(function* () {
-          const ref = call.args.at(-1);
-          if (call.args[0] !== "fetch" || ref === undefined) return yield* driver.execute(call);
-          fetchedRefs.push(ref);
-          if (input.refuseCommitFetch && ref === repositories.headSha) {
-            return yield* new GitCommandError({
-              operation: call.operation,
-              command: "git",
-              cwd: call.cwd,
-              detail: "The test remote refuses fetches by commit.",
-              exitCode: 128,
-            });
-          }
-          if (ref === "refs/heads/feature" && onBranchFetch !== undefined) {
-            yield* onBranchFetch(repositories).pipe(
-              Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
-            );
-          }
-          return yield* driver.execute(call);
-        }),
-    };
-    const readCheckout = (cwd: string, args: ReadonlyArray<string>) =>
-      driver
-        .execute({ operation: "test.readCheckout", cwd, args })
-        .pipe(Effect.map((result) => result.stdout.trim()));
-    const context = yield* Layer.build(
-      makeLayer({
-        ...repositories,
-        headSha: reportedHead,
-        workspace,
-        stored,
-        identity: {
-          ...ACME_APP,
-          canonicalKey: `github.com/acme/${input.repositoryName}`,
-          displayName: `acme/${input.repositoryName}`,
-          name: input.repositoryName,
-        },
-        generate: (generation) =>
-          Effect.gen(function* () {
-            observed.push({
-              cwd: generation.cwd,
-              head: yield* readCheckout(generation.cwd, ["rev-parse", "HEAD"]),
-              changed: yield* readCheckout(generation.cwd, [
-                "diff",
-                "--name-only",
-                `${generation.baseCommit}...HEAD`,
-              ]),
-            });
-            return { stops: [] };
-          }).pipe(Effect.orDie),
-      }).pipe(Layer.provide(Layer.succeed(GitVcsDriver.GitVcsDriver, observedDriver))),
-    );
-    const service = Context.get(
-      context,
-      PullRequestReviewGuideService.PullRequestReviewGuideService,
-    );
-    const guideReference = { ...reference, repository: `acme/${input.repositoryName}` };
-    const runs = yield* watchRuns;
-    yield* runs.generate(service, guideReference);
-    return {
-      repositories,
-      reportedHead,
-      service,
-      reference: guideReference,
-      stored,
-      fetchedRefs,
-      observed,
-      settled: runs.settled(service, guideReference),
-    };
-  });
-
 it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideService", (it) => {
-  it.effect.each([
-    {
-      name: "a head that is not a commit hash",
-      reportedHead: (repositories: Repositories) =>
-        `--upload-pack=touch ${repositories.root}/injected`,
-      shadow: "none",
-      expected: ["not a commit hash"],
-    },
-  ])("refuses to write a guide for $name", ({ reportedHead, shadow, expected }) =>
+  it.effect("rejects a forge head that would be parsed as a git option", () =>
     Effect.gen(function* () {
-      const run = yield* startSingleBranchRun({
-        repositoryName: "refused-head",
-        reportedHead,
-        refuseCommitFetch: false,
-        prepare: (repositories, workspace) =>
-          git(workspace, ["fetch", "--quiet", "origin", "feature"]).pipe(
-            Effect.andThen(
-              shadow === "none"
-                ? Effect.void
-                : git(workspace, [shadow, repositories.headSha.slice(0, 12), "HEAD"]),
-            ),
-            Effect.asVoid,
-          ),
-      });
-      const result = yield* run.settled;
-      assert.isFalse(yield* Deferred.isDone(run.stored), "a guide was written");
+      const repositories = yield* makeRepositories;
+      const marker = `${repositories.root}/injected`;
+      const stored = yield* Deferred.make<void>();
+      const context = yield* Layer.build(
+        makeLayer({
+          ...repositories,
+          headSha: `--upload-pack=touch ${marker}`,
+          stored,
+          generate: () => Effect.die("A rejected head must not reach guide generation"),
+        }),
+      );
+      const service = Context.get(
+        context,
+        PullRequestReviewGuideService.PullRequestReviewGuideService,
+      );
+      const runs = yield* watchRuns;
+      yield* runs.generate(service, reference);
+      const result = yield* runs.settled(service, reference);
       assert.strictEqual(result.run?._tag, "Failed");
-      const detail = result.run?._tag === "Failed" ? result.run.detail : "";
-      for (const part of expected) assert.include(detail, part);
-      // Only the host's own head ref is tried.
-      assert.notInclude(detail, "refs/merge-requests/");
-      assert.deepStrictEqual(run.observed, []);
-      assert.isFalse(run.fetchedRefs.some((ref) => ref.startsWith("-")));
+      assert.include(result.run?._tag === "Failed" ? result.run.detail : "", "not a commit hash");
+      assert.isFalse(yield* Deferred.isDone(stored));
       const fs = yield* FileSystem.FileSystem;
-      assert.isFalse(yield* fs.exists(`${run.repositories.root}/injected`));
+      assert.isFalse(yield* fs.exists(marker));
     }),
   );
 

@@ -31,7 +31,6 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
-  type ServerProvider,
   type ThreadId,
 } from "@cheche/contracts";
 import { deriveSubagentElapsedMs } from "@cheche/shared/orchestrationTiming";
@@ -40,7 +39,7 @@ import * as DateTime from "effect/DateTime";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   ArrowUpRightIcon,
-  BotIcon,
+  WorkflowIcon,
   ChevronDownIcon,
   GitBranchIcon,
   GitForkIcon,
@@ -65,11 +64,12 @@ import {
   useReopenedRemoteTasks,
   useServerConfigs,
 } from "~/state/entities";
-import { useEnvironment, useEnvironmentProviders } from "~/state/environments";
+import { useEnvironment } from "~/state/environments";
 import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
+import { providersIgnoringCheckedAtAtom } from "~/state/server";
 import { threadEnvironment, threadFamilies } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
@@ -110,8 +110,6 @@ interface PanelCtxValue {
   > | null;
   readonly currentProject: ReturnType<typeof useProjects>[number] | undefined;
   readonly projects: ReadonlyArray<ReturnType<typeof useProjects>[number]>;
-  readonly providers: ReadonlyArray<ServerProvider> | undefined;
-  readonly providersByEnvironment: ReadonlyMap<string, ReadonlyArray<ServerProvider>>;
   readonly descendantShellsById: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>;
   readonly workflowMemberDescendants: ReadonlyMap<
     ThreadId,
@@ -408,9 +406,6 @@ function RemoteSubagentRow(props: {
       gt`Subagent`,
   );
   const opener = useLinkedThreadOpener(ctx.threadRef, remoteChild, title);
-  const provider = ctx.providersByEnvironment
-    .get(remoteChild.environmentId)
-    ?.find((entry) => entry.instanceId === subagent.providerInstanceId);
   const preview = formatCompactPreview(subagentDetailPreview(subagent));
 
   return (
@@ -422,7 +417,6 @@ function RemoteSubagentRow(props: {
           <EnvironmentSubagentAvatar
             environmentId={ctx.threadRef.environmentId}
             providerInstanceId={subagent.providerInstanceId}
-            driver={provider?.driver}
             remote={remoteChild}
             status={row.status}
           />
@@ -479,6 +473,7 @@ function SubagentRowItem(props: {
   const gt = useGT();
   const m = useMessages();
   const trigger = useSideThreadTrigger();
+  const providers = useAtomValue(providersIgnoringCheckedAtAtom(ctx.threadRef.environmentId));
   const { row } = props;
   const { subagent, rawSubagent, childShell, childThreadId, workflowGroup, status, active } = row;
   const depth = props.depthOverride ?? row.depth;
@@ -504,7 +499,7 @@ function SubagentRowItem(props: {
     subagent?.origin === "app_owned" ? childShell?.modelSelection : subagent?.modelSelection;
   const providerInstanceId =
     childSelection?.instanceId ?? subagent?.providerInstanceId ?? childShell?.providerInstanceId;
-  const provider = ctx.providers?.find((entry) => entry.instanceId === providerInstanceId);
+  const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
   const driver = provider?.driver ?? subagent?.driver;
   const childProject = ctx.projects.find((project) => project.id === childShell?.projectId);
   const metadata = resolveSubagentMetadata(
@@ -660,7 +655,7 @@ function SubagentRowItem(props: {
                         origin="provider_native"
                         modelSelection={workflowMemberModelSelection(member, providerInstanceId)}
                         provider={provider}
-                        providers={ctx.providers}
+                        providers={providers}
                         driver={driver}
                         elapsed={<AgentElapsed agent={member} />}
                         status={member.status}
@@ -705,7 +700,7 @@ function SubagentRowItem(props: {
               <ThreadRelationshipIcon
                 driver={driver}
                 provider={provider}
-                fallbackIcon={BotIcon}
+                fallbackIcon={WorkflowIcon}
                 status={status}
               />
             </span>
@@ -766,7 +761,7 @@ function SubagentRowItem(props: {
                 origin={subagent.origin}
                 modelSelection={childSelection}
                 provider={provider}
-                providers={ctx.providers}
+                providers={providers}
                 driver={driver}
                 elapsed={hasElapsed ? <AgentElapsed agent={timing} /> : null}
                 status={status}
@@ -887,7 +882,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const currentShell = useQuietThreadShell(threadRef);
   const descendantShells = useDescendantSubagentShells(threadRef);
-  const providersByEnvironment = useEnvironmentProviders();
   const hiddenKeys = useHiddenThreadKeys();
   const allProjects = useProjects();
   const reopenedRemoteTasks = useReopenedRemoteTasks(threadRef);
@@ -957,7 +951,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           </>
         ) : (
           <>
-            <BotIcon aria-hidden className="size-6 text-muted-foreground/60" />
+            <WorkflowIcon aria-hidden className="size-6 text-muted-foreground/60" />
             <p className="text-sm font-medium">
               {familyReadState === "failed" ? (
                 <T>Could not load subagents</T>
@@ -993,8 +987,6 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
           currentThread,
           currentProject: projects.find((project) => project.id === currentThread?.projectId),
           projects,
-          providers: providersByEnvironment.get(environmentId),
-          providersByEnvironment,
           descendantShellsById,
           workflowMemberDescendants: overview.workflowMemberDescendants,
           canOperate,

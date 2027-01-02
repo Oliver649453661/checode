@@ -1,7 +1,8 @@
-import type {
-  OrchestrationV2ContextHandoff,
-  OrchestrationV2ProviderThread,
-  RunId,
+import {
+  isCompactionCommandMessage,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ProviderThread,
+  type RunId,
 } from "@cheche/contracts";
 import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import { ContextHandoffBudgetError } from "@cheche/provider-core/server/failure";
@@ -74,7 +75,18 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         seen.add(message.itemId);
         return true;
       })
-      .map((message) => ({ ...message, text: quoteSlashCommands(message.text) }));
+      // Quoting breaks the command match, so classify first. A record stored without the flag may
+      // have lost its attachments, so it keeps its place as an instruction.
+      .map((message) => ({
+        ...message,
+        ...(isCompactionCommandMessage(message)
+          ? {
+              compactionCommand:
+                message.kind === "compaction" || message.compactionCommand === true,
+            }
+          : {}),
+        text: quoteSlashCommands(message.text),
+      }));
     const oldContext = quoteSlashCommands(
       pending
         .filter((handoff) => handoff.history === undefined)

@@ -1,3 +1,4 @@
+import { IssueBadges } from "./IssueBadges";
 import type { PreviewCard as PreviewCardPrimitive } from "@base-ui/react/preview-card";
 import type { EnvironmentId, IssueDetail, IssueRef } from "@cheche/contracts";
 import { T, Var } from "gt-react";
@@ -87,6 +88,9 @@ function IssuePreviewCardBody({ detail }: { detail: IssueDetail }) {
   return (
     <div className="min-w-0">
       <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
+        <span className="shrink-0">
+          <T context="linked item type">Issue</T>
+        </span>
         <span className="min-w-0 truncate">{detail.scope}</span>
         <span className="shrink-0">{detail.displayKey}</span>
         <span aria-hidden>·</span>
@@ -98,6 +102,9 @@ function IssuePreviewCardBody({ detail }: { detail: IssueDetail }) {
       <p className="mt-1 text-sm font-medium leading-snug text-foreground text-pretty">
         {detail.title}
       </p>
+      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1 empty:hidden">
+        <IssueBadges issue={detail} />
+      </div>
       <div className="mt-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
         <PullRequestActorAvatar actor={author} className="size-4" />
         <span className="min-w-0 truncate">{authorLabel}</span>

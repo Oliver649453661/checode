@@ -54,14 +54,9 @@ const model = (
 });
 
 describe("installEnvironmentSpeechModel", () => {
-  it.effect.each([
-    {
-      name: "selects the model once its download finishes",
-      downloaded: model("installed", false),
-      selects: true,
-    },
-  ])("$name", ({ downloaded, selects }) =>
+  it.effect("selects the model once its download finishes", () =>
     Effect.gen(function* () {
+      const downloaded = model("installed", false);
       const paths: string[] = [];
       const client = HttpClient.make((request) => {
         const path = new URL(request.url).pathname;
@@ -76,11 +71,8 @@ describe("installEnvironmentSpeechModel", () => {
         Effect.provideService(HttpClient.HttpClient, client),
       );
 
-      expect(paths).toEqual([
-        "/api/voice/models/download",
-        ...(selects ? ["/api/voice/models/select"] : []),
-      ]);
-      expect(models[0]?.active).toBe(selects || downloaded.active);
+      expect(paths).toEqual(["/api/voice/models/download", "/api/voice/models/select"]);
+      expect(models[0]?.active).toBe(true);
     }),
   );
 });

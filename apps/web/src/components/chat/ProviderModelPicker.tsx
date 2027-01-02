@@ -154,6 +154,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const gt = useGT();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const openedOnPress = useRef(false);
   const popupRef = useRef<HTMLDivElement | null>(null);
   // Touch opens on the popup itself so the on-screen keyboard stays down until the search is tapped.
   const isCoarsePointer = useMediaQuery({ pointer: "coarse" });
@@ -369,6 +370,41 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       }}
     >
       <PopoverTrigger
+        onPointerDown={(event) => {
+          openedOnPress.current = false;
+          if (
+            !props.isComposerOwned ||
+            props.disabled ||
+            isMenuOpen ||
+            event.pointerType !== "mouse" ||
+            event.button !== 0 ||
+            event.buttons !== 1 ||
+            event.pressure === 0 ||
+            event.ctrlKey
+          )
+            return;
+          // A short viewport can put an option under the opening press. Keep its release here.
+          event.currentTarget.setPointerCapture(event.pointerId);
+          openedOnPress.current = true;
+          event.preventDefault();
+          setIsMenuOpen(true);
+        }}
+        onPointerCancel={() => {
+          openedOnPress.current = false;
+        }}
+        onClick={(event) => {
+          if (openedOnPress.current && event.detail > 0) {
+            openedOnPress.current = false;
+            event.preventBaseUIHandler();
+            return;
+          }
+          if (!isMenuOpen) return;
+          const target = takeOpenTarget(triggerRef.current);
+          if (!target) return;
+          // A shortcut aimed at the open picker moves within it instead of closing it.
+          event.preventBaseUIHandler();
+          openTarget(target);
+        }}
         render={
           <ComposerControl
             ref={triggerRef}
@@ -381,16 +417,6 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcuts}
-            onClick={(event) => {
-              if (!isMenuOpen) return;
-              const target = takeOpenTarget(triggerRef.current);
-              if (!target) return;
-              // A shortcut aimed at the open picker moves within it instead of closing it.
-              (
-                event as typeof event & { preventBaseUIHandler?: () => void }
-              ).preventBaseUIHandler?.();
-              openTarget(target);
-            }}
             className={cn(
               "min-w-0 shrink justify-between whitespace-nowrap",
               props.compact
@@ -481,7 +507,19 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             unlock?.();
           };
         }}
-        initialFocus={isCoarsePointer ? popupRef : searchInputRef}
+        initialFocus={
+          isCoarsePointer
+            ? popupRef
+            : props.isComposerOwned
+              ? () => {
+                  const popup = popupRef.current;
+                  if (popup && !popup.contains(popup.ownerDocument.activeElement)) {
+                    searchInputRef.current?.focus({ preventScroll: true });
+                  }
+                  return false;
+                }
+              : searchInputRef
+        }
         align={props.popupAlign ?? "start"}
         // Docked, the popup opens above the composer and slides over it when that space is short,
         // so a short window gets its full height (Floating UI sizes to the viewport) instead of a sliver.

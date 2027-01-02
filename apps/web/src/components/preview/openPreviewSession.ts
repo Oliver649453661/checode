@@ -49,6 +49,7 @@ export async function openPreviewSession<E>(
       ...(input.url === undefined ? {} : { url: input.url }),
       viewport: input.viewport ?? defaults.viewport,
       profileId: input.profileId ?? defaults.profileId,
+      ...(runtime === "server" && input.profileId === undefined ? { preferHostDefault: true } : {}),
       ...(runtime === undefined || runtime === "desktop"
         ? {}
         : {

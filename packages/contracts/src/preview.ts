@@ -175,6 +175,14 @@ export const PreviewSessionSnapshot = Schema.Struct({
   threadId: TrimmedNonEmptyString,
   tabId: PreviewTabId,
   navStatus: PreviewNavStatus,
+  httpStatus: Schema.optionalKey(Schema.Int),
+  authNotice: Schema.optionalKey(
+    Schema.Struct({
+      kind: Schema.Literals(["http-auth-error", "sign-in-page", "not-found-sign-in-prompt"]),
+      profileId: BrowserProfileId,
+      profileLabel: Schema.String,
+    }),
+  ),
   canGoBack: Schema.Boolean,
   canGoForward: Schema.Boolean,
   viewport: Schema.optional(PreviewViewportSetting),
@@ -182,6 +190,8 @@ export const PreviewSessionSnapshot = Schema.Struct({
   zoomFactor: Schema.optional(PreviewZoomFactor),
   /** Fixed at open; Electron cannot change a webview partition after attach without losing page state. */
   profileId: Schema.optional(BrowserProfileId),
+  /** A host default can belong to a different client's profile catalog. */
+  profileLabel: Schema.optionalKey(BrowserProfile.fields.name),
   runtime: Schema.optional(PreviewRuntime),
   /** The server runs this tab in headless Chromium, so the desktop streams it like other clients. */
   headless: Schema.optional(Schema.Boolean),
@@ -199,6 +209,8 @@ export const PreviewOpenInput = Schema.Struct({
   url: Schema.optional(Url),
   viewport: Schema.optional(PreviewViewportSetting),
   profileId: Schema.optional(BrowserProfileId),
+  /** For new host tabs, profileId is the client's fallback unless it explicitly picked a profile. */
+  preferHostDefault: Schema.optionalKey(Schema.Literal(true)),
   runtime: Schema.optional(PreviewRuntime),
   colorScheme: Schema.optional(PreviewAppearancePreference),
   zoomFactor: Schema.optional(PreviewZoomFactor),
@@ -251,6 +263,16 @@ export const PreviewReportProfilesInput = Schema.Struct({
   recordingFrameRate: Schema.optional(BrowserRecordingFrameRate),
 });
 export type PreviewReportProfilesInput = typeof PreviewReportProfilesInput.Type;
+
+export const PreviewSetDefaultProfileInput = Schema.Struct({
+  profileId: Schema.NullOr(BrowserProfileId),
+});
+export type PreviewSetDefaultProfileInput = typeof PreviewSetDefaultProfileInput.Type;
+
+export class PreviewSetDefaultProfileError extends Schema.TaggedError<PreviewSetDefaultProfileError>()(
+  "PreviewSetDefaultProfileError",
+  { message: Schema.String },
+) {}
 
 export const PreviewClearProfileInput = Schema.Struct({
   profileId: BrowserProfileId,

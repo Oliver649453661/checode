@@ -158,7 +158,7 @@ const decodeWindowsWrappedKey = Effect.fn("ChromiumKeys.decodeWindowsWrappedKey"
   return wrappedBuffer.subarray(DPAPI_PREFIX.length);
 });
 
-export const unwrapWindowsDpapiKey = Effect.fn("ChromiumKeys.unwrapWindowsDpapiKey")(function* (
+const unwrapWindowsDpapiKey = Effect.fn("ChromiumKeys.unwrapWindowsDpapiKey")(function* (
   wrapped: Buffer,
 ) {
   const environment = yield* HostProcess.Environment;

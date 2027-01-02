@@ -6,6 +6,21 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("names actual effort and omits automatic model and effort placeholders", () => {
+    for (const value of ["Auto", "DEFAULT", " default "]) {
+      const info = buildRuntimeInstructions({
+        harness: "ACP",
+        model: value,
+        reasoningEffort: value,
+      });
+      assert.notInclude(info, "reasoning effort");
+      assert.notInclude(info, "harness, as");
+    }
+    assert.include(
+      buildRuntimeInstructions({ harness: "OpenCode", model: "example", reasoningEffort: "high" }),
+      "as example with high reasoning effort",
+    );
+  });
   it("lists a multi-folder thread's folders and leaves single-folder text unchanged", () => {
     const base = { runtimeMode: "full-access", interactionMode: "default" } as const;
     const single = buildRuntimeInstructions({ harness: "Codex" });

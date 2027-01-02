@@ -14,16 +14,16 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
-import type { EnvironmentId, ThreadId } from "@cheche/contracts";
+import type { EnvironmentId } from "@cheche/contracts";
 import { useShallow } from "zustand/react/shallow";
 import { terminalContextDisplayLabels } from "~/lib/terminalContext";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
 import { useTerminalLabelsByThreadKey } from "~/state/terminalSessions";
 import { resolveSidebarRowAccessibility } from "../Sidebar.logic";
+import { usePendingKeyOwners } from "../chat/pendingKeys";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import {
-  composerDraftHasUserContent,
   DraftId,
   useComposerDraftStore,
   type ComposerThreadDraftState,
@@ -76,34 +76,88 @@ const EMPTY_COMPOSER_PARTS = {
   reviewComments: [],
 } as const;
 
+const EMPTY_STRINGS: ReadonlyArray<string> = [];
 const EMPTY_ENVIRONMENT_IDS: ReadonlyArray<EnvironmentId> = [];
 const EMPTY_WANTED_THREAD_KEYS: ReadonlySet<string> = new Set();
 const EMPTY_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
 
+const draftTerminalRefPairsCache = new WeakMap<
+  Readonly<Record<string, DraftSessionState>>,
+  ReadonlyArray<string>
+>();
+
+function getDraftTerminalRefPairs(
+  draftThreadsByThreadKey: Readonly<Record<string, DraftSessionState>>,
+): ReadonlyArray<string> {
+  const cached = draftTerminalRefPairsCache.get(draftThreadsByThreadKey);
+  if (cached !== undefined) return cached;
+  const refs: Array<readonly [EnvironmentId, string]> = [];
+  for (const key in draftThreadsByThreadKey) {
+    if (!Object.hasOwn(draftThreadsByThreadKey, key)) continue;
+    const session = draftThreadsByThreadKey[key]!;
+    if (session.promotedTo == null) refs.push([session.environmentId, session.threadId]);
+  }
+  if (refs.length === 0) {
+    draftTerminalRefPairsCache.set(draftThreadsByThreadKey, EMPTY_STRINGS);
+    return EMPTY_STRINGS;
+  }
+  refs.sort((left, right) =>
+    left[0] === right[0] ? left[1].localeCompare(right[1]) : left[0].localeCompare(right[0]),
+  );
+  const pairs: string[] = [];
+  for (const [environmentId, threadId] of refs) {
+    pairs.push(environmentId, threadId);
+  }
+  draftTerminalRefPairsCache.set(draftThreadsByThreadKey, pairs);
+  return pairs;
+}
+
+const unpromotedDraftContentKeysCache = new WeakMap<
+  Readonly<Record<string, DraftSessionState>>,
+  WeakMap<Readonly<Record<string, true>>, ReadonlyArray<string>>
+>();
+
+function getUnpromotedDraftContentKeys(
+  draftThreadsByThreadKey: Readonly<Record<string, DraftSessionState>>,
+  hasUserContentByThreadKey: Readonly<Record<string, true>>,
+): ReadonlyArray<string> {
+  let byContent = unpromotedDraftContentKeysCache.get(draftThreadsByThreadKey);
+  if (byContent === undefined) {
+    byContent = new WeakMap();
+    unpromotedDraftContentKeysCache.set(draftThreadsByThreadKey, byContent);
+  }
+  const cached = byContent.get(hasUserContentByThreadKey);
+  if (cached !== undefined) return cached;
+  const keys: string[] = [];
+  for (const draftKey in draftThreadsByThreadKey) {
+    if (!Object.hasOwn(draftThreadsByThreadKey, draftKey)) continue;
+    const session = draftThreadsByThreadKey[draftKey]!;
+    if (session.promotedTo == null && hasUserContentByThreadKey[draftKey] === true) {
+      keys.push(draftKey);
+    }
+  }
+  const result = keys.length === 0 ? EMPTY_STRINGS : keys;
+  byContent.set(hasUserContentByThreadKey, result);
+  return result;
+}
+
 /** Terminal labels for draft threads; an unsent draft stays listed while it has a terminal. */
 export function useDraftTerminalLabels(): ReadonlyMap<string, string> {
-  const draftRefsKey = useComposerDraftStore((store) => {
-    const refs: Array<[EnvironmentId, ThreadId]> = [];
-    for (const session of Object.values(store.draftThreadsByThreadKey)) {
-      if (session.promotedTo == null) refs.push([session.environmentId, session.threadId]);
-    }
-    if (refs.length === 0) return "";
-    refs.sort((left, right) =>
-      left[0] === right[0] ? left[1].localeCompare(right[1]) : left[0].localeCompare(right[0]),
-    );
-    return JSON.stringify(refs);
-  });
+  const draftRefPairs = useComposerDraftStore(
+    useShallow((store) => getDraftTerminalRefPairs(store.draftThreadsByThreadKey)),
+  );
   const { environmentIds, wantedThreadKeys } = (() => {
-    if (draftRefsKey === "") {
+    if (draftRefPairs.length === 0) {
       return {
         environmentIds: EMPTY_ENVIRONMENT_IDS,
         wantedThreadKeys: EMPTY_WANTED_THREAD_KEYS,
       };
     }
-    const refs = JSON.parse(draftRefsKey) as Array<[EnvironmentId, ThreadId]>;
     const envIds = new Set<EnvironmentId>();
     const threadKeys = new Set<string>();
-    for (const [environmentId, threadId] of refs) {
+    for (let index = 0; index < draftRefPairs.length; index += 2) {
+      const environmentId = draftRefPairs[index] as EnvironmentId;
+      const threadId = draftRefPairs[index + 1]!;
       envIds.add(environmentId);
       threadKeys.add(`${environmentId}:${threadId}`);
     }
@@ -124,8 +178,8 @@ export function draftTerminalLabel(
 
 const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   draftId: DraftId;
-  composer: ComposerThreadDraftState | null;
-  terminalLabel: string | null;
+  frozenComposer: ComposerThreadDraftState | null;
+  fallbackLabel: string | null;
   project: ProjectFaviconProject | null;
   projectIconFallbacks: ReadonlyArray<ProjectFaviconProject>;
   projectDisplayName: string | null;
@@ -140,8 +194,11 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
     source: ContextMenuSource,
   ) => void;
 }) {
-  const { draftId, onContextMenu, onDiscard, onNavigate } = props;
-  const composer = props.composer ?? EMPTY_COMPOSER_PARTS;
+  const { draftId, frozenComposer, onContextMenu, onDiscard, onNavigate } = props;
+  const liveComposer = useComposerDraftStore((store) =>
+    frozenComposer !== null ? null : (store.draftsByThreadKey[draftId] ?? null),
+  );
+  const composer = frozenComposer ?? liveComposer ?? EMPTY_COMPOSER_PARTS;
   const gt = useGT();
   const resolve = useMessages();
   const terminalLabels = terminalContextDisplayLabels(composer.terminalContexts, resolve);
@@ -170,8 +227,8 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
   const preview =
     promptPreview.length > 0
       ? promptPreview
-      : attachmentCount === 0 && props.terminalLabel !== null
-        ? props.terminalLabel
+      : attachmentCount === 0 && props.fallbackLabel !== null
+        ? props.fallbackLabel
         : gt`${plural(
             { count: attachmentCount },
             {
@@ -285,7 +342,10 @@ function listedDraftComposer(draftId: string | null): ComposerThreadDraftState |
   const store = useComposerDraftStore.getState();
   const session = store.draftThreadsByThreadKey[draftId];
   const composer = store.draftsByThreadKey[draftId];
-  return session && session.promotedTo == null && composer && composerDraftHasUserContent(composer)
+  return session &&
+    session.promotedTo == null &&
+    composer &&
+    store.hasUserContentByThreadKey[draftId] === true
     ? composer
     : null;
 }
@@ -298,6 +358,7 @@ export function useSidebarDrafts(
   scopedProjectKeys: ReadonlySet<string> | null,
   routeDraftId: string | null,
   terminalLabels: ReadonlyMap<string, string>,
+  excludedEnvironmentIds?: ReadonlySet<string>,
 ): { draftIds: readonly DraftId[]; routeDraftComposer: ComposerThreadDraftState | null } {
   const [frozenRoute, setFrozenRoute] = useState<{
     routeDraftId: string | null;
@@ -308,29 +369,32 @@ export function useSidebarDrafts(
   }
   const routeDraftComposer =
     frozenRoute.routeDraftId === routeDraftId ? frozenRoute.composer : null;
-  const draftIds = useComposerDraftStore(
-    useShallow((store) => {
-      const listed: [string, DraftSessionState][] = [];
-      for (const [draftKey, session] of Object.entries(store.draftThreadsByThreadKey)) {
-        if (session.promotedTo != null) continue;
-        if (
-          scopedProjectKeys !== null &&
-          !scopedProjectKeys.has(`${session.environmentId}:${session.projectId}`)
-        ) {
-          continue;
-        }
-        // Composer edits stay frozen while open; terminals come and go live.
-        const isListed =
-          draftTerminalLabel(session, terminalLabels) !== null ||
-          (draftKey === routeDraftId
-            ? routeDraftComposer !== null
-            : composerDraftHasUserContent(store.draftsByThreadKey[draftKey]));
-        if (isListed) listed.push([draftKey, session]);
-      }
-      listed.sort(([, left], [, right]) => right.createdAt.localeCompare(left.createdAt));
-      return listed.map(([draftKey]) => DraftId.make(draftKey));
-    }),
+  const pendingOwners = usePendingKeyOwners();
+  const draftThreadsByThreadKey = useComposerDraftStore((store) => store.draftThreadsByThreadKey);
+  const contentDraftKeys = useComposerDraftStore(
+    useShallow((store) =>
+      getUnpromotedDraftContentKeys(store.draftThreadsByThreadKey, store.hasUserContentByThreadKey),
+    ),
   );
+  const contentDraftKeySet = new Set(contentDraftKeys);
+  const listed: [string, DraftSessionState][] = [];
+  for (const [draftKey, session] of Object.entries(draftThreadsByThreadKey)) {
+    if (session.promotedTo != null || excludedEnvironmentIds?.has(session.environmentId)) continue;
+    if (
+      scopedProjectKeys !== null &&
+      !scopedProjectKeys.has(`${session.environmentId}:${session.projectId}`)
+    ) {
+      continue;
+    }
+    // Composer edits stay frozen while open; terminals and pending keys come and go live.
+    const isListed =
+      pendingOwners.has(draftKey) ||
+      draftTerminalLabel(session, terminalLabels) !== null ||
+      (draftKey === routeDraftId ? routeDraftComposer !== null : contentDraftKeySet.has(draftKey));
+    if (isListed) listed.push([draftKey, session]);
+  }
+  listed.sort(([, left], [, right]) => right.createdAt.localeCompare(left.createdAt));
+  const draftIds = listed.map(([draftKey]) => DraftId.make(draftKey));
   return { draftIds, routeDraftComposer };
 }
 
@@ -351,25 +415,13 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
     source: ContextMenuSource,
   ) => void;
 }) {
+  const pendingOwners = usePendingKeyOwners();
+  const gt = useGT();
   const draftThreadsByThreadKey = useComposerDraftStore((store) => store.draftThreadsByThreadKey);
-  const draftsByThreadKey = useComposerDraftStore(
-    useShallow((store) =>
-      Object.fromEntries(
-        props.draftIds
-          .filter(
-            (draftId) => !(draftId === props.routeDraftId && props.routeDraftComposer !== null),
-          )
-          .map((draftId) => [draftId, store.draftsByThreadKey[draftId]] as const),
-      ),
-    ),
-  );
   const drafts = props.draftIds.flatMap((draftId) => {
     const session = draftThreadsByThreadKey[draftId];
-    const composer =
-      (draftId === props.routeDraftId ? props.routeDraftComposer : null) ??
-      draftsByThreadKey[draftId] ??
-      null;
-    return session ? [{ draftId, session, composer }] : [];
+    const frozenComposer = draftId === props.routeDraftId ? props.routeDraftComposer : null;
+    return session ? [{ draftId, session, frozenComposer }] : [];
   });
   if (drafts.length === 0) {
     return null;
@@ -377,14 +429,17 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   const cardHeight = `${draftCardHeightRem(props.layout)}rem`;
   return (
     <>
-      {drafts.map(({ composer, draftId, session }) => {
+      {drafts.map(({ frozenComposer, draftId, session }) => {
         const projectKey = `${session.environmentId}:${session.projectId}`;
         return (
           <SidebarDraftRow
             key={draftId}
             draftId={draftId}
-            composer={composer}
-            terminalLabel={draftTerminalLabel(session, props.terminalLabels)}
+            frozenComposer={frozenComposer}
+            fallbackLabel={
+              draftTerminalLabel(session, props.terminalLabels) ??
+              (pendingOwners.has(draftId) ? gt`API key` : null)
+            }
             project={props.projectByKey.get(projectKey) ?? null}
             projectIconFallbacks={
               props.projectIconFallbacksByKey?.get(projectKey) ?? EMPTY_PROJECTS

@@ -1,7 +1,11 @@
 import { SourceControlProviderKind } from "@cheche/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { appSignInTargetForRemote, sourceControlClients } from "./sourceControlClients.ts";
+import {
+  appSignInTargetForRemote,
+  hostAccountsFor,
+  sourceControlClients,
+} from "./sourceControlClients.ts";
 
 const parse = (url: string) => {
   const parsed = sourceControlClients.parseChangeRequestUrl(url);
@@ -10,6 +14,18 @@ const parse = (url: string) => {
   return link;
 };
 const kindOf = (url: string) => sourceControlClients.parseChangeRequestUrl(url)?.definition.kind;
+
+it("chooses the repository account before its owner and the host default", () => {
+  const choice = {
+    enabled: true,
+    account: "personal",
+    owners: { acme: "work" },
+    repositories: { "acme/release": "release" },
+  };
+  expect(hostAccountsFor(choice, "Acme/Release")).toEqual(["release", "work", "personal"]);
+  expect(hostAccountsFor(choice, "Acme/Tools")).toEqual(["work", "personal"]);
+  expect(hostAccountsFor(choice, "Other/Repo")).toEqual(["personal"]);
+});
 
 describe("sourceControlClients.parseChangeRequestUrl", () => {
   it("reads a GitHub pull request, lower-casing the repository", () => {

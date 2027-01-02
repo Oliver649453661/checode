@@ -2,25 +2,21 @@ import { toHtml } from "hast-util-to-html";
 import { describe, expect, it } from "vite-plus/test";
 
 import { wordsHast } from "~/markdown/wordsHast";
-import { splitMarkdownBlocks } from "./markdownStreamBlocks";
+import {
+  applyStreamBlockHeadingIds,
+  splitMarkdownBlocks,
+  splitStreamingMarkdownBlocks,
+} from "./markdownStreamBlocks";
+
+const markdownTree = (source: string, math: boolean, insights = source.includes("★ Insight")) =>
+  wordsHast(source, { math, breaks: false, escapeHtml: false, insights, extensions: {} });
 
 // Whitespace between top-level blocks collapses in the rendered message.
-const renderMarkdown = (source: string, math = false) =>
-  toHtml(
-    wordsHast(source, {
-      math,
-      breaks: false,
-      escapeHtml: false,
-      insights: source.includes("★ Insight"),
-      extensions: {},
-    }),
-  )
-    .replace(/>\s+</g, "><")
-    .trim();
-
+const renderTree = (tree: ReturnType<typeof wordsHast>) =>
+  toHtml(tree).replace(/>\s+</g, "><").trim();
+const renderMarkdown = (source: string, math = false) => renderTree(markdownTree(source, math));
+const stripMathOffsets = (markup: string) => markup.replace(/ data-math-(?:start|end)="\d+"/g, "");
 const html = (source: string) => renderMarkdown(source);
-
-const punctuatedHeadings = ["Step 1: Install"];
 
 describe("splitMarkdownBlocks", () => {
   it.each([
@@ -47,13 +43,6 @@ describe("splitMarkdownBlocks", () => {
         renderMarkdown(source, true),
       );
     }
-  });
-
-  it.each(punctuatedHeadings)("keeps splitting headings with prose punctuation: %s", (heading) => {
-    expect(splitMarkdownBlocks(`## ${heading}\n\nNext paragraph.`)).toEqual([
-      `## ${heading}\n\n`,
-      "Next paragraph.",
-    ]);
   });
 
   it("splits only between closed blocks", () => {
@@ -109,6 +98,17 @@ describe("splitMarkdownBlocks", () => {
     expect(finalBlocks!.map(html).join("")).toBe(html(longStream));
   });
 
+  it("drops the checkpoint when a rewritten tail starts with a BOM", () => {
+    const prefix = "A".repeat(270) + "\n\n";
+    const text = prefix + "\ufeff## Heading";
+    expect(splitMarkdownBlocks(prefix + "draft")).toEqual([prefix, "draft"]);
+    expect(splitStreamingMarkdownBlocks(prefix + "draft")).toHaveLength(2);
+    expect([splitMarkdownBlocks(text), splitStreamingMarkdownBlocks(text)]).toEqual([
+      [text],
+      [{ text, headingIds: null }],
+    ]);
+  });
+
   it("keeps splitting coding-agent headings with inline code, bold, and snake_case while still bailing on colliding slugs", () => {
     const codingReply = [
       "## 1. Fix `foo_bar` & `baz`\n\n",
@@ -127,5 +127,71 @@ describe("splitMarkdownBlocks", () => {
 
     // Headings that normalize to the same slug must still fall back to whole-document rendering.
     expect(splitMarkdownBlocks("## `foo`\n\nBody.\n\n## foo\n\nMore.")).toBeNull();
+  });
+
+  it("splits closed display math blocks without bailing out", () => {
+    const singleLine = "Intro\n\n$$x^2 + y^2$$\n\nOutro";
+    expect(splitMarkdownBlocks(singleLine)).toEqual(["Intro\n\n", "$$x^2 + y^2$$\n\n", "Outro"]);
+    const multiLine = "Intro\n\n$$\n\\frac{a}{b}\n$$\n\nOutro";
+    expect(splitMarkdownBlocks(multiLine)).toEqual([
+      "Intro\n\n",
+      "$$\n\\frac{a}{b}\n$$\n\n",
+      "Outro",
+    ]);
+    for (const sample of [singleLine, multiLine]) {
+      for (let end = 0; end <= sample.length; end += 1) {
+        const source = sample.slice(0, end);
+        const blocks = splitMarkdownBlocks(source) ?? [source];
+        expect(blocks.join("")).toBe(source);
+        expect(blocks.map(html).join("")).toBe(html(source));
+        expect(stripMathOffsets(blocks.map((block) => renderMarkdown(block, true)).join(""))).toBe(
+          stripMathOffsets(renderMarkdown(source, true)),
+        );
+      }
+    }
+  });
+
+  it("tracks duplicate heading slugs and display math with blank lines in splitStreamingMarkdownBlocks", () => {
+    const renderStreamed = (source: string, math = false) => {
+      const blocks = splitStreamingMarkdownBlocks(source) ?? [{ text: source, headingIds: null }];
+      expect(blocks.map((block) => block.text).join("")).toBe(source);
+      return blocks
+        .map((block) => {
+          const tree = markdownTree(block.text, math, source.includes("★ Insight"));
+          return renderTree(applyStreamBlockHeadingIds(tree, block.headingIds));
+        })
+        .join("");
+    };
+
+    const samples = [
+      "## Step 1: Install\n\n## Step 1: Install\n\n[second](#step-1-install-1)",
+      "## `foo`\n\nBody.\n\n## foo\n\nMore.\n\n## Foo\n\nThird.",
+      "## Summary\n\n## Summary 1\n\n## Summary\n\nDone.",
+      "Intro\n\n$$\na\n\nb\n$$\n\nOutro",
+    ];
+    for (const sample of samples) {
+      expect(splitStreamingMarkdownBlocks(sample)).not.toBeNull();
+      for (let end = 0; end <= sample.length; end += 1) {
+        const prefix = sample.slice(0, end);
+        expect(renderStreamed(prefix, false)).toBe(renderMarkdown(prefix, false));
+        expect(stripMathOffsets(renderStreamed(prefix, true))).toBe(
+          stripMathOffsets(renderMarkdown(prefix, true)),
+        );
+      }
+    }
+    const repeated = splitStreamingMarkdownBlocks("## `foo`\n\nBody.\n\n## foo\n\nMore.");
+    expect(repeated).toEqual([
+      { text: "## `foo`\n\n", headingIds: null },
+      { text: "Body.\n\n", headingIds: null },
+      { text: "## foo\n\n", headingIds: ["user-content-foo-1"] },
+      { text: "More.", headingIds: null },
+    ]);
+
+    const prefix = "P".repeat(270) + "\n\n## Foo 1\n\n";
+    expect(splitStreamingMarkdownBlocks(prefix + "## Foo")).toHaveLength(3);
+    expect(splitStreamingMarkdownBlocks(prefix + "## Foo\n## Foo")?.at(-1)?.headingIds).toEqual([
+      "user-content-foo",
+      "user-content-foo-2",
+    ]);
   });
 });

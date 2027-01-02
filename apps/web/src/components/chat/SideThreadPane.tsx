@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThread } from "@cheche/client-runtime/state/shell";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { scopedThreadKey, scopeThreadRef } from "@cheche/client-runtime/environment";
+import { thrownErrorMessage } from "@cheche/client-runtime/errors";
 import { sideThreadKindOf } from "@cheche/client-runtime/side-thread";
 import { formatSubagentDisplayTitle } from "@cheche/client-runtime/state/subagent-display";
 import { selectLatestSubagentsByChildThread } from "@cheche/client-runtime/state/thread-relationships";
@@ -279,7 +280,7 @@ export default function SideThreadPane(props: {
       toastManager.add({
         type: "error",
         title: gt`Could not delete the side chat`,
-        ...(error instanceof Error ? { description: error.message } : {}),
+        description: thrownErrorMessage(error, m),
       });
     }
   };

@@ -1,3 +1,7 @@
+import { resolveChangeRequestLinkTarget } from "@cheche/client-runtime/change-request-links";
+import { parsePullRequestReference } from "@cheche/client-runtime/pull-request-link-input";
+import type { EnvironmentProject } from "@cheche/client-runtime/state/shell";
+import type { ForgeEnvironment } from "../../state/forge.ts";
 import {
   pullRequestListKey,
   type PullRequestListControls,
@@ -18,6 +22,27 @@ import {
 } from "@cheche/contracts";
 
 export { pullRequestListKey };
+
+/** Saved configs outlive connections. Only a reachable project can open a submitted URL. */
+export function resolveSubmittedPullRequest(
+  text: string,
+  projects: readonly Pick<EnvironmentProject, "environmentId" | "id" | "repositoryIdentity">[],
+  environments: readonly Pick<ForgeEnvironment, "environmentId" | "connected" | "pullRequests">[],
+) {
+  const url = parsePullRequestReference(text);
+  if (!url) return null;
+  const readable = new Set(
+    environments
+      .filter((host) => host.connected && host.pullRequests)
+      .map((host) => host.environmentId),
+  );
+  return resolveChangeRequestLinkTarget({
+    url,
+    projects,
+    configLoaded: (id) => readable.has(id),
+    lendHostProject: true,
+  });
+}
 
 export const PR_LIST_PAGE_SIZE = 30;
 const PR_LIST_MAX_LIMIT = 500;

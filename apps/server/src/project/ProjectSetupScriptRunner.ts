@@ -245,7 +245,14 @@ function wrapCommandForCompletion(
   const body = command.replace(/\r?\n/g, "\r");
   switch (shell) {
     case "powershell":
-      return `$global:LASTEXITCODE = $null; & {\r${body}\r}; if ($null -ne $LASTEXITCODE) { $__t3c = $LASTEXITCODE } elseif ($?) { $__t3c = 0 } else { $__t3c = 1 }; Write-Host "${sentinel}$__t3c"`;
+      // `exit` ends this shell, so a script with one that fits a Windows command line runs in a child.
+      return [
+        "$global:LASTEXITCODE = $null; $global:__t3ok = $true",
+        `$__t3s = @'\r${body.replaceAll("\r'@", "\r'@ ")}\r'@`,
+        "try { $__t3a = [scriptblock]::Create($__t3s).Ast; $__t3e = @($__t3a.EndBlock, $__t3a.ProcessBlock, $__t3a.BeginBlock) | Where-Object { $_ } | Select-Object -First 1; if ($__t3e) { $__t3s = $__t3s.Insert($__t3e.Extent.EndOffset - [int](-not $__t3e.Unnamed), [char]13 + '$global:__t3ok = $?' + [char]13) };\r" +
+          "$__t3q = $__t3s -replace '[''\\u2018-\\u201b]', '$0$0'; if ($__t3q.Length -lt 10000 -and $__t3a.Find({ $args[0] -is [System.Management.Automation.Language.ExitStatementAst] }, $true)) { & (Get-Process -Id $PID).Path -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('$global:LASTEXITCODE = $null; try { & ([scriptblock]::Create(''' + $__t3q + ''')) } catch { $_ | Out-Host; exit 1 }; exit $(if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($false -eq $global:__t3ok) { 1 } else { 0 })'))) } else { & ([scriptblock]::Create($__t3s)) }; $__t3c = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($false -eq $__t3ok) { 1 } else { 0 } } catch { $_ | Out-Host; $__t3c = 1 }",
+        `Write-Host "${sentinel}$__t3c"`,
+      ].join("; ");
     case "fish":
       return `begin\r${body}\rend; printf '\\n${sentinel}%s\\n' $status`;
     case "nushell": {
@@ -469,9 +476,8 @@ export const make = Effect.gen(function* () {
     );
     if (thread?.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin))
       return { status: "skipped-for-link" } as const;
-    const suppliedProject = input.project;
     const projectById =
-      suppliedProject ??
+      input.project ??
       (input.projectId
         ? yield* projects.getById(ProjectId.make(input.projectId)).pipe(
             Effect.map(Option.getOrUndefined),
@@ -486,7 +492,6 @@ export const make = Effect.gen(function* () {
           )
         : null);
     const project =
-      suppliedProject ??
       projectById ??
       (input.projectCwd
         ? yield* projects.getByWorkspaceRoot(input.projectCwd).pipe(
@@ -546,12 +551,12 @@ export const make = Effect.gen(function* () {
     }
     const cwd = input.worktreePath;
     const env = {
-      ...projectScriptRuntimeEnv({
-        project: { cwd: project.workspaceRoot },
-        worktreePath: input.worktreePath,
-      }),
+      ...projectScriptRuntimeEnv({ project: { cwd: project.workspaceRoot }, worktreePath: cwd }),
       // Before client attachment, truecolor probes wait for terminal replies nobody can send.
       COLORTERM: "",
+      NO_COLOR: "1",
+      FORCE_COLOR: "0",
+      GIT_PAGER: "cat",
       // Project scripts keep the default shell; the preference is for interactive terminals only.
       CHECODE_TERMINAL_SHELL: "",
     };
@@ -583,8 +588,8 @@ export const make = Effect.gen(function* () {
             terminalId,
             stopOnSettle: script.stopOnSettle ?? false,
             cwd,
-            worktreePath: input.worktreePath,
-            env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" },
+            worktreePath: cwd,
+            env,
           },
           { closeOnInterrupt: true },
         )

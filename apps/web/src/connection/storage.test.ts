@@ -2,11 +2,13 @@ import {
   ConnectionTransientError,
   PrimaryConnectionTarget,
 } from "@cheche/client-runtime/connection";
+import { EnvironmentQueryStore } from "@cheche/client-runtime/state/query-persistence";
 import { EnvironmentId, ThreadId } from "@cheche/contracts";
 import { ConnectionCatalogDocument, Persistence } from "@cheche/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -25,6 +27,8 @@ const emptyCatalog = {
 } as const;
 const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(ConnectionCatalogDocument));
 const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(ConnectionCatalogDocument));
+
+const emptyShell = { schemaVersion: 1 as const, projects: [], threads: [], archivedThreads: [] };
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -141,6 +145,106 @@ describe("IndexedDB connection recovery", () => {
 
       expect(first.close).not.toHaveBeenCalled();
       expect(second.close).toHaveBeenCalledOnce();
+    }),
+  );
+
+  it.effect("relaxes cache durability, serializes/coalesces writes, and guards saveShell", () =>
+    Effect.gen(function* () {
+      const data = new Map<string, unknown>();
+      const durability: Record<string, IDBTransactionOptions | undefined> = {};
+      const queryPayloads: string[] = [];
+      let [active, maxActive, shellPuts, rejectOpts, hold] = [0, 0, 0, false, false];
+      let release: (() => void) | null = null;
+      const ev = <T extends object>(fields: T) => Object.assign(new EventTarget(), fields);
+      const req = <T>(result: T) => {
+        const r = ev({ result, error: null });
+        queueMicrotask(() => r.dispatchEvent(new Event("success")));
+        return r;
+      };
+      const db = ev({
+        close: vi.fn(),
+        transaction(store: string, mode?: IDBTransactionMode, opts?: IDBTransactionOptions) {
+          if (rejectOpts && opts !== undefined) throw new TypeError("unsupported");
+          const isWrite = mode === "readwrite";
+          if (isWrite) [durability[store], maxActive] = [opts, Math.max(maxActive, ++active)];
+          const key = (k: IDBValidKey) => `${store}:${String(k)}`;
+          const tx = ev({
+            error: null,
+            objectStore: () => ({
+              get: (k: IDBValidKey) => req(data.get(key(k))),
+              put: (v: unknown, k: IDBValidKey) => {
+                data.set(key(k), v);
+                if (store === "shell") shellPuts += 1;
+                else if (store === "query" && v && typeof v === "object" && "payload" in v)
+                  queryPayloads.push(String(v.payload));
+              },
+              delete: (k: string | { lower: string; upper: string }) => {
+                if (typeof k === "string") data.delete(key(k));
+                else {
+                  for (const row of data.keys()) {
+                    if (row >= key(k.lower) && row <= key(k.upper)) data.delete(row);
+                  }
+                }
+                return req(undefined);
+              },
+              index: () => ({ openKeyCursor: () => req(null) }),
+            }),
+          });
+          const done = () => {
+            if (isWrite) active -= 1;
+            tx.dispatchEvent(new Event("complete"));
+          };
+          if (isWrite && store === "query" && hold) [hold, release] = [false, done];
+          else queueMicrotask(done);
+          return tx;
+        },
+      }) as unknown as IDBDatabase;
+      vi.stubGlobal("window", {});
+      vi.stubGlobal("indexedDB", { open: vi.fn(() => req(db)) });
+      vi.stubGlobal("IDBKeyRange", {
+        bound: (lower: unknown, upper: unknown) => ({ lower, upper }),
+      });
+      yield* Effect.gen(function* () {
+        const cache = yield* Persistence.EnvironmentCacheStore;
+        const query = (yield* EnvironmentQueryStore)!;
+        const envId = EnvironmentId.make("env-durability");
+        const shell = (snapshotSequence: number) => ({ ...emptyShell, snapshotSequence });
+        yield* (yield* Persistence.ConnectionRegistrationStore).setEnabled(envId, true);
+        yield* cache.saveShell(envId, shell(1));
+        yield* cache.removeVcsRefs(envId, "/repo");
+        yield* query.save(envId, "k1", '{"v":1}');
+        const r = { durability: "relaxed" };
+        expect(durability).toEqual({ catalog: undefined, shell: r, "vcs-refs": r, query: r });
+        rejectOpts = true;
+        yield* cache.removeVcsRefs(envId, "/fallback");
+        expect(durability["vcs-refs"]).toBeUndefined();
+        [rejectOpts, queryPayloads.length, maxActive, shellPuts, hold] = [false, 0, 0, 0, true];
+        const writes = yield* Effect.forEach(
+          [
+            query.save(envId, "blocker", "b1"),
+            query.save(envId, "dup", "v1"),
+            query.save(envId, "dup", "v2"),
+            query.save(envId, "other", "o1"),
+            cache.removeVcsRefs(envId, "/serial"),
+            cache.saveShell(envId, shell(10)),
+            cache.saveShell(envId, shell(20)),
+          ],
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(maxActive).toBe(1);
+        release!();
+        yield* Effect.forEach(writes, Fiber.await);
+        expect([maxActive, queryPayloads, shellPuts]).toEqual([1, ["b1", "v2", "o1"], 1]);
+        expect(Option.getOrThrow(yield* cache.loadShell(envId)).snapshotSequence).toBe(20);
+
+        const neighbor = EnvironmentId.make("env-durability2");
+        yield* query.save(neighbor, "k1", "keep");
+        expect(yield* query.load(envId, "k1")).toEqual(Option.some('{"v":1}'));
+        yield* cache.clear(envId);
+        expect(yield* query.load(envId, "k1")).toEqual(Option.none());
+        expect(yield* query.load(envId, "dup")).toEqual(Option.none());
+        expect(yield* query.load(neighbor, "k1")).toEqual(Option.some("keep"));
+      }).pipe(Effect.provide(ConnectionStorage.layer));
     }),
   );
 });

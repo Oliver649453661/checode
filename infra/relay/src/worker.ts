@@ -3,6 +3,7 @@ import * as Axiom from "@alchemy.run/axiom";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Drizzle from "@alchemy.run/drizzle/Postgres";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
@@ -10,24 +11,24 @@ import * as Mac from "effect/crypto/Mac";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import type * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
-import * as Stream from "effect/Stream";
+import * as Scope from "effect/Scope";
+import * as Tracer from "effect/Tracer";
 import * as Etag from "effect/http/Etag";
+import type * as HttpClient from "effect/http/HttpClient";
 import * as HttpMiddleware from "effect/http/HttpMiddleware";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import * as HttpApiScalar from "effect/http-api/HttpApiScalar";
 
 import { RelayApi } from "@cheche/contracts/relay";
 
-import {
-  RELAY_HTTP_ROUTER_CONFIG,
-  traceRelayHttpRequestWith,
-  withoutCapturedParentSpan,
-} from "./http/Api.ts";
+import { RELAY_HTTP_ROUTER_CONFIG, withoutCapturedParentSpan } from "./http/Api.ts";
 import * as CloudMintSigner from "./auth/CloudMintSigner.ts";
 import * as RelayHttpApi from "./http/Api.ts";
 import { ManagedEndpointZone, RelayApiZone, RelayDeploymentConfig } from "./zone.ts";
@@ -112,6 +113,38 @@ const layerRelayApi = Layer.mergeAll(
   RelayHttpApi.layerDpopClientApi,
   RelayHttpApi.layerServerApi,
   RelayHttpApi.layerHostEnrollmentApi,
+);
+
+const cacheSuccess = <A, E, R>(load: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
+  let value: A | undefined;
+  return Effect.suspend(() =>
+    value !== undefined
+      ? Effect.succeed(value)
+      : Effect.tap(load, (loaded) =>
+          Effect.sync(() => {
+            value = loaded;
+          }),
+        ),
+  );
+};
+
+// Load the bundled Scalar script and generate OpenAPI HTML only when `/docs` is requested.
+const layerLazyDocsRoute = HttpRouter.add(
+  "GET",
+  "/docs",
+  cacheSuccess(
+    Effect.promise(() => import("effect/http-api/HttpApiScalar")).pipe(
+      Effect.flatMap((HttpApiScalar) =>
+        HttpApiScalar.layer(RelayApi, { path: "/docs" }).pipe(
+          HttpRouter.toHttpEffect,
+          Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
+          withoutCapturedParentSpan,
+          Effect.scoped,
+        ),
+      ),
+      Effect.flatten,
+    ),
+  ),
 );
 
 const CloudMintKeyPair = Alchemy.KeyPair("CloudMintKeyPair");
@@ -449,7 +482,7 @@ export const layer = Api.make(
       },
     );
 
-    // `fetch` rebuilds its layers per request; the source map cache must outlive one.
+    // Keep the decoded mobile source map cache alive for the isolate lifetime.
     const mobileSourceMapLookups = yield* MobileTelemetry.SourceMaps.pipe(
       Effect.provide(MobileTelemetry.layerSourceMaps),
       Effect.provideService(MobileTelemetry.SourceMapObjects, {
@@ -515,8 +548,22 @@ export const layer = Api.make(
       Layer.provideMerge(RelayHttpApi.layerClientAuth),
       Layer.provideMerge(RelayHttpApi.layerDpopClientAuth),
       Layer.provideMerge(RelayHttpApi.layerEnvironmentAuth),
-      Layer.provide(layerRuntime),
     );
+
+    // Build stateless services and routes once per isolate against the clean init context so
+    // per-request Scope (Hyperdrive PgClient), Tracer, Logger, and request state stay isolated.
+    const isolateBuildContext = Context.omit(
+      Logger.CurrentLoggers,
+      Tracer.ParentSpan,
+      Layer.CurrentMemoMap,
+      Scope.Scope,
+    )(yield* Effect.context<HttpClient.HttpClient | FileSystem.FileSystem | Path.Path>());
+    const isolateScope = Scope.makeUnsafe();
+    const getRuntimeContext = cacheSuccess(
+      Layer.buildWithScope(layerRuntime, isolateScope).pipe(Effect.setContext(isolateBuildContext)),
+    );
+    const provideRuntime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(getRuntimeContext, (runtime) => Effect.provideContext(effect, runtime));
 
     yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
       apnsDeliveryQueue,
@@ -530,24 +577,20 @@ export const layer = Api.make(
       (stream) =>
         Effect.flatMap(ApnsDeliveries.ApnsDeliveries, (deliveries) =>
           deliveries.processBatch(stream),
-        ).pipe(Effect.provide(layerRuntime)),
+        ).pipe(provideRuntime),
     );
 
     yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
       fcmDeliveryQueue,
       {
-        batchSize: 10,
+        // Larger batches put a device's bursts of jobs together so stale ones can be skipped.
+        batchSize: 100,
         maxRetries: 5,
         maxWaitTime: "1 second",
         retryDelay: "30 seconds",
         deadLetterQueue: fcmDeliveryDeadLetterQueue.queueName as unknown as string,
       },
-      (stream) =>
-        stream.pipe(
-          Stream.withSpan("relay.fcm_delivery_queue.process_batch"),
-          Stream.runForEach(FcmDeliveryQueueConsumer.processMessage),
-          Effect.provide(layerRuntime),
-        ),
+      (stream) => FcmDeliveryQueueConsumer.processBatch(stream).pipe(provideRuntime),
     );
 
     yield* Cloudflare.Workers.cron("*/5 * * * *", () =>
@@ -617,30 +660,40 @@ export const layer = Api.make(
       ).pipe(
         Effect.withSpan("relay.cron.prune_expired_state"),
         Observability.withSchemaErrorSpanAttributes,
-        Effect.provide(layerRuntime),
+        provideRuntime,
       ),
     );
 
-    const fetch = Layer.merge(
-      Layer.mergeAll(
-        HttpApiBuilder.layer(RelayApi, { openapiPath: "/openapi.json" }).pipe(
-          Layer.provide(layerApp),
-        ),
-        HttpApiScalar.layer(RelayApi, { path: "/docs" }),
-        RelayHttpApi.layerDocsRedirectRoute,
-      ).pipe(
-        Layer.provide([Etag.layerWeak, layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
-      ),
-      RelayHttpApi.layerNotFoundRoute,
-    ).pipe(
-      HttpRouter.toHttpEffect,
-      Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
-      withoutCapturedParentSpan,
-      Effect.map((httpEffect) =>
-        traceRelayHttpRequestWith(httpEffect, Layer.empty).pipe(
+    const fetch = cacheSuccess(
+      Effect.gen(function* () {
+        const runtime = yield* getRuntimeContext;
+        const redactionContext = yield* Layer.buildWithScope(
+          RelayHttpApi.layerRelayHttpRedaction,
+          isolateScope,
+        );
+        const httpEffect = yield* Layer.merge(
+          Layer.mergeAll(
+            HttpApiBuilder.layer(RelayApi, { openapiPath: "/openapi.json" }).pipe(
+              Layer.provide(layerApp.pipe(Layer.provide(Layer.succeedContext(runtime)))),
+            ),
+            layerLazyDocsRoute,
+            RelayHttpApi.layerDocsRedirectRoute,
+          ).pipe(
+            Layer.provide([Etag.layerWeak, layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
+          ),
+          RelayHttpApi.layerNotFoundRoute,
+        ).pipe(
+          HttpRouter.toHttpEffect,
+          Scope.provide(isolateScope),
+          Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
+          withoutCapturedParentSpan,
+        );
+
+        return RelayHttpApi.traceRelayHttpRequest(httpEffect).pipe(
+          Effect.provideContext(redactionContext),
           Observability.withSchemaErrorSpanAttributes,
-        ),
-      ),
+        );
+      }).pipe(Effect.setContext(isolateBuildContext)),
     );
 
     return { fetch };

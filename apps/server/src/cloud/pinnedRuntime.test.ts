@@ -518,8 +518,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       const path = yield* Path.Path;
       const { baseDir, versionsDir } = yield* setup(["1.0.0"]);
       const statePath = path.join(baseDir, "runtime", "service-state.json");
-      if (state === null) yield* fs.makeDirectory(statePath);
-      else if (state !== undefined) yield* fs.writeFileString(statePath, state);
+      if (state !== undefined) yield* fs.writeFileString(statePath, state);
 
       const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["2.0.0"] }).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner(lsof)),

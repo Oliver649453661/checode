@@ -10,6 +10,10 @@ import {
   type StableMessagesTimelineRowsState,
   type MessagesTimelineRow,
 } from "./MessagesTimeline.logic";
+import {
+  createTimelineMinimapProjector,
+  type TimelineMinimapProjection,
+} from "./timelineMinimapItems";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 
 const EMPTY_TIMELINE_RUNS: ReadonlyArray<HandoffTimelineRun> = [];
@@ -69,10 +73,10 @@ function createRowsProjector() {
     }
     const previous =
       current?.identity === identity && current.locale === locale ? current.projection : null;
-    if (previous && sameRowsInput(previous.input, input)) return previous.rows;
+    if (previous && sameRowsInput(previous.input, input)) return previous;
     const projection = deriveMessagesTimelineRowsWithState(input, previous, resolve);
     current = { identity, locale, projection };
-    return projection.rows;
+    return projection;
   };
 }
 
@@ -83,12 +87,24 @@ function createRowsProjector() {
 export function useIncrementalTimelineRows(
   identity: string,
   input: MessagesTimelineRowsInput,
-): MessagesTimelineRow[] {
+): {
+  readonly rows: MessagesTimelineRow[];
+  readonly turnFoldRunIdsByEntryId: ReturnType<
+    typeof deriveMessagesTimelineRowsWithState
+  >["turnFoldRunIdsByEntryId"];
+} {
   // Keyed on the locale: without a GTProvider, useMessages() returns a new function every render.
   const locale = useLocale();
   const resolve = useMessages();
   const [project] = useState(createRowsProjector);
   return project(identity, locale, input, resolve);
+}
+
+export function useStableTimelineMinimapItems(
+  rows: ReadonlyArray<MessagesTimelineRow>,
+): TimelineMinimapProjection {
+  const [project] = useState(createTimelineMinimapProjector);
+  return project(rows);
 }
 
 function createStableRowsProjector() {

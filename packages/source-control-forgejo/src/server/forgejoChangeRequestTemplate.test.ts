@@ -1,12 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as ForgejoCli from "./ForgejoCli.ts";
 import * as ForgejoSourceControlProvider from "./ForgejoSourceControlProvider.ts";
@@ -40,10 +42,22 @@ const templateRepository = Effect.gen(function* () {
   };
 });
 
+const hostLayer = TestSourceControlHost.layerWithRealGit();
 const testLayer = Layer.mergeAll(
-  TestSourceControlHost.layerWithRealGit(),
-  Layer.mock(ForgejoCli.ForgejoCli)({}),
+  hostLayer,
   NodeServices.layer,
+  ForgejoCli.layer.pipe(
+    Layer.provide(hostLayer),
+    Layer.provide(NodeServices.layer),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("unexpected http request")),
+      ),
+    ),
+    Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+    Layer.provide(Layer.succeed(HostProcess.HomeDirectory, "/home/test")),
+  ),
 );
 
 it.live("reads the Gitea template committed to the target branch", () =>

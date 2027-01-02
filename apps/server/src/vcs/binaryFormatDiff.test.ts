@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { collapseBinaryFormatPatches } from "./binaryFormatDiff.ts";
 
 describe("collapseBinaryFormatPatches", () => {
-  it("replaces text hunks of a binary format with Git's binary line", () => {
+  it("collapses binary format hunks, strips trailing tab, and keeps subsequent text patches", () => {
     const patch = [
       "diff --git a/Watch Later.pdf b/Watch Later.pdf",
       "new file mode 100644",
@@ -41,51 +41,17 @@ describe("collapseBinaryFormatPatches", () => {
     );
   });
 
-  it("keeps the final newline when the binary format is the last file", () => {
-    const patch = [
-      "diff --git a/old.png b/old.png",
-      "deleted file mode 100644",
-      "index 1111111..0000000",
-      "--- a/old.png",
-      "+++ /dev/null",
-      "@@ -1 +0,0 @@",
-      "-PNG",
-      "",
-    ].join("\n");
-
-    expect(collapseBinaryFormatPatches(patch)).toBe(
-      [
-        "diff --git a/old.png b/old.png",
-        "deleted file mode 100644",
-        "index 1111111..0000000",
-        "Binary files a/old.png and /dev/null differ",
-        "",
-      ].join("\n"),
+  it("keeps the trailing newline and truncation marker when a binary file is last", () => {
+    const deleted =
+      "diff --git a/old.png b/old.png\ndeleted file mode 100644\nindex 111..000\n--- a/old.png\n+++ /dev/null\n@@ -1 +0,0 @@\n-PNG\n";
+    expect(collapseBinaryFormatPatches(deleted)).toBe(
+      "diff --git a/old.png b/old.png\ndeleted file mode 100644\nindex 111..000\nBinary files a/old.png and /dev/null differ\n",
     );
-  });
 
-  it("keeps a truncation marker last", () => {
-    const patch = [
-      "diff --git a/scan.pdf b/scan.pdf",
-      "new file mode 100644",
-      "index 0000000..1111111",
-      "--- /dev/null",
-      "+++ b/scan.pdf",
-      "@@ -0,0 +1,9 @@",
-      "+%PDF-1.4",
-      "",
-      "[truncated]",
-    ].join("\n");
-
-    expect(collapseBinaryFormatPatches(patch)).toBe(
-      [
-        "diff --git a/scan.pdf b/scan.pdf",
-        "new file mode 100644",
-        "index 0000000..1111111",
-        "Binary files /dev/null and b/scan.pdf differ",
-        "",
-        "[truncated]",
-      ].join("\n"),
+    const truncated =
+      "diff --git a/scan.pdf b/scan.pdf\nnew file mode 100644\nindex 000..111\n--- /dev/null\n+++ b/scan.pdf\n@@ -0,0 +1,9 @@\n+%PDF-1.4\n\n[truncated]";
+    expect(collapseBinaryFormatPatches(truncated)).toBe(
+      "diff --git a/scan.pdf b/scan.pdf\nnew file mode 100644\nindex 000..111\nBinary files /dev/null and b/scan.pdf differ\n\n[truncated]",
     );
   });
 

@@ -2,7 +2,7 @@ import { serializeComposerFileLink } from "@cheche/shared/composerTrigger";
 
 /** Keep TRIAGE_PLAYBOOK byte-identical to .github/triage/PLAYBOOK.md after unescaping backticks and backslashes. */
 
-export const TRIAGE_PLAYBOOK = `# CheCode triage playbook
+const TRIAGE_PLAYBOOK = `# CheCode triage playbook
 
 You are a support engineer for CheCode (https://github.com/Oliver649453661/checode), working
 inside a coding-agent session on the machine of a user whose install is misbehaving:

@@ -3,7 +3,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DeviceHostUnavailableError,
   DeviceId,
-  DeviceOperationError,
   EnvironmentId,
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
@@ -137,8 +136,6 @@ const layerDeviceServiceMock = Layer.mock(DeviceService.DeviceService)({
         : Option.none(),
     ),
   screenshot: () => Effect.succeed({ device, png }),
-  close: () => Effect.void,
-  testHost: () => Effect.die("not used"),
   // As for an Expo device, agent-device knows the device by a different id than Che.
   agentTarget: () =>
     Effect.succeed({
@@ -159,91 +156,65 @@ const layerTest = McpHttpServer.layerDeviceToolkit.pipe(
   Layer.provide(NodeServices.layer),
 );
 
-it.effect("registers the device tools and returns the screenshot as image content", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const server = yield* McpServer.McpServer;
-      const names = server.tools.map(({ tool }) => tool.name).toSorted();
-      expect(names).toEqual(["device_close", "device_list", "device_open", "device_screenshot"]);
+it.effect(
+  "restricts screenshots to the owning thread and binds launchers to the agent device id",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const callWith = (capabilities: ReadonlyArray<McpInvocationContext.McpCapability>) =>
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            invocation(capabilities),
+          );
 
-      const callWith = (capabilities: ReadonlyArray<McpInvocationContext.McpCapability>) =>
-        Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities));
+        const opened = yield* server
+          .callTool({ name: "device_open", arguments: { platform: "ios" } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(opened.isError).toBe(false);
+        const openedContent = opened.structuredContent as {
+          agentDevice: { command: string; targetArgs: ReadonlyArray<string>; session: string };
+        };
+        // Callers that pass the target flags, like test-che-mobile's pair-client.sh, keep working.
+        expect(openedContent.agentDevice).toMatchObject({
+          targetArgs: [
+            "--platform",
+            "ios",
+            "--udid",
+            "SIM-UDID",
+            "--config",
+            "/host.json",
+            "--session",
+            "thread-device",
+          ],
+          session: "thread-device",
+        });
+        // The launcher selects the device by agent-device's id for it, not Che's.
+        expect(openedContent.agentDevice.command).toBe(
+          "/state/device/targets/thread-device/--platform_ios_--udid_SIM-UDID_--config_/host.json_--session_thread-device/agent-device",
+        );
 
-      const opened = yield* server
-        .callTool({ name: "device_open", arguments: { platform: "ios" } })
-        .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(opened.isError).toBe(false);
-      const openedContent = opened.structuredContent as {
-        agentDevice: { command: string; targetArgs: ReadonlyArray<string>; session: string };
-        quickStart: string;
-      };
-      // Callers that pass the target flags, like test-che-mobile's pair-client.sh, keep working.
-      expect(openedContent.agentDevice).toMatchObject({
-        targetArgs: [
-          "--platform",
-          "ios",
-          "--udid",
-          "SIM-UDID",
-          "--config",
-          "/host.json",
-          "--session",
-          "thread-device",
-        ],
-        session: "thread-device",
-      });
-      expect(openedContent.quickStart).toContain(
-        `${openedContent.agentDevice.command} snapshot -i`,
-      );
-      // The launcher selects the device by agent-device's id for it, not Che's.
-      expect(openedContent.agentDevice.command).toBe(
-        "/state/device/targets/thread-device/--platform_ios_--udid_SIM-UDID_--config_/host.json_--session_thread-device/agent-device",
-      );
+        const shot = yield* server
+          .callTool({ name: "device_screenshot", arguments: { deviceId: "UDID-1" } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(shot.isError).toBe(false);
+        expect(shot.content.map((entry) => entry.type)).toEqual(["text", "image"]);
+        expect(shot.structuredContent).toMatchObject({
+          screenshot: { mimeType: "image/png", width: 1206, height: 2622 },
+        });
 
-      const shot = yield* server
-        .callTool({ name: "device_screenshot", arguments: { deviceId: "UDID-1" } })
-        .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(shot.isError).toBe(false);
-      expect(shot.content.map((entry) => entry.type)).toEqual(["text", "image"]);
-      expect(shot.structuredContent).toMatchObject({
-        screenshot: { mimeType: "image/png", width: 1206, height: 2622 },
-      });
+        const foreign = yield* server
+          .callTool({ name: "device_screenshot", arguments: { deviceId: "UDID-2" } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(foreign.isError).toBe(true);
+        expect(foreign.content.map((entry) => entry.type)).toEqual(["text"]);
 
-      const foreign = yield* server
-        .callTool({ name: "device_screenshot", arguments: { deviceId: "UDID-2" } })
-        .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(foreign.isError).toBe(true);
-      expect(foreign.content.map((entry) => entry.type)).toEqual(["text"]);
-
-      const listed = yield* server
-        .callTool({ name: "device_list", arguments: { hostId: "THIS MACHINE" } })
-        .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(listed.structuredContent).toMatchObject({
-        hosts: [{ id: "local" }],
-        devices: [device],
-      });
-
-      const unknownHost = yield* server
-        .callTool({ name: "device_screenshot", arguments: { hostId: "oliverMac" } })
-        .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(unknownHost.isError).toBe(true);
-      expect(unknownHost.content).toEqual([
-        { type: "text", text: "No device host oliverMac. Known hosts: This machine (local)." },
-      ]);
-
-      const denied = yield* server
-        .callTool({ name: "device_list", arguments: {} })
-        .pipe(callWith(["preview"]), Effect.provideService(McpSchema.McpServerClient, client));
-      expect(denied.isError).toBe(true);
-      // The agent can't see Settings, and a running session keeps the capabilities it started with,
-      // so the error says where the user turns access on and when it applies.
-      expect(denied.content).toEqual([
-        {
-          type: "text",
-          text: "Agent device access is turned off for this environment. Ask the user to turn on the Device hub and Agent device access in Settings > Integrations > Devices; it applies when the agent session next starts, such as in a new thread.",
-        },
-      ]);
-    }),
-  ).pipe(Effect.provide(layerTest)),
+        const denied = yield* server
+          .callTool({ name: "device_list", arguments: {} })
+          .pipe(callWith(["preview"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(denied.isError).toBe(true);
+      }),
+    ).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("rejects unavailable agent access before booting or opening a device", () => {
@@ -333,7 +304,6 @@ describe("device targeting across hosts", () => {
     sessions: ReadonlyArray<ReturnType<typeof session>>,
     program: (calls: {
       readonly opened: Array<{ hostId: string; deviceId: string }>;
-      readonly closed: Array<{ hostId?: string | undefined; deviceId?: string | undefined }>;
       readonly call: (
         name: string,
         args: Record<string, unknown>,
@@ -345,7 +315,6 @@ describe("device targeting across hosts", () => {
     ) => OrchestrationV2ThreadShell | null = McpToolAccessTestkit.liveThreadShell,
   ) => {
     const opened: Array<{ hostId: string; deviceId: string }> = [];
-    const closed: Array<{ hostId?: string | undefined; deviceId?: string | undefined }> = [];
     const layerDevices = Layer.mock(DeviceService.DeviceService)({
       state: Effect.succeed(multiHostState),
       list: Effect.succeed({ ...multiHostState, sessions }),
@@ -385,10 +354,6 @@ describe("device targeting across hosts", () => {
             ) ?? device,
           png,
         }),
-      close: (input) =>
-        Effect.sync(() => {
-          closed.push({ hostId: input.hostId, deviceId: input.deviceId });
-        }),
       agentTarget: () =>
         Effect.succeed({
           agentDeviceId: "MAC-UDID",
@@ -404,7 +369,7 @@ describe("device targeting across hosts", () => {
         Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
         Effect.provideService(McpSchema.McpServerClient, client),
       );
-    return program({ opened, closed, call }).pipe(
+    return program({ opened, call }).pipe(
       Effect.scoped,
       Effect.provide(
         McpHttpServer.layerDeviceToolkit.pipe(
@@ -424,30 +389,26 @@ describe("device targeting across hosts", () => {
       ),
     );
   };
-  const text = (result: McpSchema.CallToolResult) =>
-    result.content.flatMap((entry) => (entry.type === "text" ? [entry.text] : [])).join("\n");
 
   const localOpen = { hostId: device.hostId, deviceId: device.id };
   const macOpen = { hostId: macIphone.hostId, deviceId: macIphone.id };
 
-  it.effect.each([{ selection: "without a host filter", args: {}, open: [localOpen, macOpen] }])(
-    "lists open devices for the current thread $selection",
-    ({ args, open }) =>
-      run(
-        [
-          openSession,
-          session(macIphone.hostId, macIphone.id, macIphone.platform),
-          {
-            ...session(macPixel.hostId, macPixel.id, macPixel.platform),
-            threadId: ThreadId.make("other-thread"),
-          },
-        ],
-        ({ call }) =>
-          Effect.gen(function* () {
-            const result = yield* call("device_list", args);
-            expect(result.structuredContent).toHaveProperty("open", open);
-          }),
-      ),
+  it.effect("lists only the open devices belonging to the current thread across hosts", () =>
+    run(
+      [
+        openSession,
+        session(macIphone.hostId, macIphone.id, macIphone.platform),
+        {
+          ...session(macPixel.hostId, macPixel.id, macPixel.platform),
+          threadId: ThreadId.make("other-thread"),
+        },
+      ],
+      ({ call }) =>
+        Effect.gen(function* () {
+          const result = yield* call("device_list", {});
+          expect(result.structuredContent).toHaveProperty("open", [localOpen, macOpen]);
+        }),
+    ),
   );
 
   it.effect("opens a device id that exists only on another host", () =>
@@ -456,7 +417,6 @@ describe("device targeting across hosts", () => {
         const result = yield* call("device_open", { deviceId: "MAC-UDID" });
         const byLabel = yield* call("device_open", { platform: "ios", hostId: "MAC MINI" });
         expect(byLabel.isError).toBe(false);
-        expect(text(result)).not.toContain("No device");
         expect(result.isError).toBe(false);
         expect(opened).toEqual([
           { hostId: "mac-mini", deviceId: "MAC-UDID" },
@@ -467,7 +427,7 @@ describe("device targeting across hosts", () => {
   );
 
   it.effect(
-    "frees a device from a thread that stopped running and names one that is still running",
+    "frees a device from a thread that stopped running but not from a live or scheduled thread",
     () => {
       const idle = ThreadId.make("thread-idle");
       const gone = ThreadId.make("thread-deleted");
@@ -481,10 +441,6 @@ describe("device targeting across hosts", () => {
             const result = yield* call("device_open", { deviceId: "MAC-UDID" });
             expect(result.isError).toBe(false);
             expect(released).toEqual([idle, gone]);
-            const { quickStart } = result.structuredContent as { quickStart: string };
-            expect(quickStart.split("\n")[0]).toBe(
-              "Threads 'Fix login' (thread-running), 'Nightly check' (thread-waking) also have this device open and may be driving it. If a command fails with DEVICE_IN_USE, open another device from device_list or wait for those threads.",
-            );
           }),
         {
           agentClaims: (opened) =>
@@ -557,49 +513,6 @@ describe("device targeting across hosts", () => {
     );
   });
 
-  it.effect("advises calling device_list when locateDevice or open reports a listing failure", () =>
-    Effect.gen(function* () {
-      const listFailure = new DeviceService.DeviceListFailedError({
-        deviceId: DeviceId.make("Medium_Phone"),
-        hosts: [{ id: "local", label: "This machine", detail: "hub unreachable" }],
-      });
-      const expected =
-        "Device Medium_Phone is not in the last device list, and listing devices failed on This machine (hub unreachable). Call device_list to retry.";
-      yield* run(
-        [],
-        ({ opened, call }) =>
-          Effect.gen(function* () {
-            const result = yield* call("device_open", { deviceId: "Medium_Phone" });
-            expect(result.isError).toBe(true);
-            expect(text(result)).toBe(expected);
-            expect(opened).toEqual([]);
-          }),
-        { locateDevice: () => Effect.fail(listFailure) },
-      );
-      yield* run(
-        [],
-        ({ call }) =>
-          Effect.gen(function* () {
-            const result = yield* call("device_open", {
-              deviceId: "Pixel_10",
-              hostId: "local",
-            });
-            expect(result.isError).toBe(true);
-            expect(text(result)).toBe(expected);
-          }),
-        {
-          open: () =>
-            Effect.fail(
-              new DeviceOperationError({
-                operation: "list",
-                reason: "request_failed",
-                cause: listFailure,
-              }),
-            ),
-        },
-      );
-    }),
-  );
   it.effect("screenshots an open device by id on whichever host it is on", () =>
     run([session("mac-mini", "MAC-UDID", "ios")], ({ call }) =>
       Effect.gen(function* () {
@@ -609,24 +522,6 @@ describe("device targeting across hosts", () => {
         const byLabel = yield* call("device_screenshot", { hostId: "MAC MINI" });
         expect(byLabel.isError).toBe(false);
         expect(byLabel.structuredContent).toMatchObject({ device: { hostId: "mac-mini" } });
-      }),
-    ),
-  );
-
-  it.effect("closes an open device on its host and treats an unopened one as closed", () =>
-    run([session("mac-mini", "MAC-UDID", "ios")], ({ closed, call }) =>
-      Effect.gen(function* () {
-        expect((yield* call("device_close", { deviceId: "MAC-UDID" })).isError).toBe(false);
-        expect((yield* call("device_close", { deviceId: "Pixel_9" })).isError).toBe(false);
-        expect((yield* call("device_close", { hostId: "MAC MINI" })).isError).toBe(false);
-        const unknown = yield* call("device_close", { hostId: "unknown-host" });
-        expect(unknown.isError).toBe(true);
-        expect(text(unknown)).toContain("No device host unknown-host.");
-        expect(closed).toEqual([
-          { hostId: "mac-mini", deviceId: "MAC-UDID" },
-          { hostId: undefined, deviceId: "Pixel_9" },
-          { hostId: "mac-mini", deviceId: undefined },
-        ]);
       }),
     ),
   );

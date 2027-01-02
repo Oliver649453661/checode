@@ -155,6 +155,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     homeDirectory,
     joinPath: path.join,
     cheHome: config.cheHome,
+    platform: input.platform,
   });
   const windowsRoamingAppData = Option.getOrElse(config.appDataDirectory, () =>
     path.join(homeDirectory, "AppData", "Roaming"),

@@ -7,6 +7,7 @@ import {
   formatHostForUrl,
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
+  isTailnetHost,
   isWildcardHost,
 } from "@cheche/shared/hostClassification";
 import * as HostProcess from "@cheche/shared/HostProcess";
@@ -61,8 +62,40 @@ export const WINDOWS_HOST_ADAPTER_MAC = /^(0a:00:27|00:50:56:c0:00):/i;
  */
 const LINUX_CONTAINER_INTERFACE = /^(ve-|vb-|vz-)/;
 
+// Local proxy TUN adapters (FlClash, Clash, Mihomo, Meta, sing-tun) expose fake-IP routes local to this host.
+const PROXY_TUN_INTERFACE = /^(?:flclash|clash|mihomo|meta|sing-tun)(?:$|[\s\-_0-9])/i;
+
+const isProxyTunInterface = (name: string): boolean => PROXY_TUN_INTERFACE.test(name);
+
+// RFC 2544 benchmarking range (198.18.0.0/15), commonly assigned by Clash/Mihomo fake-IP DNS.
+export const isBenchmarkingAddress = (address: string): boolean => {
+  const ipv4 = address.replace(/^::ffff:/i, "");
+  if (!NodeNet.isIPv4(ipv4)) return false;
+  const octets = ipv4.split(".").map(Number);
+  return octets[0] === 198 && (octets[1] === 18 || octets[1] === 19);
+};
+
+// macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
+export const isTailscaleInterface = (
+  name: string,
+  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+): boolean =>
+  /^tailscale/i.test(name) ||
+  entries.some((entry) => entry.family === "IPv6" && isTailnetHost(entry.address));
+
+// Non-Tailscale overlay VPNs (ZeroTier, WireGuard, EasyTier, Nebula); `et(?:\d|[-_])` avoids `eth0`.
+const OVERLAY_VPN_INTERFACE =
+  /^(?:zerotier|zt[a-z0-9]|wireguard|wg(?:\d|[-_]|$)|easytier|et(?:\d|[-_])|nebula)/i;
+
+export const isOverlayVpnInterface = (
+  name: string,
+  entries: ReadonlyArray<NodeOS.NetworkInterfaceInfo>,
+): boolean => isTailscaleInterface(name, entries) || OVERLAY_VPN_INTERFACE.test(name);
+
 export const isVirtualInterface = (name: string, platform: NodeJS.Platform): boolean =>
-  VIRTUAL_INTERFACE.test(name) || (platform === "linux" && LINUX_CONTAINER_INTERFACE.test(name));
+  VIRTUAL_INTERFACE.test(name) ||
+  isProxyTunInterface(name) ||
+  (platform === "linux" && LINUX_CONTAINER_INTERFACE.test(name));
 
 /**
  * Loopback or private-range IPv4 (LAN, tailnet, CGNAT), not link-local, in
@@ -160,22 +193,31 @@ const resolveHeadlessConnectionHost = (
     return normalizeHost(host);
   }
 
-  const interfaceEntries = Object.entries(interfaces).flatMap(([name, entries]) =>
-    privateNetworkOnly && isVirtualInterface(name, platform) ? [] : (entries ?? []),
-  );
+  const interfaceEntries = Object.entries(interfaces).flatMap(([name, entries]) => {
+    if (isProxyTunInterface(name) || (privateNetworkOnly && isVirtualInterface(name, platform))) {
+      return [];
+    }
+    const list = entries ?? [];
+    const overlay = isOverlayVpnInterface(name, list);
+    return list.map((entry) => ({ entry, overlay }));
+  });
   const externalIpv4Entries = interfaceEntries.filter(
-    (entry) =>
+    ({ entry }) =>
       !entry.internal &&
       isIpv4Family(entry.family) &&
+      !isBenchmarkingAddress(entry.address) &&
       (!privateNetworkOnly ||
         (isPrivateNetworkAddress(entry.address) &&
           !(platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)))),
   );
-  // A tailnet or other CGNAT address reaches fewer devices than the LAN one.
+  // Prefer a physical LAN IPv4 over overlay VPNs and CGNAT (100.64.0.0/10).
   const externalIpv4 = privateNetworkOnly
-    ? (externalIpv4Entries.find((entry) => !isSharedAddressSpaceHost(entry.address)) ??
-      externalIpv4Entries[0])
-    : externalIpv4Entries[0];
+    ? (externalIpv4Entries.find(
+        ({ entry, overlay }) => !overlay && !isSharedAddressSpaceHost(entry.address),
+      )?.entry ??
+      externalIpv4Entries.find(({ entry }) => !isSharedAddressSpaceHost(entry.address))?.entry ??
+      externalIpv4Entries[0]?.entry)
+    : externalIpv4Entries[0]?.entry;
   if (externalIpv4) {
     return externalIpv4.address;
   }
@@ -184,8 +226,8 @@ const resolveHeadlessConnectionHost = (
   }
 
   const externalIpv6 = interfaceEntries.find(
-    (entry) => !entry.internal && isIpv6Family(entry.family),
-  );
+    ({ entry }) => !entry.internal && isIpv6Family(entry.family),
+  )?.entry;
   return externalIpv6 ? normalizeHost(externalIpv6.address) : loopbackAddressFor(host);
 };
 

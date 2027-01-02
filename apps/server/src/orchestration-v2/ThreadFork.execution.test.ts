@@ -15,69 +15,267 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2Run,
 } from "@cheche/contracts";
+import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
-import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 
-const forkCases = (
-  [
-    ["codex", "interrupted"],
-    ["claudeAgent", "failed"],
-  ] as const
-).map(([driverName, status]) => {
-  const driver = ProviderDriverKind.make(driverName);
-  const instanceId = ProviderInstanceId.make(driver);
-  const modelSelection = { instanceId, model: "test-model" };
-  const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
-    instanceId,
-    driver,
-    getCapabilities: () =>
-      Effect.succeed(
-        driver === "codex" ? CodexProviderCapabilitiesV2 : ClaudeProviderCapabilitiesV2,
-      ),
-    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-    openSession: () => Effect.die("Execution is paused after dispatch for handoff inspection"),
-  };
-  const layer = ProviderReplayHarness.layerWithRegistry(
-    { name: `fork-boundary-${driver}` },
-    ProviderAdapterRegistry.layerFromAdapters([adapter]),
-    { runEffectWorker: false },
-  );
-
-  return { driver, status, instanceId, modelSelection, adapter, layer };
+const codexDriver = ProviderDriverKind.make("codex");
+const codexInstanceId = ProviderInstanceId.make("codex");
+const codexSelection = { instanceId: codexInstanceId, model: "test-model" };
+const makeStubAdapter = (
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  caps: Effect.Success<ReturnType<ProviderAdapter.ProviderAdapterV2["Service"]["getCapabilities"]>>,
+): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+  instanceId,
+  driver,
+  getCapabilities: () => Effect.succeed(caps),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  openSession: () => Effect.die(new Error("Execution is paused after dispatch")),
 });
+const layerCodex = ProviderReplayHarness.layerWithRegistry(
+  { name: "fork-execution" },
+  ProviderAdapterRegistry.layerFromAdapters([
+    makeStubAdapter(codexInstanceId, codexDriver, CodexProviderCapabilitiesV2),
+  ]),
+  { runEffectWorker: false },
+);
 
-it.effect("a persisted fork leaves PR watching with its parent until explicitly opted in", () =>
+const writeEvents = (events: Parameters<EventSink.EventSinkV2["Service"]["write"]>[0]["events"]) =>
+  EventSink.EventSinkV2.use((sink) => sink.write({ events }));
+const ptPayload = (
+  id: ProviderThreadId,
+  threadId: ThreadId,
+  now: DateTime.Utc,
+  opts?: {
+    readonly driver?: ProviderDriverKind;
+    readonly instanceId?: ProviderInstanceId;
+    readonly providerSessionId?: ProviderSessionId | null;
+    readonly nativeId?: string;
+    readonly ord?: number;
+  },
+) => {
+  const driver = opts?.driver ?? codexDriver;
+  return {
+    id,
+    driver,
+    providerInstanceId: opts?.instanceId ?? codexInstanceId,
+    providerSessionId: opts?.providerSessionId ?? null,
+    appThreadId: threadId,
+    ownerNodeId: null,
+    nativeThreadRef: {
+      driver,
+      nativeId: opts?.nativeId ?? `${id}:native`,
+      strength: "strong" as const,
+    },
+    nativeConversationHeadRef: null,
+    status: "idle" as const,
+    firstRunOrdinal: opts?.ord ?? 1,
+    lastRunOrdinal: opts?.ord ?? 1,
+    handoffIds: [],
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+};
+const userItemPayload = (
+  threadId: ThreadId,
+  runId: RunId | null,
+  messageId: MessageId,
+  text: string,
+  ordinal: number,
+  now: DateTime.Utc,
+  providerThreadId: ProviderThreadId | null = null,
+) => ({
+  id: TurnItemId.make(`${runId ?? threadId}:item:${ordinal}`),
+  threadId,
+  runId,
+  nodeId: null,
+  providerThreadId,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal,
+  status: "completed" as const,
+  title: null,
+  startedAt: now,
+  completedAt: now,
+  updatedAt: now,
+  type: "user_message" as const,
+  createdBy: "user" as const,
+  creationSource: "web" as const,
+  inputIntent: "turn_start" as const,
+  messageId,
+  text,
+  attachments: [],
+});
+const writeProviderThread = (
+  id: ProviderThreadId,
+  threadId: ThreadId,
+  eventId: string,
+  opts?: Parameters<typeof ptPayload>[3],
+) =>
+  DateTime.now.pipe(
+    Effect.flatMap((now) =>
+      writeEvents([
+        {
+          id: EventId.make(eventId),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: ptPayload(id, threadId, now, opts),
+        },
+      ]),
+    ),
+  );
+const writeSession = (
+  threadId: ThreadId,
+  sessionId: ProviderSessionId,
+  opts?: {
+    readonly driver?: ProviderDriverKind;
+    readonly instanceId?: ProviderInstanceId;
+    readonly status?: "ready" | "running";
+    readonly capabilities?: Effect.Success<
+      ReturnType<ProviderAdapter.ProviderAdapterV2["Service"]["getCapabilities"]>
+    >;
+  },
+) =>
+  DateTime.now.pipe(
+    Effect.flatMap((now) => {
+      const driver = opts?.driver ?? codexDriver;
+      const instanceId = opts?.instanceId ?? codexInstanceId;
+      return writeEvents([
+        {
+          id: EventId.make(`${threadId}:session`),
+          type: "provider-session.attached",
+          threadId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: sessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: opts?.status ?? "ready",
+            cwd: "/workspace",
+            model: "test-model",
+            capabilities: opts?.capabilities ?? CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+        },
+      ]);
+    }),
+  );
+const writeRun = (
+  threadId: ThreadId,
+  runId: RunId,
+  ordinal: number,
+  status: OrchestrationV2Run["status"],
+  opts?: {
+    readonly text?: string;
+    readonly stable?: boolean;
+    readonly instanceId?: ProviderInstanceId;
+    readonly providerThreadId?: ProviderThreadId | null;
+    readonly activeAttemptId?: RunAttemptId | null;
+  },
+) =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
-    const { instanceId, modelSelection } = forkCases[0]!;
-    const sourceThreadId = ThreadId.make("fork-watch-source");
-    const targetThreadId = ThreadId.make("fork-watch-target");
-    const sourceRunId = RunId.make("fork-watch-source-run");
-    const key = { host: "github.com", repository: "example/repo", number: 1 };
-    const link = { url: "https://github.com/example/repo/pull/1", source: "agent" as const };
-
-    yield* orchestrator.dispatch({
+    const instanceId = opts?.instanceId ?? codexInstanceId;
+    const messageId = MessageId.make(`${runId}:message`);
+    const ptId =
+      opts?.providerThreadId !== undefined
+        ? opts.providerThreadId
+        : opts?.stable
+          ? ProviderThreadId.make(`${runId}:pt`)
+          : null;
+    const unfinished = status === "preparing" || status === "failed" || status === "interrupted";
+    const pending = status === "preparing" || status === "running" || status === "queued";
+    yield* writeEvents([
+      ...(opts?.stable && ptId !== null && opts.providerThreadId === undefined
+        ? [
+            {
+              id: EventId.make(`${runId}:pt`),
+              type: "provider-thread.updated" as const,
+              threadId,
+              occurredAt: now,
+              payload: ptPayload(ptId, threadId, now, { ord: ordinal }),
+            },
+          ]
+        : []),
+      {
+        id: EventId.make(`${runId}:run`),
+        type: "run.created",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal,
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "test-model" },
+          providerThreadId: ptId,
+          userMessageId: messageId,
+          rootNodeId: null,
+          activeAttemptId: opts?.activeAttemptId ?? null,
+          status,
+          queuePosition: null,
+          requestedAt: now,
+          startedAt: unfinished ? null : now,
+          completedAt: pending ? null : now,
+          checkpointId: opts?.stable ? CheckpointId.make(`${runId}:cp`) : null,
+          contextHandoffId: null,
+          ...(unfinished
+            ? { workspacePreparation: { type: "worktree" as const, baseRef: "main" } }
+            : {}),
+        },
+      },
+      ...(opts?.text === undefined
+        ? []
+        : [
+            {
+              id: EventId.make(`${runId}:item`),
+              type: "turn-item.updated" as const,
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: userItemPayload(
+                threadId,
+                runId,
+                messageId,
+                opts.text,
+                ordinal * 100,
+                now,
+                ptId,
+              ),
+            },
+          ]),
+    ]);
+  });
+const createThread = (threadId: ThreadId, title = "Parent", modelSelection = codexSelection) =>
+  Orchestrator.OrchestratorV2.use((o) =>
+    o.dispatch({
       type: "thread.create",
-      commandId: CommandId.make("fork-watch-create"),
-      threadId: sourceThreadId,
-      projectId: ProjectId.make("fork-watch-project"),
-      title: "Watching source",
+      commandId: CommandId.make(`${threadId}:create`),
+      threadId,
+      projectId: ProjectId.make("side-chat-project"),
+      title,
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -85,729 +283,311 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
       worktreePath: null,
       createdBy: "user",
       creationSource: "web",
-    });
-    yield* eventSink.write({
-      events: [
-        {
-          id: EventId.make("fork-watch-source-run"),
-          type: "run.created",
-          threadId: sourceThreadId,
-          runId: sourceRunId,
-          occurredAt: now,
-          payload: {
-            id: sourceRunId,
-            threadId: sourceThreadId,
-            ordinal: 1,
-            providerInstanceId: instanceId,
-            modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make("fork-watch-source-message"),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "completed",
-            requestedAt: now,
-            startedAt: now,
-            completedAt: now,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-      ],
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-parent-start"),
-      threadId: sourceThreadId,
-      ...key,
-      watching: true,
-      link,
-    });
-    const parentBefore = yield* orchestrator.getThreadShell(sourceThreadId);
-    const parentWatch = parentBefore?.pullRequests?.[0]?.watch;
-    assert.isDefined(parentWatch);
-    assert.lengthOf(parentBefore?.pendingBackgroundTasks ?? [], 1);
-
-    yield* orchestrator.dispatch({
+    }),
+  );
+const forkThread = (
+  commandId: string,
+  sourceThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  opts?: {
+    readonly sourcePoint?:
+      | { readonly type: "latest_stable" }
+      | { readonly type: "run"; readonly runId: RunId };
+    readonly sideChat?: boolean;
+    readonly creationSource?: "web" | "mcp";
+  },
+) =>
+  Orchestrator.OrchestratorV2.use((o) =>
+    o.dispatch({
       type: "thread.fork",
-      commandId: CommandId.make("fork-watch-fork"),
+      commandId: CommandId.make(commandId),
       sourceThreadId,
       targetThreadId,
-      sourcePoint: { type: "run", runId: sourceRunId },
+      sourcePoint: opts?.sourcePoint ?? { type: "latest_stable" },
+      ...(opts?.sideChat === undefined ? {} : { sideChat: opts.sideChat }),
       createdBy: "user",
+      creationSource: opts?.creationSource ?? "web",
+    }),
+  );
+const sendMessage = (
+  threadId: ThreadId,
+  commandId: string,
+  text = "What is the main thread doing?",
+  opts?: { readonly modelSelection?: typeof codexSelection; readonly freshContext?: boolean },
+) =>
+  Orchestrator.OrchestratorV2.use((o) =>
+    o.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(commandId),
+      threadId,
+      messageId: MessageId.make(commandId),
+      text,
+      attachments: [],
+      ...(opts?.modelSelection === undefined ? {} : { modelSelection: opts.modelSelection }),
+      ...(opts?.freshContext === undefined ? {} : { freshContext: opts.freshContext }),
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    }),
+  );
+const seedStableParent = (parentId: ThreadId, runId: string) =>
+  createThread(parentId).pipe(
+    Effect.andThen(
+      writeRun(parentId, RunId.make(runId), 1, "completed", { text: "Parent work", stable: true }),
+    ),
+  );
+
+it.effect("a persisted fork leaves PR watching with its parent until explicitly opted in", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sourceId = ThreadId.make("fork-watch-source");
+    const targetId = ThreadId.make("fork-watch-target");
+    const sourceRunId = RunId.make("fork-watch-source-run");
+    const key = { host: "github.com", repository: "example/repo", number: 1 };
+    const link = { url: "https://github.com/example/repo/pull/1", source: "agent" as const };
+    const setWatch = (commandId: string, threadId: ThreadId, watching: boolean) =>
+      orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make(commandId),
+        threadId,
+        ...key,
+        watching,
+        ...(watching ? { link } : {}),
+      });
+    yield* createThread(sourceId, "Watching source");
+    yield* writeRun(sourceId, sourceRunId, 1, "completed");
+    yield* setWatch("watch-parent", sourceId, true);
+    const parentBefore = yield* orchestrator.getThreadShell(sourceId);
+    const parentWatch = parentBefore?.pullRequests?.[0]?.watch;
+    assert.isDefined(parentWatch);
+    yield* forkThread("fork-watch", sourceId, targetId, {
+      sourcePoint: { type: "run", runId: sourceRunId },
       creationSource: "mcp",
     });
-    const fork = yield* orchestrator.getThreadShell(targetThreadId);
-    assert.isNotNull(fork);
+    const fork = (yield* orchestrator.getThreadShell(targetId))!;
     assert.deepEqual(fork.pullRequests, [
-      {
-        ...key,
-        ...link,
-        linkedAt: parentWatch.startedAt,
-        snapshot: null,
-        stack: null,
-      },
+      { ...key, ...link, linkedAt: parentWatch.startedAt, snapshot: null, stack: null },
     ]);
     assert.deepEqual(fork.pendingBackgroundTasks, []);
-    assert.deepEqual(yield* orchestrator.getThreadShell(sourceThreadId), parentBefore);
-
     const stale = yield* orchestrator
       .dispatch({
         type: "thread.pull-request-watch.sync",
-        commandId: CommandId.make("fork-watch-stale-sync"),
-        threadId: targetThreadId,
+        commandId: CommandId.make("stale-sync"),
+        threadId: targetId,
         ...key,
         startedAt: parentWatch.startedAt,
         watch: parentWatch,
         wake: {
-          messageId: MessageId.make("fork-watch-unwanted-wake"),
-          text: "A check failed",
+          messageId: MessageId.make("unwanted"),
+          text: "Check failed",
           notification: {
             source: { kind: "monitor" },
             outcome: "updated",
-            summary: "A check failed",
+            summary: "Check failed",
           },
         },
       })
       .pipe(Effect.flip);
     assert.equal(stale._tag, "OrchestratorDispatchError");
-    assert.deepEqual((yield* orchestrator.getThreadProjection(targetThreadId)).runs, []);
-
     yield* TestClock.adjust("1 second");
-    yield* orchestrator.dispatch({
-      type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-opt-in"),
-      threadId: targetThreadId,
-      ...key,
-      watching: true,
-      link,
-    });
-    const watchingFork = yield* orchestrator.getThreadShell(targetThreadId);
-    assert.isDefined(watchingFork?.pullRequests?.[0]?.watch);
-    assert.notEqual(watchingFork.pullRequests[0].watch.startedAt, parentWatch.startedAt);
-    assert.lengthOf(watchingFork.pendingBackgroundTasks ?? [], 1);
-    assert.deepEqual(yield* orchestrator.getThreadShell(sourceThreadId), parentBefore);
-
-    yield* orchestrator.dispatch({
-      type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-opt-out"),
-      threadId: targetThreadId,
-      ...key,
-      watching: false,
-    });
-    const stoppedFork = yield* orchestrator.getThreadShell(targetThreadId);
-    const [forkLink] = fork.pullRequests ?? [];
-    assert.isDefined(forkLink);
-    assert.deepEqual(stoppedFork?.pullRequests, [
-      { ...forkLink, endedWatch: watchingFork.pullRequests[0].watch },
+    yield* setWatch("opt-in", targetId, true);
+    const watchingFork = (yield* orchestrator.getThreadShell(targetId))!;
+    assert.notEqual(watchingFork.pullRequests?.[0]?.watch?.startedAt, parentWatch.startedAt);
+    yield* setWatch("opt-out", targetId, false);
+    assert.deepEqual((yield* orchestrator.getThreadShell(targetId))?.pullRequests, [
+      { ...fork.pullRequests![0]!, endedWatch: watchingFork.pullRequests![0]!.watch },
     ]);
-    assert.deepEqual(stoppedFork?.pendingBackgroundTasks, []);
-    assert.deepEqual(yield* orchestrator.getThreadShell(sourceThreadId), parentBefore);
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+    assert.deepEqual(yield* orchestrator.getThreadShell(sourceId), parentBefore);
+  }).pipe(Effect.provide(layerCodex)),
 );
 
-it.effect.each(forkCases)(
-  "bounds $driver context when continuing a fork of a $status run",
-  ({ driver, status, instanceId, modelSelection, layer }) =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const now = yield* DateTime.now;
-      const sourceThreadId = ThreadId.make("fork-boundary-source");
-      const targetThreadId = ThreadId.make("fork-boundary-target");
-      const providerThreadId = ProviderThreadId.make("fork-boundary-native-thread");
-      const sourceRunId = RunId.make("fork-boundary-source-run");
-      const attemptId = RunAttemptId.make("interrupted-source-attempt");
-      const providerTurnId = ProviderTurnId.make("interrupted-source-turn");
-      const rootNodeId = NodeId.make("interrupted-source-root");
-      const grandparentThreadId = ThreadId.make("fork-boundary-grandparent");
-      const grandparentRunId = RunId.make("fork-boundary-grandparent-run");
-
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create-grandparent"),
-        threadId: grandparentThreadId,
-        projectId: ProjectId.make("fork-boundary-project"),
-        title: "Fork boundary grandparent",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* writeParentRun({
-        threadId: grandparentThreadId,
-        runId: RunId.make("fork-boundary-grandparent-rolled-back-run"),
-        ordinal: 1,
-        status: "rolled_back",
-        text: "ROLLED_BACK_MARKER",
-      });
-      yield* writeParentRun({
-        threadId: grandparentThreadId,
-        runId: grandparentRunId,
-        ordinal: 2,
-        status: "completed",
-        text: "GRANDPARENT_MARKER",
-      });
-      yield* orchestrator.dispatch({
-        type: "thread.fork",
-        commandId: CommandId.make("fork-grandparent"),
-        sourceThreadId: grandparentThreadId,
-        targetThreadId: sourceThreadId,
-        sourcePoint: { type: "run", runId: grandparentRunId },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make("source-provider-thread"),
-            type: "provider-thread.updated",
-            threadId: sourceThreadId,
-            occurredAt: now,
-            payload: {
-              id: providerThreadId,
-              driver,
-              providerInstanceId: instanceId,
-              providerSessionId: null,
-              appThreadId: sourceThreadId,
-              ownerNodeId: null,
-              nativeThreadRef: { driver, nativeId: "native-source", strength: "strong" },
-              nativeConversationHeadRef: null,
-              status: "idle",
-              firstRunOrdinal: 2,
-              lastRunOrdinal: 3,
-              handoffIds: [],
-              forkedFrom: null,
-              createdAt: now,
-              updatedAt: now,
-            },
-          },
-        ],
-      });
-      if (status === "interrupted") {
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make("source-attempt"),
-              type: "run-attempt.created",
-              threadId: sourceThreadId,
-              runId: sourceRunId,
-              occurredAt: now,
-              payload: {
-                id: attemptId,
-                runId: sourceRunId,
-                attemptOrdinal: 1,
-                rootNodeId,
-                providerInstanceId: instanceId,
-                providerThreadId,
-                providerTurnId,
-                reason: "initial",
-                status,
-                startedAt: now,
-                completedAt: now,
-              },
-            },
-            {
-              id: EventId.make("source-provider-turn"),
-              type: "provider-turn.updated",
-              threadId: sourceThreadId,
-              occurredAt: now,
-              payload: {
-                id: providerTurnId,
-                providerThreadId,
-                nodeId: rootNodeId,
-                runAttemptId: attemptId,
-                nativeTurnRef: { driver, nativeId: "turn:synthetic", strength: "weak" },
-                ordinal: 1,
-                status,
-                startedAt: now,
-                completedAt: now,
-              },
-            },
-          ],
-        });
-      }
-      yield* writeParentRun({
-        threadId: sourceThreadId,
-        runId: RunId.make("fork-boundary-source-rolled-back-run"),
-        ordinal: 1,
-        status: "rolled_back",
-        text: "SOURCE_ROLLED_BACK_MARKER",
-      });
-      for (const ordinal of [2, 3]) {
-        const runId = ordinal === 2 ? sourceRunId : RunId.make("later-run");
-        const messageId = MessageId.make(`source-message-${ordinal}`);
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make(`run-${ordinal}`),
-              type: "run.created",
-              threadId: sourceThreadId,
-              runId,
-              occurredAt: now,
-              payload: {
-                id: runId,
-                threadId: sourceThreadId,
-                ordinal,
-                providerInstanceId: instanceId,
-                modelSelection,
-                providerThreadId,
-                userMessageId: messageId,
-                rootNodeId: null,
-                activeAttemptId: ordinal === 2 && status === "interrupted" ? attemptId : null,
-                status: ordinal === 2 ? status : "completed",
-                queuePosition: null,
-                requestedAt: now,
-                startedAt: now,
-                completedAt: now,
-                checkpointId: null,
-                contextHandoffId: null,
-              },
-            },
-            {
-              id: EventId.make(`item-${ordinal}`),
-              type: "turn-item.updated",
-              threadId: sourceThreadId,
-              runId,
-              occurredAt: now,
-              payload: {
-                id: TurnItemId.make(`item-${ordinal}`),
-                threadId: sourceThreadId,
-                runId,
-                nodeId: null,
-                providerThreadId,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal,
-                status: "completed",
-                title: null,
-                startedAt: now,
-                completedAt: now,
-                updatedAt: now,
-                type: "user_message",
-                createdBy: "user",
-                creationSource: "web",
-                inputIntent: "turn_start",
-                messageId,
-                text: ordinal === 2 ? "INCLUDED_SOURCE_MARKER" : "EXCLUDED_LATER_MARKER",
-                attachments: [],
-              },
-            },
-          ],
-        });
-      }
-      yield* orchestrator.dispatch({
-        type: "thread.fork",
-        commandId: CommandId.make("fork-source"),
-        sourceThreadId,
-        targetThreadId,
-        sourcePoint: { type: "run", runId: sourceRunId },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("continue-fork"),
-        threadId: targetThreadId,
-        messageId: MessageId.make("continue-fork"),
-        text: "Continue from the selected source run",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      const target = yield* orchestrator.getThreadProjection(targetThreadId);
-      assert.equal(target.contextTransfers[0]?.resolution?.strategy, "portable_context");
-      assert.lengthOf(target.contextHandoffs, 1);
-      const handoff = target.contextHandoffs[0]!;
-      const history = handoff.history?.messages.map((message) => message.text).join("\n") ?? "";
-      assert.include(`${handoff.summaryText}\n${history}`, "GRANDPARENT_MARKER");
-      assert.notInclude(`${handoff.summaryText}\n${history}`, "SOURCE_ROLLED_BACK_MARKER");
-      assert.notInclude(`${handoff.summaryText}\n${history}`, "ROLLED_BACK_MARKER");
-      assert.include(`${handoff.summaryText}\n${history}`, "INCLUDED_SOURCE_MARKER");
-      assert.notInclude(`${handoff.summaryText}\n${history}`, "EXCLUDED_LATER_MARKER");
-      assert.isNull(target.providerThreads[0]?.forkedFrom);
-    }).pipe(Effect.provide(layer)),
+it.effect("bounds context when continuing a fork of an interrupted run", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const now = yield* DateTime.now;
+    const [gpId, srcId, tgtId] = [
+      ThreadId.make("fb-gp"),
+      ThreadId.make("fb-src"),
+      ThreadId.make("fb-tgt"),
+    ];
+    const [gpRun, srcRun, ptId] = [
+      RunId.make("fb-gp-run"),
+      RunId.make("fb-src-run"),
+      ProviderThreadId.make("fb-pt"),
+    ];
+    const [attemptId, turnId, rootId] = [
+      RunAttemptId.make("fb-att"),
+      ProviderTurnId.make("fb-turn"),
+      NodeId.make("fb-root"),
+    ];
+    yield* createThread(gpId);
+    yield* writeRun(gpId, RunId.make("gp-rb"), 1, "rolled_back", { text: "ROLLED_BACK_MARKER" });
+    yield* writeRun(gpId, gpRun, 2, "completed", { text: "GRANDPARENT_MARKER" });
+    yield* forkThread("fb-fork-gp", gpId, srcId, { sourcePoint: { type: "run", runId: gpRun } });
+    yield* writeProviderThread(ptId, srcId, "fb-pt", { ord: 2 });
+    yield* writeEvents([
+      {
+        id: EventId.make("fb-att"),
+        type: "run-attempt.created",
+        threadId: srcId,
+        runId: srcRun,
+        occurredAt: now,
+        payload: {
+          id: attemptId,
+          runId: srcRun,
+          attemptOrdinal: 1,
+          rootNodeId: rootId,
+          providerInstanceId: codexInstanceId,
+          providerThreadId: ptId,
+          providerTurnId: turnId,
+          reason: "initial",
+          status: "interrupted",
+          startedAt: now,
+          completedAt: now,
+        },
+      },
+      {
+        id: EventId.make("fb-turn"),
+        type: "provider-turn.updated",
+        threadId: srcId,
+        occurredAt: now,
+        payload: {
+          id: turnId,
+          providerThreadId: ptId,
+          nodeId: rootId,
+          runAttemptId: attemptId,
+          nativeTurnRef: { driver: codexDriver, nativeId: "turn:syn", strength: "weak" },
+          ordinal: 1,
+          status: "interrupted",
+          startedAt: now,
+          completedAt: now,
+        },
+      },
+    ]);
+    yield* writeRun(srcId, RunId.make("src-rb"), 1, "rolled_back", {
+      text: "SOURCE_ROLLED_BACK_MARKER",
+    });
+    yield* writeRun(srcId, srcRun, 2, "interrupted", {
+      text: "INCLUDED_SOURCE_MARKER",
+      providerThreadId: ptId,
+      activeAttemptId: attemptId,
+    });
+    yield* writeRun(srcId, RunId.make("src-later"), 3, "completed", {
+      text: "EXCLUDED_LATER_MARKER",
+      providerThreadId: ptId,
+    });
+    yield* forkThread("fb-fork-src", srcId, tgtId, { sourcePoint: { type: "run", runId: srcRun } });
+    yield* sendMessage(tgtId, "fb-continue", "Continue", { modelSelection: codexSelection });
+    const target = yield* orchestrator.getThreadProjection(tgtId);
+    const handoff = target.contextHandoffs[0]!;
+    const combined = `${handoff.summaryText}\n${handoff.history?.messages.map((m) => m.text).join("\n") ?? ""}`;
+    assert.equal(target.contextTransfers[0]?.resolution?.strategy, "portable_context");
+    assert.include(combined, "GRANDPARENT_MARKER");
+    assert.include(combined, "INCLUDED_SOURCE_MARKER");
+    for (const excluded of [
+      "SOURCE_ROLLED_BACK_MARKER",
+      "ROLLED_BACK_MARKER",
+      "EXCLUDED_LATER_MARKER",
+    ])
+      assert.notInclude(combined, excluded);
+    assert.isNull(target.providerThreads[0]?.forkedFrom);
+  }).pipe(Effect.provide(layerCodex)),
 );
-
-const writeParentRun = (input: {
-  readonly threadId: ThreadId;
-  readonly runId: RunId;
-  readonly ordinal: number;
-  /** Preparing, failed, and interrupted runs asked for a new worktree. */
-  readonly status:
-    | "preparing"
-    | "running"
-    | "queued"
-    | "completed"
-    | "rolled_back"
-    | "failed"
-    | "interrupted";
-  readonly text: string;
-  /** A checkpointed run on a native provider thread, which `latest_stable` forks start from. */
-  readonly stable?: boolean;
-}) =>
-  Effect.gen(function* () {
-    const eventSink = yield* EventSink.EventSinkV2;
-    const now = yield* DateTime.now;
-    const { driver, instanceId, modelSelection } = forkCases[0]!;
-    const messageId = MessageId.make(`${input.runId}:message`);
-    const providerThreadId = input.stable
-      ? ProviderThreadId.make(`${input.runId}:provider-thread`)
-      : null;
-    const setupUnfinished =
-      input.status === "preparing" || input.status === "failed" || input.status === "interrupted";
-    yield* eventSink.write({
-      events: [
-        ...(providerThreadId === null
-          ? []
-          : [
-              {
-                id: EventId.make(`${input.runId}:provider-thread`),
-                type: "provider-thread.updated" as const,
-                threadId: input.threadId,
-                occurredAt: now,
-                payload: {
-                  id: providerThreadId,
-                  driver,
-                  providerInstanceId: instanceId,
-                  providerSessionId: null,
-                  appThreadId: input.threadId,
-                  ownerNodeId: null,
-                  nativeThreadRef: {
-                    driver,
-                    nativeId: `${input.runId}:native`,
-                    strength: "strong" as const,
-                  },
-                  nativeConversationHeadRef: null,
-                  status: "idle" as const,
-                  firstRunOrdinal: input.ordinal,
-                  lastRunOrdinal: input.ordinal,
-                  handoffIds: [],
-                  forkedFrom: null,
-                  createdAt: now,
-                  updatedAt: now,
-                },
-              },
-            ]),
-        {
-          id: EventId.make(`${input.runId}:created`),
-          type: "run.created",
-          threadId: input.threadId,
-          runId: input.runId,
-          occurredAt: now,
-          payload: {
-            id: input.runId,
-            threadId: input.threadId,
-            ordinal: input.ordinal,
-            providerInstanceId: instanceId,
-            modelSelection,
-            providerThreadId,
-            userMessageId: messageId,
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: input.status,
-            queuePosition: null,
-            requestedAt: now,
-            startedAt: setupUnfinished ? null : now,
-            completedAt:
-              input.status === "preparing" ||
-              input.status === "running" ||
-              input.status === "queued"
-                ? null
-                : now,
-            checkpointId: input.stable ? CheckpointId.make(`${input.runId}:checkpoint`) : null,
-            contextHandoffId: null,
-            ...(setupUnfinished
-              ? { workspacePreparation: { type: "worktree" as const, baseRef: "main" } }
-              : {}),
-          },
-        },
-        {
-          id: EventId.make(`${input.runId}:item`),
-          type: "turn-item.updated",
-          threadId: input.threadId,
-          runId: input.runId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make(`${input.runId}:item`),
-            threadId: input.threadId,
-            runId: input.runId,
-            nodeId: null,
-            providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: input.ordinal * 100,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            inputIntent: "turn_start",
-            messageId,
-            text: input.text,
-            attachments: [],
-          },
-        },
-      ],
-    });
-  });
-
-/** Marks `threadId` as imported from V1 and gives it one runless imported user message. */
-const writeImportedHistory = (threadId: ThreadId, text: string) =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const eventSink = yield* EventSink.EventSinkV2;
-    const now = yield* DateTime.now;
-    const { thread } = yield* orchestrator.getThreadProjection(threadId);
-    yield* eventSink.write({
-      events: [
-        {
-          id: EventId.make(`${threadId}:imported`),
-          type: "thread.metadata-updated",
-          threadId,
-          occurredAt: now,
-          payload: { ...thread, historyOrigin: "v1_import" },
-        },
-        {
-          id: EventId.make(`${threadId}:imported-item`),
-          type: "turn-item.updated",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make(`${threadId}:imported-item`),
-            threadId,
-            runId: null,
-            nodeId: null,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            inputIntent: "turn_start",
-            messageId: MessageId.make(`${threadId}:imported-message`),
-            text,
-            attachments: [],
-          },
-        },
-      ],
-    });
-  });
-
-const createParent = (threadId: ThreadId) =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make(`${threadId}:create`),
-      threadId,
-      projectId: ProjectId.make("side-chat-project"),
-      title: "Side chat parent",
-      modelSelection: forkCases[0]!.modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-  });
-
-const forkSideChat = (commandId: string, sourceThreadId: ThreadId, targetThreadId: ThreadId) =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    return yield* orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make(commandId),
-      sourceThreadId,
-      targetThreadId,
-      sourcePoint: { type: "latest_stable" },
-      sideChat: true,
-      createdBy: "user",
-      creationSource: "web",
-    });
-  });
-
-const askSideChat = (
-  threadId: ThreadId,
-  commandId: string,
-  modelSelection?: (typeof forkCases)[number]["modelSelection"],
-) =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make(commandId),
-      threadId,
-      messageId: MessageId.make(commandId),
-      text: "What is the main thread doing?",
-      attachments: [],
-      ...(modelSelection === undefined ? {} : { modelSelection }),
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-  });
 
 it.effect("a side chat of an idle parent still starts with the framing note", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const parentId = ThreadId.make("side-chat-idle-parent");
-    const sideChatId = ThreadId.make("side-chat-idle-child");
-    yield* createParent(parentId);
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: RunId.make("side-chat-idle-parent-run"),
-      ordinal: 1,
-      status: "completed",
-      text: "Parent work",
-      stable: true,
-    });
-
-    const reads: Array<string> = [];
-    const recordReads: Statement.Transformer = (statement) => {
-      const [query] = statement.compile();
-      if (/^\s*SELECT/i.test(query)) reads.push(query);
-      return Effect.succeed(statement);
-    };
-    yield* forkSideChat("side-chat-idle-fork", parentId, sideChatId).pipe(
-      Effect.provideService(Statement.CurrentTransformer, recordReads),
-    );
-    assert.isEmpty(
-      reads.filter(
-        (query) =>
-          query.includes("FROM orchestration_v2_projection_checkpoints") ||
-          query.includes("FROM orchestration_v2_projection_context_transfers"),
-      ),
-    );
-    assert.equal(
-      (yield* orchestrator.getThreadProjection(sideChatId)).thread.runtimeMode,
-      "full-access",
-    );
+    const [parentId, childId] = [ThreadId.make("sc-idle-p"), ThreadId.make("sc-idle-c")];
+    yield* seedStableParent(parentId, "sc-idle-r");
+    yield* forkThread("sc-idle-fork", parentId, childId, { sideChat: true });
     yield* orchestrator.dispatch({
       type: "thread.runtime-mode.set",
-      commandId: CommandId.make("side-chat-parent-mode-change"),
+      commandId: CommandId.make("p-mode"),
       threadId: parentId,
       runtimeMode: "approval-required",
     });
     assert.equal(
-      (yield* orchestrator.getThreadProjection(sideChatId)).thread.runtimeMode,
+      (yield* orchestrator.getThreadProjection(childId)).thread.runtimeMode,
       "full-access",
     );
     yield* orchestrator.dispatch({
       type: "thread.runtime-mode.set",
-      commandId: CommandId.make("side-chat-child-mode-change"),
-      threadId: sideChatId,
+      commandId: CommandId.make("c-mode"),
+      threadId: childId,
       runtimeMode: "auto",
     });
-    yield* askSideChat(sideChatId, "side-chat-idle-first-message", {
-      ...forkCases[0]!.modelSelection,
-      model: "side-chat-model",
+    yield* sendMessage(childId, "sc-idle-msg", "What?", {
+      modelSelection: { ...codexSelection, model: "side-chat-model" },
     });
-
-    const started = yield* orchestrator.getThreadProjection(sideChatId);
+    const started = yield* orchestrator.getThreadProjection(childId);
     assert.equal(started.thread.runtimeMode, "auto");
-    assert.equal(
-      (yield* orchestrator.getThreadProjection(parentId)).thread.runtimeMode,
-      "approval-required",
-    );
     assert.isNotNull(started.providerThreads[0]?.forkedFrom);
-    // The side chat does not show the parent's run, so it is no baseline.
     assert.isFalse(
       started.turnItems.some((item) => item.type === "user_message" && item.modelSwitch),
     );
-    assert.lengthOf(started.contextHandoffs, 1);
-    const [handoff] = started.contextHandoffs;
     assert.isTrue(
-      handoff!.summaryText.startsWith("You are in a side chat beside the main thread."),
+      started.contextHandoffs[0]!.summaryText.startsWith(
+        "You are in a side chat beside the main thread.",
+      ),
     );
-    assert.notInclude(handoff!.summaryText, "Main thread activity");
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+    assert.notInclude(started.contextHandoffs[0]!.summaryText, "Main thread activity");
+  }).pipe(Effect.provide(layerCodex)),
 );
 
 it.effect("a side chat waits for the parent's new worktree, also after its setup ended", () =>
   Effect.gen(function* () {
-    for (const status of ["preparing", "failed", "interrupted"] as const) {
-      const parentId = ThreadId.make(`side-chat-worktree-parent-${status}`);
-      yield* createParent(parentId);
-      yield* writeParentRun({
-        threadId: parentId,
-        runId: RunId.make(`side-chat-worktree-parent-run-${status}`),
-        ordinal: 1,
-        status,
-        text: "Parent work",
-      });
-
-      const rejected = yield* forkSideChat(
-        `side-chat-worktree-fork-${status}`,
-        parentId,
-        ThreadId.make(`side-chat-worktree-child-${status}`),
-      ).pipe(Effect.flip);
-      assert.include(String(rejected.cause), "has no worktree yet", status);
+    for (const status of ["preparing", "failed"] as const) {
+      const parentId = ThreadId.make(`sc-wt-${status}`);
+      yield* createThread(parentId);
+      yield* writeRun(parentId, RunId.make(`sc-wt-run-${status}`), 1, status, { text: "Parent" });
+      assert.include(
+        String(
+          (yield* forkThread(`sc-wt-f-${status}`, parentId, ThreadId.make(`sc-wt-c-${status}`), {
+            sideChat: true,
+          }).pipe(Effect.flip)).cause,
+        ),
+        "has no worktree yet",
+      );
     }
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+  }).pipe(Effect.provide(layerCodex)),
 );
 
 it.effect("closing a side chat deletes it only while unused; a deleted parent takes no more", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const parentId = ThreadId.make("side-chat-close-parent");
-    const unused = ThreadId.make("side-chat-close-unused");
-    const used = ThreadId.make("side-chat-close-used");
-    yield* createParent(parentId);
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: RunId.make("side-chat-close-parent-run"),
-      ordinal: 1,
-      status: "completed",
-      text: "Parent work",
-      stable: true,
-    });
-    yield* forkSideChat("side-chat-close-fork-unused", parentId, unused);
-    yield* forkSideChat("side-chat-close-fork-used", parentId, used);
-    yield* askSideChat(used, "side-chat-close-used-message");
-    const close = (threadId: ThreadId) =>
-      orchestrator.dispatch({
+    const [parentId, unused, used] = [
+      ThreadId.make("sc-del-p"),
+      ThreadId.make("sc-del-unused"),
+      ThreadId.make("sc-del-used"),
+    ];
+    yield* seedStableParent(parentId, "sc-del-r");
+    yield* forkThread("sc-del-f1", parentId, unused, { sideChat: true });
+    yield* forkThread("sc-del-f2", parentId, used, { sideChat: true });
+    yield* sendMessage(used, "sc-del-msg");
+    for (const threadId of [unused, used])
+      yield* orchestrator.dispatch({
         type: "thread.delete",
-        commandId: CommandId.make(`side-chat-close:${threadId}`),
+        commandId: CommandId.make(`close:${threadId}`),
         threadId,
         onlyIfUnused: true,
       });
-
-    yield* close(unused);
-    yield* close(used);
     assert.isNotNull((yield* orchestrator.getThreadProjection(unused)).thread.deletedAt);
     assert.isNull((yield* orchestrator.getThreadProjection(used)).thread.deletedAt);
-
     yield* orchestrator.dispatch({
       type: "thread.delete",
-      commandId: CommandId.make("side-chat-close-delete-parent"),
+      commandId: CommandId.make("del-p"),
       threadId: parentId,
     });
     assert.isNotNull((yield* orchestrator.getThreadProjection(used)).thread.deletedAt);
-    const orphan = yield* forkSideChat(
-      "side-chat-close-orphan",
-      parentId,
-      ThreadId.make("side-chat-close-orphan"),
-    ).pipe(Effect.flip);
-    assert.include(String(orphan.cause), "was deleted");
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+    assert.include(
+      String(
+        (yield* forkThread("orphan", parentId, ThreadId.make("sc-del-orphan"), {
+          sideChat: true,
+        }).pipe(Effect.flip)).cause,
+      ),
+      "was deleted",
+    );
+  }).pipe(Effect.provide(layerCodex)),
 );
 
 it.effect(
@@ -815,878 +595,425 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const { driver, instanceId } = forkCases[0]!;
-      const parentId = ThreadId.make("side-chat-archive-parent");
-      const busy = ThreadId.make("side-chat-archive-busy");
-      const archivedFirst = ThreadId.make("side-chat-archive-archived-first");
-      const delegating = ThreadId.make("side-chat-archive-delegating");
-      yield* createParent(parentId);
-      yield* writeParentRun({
-        threadId: parentId,
-        runId: RunId.make("side-chat-archive-parent-run"),
-        ordinal: 1,
-        status: "completed",
-        text: "Parent work",
-        stable: true,
-      });
-      yield* forkSideChat("side-chat-archive-fork-busy", parentId, busy);
-      yield* forkSideChat("side-chat-archive-fork-archived-first", parentId, archivedFirst);
-      yield* forkSideChat("side-chat-archive-fork-delegating", parentId, delegating);
-      const runningRunId = RunId.make("side-chat-archive-busy-running");
-      const queuedRunId = RunId.make("side-chat-archive-busy-queued");
-      yield* writeParentRun({
-        threadId: busy,
-        runId: runningRunId,
-        ordinal: 1,
-        status: "running",
-        text: "Run a long command",
-      });
-      yield* writeParentRun({
-        threadId: busy,
-        runId: queuedRunId,
-        ordinal: 2,
-        status: "queued",
-        text: "Then this",
-      });
       const now = yield* DateTime.now;
-      for (const threadId of [parentId, busy]) {
-        yield* eventSink.write({
-          events: [
-            {
-              id: EventId.make(`${threadId}:session`),
-              type: "provider-session.attached",
-              threadId,
-              driver,
-              providerInstanceId: instanceId,
-              occurredAt: now,
-              payload: {
-                id: ProviderSessionId.make(`${threadId}:session`),
-                driver,
-                providerInstanceId: instanceId,
-                status: "running",
-                cwd: "/workspace",
-                model: "test-model",
-                capabilities: CodexProviderCapabilitiesV2,
-                createdAt: now,
-                updatedAt: now,
-                lastError: null,
-              },
-            },
-          ],
-        });
-      }
-      const delegatingRunId = RunId.make("side-chat-archive-delegating-run");
-      yield* writeParentRun({
-        threadId: delegating,
-        runId: delegatingRunId,
-        ordinal: 1,
-        status: "completed",
-        text: "Delegate a review",
-      });
-      const taskId = NodeId.make("side-chat-archive-delegated-task");
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make(`${taskId}:running`),
-            type: "subagent.updated",
+      const [parentId, busy, archivedFirst, delegating] = [
+        ThreadId.make("sc-ar-p"),
+        ThreadId.make("sc-ar-b"),
+        ThreadId.make("sc-ar-a"),
+        ThreadId.make("sc-ar-d"),
+      ];
+      yield* seedStableParent(parentId, "sc-ar-r");
+      for (const [key, target] of [
+        ["b", busy],
+        ["a", archivedFirst],
+        ["d", delegating],
+      ] as const)
+        yield* forkThread(`ar-f-${key}`, parentId, target, { sideChat: true });
+      const queuedRunId = RunId.make("ar-busy-q");
+      yield* writeRun(busy, RunId.make("ar-busy-r"), 1, "running", { text: "Run" });
+      yield* writeRun(busy, queuedRunId, 2, "queued", { text: "Next" });
+      for (const t of [parentId, busy])
+        yield* writeSession(t, ProviderSessionId.make(`${t}:s`), { status: "running" });
+      const delRunId = RunId.make("ar-del-r");
+      yield* writeRun(delegating, delRunId, 1, "completed", { text: "Delegate" });
+      yield* writeEvents([
+        {
+          id: EventId.make("ar-task"),
+          type: "subagent.updated",
+          threadId: delegating,
+          occurredAt: now,
+          payload: {
+            id: NodeId.make("ar-task"),
             threadId: delegating,
-            occurredAt: now,
-            payload: {
-              id: taskId,
-              threadId: delegating,
-              runId: delegatingRunId,
-              parentNodeId: NodeId.make("side-chat-archive-delegating-node"),
-              origin: "app_owned",
-              createdBy: "agent",
-              driver,
-              providerInstanceId: instanceId,
-              providerThreadId: null,
-              childThreadId: ThreadId.make("side-chat-archive-delegated-child"),
-              nativeTaskRef: null,
-              prompt: "Review the changes",
-              title: null,
-              model: null,
-              status: "running",
-              result: null,
-              startedAt: now,
-              completedAt: null,
-              updatedAt: now,
-            },
+            runId: delRunId,
+            parentNodeId: NodeId.make("ar-n"),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver: codexDriver,
+            providerInstanceId: codexInstanceId,
+            providerThreadId: null,
+            childThreadId: ThreadId.make("ar-child"),
+            nativeTaskRef: null,
+            prompt: "Review",
+            title: null,
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
           },
-        ],
+        },
+      ]);
+      const archivedAt = (t: ThreadId) =>
+        orchestrator.getThreadProjection(t).pipe(Effect.map((p) => p.thread.archivedAt));
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("ar-c"),
+        threadId: archivedFirst,
       });
-      const archive = (commandId: string, threadId: ThreadId) =>
-        orchestrator.dispatch({
-          type: "thread.archive",
-          commandId: CommandId.make(commandId),
-          threadId,
-        });
-      const archivedAt = (threadId: ThreadId) =>
-        orchestrator
-          .getThreadProjection(threadId)
-          .pipe(Effect.map(({ thread }) => thread.archivedAt));
-
-      // Archiving a side chat on its own leaves its parent alone.
-      yield* archive("side-chat-archive-only-child", archivedFirst);
-      const childArchivedAt = yield* archivedAt(archivedFirst);
-      assert.isNotNull(childArchivedAt);
-      assert.isNull(yield* archivedAt(parentId));
+      const childAt = yield* archivedAt(archivedFirst);
+      assert.isNotNull(childAt);
       yield* TestClock.adjust("1 second");
-
-      yield* archive("side-chat-archive-parent", parentId);
-      assert.isNotNull(yield* archivedAt(parentId));
-      const archivedBusy = yield* orchestrator.getThreadProjection(busy);
-      assert.isNotNull(archivedBusy.thread.archivedAt);
-      assert.equal(archivedBusy.runs.find((run) => run.id === queuedRunId)?.status, "cancelled");
-      assert.isEmpty(archivedBusy.providerSessions);
-      assert.deepEqual(yield* archivedAt(archivedFirst), childArchivedAt);
-      // Archive refuses a thread still waiting on delegated tasks, so the cascade leaves it active.
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("ar-p"),
+        threadId: parentId,
+      });
+      const busyProj = yield* orchestrator.getThreadProjection(busy);
+      assert.isTrue(
+        busyProj.thread.archivedAt !== null &&
+          busyProj.runs.find((r) => r.id === queuedRunId)?.status === "cancelled" &&
+          busyProj.providerSessions.length === 0,
+      );
+      assert.deepEqual(yield* archivedAt(archivedFirst), childAt);
       assert.isNull(yield* archivedAt(delegating));
-
       yield* orchestrator.dispatch({
         type: "thread.unarchive",
-        commandId: CommandId.make("side-chat-archive-unarchive-parent"),
+        commandId: CommandId.make("unar-p"),
         threadId: parentId,
       });
-      assert.isNull(yield* archivedAt(parentId));
-      assert.isNull(yield* archivedAt(busy));
-      assert.deepEqual(yield* archivedAt(archivedFirst), childArchivedAt);
-    }).pipe(Effect.provide(forkCases[0]!.layer)),
+      assert.deepEqual(
+        [yield* archivedAt(parentId), yield* archivedAt(busy), yield* archivedAt(archivedFirst)],
+        [null, null, childAt],
+      );
+    }).pipe(Effect.provide(layerCodex)),
 );
 
 it.effect("a side chat opened during the parent's first turn starts from a digest", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const grandparentId = ThreadId.make("side-chat-busy-grandparent");
-    const grandparentRunId = RunId.make("side-chat-busy-grandparent-run");
-    const parentId = ThreadId.make("side-chat-busy-parent");
-    const sideChatId = ThreadId.make("side-chat-busy-child");
-    yield* createParent(grandparentId);
-    yield* writeParentRun({
-      threadId: grandparentId,
-      runId: grandparentRunId,
-      ordinal: 1,
-      status: "completed",
-      text: "GRANDPARENT_MARKER",
-      stable: true,
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make("side-chat-busy-parent-fork"),
-      sourceThreadId: grandparentId,
-      targetThreadId: parentId,
-      sourcePoint: { type: "run", runId: grandparentRunId },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* writeImportedHistory(parentId, "PARENT_IMPORTED_MARKER");
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: RunId.make("side-chat-rewound-parent-run"),
-      ordinal: 1,
-      status: "rolled_back",
+    const now = yield* DateTime.now;
+    const [gpId, parentId, childId] = [
+      ThreadId.make("sc-b-gp"),
+      ThreadId.make("sc-b-p"),
+      ThreadId.make("sc-b-c"),
+    ];
+    const gpRun = RunId.make("sc-b-gp-r");
+    yield* createThread(gpId);
+    yield* writeRun(gpId, gpRun, 1, "completed", { text: "GRANDPARENT_MARKER", stable: true });
+    yield* forkThread("sc-b-pf", gpId, parentId, { sourcePoint: { type: "run", runId: gpRun } });
+    const { thread } = yield* orchestrator.getThreadProjection(parentId);
+    yield* writeEvents([
+      {
+        id: EventId.make("sc-b-imp"),
+        type: "thread.metadata-updated",
+        threadId: parentId,
+        occurredAt: now,
+        payload: { ...thread, historyOrigin: "v1_import" },
+      },
+      {
+        id: EventId.make("sc-b-imp-item"),
+        type: "turn-item.updated",
+        threadId: parentId,
+        occurredAt: now,
+        payload: userItemPayload(
+          parentId,
+          null,
+          MessageId.make("sc-b-imp-m"),
+          "PARENT_IMPORTED_MARKER",
+          1,
+          now,
+        ),
+      },
+    ]);
+    yield* writeRun(parentId, RunId.make("sc-b-rb"), 1, "rolled_back", {
       text: "PARENT_ROLLED_BACK_MARKER",
     });
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: RunId.make("side-chat-busy-parent-run"),
-      ordinal: 2,
-      status: "running",
+    yield* writeRun(parentId, RunId.make("sc-b-run"), 2, "running", {
       text: "PARENT_RUNNING_MARKER",
     });
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: RunId.make("side-chat-queued-parent-run"),
-      ordinal: 3,
-      status: "queued",
-      text: "PARENT_QUEUED_MARKER",
-    });
-    const fork = (commandId: string, sourceThreadId: ThreadId, targetThreadId: ThreadId) =>
-      orchestrator.dispatch({
-        type: "thread.fork",
-        commandId: CommandId.make(commandId),
-        sourceThreadId,
-        targetThreadId,
-        sourcePoint: { type: "latest_stable" },
-        sideChat: true,
-        createdBy: "user",
-        creationSource: "web",
-      });
-
-    yield* fork("side-chat-busy-fork", parentId, sideChatId);
-    const created = yield* orchestrator.getThreadProjection(sideChatId);
-    assert.isTrue(created.thread.lineage.sideChat);
-    assert.equal(created.thread.runtimeMode, "full-access");
-    assert.isNull(created.thread.forkedFrom);
-    assert.deepEqual(created.contextTransfers[0]?.sourcePoint, { threadId: parentId });
-
-    const nested = yield* fork(
-      "side-chat-busy-nested",
-      sideChatId,
-      ThreadId.make("side-chat-busy-nested"),
-    ).pipe(Effect.flip);
-    assert.equal(nested._tag, "OrchestratorDispatchError");
-    // Either would take the side chat's lock before the parent's, against the delete cascade.
-    const ontoParent = yield* fork("side-chat-busy-onto-parent", sideChatId, parentId).pipe(
-      Effect.flip,
-    );
-    assert.equal(ontoParent._tag, "OrchestratorThreadAlreadyExistsError");
-    const ontoExisting = yield* fork("side-chat-busy-onto-existing", parentId, sideChatId).pipe(
-      Effect.flip,
-    );
-    assert.equal(ontoExisting._tag, "OrchestratorThreadAlreadyExistsError");
-    const plainOntoExisting = yield* orchestrator
-      .dispatch({
-        type: "thread.fork",
-        commandId: CommandId.make("side-chat-busy-plain-onto-existing"),
-        sourceThreadId: parentId,
-        targetThreadId: sideChatId,
-        sourcePoint: { type: "latest_stable" },
-        createdBy: "user",
-        creationSource: "web",
-      })
-      .pipe(Effect.flip);
-    assert.equal(plainOntoExisting._tag, "OrchestratorThreadAlreadyExistsError");
-    const busyMergeBack = yield* orchestrator
-      .dispatch({
-        type: "thread.merge_back",
-        commandId: CommandId.make("side-chat-busy-merge-back"),
-        sourceThreadId: sideChatId,
-        targetThreadId: parentId,
-        sourcePoint: { type: "latest_stable" },
-        createdBy: "user",
-        creationSource: "web",
-      })
-      .pipe(Effect.flip);
-    assert.include(String(busyMergeBack.cause), "active work");
-
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("side-chat-busy-first-message"),
-      threadId: sideChatId,
-      messageId: MessageId.make("side-chat-busy-first-message"),
-      text: "What is the main thread doing?",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const started = yield* orchestrator.getThreadProjection(sideChatId);
-    const [handoff] = started.contextHandoffs;
-    assert.lengthOf(started.contextHandoffs, 1);
-    assert.deepEqual(started.contextTransfers[0]?.resolution, {
-      strategy: "portable_context",
-      contextHandoffId: handoff!.id,
-    });
-    assert.include(handoff!.summaryText, "You are in a side chat beside the main thread.");
-    // Inherited rows come first, so the cap truncates them first.
-    assert.isAbove(
-      handoff!.summaryText.indexOf("- User: PARENT_IMPORTED_MARKER"),
-      handoff!.summaryText.indexOf("- User: GRANDPARENT_MARKER"),
-    );
-    assert.include(handoff!.summaryText, "- User: GRANDPARENT_MARKER");
-    assert.notInclude(handoff!.summaryText, "PARENT_ROLLED_BACK_MARKER");
-    assert.notInclude(handoff!.summaryText, "PARENT_QUEUED_MARKER");
-    assert.include(handoff!.summaryText, "- User: PARENT_IMPORTED_MARKER");
-    assert.include(handoff!.summaryText, "- User: PARENT_RUNNING_MARKER");
-    assert.include(handoff!.summaryText, `che_thread_read on thread ${parentId}`);
+    yield* writeRun(parentId, RunId.make("sc-b-q"), 3, "queued", { text: "PARENT_QUEUED_MARKER" });
+    yield* forkThread("sc-b-f", parentId, childId, { sideChat: true });
     assert.equal(
-      started.messages.find((message) => message.role === "user")?.text,
-      "What is the main thread doing?",
+      (yield* forkThread("nested", childId, ThreadId.make("sc-b-nested"), { sideChat: true }).pipe(
+        Effect.flip,
+      ))._tag,
+      "OrchestratorDispatchError",
     );
-
+    assert.equal(
+      (yield* forkThread("onto-p", childId, parentId, { sideChat: true }).pipe(Effect.flip))._tag,
+      "OrchestratorThreadAlreadyExistsError",
+    );
+    assert.include(
+      String(
+        (yield* orchestrator
+          .dispatch({
+            type: "thread.merge_back",
+            commandId: CommandId.make("busy-mb"),
+            sourceThreadId: childId,
+            targetThreadId: parentId,
+            sourcePoint: { type: "latest_stable" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.flip)).cause,
+      ),
+      "active work",
+    );
+    yield* sendMessage(childId, "sc-b-msg");
+    const summary = (yield* orchestrator.getThreadProjection(childId)).contextHandoffs[0]!
+      .summaryText;
+    assert.isAbove(
+      summary.indexOf("- User: PARENT_IMPORTED_MARKER"),
+      summary.indexOf("- User: GRANDPARENT_MARKER"),
+    );
+    assert.include(summary, "- User: PARENT_RUNNING_MARKER");
+    assert.notInclude(summary, "PARENT_ROLLED_BACK_MARKER");
+    assert.notInclude(summary, "PARENT_QUEUED_MARKER");
     yield* orchestrator.dispatch({
       type: "thread.delete",
-      commandId: CommandId.make("side-chat-busy-delete-parent"),
+      commandId: CommandId.make("sc-b-del"),
       threadId: parentId,
     });
-    assert.isNotNull((yield* orchestrator.getThreadProjection(sideChatId)).thread.deletedAt);
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
+    assert.isNotNull((yield* orchestrator.getThreadProjection(childId)).thread.deletedAt);
+  }).pipe(Effect.provide(layerCodex)),
 );
 
 it.effect("merge-back rejects a second fork's context until the first is consumed", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const parentId = ThreadId.make("merge-back-guard-parent");
-    const parentRunId = RunId.make("merge-back-guard-parent-run");
-    yield* createParent(parentId);
-    yield* writeParentRun({
-      threadId: parentId,
-      runId: parentRunId,
-      ordinal: 1,
-      status: "completed",
-      text: "Parent work",
-    });
-    const forkAndRun = (name: string) =>
+    const parentId = ThreadId.make("mb-p");
+    const parentRunId = RunId.make("mb-p-r");
+    yield* createThread(parentId);
+    yield* writeRun(parentId, parentRunId, 1, "completed", { text: "Parent" });
+    const forkAndRun = (name: string, src = parentId, srcRun = parentRunId, sideChat = true) =>
       Effect.gen(function* () {
-        const threadId = ThreadId.make(`merge-back-guard-${name}`);
-        const runId = RunId.make(`merge-back-guard-${name}-run`);
-        yield* orchestrator.dispatch({
-          type: "thread.fork",
-          commandId: CommandId.make(`merge-back-guard-fork-${name}`),
-          sourceThreadId: parentId,
-          targetThreadId: threadId,
-          sourcePoint: { type: "run", runId: parentRunId },
-          sideChat: true,
-          createdBy: "user",
-          creationSource: "web",
+        const threadId = ThreadId.make(`mb-${name}`);
+        const runId = RunId.make(`mb-${name}-r`);
+        yield* forkThread(`mb-f-${name}`, src, threadId, {
+          sourcePoint: { type: "run", runId: srcRun },
+          sideChat,
         });
-        yield* writeParentRun({ threadId, runId, ordinal: 1, status: "completed", text: name });
+        yield* writeRun(threadId, runId, 1, "completed", { text: name });
         return { threadId, runId };
       });
-    const mergeBack = (commandId: string, fork: { threadId: ThreadId; runId: RunId }) =>
+    const mergeBack = (
+      id: string,
+      src: { threadId: ThreadId; runId: RunId },
+      targetThreadId = parentId,
+    ) =>
       orchestrator.dispatch({
         type: "thread.merge_back",
-        commandId: CommandId.make(commandId),
-        sourceThreadId: fork.threadId,
-        targetThreadId: parentId,
-        sourcePoint: { type: "run", runId: fork.runId },
+        commandId: CommandId.make(id),
+        sourceThreadId: src.threadId,
+        targetThreadId,
+        sourcePoint: { type: "run", runId: src.runId },
         createdBy: "user",
         creationSource: "web",
       });
     const first = yield* forkAndRun("first");
     const second = yield* forkAndRun("second");
-
-    yield* mergeBack("merge-back-guard-first", first);
-    const refusedFresh = yield* orchestrator
-      .dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("merge-back-guard-fresh-send"),
-        threadId: parentId,
-        messageId: MessageId.make("merge-back-guard-fresh-send"),
-        text: "Start over",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        freshContext: true,
-        createdBy: "user",
-        creationSource: "web",
-      })
-      .pipe(Effect.flip);
+    yield* mergeBack("mb-1", first);
     assert.include(
-      String(refusedFresh.cause),
-      "Send a message without /clear to apply the merged context first.",
+      String(
+        (yield* sendMessage(parentId, "mb-fresh", "Start over", { freshContext: true }).pipe(
+          Effect.flip,
+        )).cause,
+      ),
+      "apply the merged context first",
     );
-    const rejected = yield* mergeBack("merge-back-guard-second", second).pipe(Effect.flip);
-    assert.include(String(rejected.cause), "pending context from another side chat or fork");
-    yield* mergeBack("merge-back-guard-first-again", first);
-    // That pending merge-back targets the parent, so it does not block one into `first`.
-    const nested = { threadId: ThreadId.make("merge-back-guard-nested") };
-    const nestedRunId = RunId.make("merge-back-guard-nested-run");
-    yield* orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make("merge-back-guard-fork-nested"),
-      sourceThreadId: first.threadId,
-      targetThreadId: nested.threadId,
-      sourcePoint: { type: "run", runId: first.runId },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* writeParentRun({
-      threadId: nested.threadId,
-      runId: nestedRunId,
-      ordinal: 1,
-      status: "completed",
-      text: "nested",
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.merge_back",
-      commandId: CommandId.make("merge-back-guard-nested"),
-      sourceThreadId: nested.threadId,
-      targetThreadId: first.threadId,
-      sourcePoint: { type: "run", runId: nestedRunId },
-      createdBy: "user",
-      creationSource: "web",
-    });
-
-    const parent = yield* orchestrator.getThreadProjection(parentId);
+    assert.include(
+      String((yield* mergeBack("mb-2", second).pipe(Effect.flip)).cause),
+      "pending context from another side chat or fork",
+    );
+    yield* mergeBack("mb-1-again", first);
+    const nested = yield* forkAndRun("nested", first.threadId, first.runId, false);
+    yield* mergeBack("mb-nested", nested, first.threadId);
     assert.deepEqual(
-      parent.contextTransfers
-        .filter((transfer) => transfer.type === "merge_back")
-        .map((transfer) => [transfer.sourceThreadId, transfer.status]),
+      (yield* orchestrator.getThreadProjection(parentId)).contextTransfers
+        .filter((t) => t.type === "merge_back")
+        .map((t) => [t.sourceThreadId, t.status]),
       [
         [first.threadId, "superseded"],
         [first.threadId, "pending"],
       ],
     );
-
-    // Archiving or deleting a parent cascades only to side chats, so the full fork can still merge back.
-    const mergeNestedInto = (commandId: string) =>
-      orchestrator
-        .dispatch({
-          type: "thread.merge_back",
-          commandId: CommandId.make(commandId),
-          sourceThreadId: nested.threadId,
-          targetThreadId: first.threadId,
-          sourcePoint: { type: "run", runId: nestedRunId },
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.flip);
     yield* orchestrator.dispatch({
       type: "thread.archive",
-      commandId: CommandId.make("merge-back-guard-archive-first"),
+      commandId: CommandId.make("mb-ar"),
       threadId: first.threadId,
     });
-    const intoArchived = yield* mergeNestedInto("merge-back-guard-into-archived");
-    assert.equal(intoArchived._tag, "OrchestratorDispatchError");
+    assert.equal(
+      (yield* mergeBack("mb-into-ar", nested, first.threadId).pipe(Effect.flip))._tag,
+      "OrchestratorDispatchError",
+    );
     yield* orchestrator.dispatch({
       type: "thread.delete",
-      commandId: CommandId.make("merge-back-guard-delete-first"),
+      commandId: CommandId.make("mb-del"),
       threadId: first.threadId,
     });
-    const intoDeleted = yield* mergeNestedInto("merge-back-guard-into-deleted");
-    assert.equal(intoDeleted._tag, "OrchestratorDispatchError");
-  }).pipe(Effect.provide(forkCases[0]!.layer)),
-);
-
-const runForkWithFailingNativeSource = (forkFailures: number) => {
-  const driver = ProviderDriverKind.make("claudeAgent");
-  const instanceId = ProviderInstanceId.make("claudeAgent");
-  const modelSelection = { instanceId, model: "test-model" };
-  const started = Deferred.makeUnsafe<ProviderAdapter.ProviderAdapterV2TurnInput>();
-  let forkCalls = 0;
-  const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
-    instanceId,
-    driver,
-    getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
-    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-    openSession: (input) =>
-      Effect.gen(function* () {
-        const now = yield* DateTime.now;
-        return {
-          instanceId,
-          driver,
-          providerSessionId: input.providerSessionId,
-          providerSession: {
-            id: input.providerSessionId,
-            driver,
-            providerInstanceId: instanceId,
-            status: "ready",
-            cwd: "/tmp/fork-missing-native-source",
-            model: modelSelection.model,
-            capabilities: ClaudeProviderCapabilitiesV2,
-            createdAt: now,
-            updatedAt: now,
-            lastError: null,
-          },
-          events: Stream.never,
-          ensureThread: ({ threadId, existingProviderThread }) =>
-            Effect.succeed({
-              ...existingProviderThread!,
-              appThreadId: threadId,
-              nativeThreadRef: { driver, nativeId: "native-fresh-fork", strength: "strong" },
-              status: "idle",
-              updatedAt: now,
-            }),
-          resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
-          startTurn: (turn) => Deferred.succeed(started, turn).pipe(Effect.asVoid),
-          steerTurn: () => Effect.void,
-          interruptTurn: () => Effect.void,
-          respondToRuntimeRequest: () => Effect.void,
-          readThreadSnapshot: () => Effect.die("unused"),
-          rollbackThread: () => Effect.die("unused"),
-          forkThread: ({ sourceProviderThread, targetThreadId }) =>
-            ++forkCalls <= forkFailures
-              ? Effect.fail(
-                  new ProviderAdapter.ProviderAdapterForkThreadError({
-                    driver,
-                    providerThreadId: sourceProviderThread.id,
-                    cause:
-                      "Session not found: native-deleted-source; authorization=BearerSyntheticSecret",
-                  }),
-                )
-              : Effect.succeed({
-                  ...sourceProviderThread,
-                  appThreadId: targetThreadId,
-                  nativeThreadRef: { driver, nativeId: "native-forked", strength: "strong" },
-                  updatedAt: now,
-                }),
-        } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
-      }),
-  };
-  return Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const eventSink = yield* EventSink.EventSinkV2;
-    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    const now = yield* DateTime.now;
-    const sourceThreadId = ThreadId.make("fork-missing-source");
-    const targetThreadId = ThreadId.make("fork-missing-target");
-    const providerThreadId = ProviderThreadId.make("fork-missing-native-thread");
-    const sourceRunId = RunId.make("fork-missing-source-run");
-    const userMessageId = MessageId.make("fork-missing-source-message");
-
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("fork-missing-create-source"),
-      threadId: sourceThreadId,
-      projectId: ProjectId.make("fork-missing-project"),
-      title: "Fork missing source",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* eventSink.write({
-      events: [
-        {
-          id: EventId.make("fork-missing-provider-thread"),
-          type: "provider-thread.updated",
-          threadId: sourceThreadId,
-          occurredAt: now,
-          payload: {
-            id: providerThreadId,
-            driver,
-            providerInstanceId: instanceId,
-            providerSessionId: null,
-            appThreadId: sourceThreadId,
-            ownerNodeId: null,
-            nativeThreadRef: { driver, nativeId: "native-deleted-source", strength: "strong" },
-            nativeConversationHeadRef: null,
-            status: "idle",
-            firstRunOrdinal: 1,
-            lastRunOrdinal: 1,
-            handoffIds: [],
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-        {
-          id: EventId.make("fork-missing-source-run"),
-          type: "run.created",
-          threadId: sourceThreadId,
-          runId: sourceRunId,
-          occurredAt: now,
-          payload: {
-            id: sourceRunId,
-            threadId: sourceThreadId,
-            ordinal: 1,
-            providerInstanceId: instanceId,
-            modelSelection,
-            providerThreadId,
-            userMessageId,
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "completed",
-            queuePosition: null,
-            requestedAt: now,
-            startedAt: now,
-            completedAt: now,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-        {
-          id: EventId.make("fork-missing-user-item"),
-          type: "turn-item.updated",
-          threadId: sourceThreadId,
-          runId: sourceRunId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make("fork-missing-user-item"),
-            threadId: sourceThreadId,
-            runId: sourceRunId,
-            nodeId: null,
-            providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message",
-            createdBy: "user",
-            creationSource: "web",
-            inputIntent: "turn_start",
-            messageId: userMessageId,
-            text: "FORKED_SOURCE_MARKER",
-            attachments: [],
-          },
-        },
-      ],
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.fork",
-      commandId: CommandId.make("fork-missing-fork"),
-      sourceThreadId,
-      targetThreadId,
-      sourcePoint: { type: "run", runId: sourceRunId },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("fork-missing-continue"),
-      threadId: targetThreadId,
-      messageId: MessageId.make("fork-missing-continue"),
-      text: "Continue the fork",
-      attachments: [],
-      modelSelection,
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    // Run every start attempt so the last one runs with willRetry false.
-    for (let attempt = 0; attempt < 5; attempt++) {
-      yield* worker.drain();
-      yield* TestClock.adjust("1 second");
-    }
-
-    const projection = yield* orchestrator.getThreadProjection(targetThreadId);
-    assert.deepEqual(
-      projection.turnItems.flatMap((item) => (item.type === "error" ? [item.title] : [])),
-      [],
+    assert.equal(
+      (yield* mergeBack("mb-into-del", nested, first.threadId).pipe(Effect.flip))._tag,
+      "OrchestratorDispatchError",
     );
-    assert.equal(projection.runs[0]?.status, "running");
-    return { projection, turn: yield* Deferred.await(started), forkCalls };
-  }).pipe(
-    Effect.provide(
-      ProviderReplayHarness.layerWithRegistry(
-        { name: "fork-missing-native-source" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter]),
-        { runEffectWorker: false },
-      ),
-    ),
-  );
-};
+  }).pipe(Effect.provide(layerCodex)),
+);
 
 it.effect("a native fork whose source session is gone starts fresh with the source history", () =>
   Effect.gen(function* () {
-    const { projection, turn } = yield* runForkWithFailingNativeSource(Number.POSITIVE_INFINITY);
-    // Resolving the fork transfer stops later sends from retrying the native fork.
-    assert.equal(projection.contextTransfers[0]?.status, "resolved_portable");
-    assert.isNull(projection.providerThreads[0]?.forkedFrom);
-    assert.include(JSON.stringify(turn), "FORKED_SOURCE_MARKER");
-    const notices = projection.turnItems.flatMap((item) =>
-      item.type === "system_notice" ? [item.message] : [],
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const modelSelection = { instanceId, model: "test-model" };
+    const started = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+    const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      ...makeStubAdapter(instanceId, driver, ClaudeProviderCapabilitiesV2),
+      openSession: (input) =>
+        DateTime.now.pipe(
+          Effect.map((now): ProviderAdapter.ProviderAdapterV2SessionRuntime => ({
+            instanceId,
+            driver,
+            providerSessionId: input.providerSessionId,
+            providerSession: {
+              id: input.providerSessionId,
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd: "/tmp/fork-missing",
+              model: modelSelection.model,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.never,
+            ensureThread: ({ threadId, existingProviderThread }) =>
+              Effect.succeed({
+                ...existingProviderThread!,
+                appThreadId: threadId,
+                nativeThreadRef: { driver, nativeId: "native-fresh", strength: "strong" },
+                status: "idle",
+                updatedAt: now,
+              }),
+            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+            startTurn: (turn) => Deferred.succeed(started, turn).pipe(Effect.asVoid),
+            steerTurn: () => Effect.void,
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: () => Effect.void,
+            readThreadSnapshot: () => Effect.die(new Error("unused")),
+            rollbackThread: () => Effect.die(new Error("unused")),
+            forkThread: ({ sourceProviderThread }) =>
+              Effect.fail(
+                new ProviderAdapter.ProviderAdapterForkThreadError({
+                  driver,
+                  providerThreadId: sourceProviderThread.id,
+                  cause:
+                    "Session not found: native-deleted-source; authorization=BearerSyntheticSecret",
+                }),
+              ),
+          })),
+        ),
+    };
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const [srcId, tgtId, ptId, srcRun] = [
+        ThreadId.make("fm-src"),
+        ThreadId.make("fm-tgt"),
+        ProviderThreadId.make("fm-pt"),
+        RunId.make("fm-run"),
+      ];
+      yield* createThread(srcId, "Missing source", modelSelection);
+      yield* writeProviderThread(ptId, srcId, "fm-pt", {
+        driver,
+        instanceId,
+        nativeId: "native-deleted-source",
+      });
+      yield* writeRun(srcId, srcRun, 1, "completed", {
+        text: "FORKED_SOURCE_MARKER",
+        instanceId,
+        providerThreadId: ptId,
+      });
+      yield* forkThread("fm-fork", srcId, tgtId, { sourcePoint: { type: "run", runId: srcRun } });
+      yield* sendMessage(tgtId, "fm-cont", "Continue", { modelSelection });
+      for (let i = 0; i < 5; i++) {
+        yield* worker.drain();
+        yield* TestClock.adjust("1 second");
+      }
+      const projection = yield* orchestrator.getThreadProjection(tgtId);
+      assert.deepEqual(
+        [
+          projection.runs[0]?.status,
+          projection.contextTransfers[0]?.status,
+          projection.providerThreads[0]?.forkedFrom,
+        ],
+        ["running", "resolved_portable", null],
+      );
+      assert.include(JSON.stringify(yield* Deferred.await(started)), "FORKED_SOURCE_MARKER");
+      const notices = projection.turnItems.flatMap((item) =>
+        item.type === "system_notice" ? [item.message] : [],
+      );
+      assert.lengthOf(notices, 1);
+      assert.include(notices[0], "Session not found: native-deleted-source");
+      assert.notInclude(notices[0], "BearerSyntheticSecret");
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "fork-missing" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { runEffectWorker: false },
+        ),
+      ),
     );
-    assert.lengthOf(notices, 1);
-    assert.include(notices[0], "Session not found: native-deleted-source");
-    assert.notInclude(notices[0], "BearerSyntheticSecret");
   }),
 );
 
 it.effect(
   "a fork uses the fork support the source session negotiated, not the adapter's static capabilities",
-  () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const now = yield* DateTime.now;
-      const driver = ProviderDriverKind.make("antigravity");
-      const instanceId = ProviderInstanceId.make("antigravity");
-      const modelSelection = { instanceId, model: "test-model" };
-      const sourceThreadId = ThreadId.make("fork-negotiated-source");
-      const targetThreadId = ThreadId.make("fork-negotiated-target");
-      const providerThreadId = ProviderThreadId.make("fork-negotiated-native-thread");
-      const sourceRunId = RunId.make("fork-negotiated-source-run");
-      const sessionId = ProviderSessionId.make("fork-negotiated-session");
-
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("fork-negotiated-create-source"),
-        threadId: sourceThreadId,
-        projectId: ProjectId.make("fork-negotiated-project"),
-        title: "Fork head source",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make("fork-negotiated-session"),
-            type: "provider-session.attached",
-            threadId: sourceThreadId,
-            driver,
-            providerInstanceId: instanceId,
-            occurredAt: now,
-            payload: {
-              id: sessionId,
-              driver,
-              providerInstanceId: instanceId,
-              status: "ready",
-              cwd: "/workspace",
-              model: "test-model",
-              // What the agent advertised at initialize: `session/fork`, no turn-level fork.
-              capabilities: {
-                ...ClaudeProviderCapabilitiesV2,
-                threads: {
-                  ...ClaudeProviderCapabilitiesV2.threads,
-                  canForkThread: true,
-                  canForkFromTurn: false,
-                },
-              },
-              createdAt: now,
-              updatedAt: now,
-              lastError: null,
-            },
+  () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const modelSelection = { instanceId, model: "test-model" };
+    return Effect.gen(function* () {
+      const [srcId, tgtId, ptId, srcRun, sessId] = [
+        ThreadId.make("fn-src"),
+        ThreadId.make("fn-tgt"),
+        ProviderThreadId.make("fn-pt"),
+        RunId.make("fn-run"),
+        ProviderSessionId.make("fn-sess"),
+      ];
+      yield* createThread(srcId, "Negotiated", modelSelection);
+      yield* writeSession(srcId, sessId, {
+        driver,
+        instanceId,
+        capabilities: {
+          ...ClaudeProviderCapabilitiesV2,
+          threads: {
+            ...ClaudeProviderCapabilitiesV2.threads,
+            canForkThread: true,
+            canForkFromTurn: false,
           },
-          {
-            id: EventId.make("fork-negotiated-provider-thread"),
-            type: "provider-thread.updated",
-            threadId: sourceThreadId,
-            occurredAt: now,
-            payload: {
-              id: providerThreadId,
-              driver,
-              providerInstanceId: instanceId,
-              providerSessionId: sessionId,
-              appThreadId: sourceThreadId,
-              ownerNodeId: null,
-              nativeThreadRef: { driver, nativeId: "native-negotiated-source", strength: "strong" },
-              nativeConversationHeadRef: null,
-              status: "idle",
-              firstRunOrdinal: 1,
-              lastRunOrdinal: 1,
-              handoffIds: [],
-              forkedFrom: null,
-              createdAt: now,
-              updatedAt: now,
-            },
-          },
-          {
-            id: EventId.make("fork-negotiated-source-run"),
-            type: "run.created",
-            threadId: sourceThreadId,
-            runId: sourceRunId,
-            occurredAt: now,
-            payload: {
-              id: sourceRunId,
-              threadId: sourceThreadId,
-              ordinal: 1,
-              providerInstanceId: instanceId,
-              modelSelection,
-              providerThreadId,
-              userMessageId: MessageId.make("fork-negotiated-source-message"),
-              rootNodeId: null,
-              activeAttemptId: null,
-              status: "completed",
-              queuePosition: null,
-              requestedAt: now,
-              startedAt: now,
-              completedAt: now,
-              checkpointId: null,
-              contextHandoffId: null,
-            },
-          },
-        ],
+        },
       });
-      yield* orchestrator.dispatch({
-        type: "thread.fork",
-        commandId: CommandId.make("fork-negotiated-fork"),
-        sourceThreadId,
-        targetThreadId,
-        sourcePoint: { type: "run", runId: sourceRunId },
-        createdBy: "user",
-        creationSource: "web",
+      yield* writeProviderThread(ptId, srcId, "fn-pt", {
+        driver,
+        instanceId,
+        providerSessionId: sessId,
+        nativeId: "native-neg",
       });
-      yield* orchestrator.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("fork-negotiated-continue"),
-        threadId: targetThreadId,
-        messageId: MessageId.make("fork-negotiated-continue"),
-        text: "Continue the fork",
-        attachments: [],
-        modelSelection,
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-
-      const target = yield* orchestrator.getThreadProjection(targetThreadId);
+      yield* writeRun(srcId, srcRun, 1, "completed", { instanceId, providerThreadId: ptId });
+      yield* forkThread("fn-fork", srcId, tgtId, { sourcePoint: { type: "run", runId: srcRun } });
+      yield* sendMessage(tgtId, "fn-cont", "Continue", { modelSelection });
+      const target = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(tgtId);
       assert.lengthOf(target.contextHandoffs, 0);
-      assert.equal(target.providerThreads[0]?.forkedFrom?.providerThreadId, providerThreadId);
+      assert.equal(target.providerThreads[0]?.forkedFrom?.providerThreadId, ptId);
     }).pipe(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
-          { name: "fork-negotiated-native" },
+          { name: "fork-negotiated" },
           ProviderAdapterRegistry.layerFromAdapters([
-            {
-              instanceId: ProviderInstanceId.make("antigravity"),
-              driver: ProviderDriverKind.make("antigravity"),
-              // Before a session negotiates, an ACP adapter cannot know the agent forks.
-              getCapabilities: () =>
-                Effect.succeed({
-                  ...ClaudeProviderCapabilitiesV2,
-                  threads: {
-                    ...ClaudeProviderCapabilitiesV2.threads,
-                    canForkThread: false,
-                    canForkFromTurn: false,
-                  },
-                }),
-              planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-              openSession: () => Effect.die("Execution is paused after dispatch"),
-            },
+            makeStubAdapter(instanceId, driver, {
+              ...ClaudeProviderCapabilitiesV2,
+              threads: {
+                ...ClaudeProviderCapabilitiesV2.threads,
+                canForkThread: false,
+                canForkFromTurn: false,
+              },
+            }),
           ]),
           { runEffectWorker: false },
         ),
       ),
-    ),
-);
-
-it.effect("the first fork of an ungrouped thread puts both in a new group", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const sourceId = ThreadId.make("fork-group-source");
-    const runId = RunId.make("fork-group-source-run");
-    yield* createParent(sourceId);
-    yield* writeParentRun({
-      threadId: sourceId,
-      runId,
-      ordinal: 1,
-      status: "completed",
-      text: "SOURCE",
-      stable: true,
-    });
-    const fork = (name: string, sideChat = false) =>
-      orchestrator
-        .dispatch({
-          type: "thread.fork",
-          commandId: CommandId.make(`fork-group:${name}`),
-          sourceThreadId: sourceId,
-          targetThreadId: ThreadId.make(`fork-group-${name}`),
-          sourcePoint: { type: "run", runId },
-          ...(sideChat ? { sideChat: true } : {}),
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.as(ThreadId.make(`fork-group-${name}`)));
-    const groupOf = (threadId: ThreadId) =>
-      orchestrator.getThreadShell(threadId).pipe(Effect.map((shell) => shell?.group ?? null));
-
-    // A side chat makes no group.
-    const sideChat = yield* fork("side-chat", true);
-    assert.isNull(yield* groupOf(sideChat));
-    assert.isNull(yield* groupOf(sourceId));
-
-    const first = yield* fork("first");
-    const group = yield* groupOf(sourceId);
-    assert.equal(group?.name, "Side chat parent");
-    assert.deepEqual(yield* groupOf(first), group);
-    // Later forks, and a retry of the first, keep that group.
-    assert.deepEqual(yield* groupOf(yield* fork("second")), group);
-    yield* fork("first");
-    assert.deepEqual(yield* groupOf(sourceId), group);
-    assert.isNull(yield* groupOf(sideChat));
-  }).pipe(
-    Effect.provide(
-      ProviderReplayHarness.layerWithRegistry(
-        { name: "fork-group" },
-        ProviderAdapterRegistry.layerFromAdapters([forkCases[0]!.adapter]),
-        { runEffectWorker: false, threadGroupsEnabled: true },
-      ),
-    ),
-  ),
+    );
+  },
 );

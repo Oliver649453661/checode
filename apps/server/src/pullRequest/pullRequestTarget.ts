@@ -1,4 +1,8 @@
-import type { OrchestrationProjectShell, SourceControlProviderKind } from "@cheche/contracts";
+import type {
+  OrchestrationProjectShell,
+  SourceControlProviderKind,
+  ThreadPullRequestLink,
+} from "@cheche/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@cheche/source-control-definitions/registry";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -71,6 +75,29 @@ export interface ResolvedTarget {
   readonly repository: string;
   readonly number: number;
   readonly url: string;
+}
+
+export type ReviewPullRequestLink = ThreadPullRequestLink & {
+  readonly source: "agent";
+  readonly reviewTarget: true;
+};
+
+/** Only a dedicated review launch owns this link. A fork must drop the marker and watch. */
+export function reviewPullRequestLink(
+  target: ResolvedTarget,
+  linkedAt: ThreadPullRequestLink["linkedAt"],
+): ReviewPullRequestLink {
+  return {
+    host: target.host,
+    repository: target.repository,
+    number: target.number,
+    url: target.url,
+    linkedAt,
+    source: "agent",
+    reviewTarget: true,
+    snapshot: null,
+    stack: null,
+  };
 }
 
 function projectHostAndProvider(project: OrchestrationProjectShell | undefined): {

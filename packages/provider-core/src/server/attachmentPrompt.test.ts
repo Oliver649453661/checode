@@ -90,21 +90,19 @@ describe("provider attachment prompts", () => {
     }),
   );
 
-  it.effect.each([PROVIDER_SEND_TURN_MAX_INPUT_CHARS])(
-    "keeps every attachment path when the message uses %s characters",
-    (length) =>
-      Effect.gen(function* () {
-        const input = "x".repeat(length);
-        const text = yield* providerMessageTextWithAttachmentPaths({
-          text: input,
-          attachments: [document, image],
-          resolveAttachmentPath,
-        });
+  it.effect("keeps every attachment path when the message uses the max input length", () =>
+    Effect.gen(function* () {
+      const input = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+      const text = yield* providerMessageTextWithAttachmentPaths({
+        text: input,
+        attachments: [document, image],
+        resolveAttachmentPath,
+      });
 
-        assert.isTrue(text.startsWith(input));
-        assert.include(text, resolveAttachmentPath(document));
-        assert.include(text, resolveAttachmentPath(image));
-      }),
+      assert.isTrue(text.startsWith(input));
+      assert.include(text, resolveAttachmentPath(document));
+      assert.include(text, resolveAttachmentPath(image));
+    }),
   );
 
   it.effect("keeps captured-window context within the provider input limit", () =>

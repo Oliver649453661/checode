@@ -1,3 +1,5 @@
+import * as HostProcess from "@cheche/shared/HostProcess";
+import { resolveNativeModule } from "@cheche/shared/windowsProcessAlive";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -164,6 +166,92 @@ export class ServerSecretStore extends Context.Service<
   }
 >()("che/auth/ServerSecretStore") {}
 
+// Read the process token once. No credential bytes or command arguments cross a process boundary.
+function windowsProtection() {
+  const koffi = resolveNativeModule<typeof import("koffi")>("koffi", {
+    moduleUrl: import.meta.url,
+  });
+  if (!koffi) throw new Error("Windows security APIs unavailable.");
+  const api = koffi.load("advapi32.dll");
+  const getToken = api.func(
+    "int GetTokenInformation(intptr_t, uint32_t, void *, uint32_t, void *)",
+  );
+  const length = api.func("uint32_t GetLengthSid(void *)");
+  const initialize = api.func("int InitializeAcl(void *, uint32_t, uint32_t)");
+  const allow = api.func("int AddAccessAllowedAceEx(void *, uint32_t, uint32_t, uint32_t, void *)");
+  const set = api.func(
+    "uint32_t SetNamedSecurityInfoW(str16, uint32_t, uint32_t, void *, void *, void *, void *)",
+  );
+  const read = api.func("int GetFileSecurityW(str16, uint32_t, void *, uint32_t, void *)");
+  const token = Buffer.alloc(128);
+  const needed = Buffer.alloc(4);
+  // GetCurrentProcessToken() is the pseudo-handle -4. TokenUser starts with a SID pointer.
+  if (!getToken(-4, 1, token, token.length, needed)) throw new Error("Cannot read token owner.");
+  const owner = koffi.decode(token, "void *");
+  const sid = Buffer.from(koffi.decode(owner, "uint8_t", length(owner)) as Uint8Array);
+  const makeAcl = (flags: number) => {
+    const acl = Buffer.alloc(16 + sid.length);
+    if (!initialize(acl, acl.length, 2) || !allow(acl, 2, flags, 0x1f01ff, sid))
+      throw new Error("Cannot construct a private DACL.");
+    return acl;
+  };
+  const directoryAcl = makeAcl(3); // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+  const fileAcl = makeAcl(0);
+  return (name: string, directory: boolean) => {
+    const acl = directory ? directoryAcl : fileAcl;
+    // SECURITY_DESCRIPTOR_RELATIVE has 32-bit offsets for Owner and Dacl. Compare the
+    // entire ACL, including its size and ACE count, to reject extra or inherited grants.
+    const sd = Buffer.alloc(65536 + 128);
+    const matches = () => {
+      if (!read(name, 5, sd, sd.length, needed)) return false;
+      const ownerOffset = sd.readUInt32LE(4);
+      const daclOffset = sd.readUInt32LE(16);
+      return (
+        (sd.readUInt16LE(2) & 0x9004) === 0x9004 &&
+        ownerOffset !== 0 &&
+        sd.subarray(ownerOffset, ownerOffset + sid.length).equals(sid) &&
+        daclOffset !== 0 &&
+        sd.subarray(daclOffset, daclOffset + acl.length).equals(acl)
+      );
+    };
+    if (matches()) return;
+    // SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    if (set(name, 1, 0x80000004, null, null, acl, null) !== 0 || !matches())
+      throw new Error("Cannot verify the owner-only DACL.");
+  };
+}
+
+export const privateFiles = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const windows = (yield* HostProcess.Platform) === "win32";
+  let protect: ReturnType<typeof windowsProtection> | undefined;
+  const secure = (name: string, directory: boolean) =>
+    Effect.try({
+      try: () => (protect ??= windowsProtection())(name, directory),
+      catch: (cause) => new SecretStoreSecureError({ resource: "secret permissions", cause }),
+    });
+  const directory = Effect.fn("ServerSecretStore.privateDirectory")(function* (name: string) {
+    yield* fs.makeDirectory(name, { recursive: true, mode: 0o700 });
+    if ((yield* fs.lstat(name)).type !== "Directory")
+      return yield* new SecretStoreSecureError({
+        resource: "secrets directory",
+        cause: "Not a directory.",
+      });
+    if (windows) yield* secure(name, true);
+    else yield* fs.chmod(name, 0o700);
+  });
+  const write = Effect.fn("ServerSecretStore.writePrivateFile")(function* (
+    name: string,
+    value: Uint8Array,
+  ) {
+    const file = yield* fs.open(name, { flag: "wx", mode: 0o600 });
+    if (windows) yield* secure(name, false);
+    yield* file.writeAll(value);
+    yield* file.sync;
+  }, Effect.scoped);
+  return { directory, write };
+});
+
 /** @public */
 export const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
@@ -171,16 +259,14 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
 
-  yield* fileSystem.makeDirectory(serverConfig.secretsDir, { recursive: true });
-  yield* fileSystem.chmod(serverConfig.secretsDir, 0o700).pipe(
-    Effect.mapError(
-      (cause) =>
-        new SecretStoreSecureError({
-          resource: `secrets directory ${serverConfig.secretsDir}`,
-          cause,
-        }),
-    ),
-  );
+  const files = yield* privateFiles;
+  yield* files
+    .directory(serverConfig.secretsDir)
+    .pipe(
+      Effect.mapError(
+        (cause) => new SecretStoreSecureError({ resource: "secrets directory", cause }),
+      ),
+    );
 
   // Some names carry text from outside the server; one with a separator would leave the directory.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
@@ -211,84 +297,34 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("ServerSecretStore.get", { attributes: routineSpan }),
     );
 
-  const set: ServerSecretStore["Service"]["set"] = (name, value) =>
-    resolveSecretPath(name).pipe(
-      Effect.flatMap((secretPath) => setAt(name, secretPath, value)),
-      Effect.withSpan("ServerSecretStore.set"),
-    );
-
-  const setAt = (name: string, secretPath: string, value: Uint8Array) =>
-    crypto.uuidV4().pipe(
-      Effect.mapError(
-        (cause) =>
-          new SecretStoreTemporaryPathError({
-            resource: `secret ${name}`,
-            cause,
-          }),
+  // Link publishes a new secret without replacing a concurrent creator. Rename replaces atomically.
+  const persist = Effect.fn("ServerSecretStore.persist")(function* (
+    name: string,
+    value: Uint8Array,
+    replace: boolean,
+  ) {
+    const secretPath = yield* resolveSecretPath(name);
+    const uuid = yield* crypto
+      .uuidV4()
+      .pipe(
+        Effect.mapError(
+          (cause) => new SecretStoreTemporaryPathError({ resource: `secret ${name}`, cause }),
+        ),
+      );
+    const tempPath = `${secretPath}.${uuid}.tmp`;
+    yield* files.write(tempPath, value).pipe(
+      Effect.andThen(
+        replace ? fileSystem.rename(tempPath, secretPath) : fileSystem.link(tempPath, secretPath),
       ),
-      Effect.flatMap((uuid) => {
-        const tempPath = `${secretPath}.${uuid}.tmp`;
-        return Effect.gen(function* () {
-          yield* fileSystem.writeFile(tempPath, value);
-          yield* fileSystem.chmod(tempPath, 0o600);
-          yield* fileSystem.rename(tempPath, secretPath);
-          yield* fileSystem.chmod(secretPath, 0o600);
-        }).pipe(
-          Effect.catch((cause) =>
-            fileSystem.remove(tempPath).pipe(
-              Effect.ignore,
-              Effect.flatMap(() =>
-                Effect.fail(
-                  new SecretStorePersistError({
-                    resource: `secret ${name}`,
-                    cause,
-                  }),
-                ),
-              ),
-            ),
-          ),
-        );
-      }),
+      Effect.ensuring(fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)),
+      Effect.mapError(
+        (cause) => new SecretStorePersistError({ resource: `secret ${name}`, cause }),
+      ),
     );
-
-  // `link` publishes the fully written temp file under the final name, or fails with
-  // AlreadyExists, so a concurrent reader never observes a partially written secret.
+  });
+  const set: ServerSecretStore["Service"]["set"] = (name, value) => persist(name, value, true);
   const create: ServerSecretStore["Service"]["create"] = (name, value) =>
-    resolveSecretPath(name).pipe(Effect.flatMap((secretPath) => createAt(name, secretPath, value)));
-
-  const createAt = (name: string, secretPath: string, value: Uint8Array) =>
-    crypto.uuidV4().pipe(
-      Effect.mapError(
-        (cause) =>
-          new SecretStoreTemporaryPathError({
-            resource: `secret ${name}`,
-            cause,
-          }),
-      ),
-      Effect.flatMap((uuid) => {
-        const tempPath = `${secretPath}.${uuid}.tmp`;
-        return Effect.gen(function* () {
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const file = yield* fileSystem.open(tempPath, { flag: "wx", mode: 0o600 });
-              yield* file.writeAll(value);
-              yield* file.sync;
-            }),
-          );
-          yield* fileSystem.chmod(tempPath, 0o600);
-          yield* fileSystem.link(tempPath, secretPath);
-        }).pipe(
-          Effect.ensuring(fileSystem.remove(tempPath).pipe(Effect.ignore)),
-          Effect.mapError(
-            (cause) =>
-              new SecretStorePersistError({
-                resource: `secret ${name}`,
-                cause,
-              }),
-          ),
-        );
-      }),
-    );
+    persist(name, value, false);
 
   const getOrCreateRandom: ServerSecretStore["Service"]["getOrCreateRandom"] = (name, bytes) =>
     get(name).pipe(

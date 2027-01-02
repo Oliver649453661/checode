@@ -165,7 +165,10 @@ import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { threadComposerErrorsAtom } from "./thread-composer-error";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
 import * as composerDrafts from "./use-composer-drafts";
-import { recoverFailedThreadDraft } from "./recover-failed-thread-draft";
+import {
+  recoverFailedThreadDraft,
+  restoreComposerDraftAfterFailure,
+} from "./recover-failed-thread-draft";
 import { editingQueuedMessageIdsAtom } from "./use-thread-outbox";
 import {
   completeQueuedMessageDelivery,
@@ -387,6 +390,38 @@ describe("thread outbox recovery rollback", () => {
     expect(composerDrafts.getComposerDraftSnapshot(targetKey).text).toBe(
       "Original prompt\n\nPlease include tests",
     );
+  });
+
+  it("merges failed sends without duplicating attachments already in the draft", async () => {
+    const draftKey = "env-1:thread-restore-dedupe";
+    const files = [0, 1].map((index) => {
+      expect(
+        composerDrafts.appendComposerDraftAttachments(`seed-restore:${index}`, [
+          {
+            type: "file",
+            id: `restore-file-${index}`,
+            name: `file-${index}.txt`,
+            mimeType: "text/plain",
+            sizeBytes: 10,
+            fileUri: `file:///restore-file-${index}`,
+          },
+        ]),
+      ).toBe(0);
+      return composerDrafts.getComposerDraftSnapshot(`seed-restore:${index}`).attachments[0]!;
+    });
+    appAtomRegistry.set(composerDrafts.composerDraftsAtom, {
+      [draftKey]: { text: "Next draft", attachments: [files[0]!] },
+    });
+
+    await restoreComposerDraftAfterFailure(draftKey, {
+      text: "Failed message",
+      attachments: files,
+    });
+
+    expect(composerDrafts.getComposerDraftSnapshot(draftKey)).toMatchObject({
+      text: "Next draft\n\nFailed message",
+      attachments: files,
+    });
   });
 
   it.effect("restores a rejected new task as its own draft for the project", () =>

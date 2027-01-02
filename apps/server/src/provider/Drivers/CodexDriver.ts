@@ -50,6 +50,7 @@ import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
 import type { ProviderDriver, ProviderInstance } from "@cheche/provider-core/server/driver";
 import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdentity";
 import {
+  mergeEnvironmentVariables,
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
 } from "@cheche/provider-core/server/instanceEnvironment";
@@ -67,11 +68,17 @@ import {
 } from "@cheche/provider-core/server/snapshotSettings";
 import {
   codexContinuationIdentity,
+  codexHomeConfig,
   codexHomeLaunchArgs,
+  codexLaunchEnvironment,
   materializeCodexShadowHome,
+  normalizeCodexEnvironment,
   resolveCodexInstanceHomeLayout,
 } from "./CodexHomeLayout.ts";
-import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
+import {
+  makeManagedCodexProvider,
+  shouldRefreshCodexProviderOnInterval,
+} from "./CodexManagedProvider.ts";
 import { makeCodexNativeAuth } from "./CodexNativeAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import {
@@ -114,12 +121,17 @@ function makeCodexMaintenanceResolver(sharedHomePath: string) {
       args: ["update"],
       isCommandPath: (commandPath) => codexStandaloneHome(commandPath) !== null,
       requiresCommandPath: true,
-      env: (context) => ({
-        CODEX_HOME:
-          codexStandaloneHome(context.realCommandPath) ??
-          codexStandaloneHome(context.resolvedCommandPath) ??
-          sharedHomePath,
-      }),
+      env: (context) =>
+        mergeEnvironmentVariables(
+          context.env,
+          {
+            CODEX_HOME:
+              codexStandaloneHome(context.realCommandPath) ??
+              codexStandaloneHome(context.resolvedCommandPath) ??
+              sharedHomePath,
+          },
+          context.platform,
+        ),
     },
   });
 }
@@ -211,32 +223,25 @@ export const CodexDriver: ProviderDriver<
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
-    const rawProcessEnv = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+    const platform = yield* HostProcess.Platform;
+    const rawProcessEnv = normalizeCodexEnvironment(
+      yield* withVendorCliInstallPath(
+        yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+      ),
+      platform,
     );
-    const environmentHome = rawProcessEnv.CODEX_HOME;
-    const homeConfig =
-      !config.homePath.trim() && environmentHome?.trim()
-        ? { ...config, homePath: environmentHome }
-        : config;
+    const homeConfig = codexHomeConfig(config, rawProcessEnv);
     const homeLayout = yield* resolveCodexInstanceHomeLayout(
       serverConfig.stateDir,
       instanceId,
       homeConfig,
     );
-    // Resolve CHECODE_CODEX_LAUNCH_ARGS before prepending shadow-home overrides, and strip it
-    // from downstream env for shadow homes so downstream helpers don't clobber file credential storage.
     const effectiveLaunchArgs = codexHomeLaunchArgs(
       pathService,
       homeLayout,
       resolveCodexLaunchArgs(config.launchArgs, rawProcessEnv),
     );
-    const processEnv: NodeJS.ProcessEnv =
-      homeLayout.mode === "authOverlay" && rawProcessEnv.CHECODE_CODEX_LAUNCH_ARGS !== undefined
-        ? Object.fromEntries(
-            Object.entries(rawProcessEnv).filter(([key]) => key !== "CHECODE_CODEX_LAUNCH_ARGS"),
-          )
-        : rawProcessEnv;
+    const processEnv = codexLaunchEnvironment(homeLayout, rawProcessEnv);
     const effectiveHomeConfig =
       homeLayout.mode === "authOverlay" && homeLayout.effectiveHomePath
         ? { ...homeConfig, shadowHomePath: homeLayout.effectiveHomePath }
@@ -271,17 +276,22 @@ export const CodexDriver: ProviderDriver<
           }),
       ),
     );
-    const platform = yield* HostProcess.Platform;
     const configuredBinaryPath = expandHomePath(
       config.binaryPath,
       yield* HostProcess.HomeDirectory,
     );
-    const localDiscoveryCache = new Map<string, LocalCodexProbeCacheEntry>();
-    const localAppxCache = new Map<string, WindowsAppxLocationsCacheEntry>();
-    const localProbePath = pathService.join(
-      host.paths.providerStatusCacheDir,
-      "codex-local-probe.json",
-    );
+    const localDiscoveryCache =
+      installation.localDiscoveryCache instanceof Map
+        ? installation.localDiscoveryCache
+        : new Map<string, LocalCodexProbeCacheEntry>();
+    const localAppxCache =
+      installation.localAppxCache instanceof Map
+        ? installation.localAppxCache
+        : new Map<string, WindowsAppxLocationsCacheEntry>();
+    const localProbePath =
+      typeof installation.localProbePath === "string"
+        ? installation.localProbePath
+        : pathService.join(host.paths.providerStatusCacheDir, "codex-local-probe.json");
     const resolveBinaryPath = Effect.fn("CodexDriver.resolveBinaryPath")(function* () {
       if (platform !== "win32" || !isDefaultCodexBinaryPath(configuredBinaryPath)) {
         return configuredBinaryPath;
@@ -289,7 +299,7 @@ export const CodexDriver: ProviderDriver<
       const discovered = yield* resolveLocalCodexExecutable({
         platform,
         environment: processEnv,
-        homePath: homeConfig.homePath,
+        homePath: homeLayout.sharedHomePath,
         managedDirectory: installation.managedDirectory,
         localProbePath,
         cache: localDiscoveryCache,
@@ -358,6 +368,7 @@ export const CodexDriver: ProviderDriver<
         Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
       );
 
+    const skillNamesByCwd = new Map<string, ReadonlySet<string>>();
     const orchestrationAdapter = yield* createCodexAdapterV2(
       {
         instanceId,
@@ -375,6 +386,7 @@ export const CodexDriver: ProviderDriver<
         resolveRuntime,
         homeLayout,
         compatibility: installation.compatibility,
+        skillNamesByCwd,
       },
     ).pipe(
       Effect.mapError(
@@ -436,6 +448,8 @@ export const CodexDriver: ProviderDriver<
         ),
       checkProvider,
       checkUsageLimits,
+      refreshOnInterval: shouldRefreshCodexProviderOnInterval,
+      recoverUsageOnInterval: true,
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
@@ -487,6 +501,14 @@ export const CodexDriver: ProviderDriver<
                 }),
               ),
               Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
+              Effect.tap((skills) =>
+                Effect.sync(() =>
+                  skillNamesByCwd.set(
+                    cwd,
+                    new Set(skills.flatMap((skill) => (skill.enabled ? [skill.name] : []))),
+                  ),
+                ),
+              ),
             ),
           ]).pipe(
             Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),

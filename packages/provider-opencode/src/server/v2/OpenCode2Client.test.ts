@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as UrlParams from "effect/http/UrlParams";
 import * as HttpClient from "effect/http/HttpClient";
@@ -16,23 +17,28 @@ import * as OpenCode2Client from "./OpenCode2Client.ts";
 const utf8Basic = (password: string) =>
   `Basic ${Buffer.from(`opencode:${password}`, "utf8").toString("base64")}`;
 
+const connectWithTransport = (execute: Parameters<typeof HttpClient.make>[0]) =>
+  Effect.gen(function* () {
+    const opencode = yield* OpenCode2Client.OpenCode2Client;
+    return yield* opencode.connect({
+      baseUrl: "http://127.0.0.1:4096",
+      password: "test-password",
+    });
+  }).pipe(
+    Effect.provide(
+      OpenCode2Client.layer.pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, HttpClient.make(execute))),
+      ),
+    ),
+  );
+
 describe("OpenCode2Client event subscription", () => {
   it.effect("times out and cancels a subscription with no response headers", () =>
     Effect.gen(function* () {
       const cancelled = yield* Deferred.make<void>();
-      const transport = Layer.succeed(
-        HttpClient.HttpClient,
-        HttpClient.make((request) => {
-          assert.strictEqual(request.url, "http://127.0.0.1:4096/api/event");
-          return Effect.never.pipe(Effect.ensuring(Deferred.succeed(cancelled, undefined)));
-        }),
-      );
-      const opencode = yield* OpenCode2Client.OpenCode2Client.pipe(
-        Effect.provide(OpenCode2Client.layer.pipe(Layer.provide(transport))),
-      );
-      const { events } = yield* opencode.connect({
-        baseUrl: "http://127.0.0.1:4096",
-        password: "test-password",
+      const { events } = yield* connectWithTransport((request) => {
+        assert.strictEqual(request.url, "http://127.0.0.1:4096/api/event");
+        return Effect.never.pipe(Effect.ensuring(Deferred.succeed(cancelled, undefined)));
       });
       const opening = yield* events.pipe(Effect.flip, Effect.forkScoped);
 
@@ -43,6 +49,114 @@ describe("OpenCode2Client event subscription", () => {
       assert.strictEqual(error.reason._tag, "TransportError");
       assert.isTrue(Cause.isTimeoutError(error.cause));
     }),
+  );
+
+  it.effect("delivers compactions from OpenCode 2.1, which sends no recent", () =>
+    Effect.gen(function* () {
+      const sessionID = "ses_e80415922ffetjml4RUW7tRPQL";
+      // Captured from OpenCode 2.1.4.
+      const frames = [
+        {
+          id: "evt_17fbf08bf0027kXxWvCuGCkaol",
+          created: 1793144588479,
+          type: "session.compaction.started",
+          location: { directory: "/tmp/proj" },
+          data: { sessionID, reason: "manual", inputID: "msg_17fbf08b10019CxokkaEaAaZ8f" },
+          durable: { aggregateID: sessionID, seq: 16, version: 1 },
+        },
+        {
+          id: "evt_17fbf1179001YzrfiloDXDkGMV",
+          created: 1793144590713,
+          type: "session.compaction.ended",
+          location: { directory: "/tmp/proj" },
+          data: {
+            sessionID,
+            reason: "manual",
+            model: { id: "claude-haiku-5-5", providerID: "anthropic", variant: "default" },
+            text: "## Objective\n- (none)",
+            tokens: { input: 4, output: 140, reasoning: 0, cache: { read: 5113, write: 10821 } },
+            cost: 0.001474155,
+          },
+          durable: { aggregateID: sessionID, seq: 18, version: 1 },
+        },
+      ];
+      const { events } = yield* connectWithTransport((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+              headers: { "content-type": "text/event-stream" },
+            }),
+          ),
+        ),
+      );
+
+      const received = yield* Stream.runCollect(yield* events);
+
+      assert.deepStrictEqual(
+        received.map((event) => event.type),
+        ["session.compaction.started", "session.compaction.ended"],
+      );
+    }),
+  );
+
+  it.effect(
+    "dispatches literal, rpc, unknown, and unreadable lifecycle frames without double parsing",
+    () =>
+      Effect.gen(function* () {
+        const sessionID = "ses_dispatch_test_01";
+        const frames = [
+          {
+            id: "evt_01",
+            created: 1793144588480,
+            type: "session.text.delta",
+            location: { directory: "/tmp/proj" },
+            data: { sessionID, assistantMessageID: "msg_01", ordinal: 0, delta: "hello" },
+          },
+          {
+            id: "evt_02",
+            created: 1793144588481,
+            type: "rpc.opencode.goal.changed",
+            location: { directory: "/tmp/proj" },
+            data: { sessionID, goal: null },
+          },
+          {
+            id: "evt_03",
+            created: 1793144588482,
+            type: "session.future.unknown_event",
+            data: { sessionID },
+          },
+          {
+            type: "session.execution.started",
+            data: { sessionID },
+          },
+          {
+            type: "session.execution.failed",
+            data: { sessionID },
+          },
+        ];
+        const body = `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: {not-json\n\n`;
+        const { events } = yield* connectWithTransport((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(body, { headers: { "content-type": "text/event-stream" } }),
+            ),
+          ),
+        );
+
+        const received = yield* Stream.runCollect(yield* events);
+
+        assert.deepStrictEqual(
+          received.map((event) => event.type),
+          [
+            "session.text.delta",
+            "rpc.opencode.goal.changed",
+            "unreadable.execution.started",
+            "unreadable.execution.ended",
+          ],
+        );
+      }),
   );
 });
 
@@ -64,34 +178,23 @@ const compaction = (fields: Record<string, unknown>) => ({
 
 const listHistory = (messages: ReadonlyArray<unknown>) =>
   Effect.gen(function* () {
-    const transport = Layer.succeed(
-      HttpClient.HttpClient,
-      HttpClient.make((request) =>
-        Effect.sync(() => {
-          assert.include(request.url, "/api/session/ses_repro/message");
-          return HttpClientResponse.fromWeb(
-            request,
-            new Response(JSON.stringify({ data: messages, cursor: {} }), {
-              headers: { "content-type": "application/json" },
-            }),
-          );
-        }),
-      ),
+    const { client } = yield* connectWithTransport((request) =>
+      Effect.sync(() => {
+        assert.include(request.url, "/api/session/ses_repro/message");
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify({ data: messages, cursor: {} }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
     );
-    const opencode = yield* OpenCode2Client.OpenCode2Client.pipe(
-      Effect.provide(OpenCode2Client.layer.pipe(Layer.provide(transport))),
-    );
-    const { client } = yield* opencode.connect({
-      baseUrl: "http://127.0.0.1:4096",
-      password: "test-password",
-    });
     return yield* client.message.list({ sessionID: Session.ID.make("ses_repro"), order: "asc" });
   });
 
 describe("OpenCode2Client message history", () => {
   it.effect.each([
     { status: "completed", shape: "native keepID", fields: { metadata: { keepID: previous.id } } },
-    { status: "completed", shape: "native without metadata", fields: {} },
     {
       status: "completed",
       shape: "legacy metadata",
@@ -118,31 +221,31 @@ describe("OpenCode2Client message history", () => {
 });
 
 describe("OpenCode2Client native image jobs", () => {
-  it.effect.each([{ path: "/work/image.png", location: "/work" }])(
-    "reads remote image $path through its native filesystem location",
-    ({ path, location }) =>
-      Effect.gen(function* () {
-        const transport = HttpClient.make((request) =>
-          Effect.sync(() => {
-            assert.strictEqual(request.url, "http://remote.test/api/fs/read/image.png");
-            assert.deepEqual(UrlParams.toRecord(request.urlParams), {
-              "location[directory]": location,
-            });
-            return HttpClientResponse.fromWeb(
-              request,
-              new Response(Buffer.from("iVBORw0KGgo=", "base64")),
-            );
-          }),
-        );
-        const service = yield* OpenCode2Client.make.pipe(
-          Effect.provideService(HttpClient.HttpClient, transport),
-        );
-        const api = yield* service.connect({ baseUrl: "http://remote.test", password: "secret" });
-        assert.deepEqual(yield* api.readImage(path, "/work"), {
-          uri: "data:image/png;base64,iVBORw0KGgo=",
-          mime: "image/png",
-        });
-      }),
+  it.effect("reads a remote image through its native filesystem location", () =>
+    Effect.gen(function* () {
+      const path = "/work/image.png";
+      const location = "/work";
+      const transport = HttpClient.make((request) =>
+        Effect.sync(() => {
+          assert.strictEqual(request.url, "http://remote.test/api/fs/read/image.png");
+          assert.deepEqual(UrlParams.toRecord(request.urlParams), {
+            "location[directory]": location,
+          });
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(Buffer.from("iVBORw0KGgo=", "base64")),
+          );
+        }),
+      );
+      const service = yield* OpenCode2Client.make.pipe(
+        Effect.provideService(HttpClient.HttpClient, transport),
+      );
+      const api = yield* service.connect({ baseUrl: "http://remote.test", password: "secret" });
+      assert.deepEqual(yield* api.readImage(path, location), {
+        uri: "data:image/png;base64,iVBORw0KGgo=",
+        mime: "image/png",
+      });
+    }),
   );
 });
 

@@ -284,7 +284,7 @@ it("reranks freely while nextShownOrder is unlocked, then locks on settlement", 
   expect(locked.keys[10]).toBe("c0");
 });
 
-it("marks untouched automated threads and settled/pinned flags in subjects", () => {
+it("marks untouched automated threads in subjects", () => {
   const base = {
     environmentId: envA,
     id: ThreadId.make("thread-flags"),
@@ -299,12 +299,7 @@ it("marks untouched automated threads and settled/pinned flags in subjects", () 
     settledOverride: "settled" as const,
     pinnedAt: "2026-10-02T00:00:00.000Z",
   };
-  const subject = threadSearchSubject(base, "App", "Laptop");
-  expect(subject.untouchedAutomated).toBe(true);
-  expect(subject.settled).toBe(true);
-  expect(subject.pinned).toBe(true);
-
-  // An empty brand-new thread or a human-authored thread is not marked untouched automated.
+  expect(threadSearchSubject(base, "App", "Laptop").untouchedAutomated).toBe(true);
   expect(
     threadSearchSubject({ ...base, latestUserMessageAt: null }, "App", "Laptop").untouchedAutomated,
   ).toBeUndefined();

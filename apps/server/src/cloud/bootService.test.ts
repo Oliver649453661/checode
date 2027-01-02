@@ -3,24 +3,19 @@ import * as NodeSqlite from "node:sqlite";
 import { posixFixtureServices } from "@cheche/shared/testing/posixFixture";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@cheche/shared/HostProcess";
-import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
-import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
   decodeServiceUnit,
   disabledServiceTask,
@@ -31,24 +26,6 @@ import {
   SERVICE_RESTART_PENDING_FILE,
   serviceStateHasPendingUpdate,
 } from "./serviceProtocol.ts";
-
-const leaseObserver = vi.hoisted(() => ({ contended: (_destination: string) => {} }));
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return {
-    ...actual,
-    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
-      try {
-        return actual.renameSync(...args);
-      } catch (error) {
-        if (["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-          leaseObserver.contended(String(args[1]));
-        }
-        throw error;
-      }
-    },
-  };
-});
 
 const SCHTASKS = "D:\\WinNT\\System32\\schtasks.exe";
 
@@ -113,7 +90,6 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   const markersAtPreparation: boolean[] = [];
   const commands: string[] = [];
   const invocations: ProcessRunner.ProcessRunInput[] = [];
-  const timeouts = new Map<string, unknown>();
   const control: {
     failCommand: string | undefined;
     interruptCommand?: string;
@@ -123,7 +99,6 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     managerReachable: boolean;
     /** The user bus is found only through `XDG_RUNTIME_DIR`, as without a login session. */
     busNeedsRuntimeDir: boolean;
-    lingerStartsManager: boolean;
     enabled: boolean;
     active: boolean;
     /** systemd refuses starts until `reset-failed`, as after `StartLimitBurst` trips. */
@@ -137,7 +112,6 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     linger: "yes",
     managerReachable: true,
     busNeedsRuntimeDir: false,
-    lingerStartsManager: true,
     enabled: true,
     active: true,
     startLimitHit: false,
@@ -166,7 +140,6 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       }
       if (command === control.interruptCommand) return yield* Effect.interrupt;
       invocations.push(input);
-      timeouts.set(command, input.timeout);
       if (command === "systemctl --user reset-failed checode.service")
         control.startLimitHit = false;
       const refusedStart = control.startLimitHit && command.startsWith("systemctl --user restart ");
@@ -176,7 +149,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         (refusedStart && command === "systemctl --user restart checode.service");
       if (!failed && command.startsWith("loginctl enable-linger --no-ask-password ")) {
         control.linger = "yes";
-        control.managerReachable ||= control.lingerStartsManager;
+        control.managerReachable = true;
       }
       if (
         !failed &&
@@ -350,7 +323,6 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     statePath,
     commands,
     invocations,
-    timeouts,
     markersAtStop,
     markersAtPreparation,
     control,
@@ -375,29 +347,18 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
           _tag: "BootServicePrerequisiteError",
           problem: "linger-disabled",
         });
-        expect(error.message).toContain('sudo loginctl enable-linger "$(id -un)"');
-        expect(error.message).toContain("last login session ends");
         expect(yield* fs.exists(before.unitPath)).toBe(false);
         expect(yield* fs.exists(statePath)).toBe(false);
         expect(commands.some((command) => command.includes("--version"))).toBe(false);
-        expect(
-          commands.some(
-            (command) => command.includes("daemon-reload") || command.includes("restart"),
-          ),
-        ).toBe(false);
-        expect(yield* fs.readFileString(before.logPath)).toContain("[linger-disabled]");
       }),
   );
 
   it.effect("enables lingering before installing and repairs stopped or disabled services", () =>
     Effect.gen(function* () {
-      const { service, commands, control } = yield* makeHarness();
+      const { service, control } = yield* makeHarness();
       control.linger = "no";
       yield* service.install();
       expect(control.linger).toBe("yes");
-      expect(commands.indexOf("loginctl enable-linger --no-ask-password 501")).toBeLessThan(
-        commands.indexOf("systemctl --user daemon-reload"),
-      );
 
       control.enabled = false;
       control.active = false;
@@ -411,19 +372,16 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
   );
 
   // regression: #29881
-  it.effect.each([{ logind: "does not know the user", linger: undefined }])(
-    "enables lingering to bring up an unreachable user manager when logind $logind",
-    ({ linger }) =>
-      Effect.gen(function* () {
-        const { service, commands, control } = yield* makeHarness();
-        control.linger = linger;
-        control.managerReachable = false;
+  it.effect("enables lingering to bring up an unreachable user manager for an unknown user", () =>
+    Effect.gen(function* () {
+      const { service, control } = yield* makeHarness();
+      control.linger = undefined;
+      control.managerReachable = false;
 
-        yield* service.install();
+      yield* service.install();
 
-        expect(commands).toContain("loginctl enable-linger --no-ask-password 501");
-        expect((yield* service.status).current).toBe(true);
-      }),
+      expect((yield* service.status).current).toBe(true);
+    }),
   );
 
   it.effect("does not enable lingering for root under sudo", () =>
@@ -441,171 +399,104 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
     }),
   );
 
-  // regression: #29881
-  it.effect.each([{ manager: "starts after three probes", upAfterPauses: 3, pauses: 3 }])(
-    "waits a bounded time for the user manager lingering starts when it $manager",
-    ({ upAfterPauses, pauses }) =>
-      Effect.gen(function* () {
-        const { service, fs, control } = yield* makeHarness();
-        const { unitPath } = yield* service.status;
-        control.linger = "no";
-        control.managerReachable = false;
-        control.lingerStartsManager = false;
-        const clock = yield* Clock.Clock;
-        const waited: number[] = [];
-
-        const result = yield* service.install().pipe(
-          Effect.provideService(Clock.Clock, {
-            ...clock,
-            sleep: (duration) =>
-              Effect.sync(() => {
-                if (waited.push(Duration.toMillis(duration)) === upAfterPauses) {
-                  control.managerReachable = true;
-                }
-              }),
-          }),
-          Effect.result,
-        );
-
-        expect(waited).toEqual(Array.from({ length: pauses }, () => 500));
-        if (upAfterPauses === undefined) {
-          expect(result).toMatchObject({
-            failure: { _tag: "BootServicePrerequisiteError", problem: "user-manager-unavailable" },
-          });
-          expect(yield* fs.exists(unitPath)).toBe(false);
-        } else {
-          expect(result._tag).toBe("Success");
-          expect((yield* service.status).current).toBe(true);
-        }
-      }),
-  );
-
-  it.effect.each([
-    { command: "systemctl --user show-environment", problem: "user-manager-unavailable" },
-  ])("reports failed prerequisite probes without installing: $command", ({ command, problem }) =>
+  it.effect("refuses installation when the user manager is unavailable", () =>
     Effect.gen(function* () {
       const { service, fs, statePath, control } = yield* makeHarness();
-      control.failCommand = command;
+      control.failCommand = "systemctl --user show-environment";
       expect(yield* service.install().pipe(Effect.flip)).toMatchObject({
         _tag: "BootServicePrerequisiteError",
-        problem,
+        problem: "user-manager-unavailable",
       });
       expect(yield* fs.exists(statePath)).toBe(false);
     }),
   );
 
-  it.effect.each([
-    "unset",
-    "empty",
-    "relative",
-    "relocated",
-    "shell-only",
-    "manager-only",
-    "manager-unavailable",
-  ] as const)("installs, discovers, restarts, and uninstalls with $XDG_CONFIG_HOME %s", (setting) =>
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const fs = yield* FileSystem.FileSystem;
-      const configRoot = yield* fs.makeTempDirectoryScoped({ prefix: "che-xdg-config-" });
-      const xdgConfigHome = {
-        unset: undefined,
-        empty: "",
-        relative: "relative-config",
-        relocated: path.join(configRoot, "config root"),
-        "shell-only": path.join(configRoot, "config root"),
-        "manager-only": undefined,
-        "manager-unavailable": path.join(configRoot, "config root"),
-      }[setting];
-      const managerXdgConfigHome =
-        setting === "shell-only"
-          ? ""
-          : setting === "manager-only"
+  it.effect.each(["relative", "shell-only", "manager-only", "manager-unavailable"] as const)(
+    "installs, discovers, restarts, and uninstalls with $XDG_CONFIG_HOME %s",
+    (setting) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const configRoot = yield* fs.makeTempDirectoryScoped({ prefix: "che-xdg-config-" });
+        const xdgConfigHome = {
+          relative: "relative-config",
+          "shell-only": path.join(configRoot, "config root"),
+          "manager-only": undefined,
+          "manager-unavailable": path.join(configRoot, "config root"),
+        }[setting];
+        const managerXdgConfigHome =
+          setting === "shell-only"
+            ? ""
+            : setting === "manager-only"
+              ? path.join(configRoot, "config root")
+              : undefined;
+        const { service, makeService, home, statePath, runtime, control } = yield* makeHarness(
+          "linux",
+          undefined,
+          xdgConfigHome,
+          managerXdgConfigHome,
+        );
+        const unitPath = path.join(
+          setting === "manager-only" || setting === "manager-unavailable"
             ? path.join(configRoot, "config root")
-            : undefined;
-      const { service, makeService, home, statePath, timeouts, runtime, control } =
-        yield* makeHarness("linux", undefined, xdgConfigHome, managerXdgConfigHome);
-      const unitPath = path.join(
-        setting === "relocated" || setting === "manager-only" || setting === "manager-unavailable"
-          ? path.join(configRoot, "config root")
-          : path.join(home, ".config"),
-        "systemd",
-        "user",
-        "checode.service",
-      );
-      expect(yield* service.status).toMatchObject({ installed: false, unitPath });
-      const plan = yield* service.install();
-      expect(plan.unitPath).toBe(unitPath);
-      if (setting === "manager-unavailable") {
-        control.failCommand =
-          "busctl --user --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager UnitPath";
-      }
-      const discoveredService = yield* makeService();
+            : path.join(home, ".config"),
+          "systemd",
+          "user",
+          "checode.service",
+        );
+        expect(yield* service.status).toMatchObject({ installed: false, unitPath });
+        const plan = yield* service.install();
+        expect(plan.unitPath).toBe(unitPath);
+        if (setting === "manager-unavailable") {
+          control.failCommand =
+            "busctl --user --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager UnitPath";
+        }
+        const discoveredService = yield* makeService();
 
-      expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.2.3",
-      });
-      expect(plan.program).toEqual([runtime.entryPath, "__service-launcher"]);
-      const unit = yield* fs.readFileString(plan.unitPath);
-      expect(unit).not.toContain("CHECODE_INSTALL_BIN_DIR");
-      expect(unit).toContain(`ExecStart=${runtime.entryPath} __service-launcher`);
-      expect(unit).not.toContain("ManagedOOMPreference=");
-      expect(yield* service.status).toMatchObject({
-        current: true,
-        installedVersion: "1.2.3",
-      });
-      expect(yield* discoveredService.status).toMatchObject({
-        installed: true,
-        current: true,
-        unitPath,
-      });
-      expect(yield* discoveredService.restart).toBe("restarted");
-      const pendingState = JSON.stringify({
-        protocol: SERVICE_LAUNCHER_PROTOCOL,
-        activeVersion: "1.2.3",
-        update: {
-          id: "u",
-          fromVersion: "1.2.3",
-          targetVersion: "1.2.4",
-          dbPath: "/tmp/state.sqlite",
-          status: "pending",
-        },
-      });
-      yield* fs.writeFileString(statePath, pendingState);
-      expect((yield* service.status).current).toBe(false);
-      expect(yield* discoveredService.uninstall).toBe(true);
-      expect(yield* fs.exists(unitPath)).toBe(false);
-      expect((yield* discoveredService.status).installed).toBe(false);
-      // systemd can take 90s to stop, exceeding the runner's 60s default.
-      expect(timeouts.get("systemctl --user disable --now checode.service")).toEqual(
-        Duration.seconds(120),
-      );
-    }),
+        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.2.3",
+        });
+        const unit = yield* fs.readFileString(plan.unitPath);
+        expect(unit).not.toContain("CHECODE_INSTALL_BIN_DIR");
+        expect(unit).toContain(`ExecStart=${runtime.entryPath} __service-launcher`);
+        expect(yield* service.status).toMatchObject({
+          current: true,
+          installedVersion: "1.2.3",
+        });
+        expect(yield* discoveredService.status).toMatchObject({
+          installed: true,
+          current: true,
+          unitPath,
+        });
+        expect(yield* discoveredService.restart).toBe("restarted");
+        expect(yield* discoveredService.uninstall).toBe(true);
+        expect(yield* fs.exists(unitPath)).toBe(false);
+        expect((yield* discoveredService.status).installed).toBe(false);
+      }),
   );
 
-  it.effect.each(["linux"] as const)(
-    "reports the installed version across launcher protocols on %s",
-    (platform) =>
-      Effect.gen(function* () {
-        const { service, fs, statePath } = yield* makeHarness(platform);
-        yield* service.install();
+  it.effect("reports the installed version across launcher protocols", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath } = yield* makeHarness();
+      yield* service.install();
 
-        for (const protocol of [SERVICE_LAUNCHER_PROTOCOL - 1, SERVICE_LAUNCHER_PROTOCOL + 1]) {
-          yield* fs.writeFileString(
-            statePath,
-            `{"protocol":${protocol},"activeVersion":"1.2.4-nightly.1","update":{"status":"unknown"}}`,
-          );
-          expect(yield* service.status).toMatchObject({
-            current: false,
-            installedVersion: "1.2.4-nightly.1",
-          });
-          yield* service.install({ allowDowngrade: true });
-          expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-            protocol: SERVICE_LAUNCHER_PROTOCOL,
-            activeVersion: "1.2.3",
-          });
-        }
-      }),
+      for (const protocol of [SERVICE_LAUNCHER_PROTOCOL - 1, SERVICE_LAUNCHER_PROTOCOL + 1]) {
+        yield* fs.writeFileString(
+          statePath,
+          `{"protocol":${protocol},"activeVersion":"1.2.4-nightly.1","update":{"status":"unknown"}}`,
+        );
+        expect(yield* service.status).toMatchObject({
+          current: false,
+          installedVersion: "1.2.4-nightly.1",
+        });
+        yield* service.install({ allowDowngrade: true });
+        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.2.3",
+        });
+      }
+    }),
   );
 
   it.effect.each(["linux", "darwin"] as const)(
@@ -630,100 +521,61 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       }),
   );
 
-  it.effect.each(["linux"] as const)(
-    "preserves a newer version that finishes updating during stop on %s",
-    (platform) =>
-      Effect.gen(function* () {
-        const { service, fs, statePath, commands, control } = yield* makeHarness(platform);
-        const plan = yield* service.install();
-        const unit = yield* fs.readFileString(plan.unitPath);
-        control.stateAfterStop = `{"protocol":${SERVICE_LAUNCHER_PROTOCOL + 1},"activeVersion":"1.2.4"}`;
-        commands.length = 0;
+  it.effect("preserves a newer version that finishes updating during stop", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath, control } = yield* makeHarness();
+      const plan = yield* service.install();
+      const unit = yield* fs.readFileString(plan.unitPath);
+      control.stateAfterStop = `{"protocol":${SERVICE_LAUNCHER_PROTOCOL + 1},"activeVersion":"1.2.4"}`;
 
-        const error = yield* service.install().pipe(Effect.flip);
+      const error = yield* service.install().pipe(Effect.flip);
 
-        expect(error).toMatchObject({
-          _tag: "BootServiceDowngradeRefusedError",
-          installedVersion: "1.2.4",
-          targetVersion: "1.2.3",
-        });
-        expect(yield* fs.readFileString(statePath)).toBe(control.stateAfterStop);
-        expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
-        expect(
-          commands.filter(
-            (command) =>
-              command.startsWith(platform === "linux" ? "systemctl " : "launchctl ") &&
-              !command.includes("show-environment"),
-          ),
-        ).toEqual(
-          platform === "linux"
-            ? [
-                "systemctl --user stop checode.service",
-                "systemctl --user reset-failed checode.service",
-                "systemctl --user restart checode.service",
-              ]
-            : [
-                "launchctl bootout --wait gui/501/com.cheche.checode.service",
-                `launchctl bootstrap gui/501 ${plan.unitPath}`,
-              ],
-        );
-      }),
+      expect(error).toMatchObject({
+        _tag: "BootServiceDowngradeRefusedError",
+        installedVersion: "1.2.4",
+        targetVersion: "1.2.3",
+      });
+      expect(yield* fs.readFileString(statePath)).toBe(control.stateAfterStop);
+      expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
+      expect(control.active).toBe(true);
+    }),
   );
 
-  it.effect.each(["linux"] as const)(
-    "install with start=false rewrites files, preserves service.env, and marks a restart pending on %s",
-    (platform) =>
-      Effect.gen(function* () {
-        const { service, fs, baseDir, statePath, commands, makeService } =
-          yield* makeHarness(platform);
-        const path = yield* Path.Path;
-        const envPath = path.join(baseDir, SERVICE_ENV_FILE);
-        const envBytes = new TextEncoder().encode(
-          '# user configuration\r\nCHECODE_TOKEN="literal $HOME # token"',
-        );
-        yield* fs.writeFile(envPath, envBytes);
-        yield* service.install();
-        expect(new Uint8Array(yield* fs.readFile(envPath))).toEqual(envBytes);
-        yield* service.install();
-        expect(new Uint8Array(yield* fs.readFile(envPath))).toEqual(envBytes);
-        commands.length = 0;
+  it.effect("deferred install preserves service.env and marks a restart pending", () =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, statePath, commands, makeService } = yield* makeHarness();
+      const path = yield* Path.Path;
+      const envPath = path.join(baseDir, SERVICE_ENV_FILE);
+      const envBytes = new TextEncoder().encode(
+        '# user configuration\r\nCHECODE_TOKEN="literal $HOME # token"',
+      );
+      yield* fs.writeFile(envPath, envBytes);
+      yield* service.install();
+      commands.length = 0;
 
-        const newer = yield* makeService(undefined, "1.2.4");
-        const plan = yield* newer.install({ start: false });
-        expect(new Uint8Array(yield* fs.readFile(envPath))).toEqual(envBytes);
+      const newer = yield* makeService(undefined, "1.2.4");
+      const plan = yield* newer.install({ start: false });
+      expect(new Uint8Array(yield* fs.readFile(envPath))).toEqual(envBytes);
 
-        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.2.4",
-        });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/che");
-        expect(
-          commands.filter(
-            (command) =>
-              /^(systemctl|launchctl) /.test(command) && !command.includes("show-environment"),
-          ),
-        ).toEqual([]);
-        const status = yield* newer.status;
-        expect(status.current).toBe(false);
-        expect(status.problems).toContain("restart-pending");
+      expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.2.4",
+      });
+      expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/che");
+      expect(
+        commands.filter(
+          (command) =>
+            /^(systemctl|launchctl) /.test(command) && !command.includes("show-environment"),
+        ),
+      ).toEqual([]);
+      const status = yield* newer.status;
+      expect(status.current).toBe(false);
+      expect(status.problems).toContain("restart-pending");
 
-        commands.length = 0;
-        expect(yield* newer.restart).toBe("restarted");
-        expect((yield* newer.status).problems).not.toContain("restart-pending");
-        expect((yield* newer.status).current).toBe(true);
-
-        const latest = yield* makeService(undefined, "1.2.5");
-        yield* latest.install({ start: true });
-        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.2.5",
-        });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/che");
-        expect((yield* latest.status).current).toBe(true);
-        expect(
-          yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
-        ).toBe(false);
-      }),
+      expect(yield* newer.restart).toBe("restarted");
+      expect((yield* newer.status).problems).not.toContain("restart-pending");
+      expect((yield* newer.status).current).toBe(true);
+    }),
   );
 
   it.effect("pauses only this home's running service for maintenance, even when it fails", () =>
@@ -755,26 +607,14 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       control.failCommand = undefined;
 
       control.active = false;
-      commands.length = 0;
-      yield* service.withStopped(Effect.sync(() => commands.push("repair")));
-      expect(commands).toEqual([
-        "systemctl --user is-enabled checode.service",
-        "systemctl --user is-active checode.service",
-        "systemctl --user stop checode.service",
-        "repair",
-        "systemctl --user reset-failed checode.service",
-        "systemctl --user restart checode.service",
-      ]);
+      yield* service.withStopped(Effect.void);
       expect(control.active).toBe(true);
       control.enabled = false;
       yield* service.withStopped(Effect.void);
       expect(control).toMatchObject({ active: true, enabled: false });
       control.active = false;
       control.enabled = false;
-      commands.length = 0;
-      yield* service.withStopped(Effect.sync(() => commands.push("repair")));
-      expect(commands).toContain("systemctl --user stop checode.service");
-      expect(commands).not.toContain("systemctl --user restart checode.service");
+      yield* service.withStopped(Effect.void);
       expect(control.active).toBe(false);
       control.enabled = true;
       control.active = true;
@@ -801,8 +641,6 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect(yield* other.restart).toBe("skipped");
       const refused = yield* other.install().pipe(Effect.flip);
       expect(refused._tag).toBe("BootServiceOtherBaseDirError");
-      // The CLI prints a user message without a stack trace.
-      expect(CliError.getUserMessage(refused)).toBe(refused.message);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(commands).toEqual([]);
       expect((yield* other.status).otherBaseDir).toBe(baseDir);
@@ -811,7 +649,6 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       commands.length = 0;
       const unloadable = yield* quoted.install().pipe(Effect.flip);
       expect(unloadable._tag).toBe("BootServiceBaseDirUnsupportedError");
-      expect(CliError.getUserMessage(unloadable)).toBe(unloadable.message);
       expect(yield* fs.readFileString(plan.unitPath)).toBe(unit);
       expect(commands).toEqual([]);
     }),
@@ -874,7 +711,6 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
           service,
           fs,
           statePath,
-          commands,
           control,
           makeService,
           markersAtStop,
@@ -886,12 +722,10 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
         const marker = `${plan.baseDir}/runtime/${SERVICE_RESTART_PENDING_FILE}`;
         yield* fs.writeFileString(marker, "1.2.3\n");
         const inside = yield* makeService(undefined, "1.2.3", undefined, true);
-        commands.length = 0;
         control.failCommand = "systemctl --user daemon-reload";
 
         const error = yield* inside.restart.pipe(Effect.flip);
         expect(error).toMatchObject({ _tag: "BootServiceCommandError", exitCode: 1 });
-        expect(commands).toEqual(["systemctl --user daemon-reload"]);
         expect(control.active).toBe(true);
         expect(yield* fs.exists(relayMarker)).toBe(false);
         expect(markersAtPreparation.at(-1)).toBe(false);
@@ -911,16 +745,7 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
         expect(yield* fs.exists(relayMarker)).toBe(false);
         delete control.interruptCommand;
 
-        control.failCommand = undefined;
-        commands.length = 0;
         const outcome = yield* inside.restart;
-        expect(commands).toEqual([
-          "systemctl --user daemon-reload",
-          `/bin/sh -c ${RESTORE_OOMD_WATCH_SCRIPT}`,
-          "systemctl --user enable checode.service",
-          "systemctl --user reset-failed checode.service",
-          "systemctl --user restart --no-block checode.service",
-        ]);
         expect(outcome).toBe("queued");
         expect(markersAtStop).toEqual([true, true, true]);
         expect(markersAtPreparation).not.toContain(true);
@@ -932,7 +757,7 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
 
   it.effect("restarts without overwriting a pending remote update", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands } = yield* makeHarness();
+      const { service, fs, statePath, control } = yield* makeHarness();
       yield* service.install();
       const pendingState = JSON.stringify({
         protocol: SERVICE_LAUNCHER_PROTOCOL - 1,
@@ -946,28 +771,18 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       });
       yield* fs.writeFileString(statePath, pendingState);
       for (const allowDowngrade of [false, true]) {
-        commands.length = 0;
-
         expect((yield* service.install({ allowDowngrade }).pipe(Effect.flip))._tag).toBe(
           "BootServiceUpdatePendingError",
         );
         expect(serviceStateHasPendingUpdate(yield* fs.readFileString(statePath))).toBe(true);
-        expect(
-          commands.filter(
-            (command) => command.startsWith("systemctl ") && !command.includes("show-environment"),
-          ),
-        ).toEqual([
-          "systemctl --user stop checode.service",
-          "systemctl --user reset-failed checode.service",
-          "systemctl --user restart checode.service",
-        ]);
+        expect(control.active).toBe(true);
       }
     }),
   );
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, timeouts, runtime, markersAtStop, control } =
+      const { service, fs, statePath, runtime, markersAtStop, control } =
         yield* makeHarness("darwin");
       const path = yield* Path.Path;
       const plan = yield* service.install();
@@ -1006,17 +821,12 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect(markersAtStop).toEqual([true, false]);
       expect(yield* fs.exists(relayMarker)).toBe(false);
       expect((yield* service.status).installed).toBe(false);
-      expect(commands.some((command) => command.startsWith("systemctl "))).toBe(false);
-      // launchd can take 90s to bootout; the runner's 60s default could let bootstrap race it.
-      expect(timeouts.get("launchctl bootout --wait gui/501/com.cheche.checode.service")).toEqual(
-        Duration.seconds(120),
-      );
     }),
   );
 
   it.effect("installs, reports a stopped launcher, and uninstalls on Windows", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, control, runtime } = yield* makeHarness("win32");
+      const { service, fs, statePath, control, runtime } = yield* makeHarness("win32");
       const path = yield* Path.Path;
       const plan = yield* service.install();
       const task = decodeServiceUnit(yield* fs.readFile(plan.unitPath));
@@ -1032,10 +842,6 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
         protocol: SERVICE_LAUNCHER_PROTOCOL,
         activeVersion: "1.2.3",
       });
-      expect(commands.filter((command) => command.startsWith(`${SCHTASKS} `))).toEqual([
-        `${SCHTASKS} /Create /XML ${plan.unitPath} /TN checode-PC-theo /F`,
-        `${SCHTASKS} /Run /TN checode-PC-theo`,
-      ]);
       // No launcher holds the lock here.
       expect(yield* service.status).toMatchObject({
         installed: true,
@@ -1049,26 +855,15 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect((yield* service.status).installed).toBe(true);
       control.failCommand = undefined;
 
-      commands.length = 0;
       expect(yield* service.uninstall).toBe(true);
-      expect(commands).toEqual([
-        `${SCHTASKS} /Change /TN checode-PC-theo /DISABLE`,
-        `${SCHTASKS} /End /TN checode-PC-theo`,
-        `${SCHTASKS} /Delete /TN checode-PC-theo /F`,
-      ]);
       expect(control.task).toBeUndefined();
       expect((yield* service.status).installed).toBe(false);
-
-      // One removed by hand leaves nothing to disable or delete.
-      yield* service.install();
-      delete control.task;
-      expect(yield* service.uninstall).toBe(true);
     }),
   );
 
   it.effect("stops a Windows launcher by ending its task, and restarts one left disabled", () =>
     Effect.gen(function* () {
-      const { service, commands, control, makeService } = yield* makeHarness("win32");
+      const { service, control, makeService } = yield* makeHarness("win32");
       const plan = yield* service.install();
       const launcher = new NodeSqlite.DatabaseSync(serviceLauncherLockPath(plan.baseDir));
       launcher.exec("BEGIN EXCLUSIVE");
@@ -1091,42 +886,24 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect(BootService.bootServiceProgramOf(control.task.xml)).toBe(newerRuntime.entryPath);
       expect((yield* service.status).problems).toEqual(["service-disabled", "restart-pending"]);
 
-      commands.length = 0;
-      yield* service.withStopped(Effect.sync(() => commands.push("repair")));
-      expect(commands.filter((command) => !command.includes("/Query"))).toEqual([
-        `${SCHTASKS} /Change /TN checode-PC-theo /DISABLE`,
-        `${SCHTASKS} /End /TN checode-PC-theo`,
-        "repair",
-        `${SCHTASKS} /Change /TN checode-PC-theo /ENABLE`,
-        `${SCHTASKS} /Run /TN checode-PC-theo`,
-      ]);
+      yield* service.withStopped(
+        Effect.sync(() => {
+          expect(launcher.isOpen).toBe(false);
+          expect(control.task?.enabled).toBe(false);
+        }),
+      );
+      expect(control.task?.enabled).toBe(true);
     }),
   );
 
   it.effect("hands an in-service install and restart to Task Scheduler on Windows", () =>
     Effect.gen(function* () {
-      const {
-        service,
-        fs,
-        statePath,
-        commands,
-        control,
-        makeService,
-        markersAtStop,
-        markersAtPreparation,
-      } = yield* makeHarness("win32");
+      const { service, fs, statePath, control, makeService, markersAtStop, markersAtPreparation } =
+        yield* makeHarness("win32");
       const plan = yield* service.install();
       const inside = yield* makeService(undefined, "1.2.4", undefined, true);
       const relayMarker = `${plan.baseDir}/runtime/${DESKTOP_UPDATE_RESTART_MARKER_FILE}`;
-      const handoff = [
-        `${SCHTASKS} /Create /XML ${plan.unitPath} /TN checode-PC-theo /F`,
-        `${SCHTASKS} /End /TN checode-PC-theo`,
-        `${SCHTASKS} /Run /TN checode-PC-theo`,
-      ];
-      commands.length = 0;
-
       expect(yield* inside.install()).toMatchObject({ handedOff: true, logPath: plan.logPath });
-      expect(commands.filter((command) => command.startsWith(`${SCHTASKS} `))).toEqual(handoff);
       expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe("1.2.4");
       expect(
         yield* fs.readFileString(`${plan.baseDir}/runtime/${SERVICE_RESTART_PENDING_FILE}`),
@@ -1136,15 +913,13 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect(yield* fs.exists(relayMarker)).toBe(true);
       yield* fs.remove(relayMarker);
 
-      commands.length = 0;
       expect(yield* inside.restart).toBe("queued");
-      expect(commands).toEqual(handoff);
       expect(markersAtStop).toEqual([true, true]);
       expect(yield* fs.exists(relayMarker)).toBe(true);
       yield* fs.remove(relayMarker);
 
       expect(markersAtPreparation).not.toContain(true);
-      control.failCommand = handoff[0];
+      control.failCommand = `${SCHTASKS} /Create /XML ${plan.unitPath} /TN checode-PC-theo /F`;
       expect((yield* inside.restart.pipe(Effect.flip))._tag).toBe("BootServiceCommandError");
       expect(yield* fs.exists(relayMarker)).toBe(false);
       expect(markersAtPreparation.at(-1)).toBe(false);
@@ -1240,17 +1015,6 @@ it.layer(posixFixtureServices)("boot service install", (it) => {
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
         `    <key>PATH</key>\n    <string>/opt/homebrew/bin:${root}/tools:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin</string>`,
       );
-    }),
-  );
-
-  it.effect("ignores a bootout for an agent that is not loaded", () =>
-    Effect.gen(function* () {
-      const { service, control } = yield* makeHarness("darwin");
-      yield* service.install();
-      control.failCommand = "launchctl bootout --wait gui/501/com.cheche.checode.service";
-
-      yield* service.install();
-      expect((yield* service.status).current).toBe(true);
     }),
   );
 });

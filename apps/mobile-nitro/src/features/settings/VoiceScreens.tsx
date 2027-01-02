@@ -1,3 +1,4 @@
+import { useAppForeground, useIsFocused } from "../../lib/screenState.ts";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { connectionCatalogDisplayUrl } from "@cheche/client-runtime/connection";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
@@ -56,6 +57,7 @@ import {
   selectVoiceModel,
   setCloudVoiceKey,
   voiceConnectionAtom,
+  unloadVoiceModel,
   voiceGrantAtom,
   voiceModelsAtom,
   voiceStatusAtom,
@@ -375,6 +377,73 @@ function EnvironmentMethodSection(props: {
   );
 }
 
+function ModelMemorySection(props: { readonly environmentId: EnvironmentId }) {
+  const m = useMessages();
+  const focused = useIsFocused();
+  const foreground = useAppForeground();
+  const connection = useAtomValue(voiceConnectionAtom(props.environmentId));
+  const statusAtom = voiceStatusAtom(props.environmentId);
+  const statusResult = useAtomValue(statusAtom);
+  const status = AsyncResult.getOrElse(statusResult, () => null);
+  const refreshStatus = useAtomRefresh(statusAtom);
+  const models =
+    AsyncResult.getOrElse(useAtomValue(voiceModelsAtom(props.environmentId)), () => null)?.models ??
+    [];
+  const canManage = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
+  const [busy, setBusy] = useState(false);
+  const disabled = !canManage || busy || models.some(isDownloading);
+  const loadState = status?.supported ? status.modelLoadState : undefined;
+  const tracked = status?.supported === true && status.modelLoadState !== undefined;
+
+  // The environment changes model memory on its own (idle unload, dictation), so poll while
+  // shown and foregrounded, one request at a time: refreshing cancels a pending one.
+  useEffect(() => {
+    if (!tracked || disabled || !focused || !foreground || statusResult.waiting) return;
+    const timer = setTimeout(refreshStatus, 1_000);
+    return () => clearTimeout(timer);
+  }, [tracked, disabled, focused, foreground, statusResult.waiting, refreshStatus]);
+
+  if (connection === null || !tracked) return null;
+
+  const unload = async () => {
+    if (disabled) return;
+    setBusy(true);
+    const result = await runAtomCommand(appAtomRegistry, unloadVoiceModel, connection);
+    setBusy(false);
+    if (result._tag === "Failure") {
+      const failure = squashAtomCommandFailure(result);
+      alert(
+        m(msg("Could not unload the model")),
+        failure instanceof Error
+          ? (errorDisplayMessage(failure) ?? failure.message)
+          : String(failure),
+      );
+    }
+    refreshStatus();
+  };
+
+  return (
+    <GroupedSection
+      title={m(msg("Model memory"))}
+      footer={
+        loadState === "busy"
+          ? m(msg("The speech engine is busy."))
+          : loadState === "unloaded"
+            ? m(msg("No speech model is loaded."))
+            : m(msg("The model reloads the next time you transcribe."))
+      }
+    >
+      <ActionRow
+        icon="brain"
+        title={m(msg("Unload now"))}
+        busy={busy}
+        disabled={disabled || loadState !== "loaded"}
+        onPress={() => void unload()}
+      />
+    </GroupedSection>
+  );
+}
+
 export function VoiceScreen() {
   const m = useMessages();
   const navigation = useNavigation<StackNavigationProp<SettingsRoutes>>();
@@ -488,6 +557,9 @@ export function VoiceScreen() {
         />
       ) : null}
 
+      {grantEnvironment !== undefined && grantEnvironmentId !== null ? (
+        <ModelMemorySection environmentId={grantEnvironmentId} />
+      ) : null}
       {grant === null && !localSpeechAvailable ? (
         <Note>
           {Platform.OS === "android"
@@ -1100,13 +1172,16 @@ export function VoiceModelsScreen() {
   const [error, setError] = useState<string | null>(null);
   const models = AsyncResult.getOrElse(modelsResult, () => null)?.models ?? [];
   const downloading = busy !== null || models.some(isDownloading);
+  const focused = useIsFocused();
+  const foreground = useAppForeground();
 
-  // The environment reports download progress only when asked, so poll while one runs.
+  // The environment reports download progress only when asked, so poll while focused and foregrounded.
   useEffect(() => {
-    if (!downloading) return;
+    if (!downloading || !focused || !foreground) return;
+    refreshModels();
     const timer = setInterval(refreshModels, 1_000);
     return () => clearInterval(timer);
-  }, [downloading, refreshModels]);
+  }, [downloading, focused, foreground, refreshModels]);
 
   const ready = connection !== null && status?.supported === true && canManage;
   const run = async <A, E>(

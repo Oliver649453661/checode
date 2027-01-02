@@ -1,4 +1,5 @@
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,13 +10,15 @@ import * as Path from "effect/Path";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@cheche/contracts";
 import { VcsUnsupportedOperationError } from "@cheche/contracts";
+import { routineSpan } from "@cheche/shared/observability";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
-// Cached hits still stat disk, so the TTL bounds only undetectable changes.
+// Cached hits still stat disk outside a brief hot window, so the TTL bounds only undetectable changes.
 const DETECTION_CACHE_TTL = Duration.minutes(5);
+const DETECTION_HOT_WINDOW_MS = 3_000;
 
 export interface VcsDriverResolveInput {
   readonly cwd: string;
@@ -58,7 +61,7 @@ function parseDetectionCacheKey(key: string): {
   };
 }
 
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
@@ -130,9 +133,31 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.map((results) => results.every(Boolean))),
     }).pipe(Effect.orElseSucceed(() => null));
 
+  // CheCode unsets inherited GIT_DIR and GIT_WORK_TREE and refuses implicit bare repositories, so without
+  // a .git entry here or above Git finds nothing. Paths that cannot be read count as unknown.
+  const hasNoGitEntry = Effect.fn("VcsDriverRegistry.hasNoGitEntry")(
+    function* (cwd: string) {
+      let folder = yield* fileSystem.realPath(cwd);
+      while (!(yield* fileSystem.exists(path.join(folder, ".git")))) {
+        const parent = path.dirname(folder);
+        if (parent === folder) return true;
+        folder = parent;
+      }
+      return false;
+    },
+    Effect.orElseSucceed(() => false),
+  );
+
+  // A null handle is a cached "not a repository"; a null entry is one that must not be cached.
   const detectionCache = yield* Cache.makeWith<
     string,
-    { readonly handle: VcsDriverHandle; readonly gitEntries: ReadonlyArray<boolean> } | null,
+    | {
+        readonly handle: VcsDriverHandle;
+        readonly gitEntries: ReadonlyArray<boolean>;
+        verifiedAt: number;
+      }
+    | { readonly handle: null; verifiedAt: number }
+    | null,
     VcsError
   >(
     (key) =>
@@ -140,9 +165,10 @@ export const make = Effect.gen(function* () {
         const { cwd, kind } = parseDetectionCacheKey(key);
         const driver = yield* get(kind);
         const handle = yield* detectWithDriver(kind, driver, cwd);
-        if (handle === null) return null;
+        const verifiedAt = yield* Clock.currentTimeMillis;
+        if (handle === null) return (yield* hasNoGitEntry(cwd)) ? { handle, verifiedAt } : null;
         const disk = yield* readDiskState(cwd, handle.repository);
-        return { handle, gitEntries: disk?.gitEntries ?? [] };
+        return { handle, gitEntries: disk?.gitEntries ?? [], verifiedAt };
       }),
     {
       capacity: DETECTION_CACHE_CAPACITY,
@@ -153,25 +179,40 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect")(
-    function* (input) {
-      const requestedKind = yield* projectConfig.resolveKind(input);
-      // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
-      const key = detectionCacheKey(input.cwd, normalizeDetectionKind(requestedKind));
-      const cached = yield* Cache.get(detectionCache, key);
-      if (cached === null) return null;
+  const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect", {
+    attributes: routineSpan,
+  })(function* (input) {
+    const requestedKind = yield* projectConfig.resolveKind(input);
+    // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
+    const key = detectionCacheKey(input.cwd, normalizeDetectionKind(requestedKind));
+    const cached = yield* Cache.get(detectionCache, key);
+    if (cached === null) return null;
+    const now = yield* Clock.currentTimeMillis;
+    if (cached.handle === null) {
+      if (now > 0 && now - cached.verifiedAt < DETECTION_HOT_WINDOW_MS) {
+        return null;
+      }
+      if (yield* hasNoGitEntry(input.cwd)) {
+        cached.verifiedAt = now;
+        return null;
+      }
+    } else {
+      if (now > 0 && now - cached.verifiedAt < DETECTION_HOT_WINDOW_MS) {
+        return cached.handle;
+      }
       const disk = yield* readDiskState(input.cwd, cached.handle.repository);
       if (
         disk?.repositoryOnDisk &&
         disk.gitEntries.length === cached.gitEntries.length &&
         disk.gitEntries.every((exists, index) => exists === cached.gitEntries[index])
       ) {
+        cached.verifiedAt = now;
         return cached.handle;
       }
-      yield* Cache.invalidate(detectionCache, key);
-      return (yield* Cache.get(detectionCache, key))?.handle ?? null;
-    },
-  );
+    }
+    yield* Cache.invalidate(detectionCache, key);
+    return (yield* Cache.get(detectionCache, key))?.handle ?? null;
+  });
 
   // Like an unreadable one, a work tree Git redirects elsewhere reads as none; resolve says why.
   const detectOrNone: VcsDriverRegistry["Service"]["detect"] = (input) =>

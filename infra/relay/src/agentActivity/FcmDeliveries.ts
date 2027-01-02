@@ -41,16 +41,33 @@ export const FcmDeliveryJob = Schema.Struct({
   replay: Schema.optional(Schema.Boolean),
 });
 export type FcmDeliveryJob = typeof FcmDeliveryJob.Type;
-const decodeJob = Schema.decodeUnknownEffect(FcmDeliveryJob);
 const decodePreferences = Schema.decodeUnknownOption(
   Schema.fromJsonString(RelayAgentAwarenessPreferences),
 );
 const decodePreviousActivity = Schema.decodeUnknownOption(
   Schema.fromJsonString(RelayAgentActivityAggregateState),
 );
+const encodeAggregate = Schema.encodeOption(
+  Schema.fromJsonString(RelayAgentActivityAggregateState),
+);
+
+function sameDisplayedAggregate(
+  left: RelayAgentActivityAggregateState | null,
+  right: RelayAgentActivityAggregateState | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  const encodedLeft = encodeAggregate(left);
+  const encodedRight = encodeAggregate(right);
+  return (
+    Option.isSome(encodedLeft) &&
+    Option.isSome(encodedRight) &&
+    encodedLeft.value === encodedRight.value
+  );
+}
 
 export class FcmDeliveryError extends Schema.TaggedError<FcmDeliveryError>()("FcmDeliveryError", {
-  operation: Schema.Literals(["enqueue", "decode-job", "invalidate-token"]),
+  operation: Schema.Literals(["enqueue", "invalidate-token"]),
   cause: Schema.Defect(),
 }) {
   override get message() {
@@ -122,7 +139,7 @@ export class FcmDeliveries extends Context.Service<
       readonly replay?: boolean;
     }) => Effect.Effect<RelayDeliveryResult | null, FcmDeliveryError>;
     readonly process: (
-      body: unknown,
+      job: FcmDeliveryJob,
     ) => Effect.Effect<
       void,
       | FcmDeliveryError
@@ -182,10 +199,7 @@ const make = Effect.gen(function* () {
         apnsId: null,
       };
     }),
-    process: Effect.fn("relay.fcm.process")(function* (body) {
-      const job = yield* decodeJob(body).pipe(
-        Effect.mapError((cause) => new FcmDeliveryError({ operation: "decode-job", cause })),
-      );
+    process: Effect.fn("relay.fcm.process")(function* (job) {
       const now = yield* DateTime.now;
       if (now.epochMilliseconds - job.queuedAt > 5 * 60_000) return;
       const targets = yield* devices.listTargets({ userId: job.userId });
@@ -245,9 +259,16 @@ const make = Effect.gen(function* () {
           previousAggregate &&
           aggregate
         ) {
+          const jobEnvironmentId = job.state.environmentId;
           const environmentIds = [...new Set(aggregate.activities.map((row) => row.environmentId))];
           const allowedEnvironments = new Set<string>();
           for (const environmentId of environmentIds) {
+            if (environmentId === jobEnvironmentId) {
+              if (deliveryUser.notificationsEnabled) {
+                allowedEnvironments.add(environmentId);
+              }
+              continue;
+            }
             const environmentLink = yield* links.getForUser({
               userId: job.userId,
               environmentId,
@@ -282,8 +303,15 @@ const make = Effect.gen(function* () {
         }
       }
       const displayedAggregate = preferences.value.liveActivitiesEnabled ? aggregate : null;
+      const previousDisplayedAggregate = previousAggregate;
       const active = (displayedAggregate?.activeCount ?? 0) > 0;
       if (!displayedAggregate && !alert && !previousAggregate && job.state !== null) return;
+      if (
+        !alert &&
+        !acknowledgeAggregate &&
+        sameDisplayedAggregate(displayedAggregate, previousDisplayedAggregate)
+      )
+        return;
       const data: Record<string, string> = {
         che_kind: "agent_activity",
         ...androidRecipientData(job.userId, job.deviceId, target.app_version),

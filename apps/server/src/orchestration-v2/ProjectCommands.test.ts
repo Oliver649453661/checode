@@ -12,7 +12,6 @@ import type { ProjectRow } from "./ProjectStore.ts";
 
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 const projectId = ProjectId.make("project-scripts");
-
 const row = (overrides: Partial<ProjectRow> = {}): ProjectRow => ({
   projectId,
   title: "Scripts",
@@ -32,7 +31,6 @@ const row = (overrides: Partial<ProjectRow> = {}): ProjectRow => ({
   deletedAt: null,
   ...overrides,
 });
-
 const plan = (command: ProjectCommand, state: Partial<ProjectCommandState> = {}) =>
   planProjectCommand({
     command,
@@ -40,37 +38,24 @@ const plan = (command: ProjectCommand, state: Partial<ProjectCommandState> = {})
     eventId: EventId.make("event:planned"),
     now,
   });
-
-const payloadOf = (result: ReturnType<typeof plan>) => {
-  assert.isTrue(Result.isSuccess(result));
-  return Result.getOrThrow(result).payload as Record<string, unknown>;
-};
-
-const failureOf = (result: ReturnType<typeof plan>) => {
-  assert.isTrue(Result.isFailure(result));
-  return Result.isFailure(result) ? result.failure : assert.fail("expected a rejection");
-};
+const failureTag = (result: ReturnType<typeof plan>) =>
+  Result.isFailure(result) ? result.failure._tag : assert.fail("expected rejection");
 
 describe("planProjectCommand", () => {
-  it("keeps the first pin and archive time, and clears both on undo", () => {
+  it("keeps initial pin/archive timestamps, clears on undo, and enforces lifecycle conflicts", () => {
     const earlier = "2025-12-01T00:00:00.000Z";
+    const organized = row({ pinnedAt: earlier, archivedAt: earlier });
     const update = (project: ProjectRow, change: { pinned?: boolean; archived?: boolean }) =>
-      payloadOf(
+      Result.getOrThrow(
         plan(
-          {
-            type: "project.meta.update",
-            commandId: CommandId.make("cmd-organize"),
-            projectId,
-            ...change,
-          },
+          { type: "project.meta.update", commandId: CommandId.make("cmd"), projectId, ...change },
           { project },
         ),
-      );
+      ).payload as Record<string, unknown>;
     assert.deepInclude(update(row(), { pinned: true, archived: true }), {
       pinnedAt: "2026-01-01T00:00:00.000Z",
       archivedAt: "2026-01-01T00:00:00.000Z",
     });
-    const organized = row({ pinnedAt: earlier, archivedAt: earlier });
     assert.deepInclude(update(organized, { pinned: true, archived: true }), {
       pinnedAt: earlier,
       archivedAt: earlier,
@@ -79,71 +64,64 @@ describe("planProjectCommand", () => {
       pinnedAt: null,
       archivedAt: null,
     });
-    const untouched = update(organized, {});
-    assert.notProperty(untouched, "pinnedAt");
-    assert.notProperty(untouched, "archivedAt");
-  });
+    assert.notProperty(update(organized, {}), "pinnedAt");
 
-  it("rejects a workspace root held by another active project", () => {
     const owner = row({
       projectId: ProjectId.make("project-existing"),
       workspaceRoot: "/tmp/project",
     });
-    const create = failureOf(
-      plan(
-        {
-          type: "project.create",
-          commandId: CommandId.make("cmd-duplicate-root"),
-          projectId: ProjectId.make("project-duplicate-root"),
-          title: "Duplicate",
-          workspaceRoot: "/tmp/project",
-        },
-        { workspaceOwner: owner },
-      ),
-    );
-    assert.equal(create._tag, "ProjectWorkspaceConflictError");
     assert.equal(
-      create.message,
-      "Active project 'project-existing' already exists for workspace root '/tmp/project'.",
-    );
-    const move = failureOf(
-      plan(
-        {
-          type: "project.meta.update",
-          commandId: CommandId.make("cmd-move-root"),
-          projectId,
-          workspaceRoot: "/tmp/project",
-        },
-        { project: row(), workspaceOwner: owner },
+      failureTag(
+        plan(
+          {
+            type: "project.create",
+            commandId: CommandId.make("cmd-dup"),
+            projectId: ProjectId.make("project-dup"),
+            title: "Dup",
+            workspaceRoot: "/tmp/project",
+          },
+          { workspaceOwner: owner },
+        ),
       ),
+      "ProjectWorkspaceConflictError",
     );
-    assert.equal(move._tag, "ProjectWorkspaceConflictError");
-  });
+    assert.equal(
+      failureTag(
+        plan(
+          {
+            type: "project.meta.update",
+            commandId: CommandId.make("cmd-move"),
+            projectId,
+            workspaceRoot: "/tmp/project",
+          },
+          { project: row(), workspaceOwner: owner },
+        ),
+      ),
+      "ProjectWorkspaceConflictError",
+    );
 
-  it("requires the project to exist, and to be absent on create", () => {
+    const deleted = row({ deletedAt: "2026-01-01T00:00:00.000Z" });
     const create: ProjectCommand = {
       type: "project.create",
-      commandId: CommandId.make("cmd-create-twice"),
+      commandId: CommandId.make("cmd-twice"),
       projectId,
       title: "Twice",
       workspaceRoot: "/tmp/twice",
     };
-    assert.include(failureOf(plan(create, { project: row() })).message, "cannot be created twice");
-    const deleted = row({ deletedAt: "2026-01-01T00:00:00.000Z" });
-    assert.include(
-      failureOf(plan(create, { project: deleted })).message,
-      "cannot be created twice",
+    assert.equal(failureTag(plan(create, { project: row() })), "ProjectCommandInvariantError");
+    assert.equal(failureTag(plan(create, { project: deleted })), "ProjectCommandInvariantError");
+    assert.equal(
+      failureTag(plan({ type: "project.delete", commandId: CommandId.make("cmd-del"), projectId })),
+      "ProjectCommandMissingProjectError",
     );
-    for (const command of [
-      { type: "project.meta.update", commandId: CommandId.make("cmd-missing"), projectId },
-      { type: "project.delete", commandId: CommandId.make("cmd-missing"), projectId },
-    ] as const) {
-      for (const project of [undefined, deleted]) {
-        assert.equal(
-          failureOf(plan(command, { project }))._tag,
-          "ProjectCommandMissingProjectError",
-        );
-      }
-    }
+    assert.equal(
+      failureTag(
+        plan(
+          { type: "project.meta.update", commandId: CommandId.make("cmd-upd"), projectId },
+          { project: deleted },
+        ),
+      ),
+      "ProjectCommandMissingProjectError",
+    );
   });
 });

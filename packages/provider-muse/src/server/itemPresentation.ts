@@ -46,6 +46,10 @@ export function museItemStatus(item: MuseItem): OrchestrationV2TurnItemStatus {
   return "failed";
 }
 
+export function isMuseCommand(item: MuseItem) {
+  return item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "");
+}
+
 export function museToolPresentation(
   item: MuseItem,
   status = museItemStatus(item),
@@ -86,7 +90,7 @@ export function museToolPresentation(
     "";
   const output = detail ? [detail, text].filter(Boolean).join("\n") : text;
 
-  if (item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "")) {
+  if (isMuseCommand(item)) {
     return {
       ...shared,
       type: "command_execution",

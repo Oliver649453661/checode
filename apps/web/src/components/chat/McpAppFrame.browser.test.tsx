@@ -1,4 +1,5 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@cheche/contracts";
+import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -37,38 +38,46 @@ ask(3, "ui/update-model-context", { content: [{ type: "text", text: "note" }] })
 ${sizeChanged(777)}`;
 
 const asset = vi.hoisted(() => ({ html: "", proof: undefined as string | undefined }));
-const commands = vi.hoisted(() => ({ labels: [] as Array<string> }));
-const setup = (html: string, proof: string | null = DOCUMENT_PROOF) => {
-  asset.html = html;
-  asset.proof = proof ?? undefined;
-  commands.labels = [];
-};
-
-vi.mock(import("~/state/use-atom-command"), () => ({
-  useAtomCommand: ((command: { readonly label: string }) => async () => {
-    commands.labels.push(command.label);
-    return {
-      _tag: "Success",
-      value: { callable: true, readOnly: true, content: [], contents: [] },
-    };
-  }) as never,
-}));
 
 vi.mock(import("~/assets/longLivedAssetUrls"), () => ({
   useLongLivedAssetUrl: () => ({
     _tag: "Success",
     url: `data:text/html,${encodeURIComponent(asset.html)}`,
     ...(asset.proof === undefined ? {} : { mcpAppDocumentProof: asset.proof }),
-    expiresAt: Date.now() + 60 * 60_000,
+    expiresAt: Date.UTC(2099, 0, 1),
   }),
 }));
 
+import { mcpAppEnvironment } from "~/state/mcpApps";
 import { McpAppFrame } from "./McpAppFrame";
 import { attachMcpAppDocumentLink } from "./mcpAppDocumentLink";
 
+function useAppEnvironment(html: string, proof: string | null = DOCUMENT_PROOF) {
+  asset.html = html;
+  asset.proof = proof ?? undefined;
+  const labels: Array<string> = [];
+  const stack = new DisposableStack();
+  for (const command of [
+    mcpAppEnvironment.callTool,
+    mcpAppEnvironment.readResource,
+    mcpAppEnvironment.toolInfo,
+    mcpAppEnvironment.updateModelContext,
+  ]) {
+    stack.use(
+      vi.spyOn(command, "run").mockImplementation(() =>
+        Effect.sync(() => {
+          labels.push(command.label);
+          return { callable: true, readOnly: true, content: [], contents: [] } as never;
+        }),
+      ),
+    );
+  }
+  return { labels, [Symbol.dispose]: () => stack.dispose() };
+}
+
 describe("McpAppFrame", () => {
   it("stops the bridge when the app navigates away", async () => {
-    setup(NAVIGATING_APP_HTML);
+    using _env = useAppEnvironment(NAVIGATING_APP_HTML);
     const element = () => (
       <McpAppFrame
         environmentId={EnvironmentId.make("environment")}
@@ -101,7 +110,7 @@ describe("McpAppFrame", () => {
   });
 
   it("reports an unsupported server before mounting the app", async () => {
-    setup("<p>Saved app</p>", null);
+    using env = useAppEnvironment("<p>Saved app</p>", null);
     await using screen = await render(
       <McpAppFrame
         environmentId={EnvironmentId.make("environment")}
@@ -127,40 +136,13 @@ describe("McpAppFrame", () => {
       )
       .toBeInTheDocument();
     expect(screen.getByTitle("Demo app").query()).toBeNull();
-    expect(commands.labels).toEqual([]);
-  });
-
-  it("frames an app that requests a border without shrinking its height", async () => {
-    setup(NAVIGATING_APP_HTML);
-    const renderFrame = (prefersBorder: boolean) => (
-      <McpAppFrame
-        environmentId={EnvironmentId.make("environment")}
-        threadId={ThreadId.make("thread")}
-        conversationThreadId={ThreadId.make("thread")}
-        itemId={TurnItemId.make("item")}
-        revision="1"
-        app={{
-          attachmentId: "attachment",
-          server: "Demo",
-          tool: "show",
-          resourceUri: "ui://demo/app",
-          prefersBorder,
-        }}
-        onSendMessage={undefined}
-      />
-    );
-    await using screen = await render(renderFrame(true));
-    const frame = screen.getByTitle("Demo app").element() as HTMLIFrameElement;
-    const row = frame.parentElement!.parentElement!;
-    await expect.element(row).toHaveStyle({ height: "321px", borderTopWidth: "1px" });
-    expect(frame.clientHeight).toBe(321);
-
-    await screen.rerender(renderFrame(false));
-    await expect.element(row).toHaveStyle({ height: "321px", borderTopWidth: "0px" });
+    expect(env.labels).toEqual([]);
   });
 
   it("answers an app whose document carries the bootstrap", async () => {
-    setup(injectMcpAppDocumentBootstrap(`<script>${HOST_REQUESTS}</script>`, DOCUMENT_PROOF));
+    using env = useAppEnvironment(
+      injectMcpAppDocumentBootstrap(`<script>${HOST_REQUESTS}</script>`, DOCUMENT_PROOF),
+    );
     await using screen = await render(
       <McpAppFrame
         environmentId={EnvironmentId.make("environment")}
@@ -180,7 +162,7 @@ describe("McpAppFrame", () => {
     const frame = screen.getByTitle("Demo app").element() as HTMLIFrameElement;
     await expect.element(frame.parentElement!.parentElement!).toHaveStyle({ height: "777px" });
     await vi.waitFor(() =>
-      expect(commands.labels.toSorted()).toEqual([
+      expect(env.labels.toSorted()).toEqual([
         "environment-command:mcp-apps:call-tool",
         "environment-command:mcp-apps:read-resource",
         "environment-command:mcp-apps:tool-info",

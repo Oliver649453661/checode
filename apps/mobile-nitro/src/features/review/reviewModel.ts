@@ -749,13 +749,59 @@ export function buildReviewParsedDiff(
   }
 }
 
-export function applyReviewDiffMetadata(
+const MAX_REVIEW_CHARACTERS = 500_000;
+
+type SectionPreview = Pick<ReviewSectionItem, "files" | "truncated"> & {
+  readonly diff: string | null | undefined;
+  readonly diffHash?: string | null;
+};
+
+// Native rows are keyed by parsed object identity. Keep them only for this screen and locale.
+export function createReviewSectionCache(resolve: MessageResolver) {
+  const empty: ReviewParsedDiff = { kind: "empty" };
+  const kept = new Map<
+    string,
+    {
+      text: string;
+      parsed: ReviewParsedDiff;
+      version: string | SectionPreview["files"];
+      truncated: boolean | undefined;
+      result: ReviewParsedDiff;
+    }
+  >();
+  let characters = 0;
+  return (key: string, preview: SectionPreview): ReviewParsedDiff => {
+    const { diff: text, files, diffHash, truncated } = preview;
+    if (!text) return empty;
+    const previous = kept.get(key);
+    const match = previous?.text === text ? previous : undefined;
+    const parsed = match?.parsed ?? buildReviewParsedDiff(text, key, resolve);
+    const version = files ? diffHash || files : undefined;
+    const result =
+      match && match.version === version && match.truncated === truncated
+        ? match.result
+        : applyReviewDiffMetadata(parsed, preview, resolve);
+    kept.delete(key);
+    characters -= previous?.text.length ?? 0;
+    if (text.length > MAX_REVIEW_CHARACTERS) return result;
+    kept.set(key, { text, parsed, version, truncated, result });
+    characters += text.length;
+    for (const [oldest, entry] of kept) {
+      if (kept.size <= 4 && characters <= MAX_REVIEW_CHARACTERS) break;
+      characters -= entry.text.length;
+      kept.delete(oldest);
+    }
+    return result;
+  };
+}
+
+function applyReviewDiffMetadata(
   previewDiff: ReviewParsedDiff,
-  selectedSection: Pick<ReviewSectionItem, "files" | "truncated"> | null,
-  resolve: MessageResolver = m,
+  selectedSection: SectionPreview,
+  resolve: MessageResolver,
 ): ReviewParsedDiff {
   if (previewDiff.kind === "empty") return previewDiff;
-  const notice = selectedSection?.truncated
+  const notice = selectedSection.truncated
     ? selectedSection.files
       ? resolve(
           msg(
@@ -764,7 +810,7 @@ export function applyReviewDiffMetadata(
         )
       : resolve(msg("This preview exceeds the size limit. Changes shown are incomplete."))
     : previewDiff.notice;
-  if (previewDiff.kind !== "files" || !selectedSection?.files) return { ...previewDiff, notice };
+  if (previewDiff.kind !== "files" || !selectedSection.files) return { ...previewDiff, notice };
   const totals = selectedSection.files.reduce(
     (total, file) => ({
       additions: total.additions + file.additions,

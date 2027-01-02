@@ -71,13 +71,19 @@ export function makeWindowsCloseToTray(
       destroyTray();
     }
   };
-  const syncEnabled = () => {
+  const syncEnabledState = (retryTray: boolean) => {
     if (!canInteract()) {
       destroyTray();
       return false;
     }
     const nextEnabled = options.isEnabled?.() ?? true;
-    if (nextEnabled === enabled) return enabled;
+    if (nextEnabled === enabled) {
+      if (retryTray && enabled && !tray) {
+        ensureTray();
+        if (tray) minimizedAfterFailure = false;
+      }
+      return enabled;
+    }
     enabled = nextEnabled;
     minimizedAfterFailure = false;
     if (enabled) {
@@ -91,6 +97,7 @@ export function makeWindowsCloseToTray(
     }
     return enabled;
   };
+  const syncEnabled = () => syncEnabledState(true);
   const onShow = () => {
     hiddenToTray = false;
     minimizedAfterFailure = false;
@@ -126,7 +133,11 @@ export function makeWindowsCloseToTray(
       applyTrayBadge();
     },
     handleClose(event: Electron.Event) {
-      if (!syncEnabled() || minimizedAfterFailure || (!hiddenToTray && !window.isVisible())) {
+      if (
+        !syncEnabledState(false) ||
+        minimizedAfterFailure ||
+        (!hiddenToTray && !window.isVisible())
+      ) {
         return;
       }
       event.preventDefault();

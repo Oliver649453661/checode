@@ -26,6 +26,7 @@ import {
 import { decodeOtlpTraceRecords } from "@cheche/shared/observability";
 import * as HttpObservability from "@cheche/shared/httpObservability";
 import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -54,7 +55,12 @@ import { OtlpTracer, OtlpSerialization } from "effect/observability";
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
-import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
+import {
+  readFileRevision,
+  statMediaFile,
+  streamMediaFile,
+  type OpenMediaFile,
+} from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   storeAttachmentUpload,
@@ -184,6 +190,41 @@ function assetByteRange(header: string, size: bigint) {
 }
 
 const FILE_PREVIEW_ETAG_MAX_BYTES = MCP_APP_MAX_HTML_BYTES;
+const FILE_PREVIEW_ETAG_CACHE_CAPACITY = 512;
+const FILE_PREVIEW_ETAG_SETTLE_MS = 50;
+const filePreviewEtagCache = new Map<
+  string,
+  { readonly revision: string; readonly etag: string }
+>();
+
+function revisionIsSettled(revision: string, nowMs: number): boolean {
+  const lastColon = revision.lastIndexOf(":");
+  if (lastColon === -1) return false;
+  try {
+    const ctimeMs = Number(BigInt(revision.slice(lastColon + 1)) / 1_000_000n);
+    // Avoid trusting stat equality during the coarse OS timestamp tick window right after an edit.
+    return Math.abs(nowMs - ctimeMs) >= FILE_PREVIEW_ETAG_SETTLE_MS;
+  } catch {
+    return false;
+  }
+}
+
+function getCachedFilePreviewEtag(cacheKey: string, revision: string): string | undefined {
+  const cached = filePreviewEtagCache.get(cacheKey);
+  if (cached === undefined || cached.revision !== revision) return undefined;
+  filePreviewEtagCache.delete(cacheKey);
+  filePreviewEtagCache.set(cacheKey, cached);
+  return cached.etag;
+}
+
+function setCachedFilePreviewEtag(cacheKey: string, revision: string, etag: string): void {
+  filePreviewEtagCache.delete(cacheKey);
+  filePreviewEtagCache.set(cacheKey, { revision, etag });
+  if (filePreviewEtagCache.size > FILE_PREVIEW_ETAG_CACHE_CAPACITY) {
+    const oldest = filePreviewEtagCache.keys().next().value;
+    if (oldest !== undefined) filePreviewEtagCache.delete(oldest);
+  }
+}
 
 const readBoundedFile = Effect.fn("readBoundedFile")(function* (filePath: string, limit: number) {
   const fs = yield* FileSystem.FileSystem;
@@ -224,11 +265,29 @@ const filePreviewHashedResponse = Effect.fn("filePreviewHashedResponse")(functio
   headers: Record<string, string>,
   method: "GET" | "HEAD",
   ifNoneMatch: string | undefined,
-  options?: { readonly acceptRanges?: boolean; readonly rangeHeader?: string },
+  options?: {
+    readonly acceptRanges?: boolean;
+    readonly rangeHeader?: string;
+    readonly cache?: {
+      readonly key: string;
+      readonly filePath: string;
+      readonly revisionBefore: string | null;
+      readonly cachedEtag?: string | undefined;
+    };
+  },
 ) {
-  const digest = yield* Digest.Digest;
-  const hash = yield* digest.digestHex(Digest.sha256, body);
-  const etag = `W/"fp-${hash.slice(0, 32)}"`;
+  let etag = options?.cache?.cachedEtag;
+  if (etag === undefined) {
+    const digest = yield* Digest.Digest;
+    const hash = yield* digest.digestHex(Digest.sha256, body);
+    etag = `W/"fp-${hash.slice(0, 32)}"`;
+  }
+  if (options?.cache !== undefined && options.cache.revisionBefore !== null) {
+    const revisionAfter = yield* readFileRevision(options.cache.filePath);
+    if (revisionAfter === options.cache.revisionBefore) {
+      setCachedFilePreviewEtag(options.cache.key, options.cache.revisionBefore, etag);
+    }
+  }
   if (matchesIfNoneMatch(ifNoneMatch, etag)) {
     return HttpServerResponse.empty({
       status: 304,
@@ -313,6 +372,22 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   const isFilePreviewHtml =
     isFilePreview && !asset.download && headers["Content-Type"] === "text/html; charset=utf-8";
   if (isFilePreviewHtml) {
+    const cacheKey = `html:${asset.path}`;
+    const revisionBefore = yield* readFileRevision(asset.path);
+    const nowMs = revisionBefore !== null ? yield* Clock.currentTimeMillis : 0;
+    const settledCachedEtag =
+      revisionBefore !== null && revisionIsSettled(revisionBefore, nowMs)
+        ? getCachedFilePreviewEtag(cacheKey, revisionBefore)
+        : undefined;
+    if (
+      settledCachedEtag !== undefined &&
+      matchesIfNoneMatch(conditionalHeaders?.ifNoneMatch, settledCachedEtag)
+    ) {
+      return HttpServerResponse.empty({
+        status: 304,
+        headers: { ...headers, ETag: settledCachedEtag, Vary: "Accept-Encoding" },
+      });
+    }
     const bytes = yield* readMcpAppHtml(asset.path);
     // A page too large to buffer falls through and is served as is, without scroll restoration.
     if (bytes !== null) {
@@ -325,8 +400,17 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
         headers,
         method,
         conditionalHeaders?.ifNoneMatch,
+        {
+          cache: {
+            key: cacheKey,
+            filePath: asset.path,
+            revisionBefore,
+            cachedEtag: settledCachedEtag,
+          },
+        },
       );
     }
+    filePreviewEtagCache.delete(cacheKey);
   }
   if (
     asset.forwardHtmlEscape &&
@@ -360,6 +444,22 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     !isAudioOrVideo &&
     (!hasRangeRequest || conditionalHeaders?.ifNoneMatch !== undefined)
   ) {
+    const cacheKey = `raw:${asset.path}`;
+    const revisionBefore = yield* readFileRevision(asset.path);
+    const nowMs = revisionBefore !== null ? yield* Clock.currentTimeMillis : 0;
+    const settledCachedEtag =
+      revisionBefore !== null && revisionIsSettled(revisionBefore, nowMs)
+        ? getCachedFilePreviewEtag(cacheKey, revisionBefore)
+        : undefined;
+    if (
+      settledCachedEtag !== undefined &&
+      matchesIfNoneMatch(conditionalHeaders?.ifNoneMatch, settledCachedEtag)
+    ) {
+      return HttpServerResponse.empty({
+        status: 304,
+        headers: { ...headers, ETag: settledCachedEtag, Vary: "Accept-Encoding" },
+      });
+    }
     // Workspace dependencies share a signed URL across edits; hash bounded bytes instead of relying on size/mtime.
     const bytes = yield* readBoundedFile(asset.path, FILE_PREVIEW_ETAG_MAX_BYTES);
     if (bytes !== null) {
@@ -371,9 +471,16 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
         {
           acceptRanges: true,
           ...(hasRangeRequest && rangeHeader !== undefined ? { rangeHeader } : {}),
+          cache: {
+            key: cacheKey,
+            filePath: asset.path,
+            revisionBefore,
+            cachedEtag: settledCachedEtag,
+          },
         },
       );
     }
+    filePreviewEtagCache.delete(cacheKey);
   }
   let fileInfo: FileSystem.File.Info | undefined;
   if (!isMedia && !isFilePreview) {

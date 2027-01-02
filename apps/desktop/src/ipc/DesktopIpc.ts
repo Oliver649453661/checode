@@ -67,12 +67,6 @@ export class DesktopIpcUntrustedSenderError extends Schema.TaggedError<DesktopIp
   }
 }
 
-export const DesktopIpcError = Schema.Union([
-  DesktopIpcRegistrationError,
-  DesktopIpcUnregistrationError,
-]);
-export type DesktopIpcError = typeof DesktopIpcError.Type;
-
 export interface DesktopIpcMethod<E, R> {
   readonly channel: string;
   readonly handler: (raw: unknown, event?: DesktopIpcInvokeEvent) => Effect.Effect<unknown, E, R>;
@@ -96,16 +90,12 @@ export class DesktopIpc extends Context.Service<
 >()("@cheche/desktop/ipc/DesktopIpc") {}
 
 // ipcMain is shared by every webContents, including preview guests that load arbitrary pages.
-export const make = (
+const make = (
   ipcMain: DesktopIpcMain,
   isTrustedSender: DesktopIpcSenderGuard,
 ): DesktopIpc["Service"] =>
   DesktopIpc.of({
-    handle: Effect.fn("desktop.ipc.registerInvoke")(function* <E, R>({
-      channel,
-      handler,
-    }: DesktopIpcMethod<E, R>) {
-      yield* Effect.annotateCurrentSpan({ channel });
+    handle: Effect.fnUntraced(function* <E, R>({ channel, handler }: DesktopIpcMethod<E, R>) {
       const context = yield* Effect.context<R>();
       const runPromise = Effect.runPromiseWith(context);
 
@@ -137,11 +127,10 @@ export const make = (
       );
     }),
 
-    handleSync: Effect.fn("desktop.ipc.registerSync")(function* <E, R>({
+    handleSync: Effect.fnUntraced(function* <E, R>({
       channel,
       handler,
     }: DesktopSyncIpcMethod<E, R>) {
-      yield* Effect.annotateCurrentSpan({ channel });
       const context = yield* Effect.context<R>();
       const runSync = Effect.runSyncWith(context);
 
@@ -160,6 +149,9 @@ export const make = (
                   }
                   return yield* handler();
                 }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("Sync IPC handler failed.", cause).pipe(Effect.as(undefined)),
+                  ),
                   Effect.annotateLogs({ channel }),
                   Effect.withSpan("desktop.ipc.invokeSync"),
                 ),
@@ -190,6 +182,7 @@ export const layer = (ipcMain: DesktopIpcMain) =>
           (main) =>
             Option.isSome(main) &&
             main.value.webContents.id === event.sender.id &&
+            event.senderFrame != null &&
             main.value.webContents.mainFrame === event.senderFrame,
         ),
       );

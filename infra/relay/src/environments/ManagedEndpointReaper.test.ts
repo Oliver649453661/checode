@@ -63,69 +63,46 @@ function harness(input?: {
   readonly tunnels?: ReadonlyArray<ManagedEndpointProvider.ManagedEndpointTunnel>;
   readonly allocations?: ReadonlyArray<ManagedEndpointAllocations.ManagedEndpointTunnelAllocation>;
   readonly namespace?: string;
-  readonly failTunnelId?: string;
   readonly rateLimitedTunnelId?: string;
-  readonly rateLimitCause?: unknown;
-  readonly failAllDeletes?: boolean;
-  readonly failDeleteWhen?: (tunnelId: string) => boolean;
-  readonly missingOnDeleteTunnelId?: string;
-  readonly missingOnGetTunnelId?: string;
-  readonly reserveOnGetTunnelId?: string;
-  readonly refreshedTunnels?: ReadonlyMap<string, ManagedEndpointProvider.ManagedEndpointTunnel>;
-  readonly skipTunnelId?: string;
   readonly cleanupMode?: RelayConfiguration.ManagedEndpointCleanupMode;
   readonly legacyCleanupMode?: RelayConfiguration.ManagedEndpointCleanupMode;
   readonly legacyTunnelGraceMinutes?: number;
-  readonly releaseDelayMs?: number;
-  readonly listDelayMs?: number;
 }) {
   const listRequests: ManagedEndpointProvider.ManagedEndpointTunnelListRequest[] = [];
   const deleted: string[] = [];
+  const disconnected: string[] = [];
   const releases: Array<
     Parameters<ManagedEndpointProvider.ManagedEndpointProvider["Service"]["release"]>[0]
   > = [];
   const remaining = [...(input?.tunnels ?? [])];
+  const configs = new Map<
+    string,
+    { readonly ingress: ReadonlyArray<{ readonly service: string }> }
+  >();
   const recorded = (input?.allocations ?? []).map((entry) => {
     const matching = remaining.find((candidate) => candidate.id === entry.tunnelId);
     return typeof matching?.name === "string" ? { ...entry, tunnelName: matching.name } : entry;
   });
+  const findAllocation = (key: { readonly userId: string; readonly environmentId: string }) =>
+    recorded.find(
+      (entry) => entry.userId === key.userId && entry.environmentId === key.environmentId,
+    );
   const tunnelClient = ManagedEndpointProvider.ManagedEndpointTunnelClient.of({
     get: (tunnelId) =>
       Effect.suspend(() => {
-        if (tunnelId === input?.missingOnGetTunnelId) {
-          return Effect.fail(
-            new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
-              operation: "get",
-              tunnelId,
-              cause: { _tag: "NotFound" },
-            }),
-          );
-        }
-        const found =
-          input?.refreshedTunnels?.get(tunnelId) ??
-          remaining.find((candidate) => candidate.id === tunnelId);
-        if (found === undefined) {
-          return Effect.fail(
-            new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
-              operation: "get",
-              tunnelId,
-              cause: { _tag: "NotFound" },
-            }),
-          );
-        }
-        if (tunnelId === input?.reserveOnGetTunnelId && typeof found.name === "string") {
-          recorded.push({
-            ...allocation({ tunnelId, recoveryEnabled: false }),
-            tunnelName: found.name,
-          });
-        }
-        return Effect.succeed(found);
+        const found = remaining.find((candidate) => candidate.id === tunnelId);
+        return found === undefined
+          ? Effect.fail(
+              new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
+                operation: "get",
+                tunnelId,
+                cause: { _tag: "NotFound" },
+              }),
+            )
+          : Effect.succeed(found);
       }),
     list: (request) =>
-      Effect.gen(function* () {
-        if (input?.listDelayMs !== undefined) {
-          yield* TestClock.adjust(input.listDelayMs);
-        }
+      Effect.sync(() => {
         listRequests.push(request);
         const matching = remaining.filter((entry) => entry.status === request.status);
         const start = ((request.page ?? 1) - 1) * (request.perPage ?? 100);
@@ -138,32 +115,33 @@ function harness(input?: {
           },
         };
       }),
-    create: () => Effect.die("unused"),
-    putConfiguration: () => Effect.die("unused"),
-    getConfiguration: () => Effect.die("unused"),
-    getToken: () => Effect.die("unused"),
+    create: (request) =>
+      Effect.sync(() => {
+        const created = {
+          id: `created-${remaining.length}`,
+          name: request.name,
+          status: "inactive",
+        };
+        remaining.push(created);
+        return created;
+      }),
+    putConfiguration: (tunnelId, tunnelConfig) =>
+      Effect.sync(() => void configs.set(tunnelId, tunnelConfig)),
+    getConfiguration: (tunnelId) => Effect.sync(() => configs.get(tunnelId) ?? { ingress: [] }),
+    getToken: (tunnelId) => Effect.succeed(`token-${tunnelId}`),
     delete: (tunnelId) =>
-      input?.failAllDeletes === true ||
-      input?.failDeleteWhen?.(tunnelId) === true ||
-      tunnelId === input?.failTunnelId ||
-      tunnelId === input?.rateLimitedTunnelId ||
-      tunnelId === input?.missingOnDeleteTunnelId
+      tunnelId === input?.rateLimitedTunnelId
         ? Effect.fail(
             new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
               operation: "delete",
               tunnelId,
-              cause:
-                tunnelId === input?.missingOnDeleteTunnelId
-                  ? { _tag: "NotFound" }
-                  : tunnelId === input?.rateLimitedTunnelId
-                    ? (input.rateLimitCause ?? {
-                        cause: {
-                          _tag: "TooManyRequests",
-                          message: "Cloudflare rate limit exceeded",
-                          retryAfter: 60,
-                        },
-                      })
-                    : "Cloudflare refused the deletion",
+              cause: {
+                cause: {
+                  _tag: "TooManyRequests",
+                  message: "Cloudflare rate limit exceeded",
+                  retryAfter: 60,
+                },
+              },
             }),
           )
         : Effect.sync(() => {
@@ -173,37 +151,172 @@ function harness(input?: {
               remaining.splice(index, 1);
             }
           }),
-    disconnect: () => Effect.die("the reaper never force-disconnects"),
+    disconnect: (tunnelId) => Effect.sync(() => void disconnected.push(tunnelId)),
   });
   const allocationService = ManagedEndpointAllocations.ManagedEndpointAllocations.of({
-    getByTunnelName: () => Effect.die("unused"),
-    get: () => Effect.die("unused"),
-    reserve: () => Effect.die("unused"),
-    recordTunnel: () => Effect.die("unused"),
-    recordDns: () => Effect.die("unused"),
-    markReady: () => Effect.die("unused"),
-    enableRecovery: () => Effect.die("unused"),
+    getByTunnelName: (tunnelName) =>
+      Effect.succeed(recorded.find((entry) => entry.tunnelName === tunnelName) ?? null),
+    get: (key) => Effect.succeed(findAllocation(key) ?? null),
+    reserve: (key) =>
+      Effect.sync(() => {
+        const existing = findAllocation(key);
+        if (existing !== undefined) return existing;
+        const created: ManagedEndpointAllocations.ManagedEndpointTunnelAllocation = {
+          ...key,
+          tunnelId: null,
+          dnsRecordId: null,
+          readyAt: null,
+          origin: null,
+          updatedAt: NOW,
+          generation: 0,
+          tunnelReleasedAt: null,
+          recoveryEnabled: false,
+        };
+        recorded.push(created);
+        return created;
+      }),
+    recordTunnel: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return null;
+        const next = {
+          ...recorded[index]!,
+          tunnelId: entry.tunnelId,
+          generation: entry.generation + 1,
+        };
+        recorded[index] = next;
+        return next.generation;
+      }),
+    recordDns: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return null;
+        const next = {
+          ...recorded[index]!,
+          dnsRecordId: entry.dnsRecordId,
+          generation: entry.generation + 1,
+        };
+        recorded[index] = next;
+        return next.generation;
+      }),
+    markReady: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return false;
+        recorded[index] = {
+          ...recorded[index]!,
+          readyAt: NOW,
+          origin: entry.origin,
+          generation: entry.generation + 1,
+        };
+        return true;
+      }),
+    enableRecovery: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId && candidate.environmentId === entry.environmentId,
+        );
+        if (index === -1) return false;
+        recorded[index] = { ...recorded[index]!, recoveryEnabled: true };
+        return true;
+      }),
     listByTunnelNames: (tunnelNames) =>
       Effect.succeed(recorded.filter((entry) => tunnelNames.includes(entry.tunnelName))),
-    claimRelease: () => Effect.die("unused"),
-    withClaimedTunnel: () => Effect.die("unused"),
-    claimDeprovision: () => Effect.die("unused"),
-    removeClaimed: () => Effect.die("unused"),
+    claimRelease: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return null;
+        const next = {
+          ...recorded[index]!,
+          generation: entry.generation + 1,
+          ...(entry.markReleased === true ? { tunnelReleasedAt: NOW } : {}),
+        };
+        recorded[index] = next;
+        return next.generation;
+      }),
+    withClaimedTunnel: (entry, effect) =>
+      Effect.suspend(() =>
+        recorded.some(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.tunnelId === entry.tunnelId &&
+            candidate.generation === entry.generation,
+        )
+          ? Effect.asSome(effect)
+          : Effect.succeedNone,
+      ),
+    claimDeprovision: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return null;
+        const next = { ...recorded[index]!, generation: entry.generation + 1 };
+        recorded[index] = next;
+        return next.generation;
+      }),
+    removeClaimed: (entry) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (candidate) =>
+            candidate.userId === entry.userId &&
+            candidate.environmentId === entry.environmentId &&
+            candidate.generation === entry.generation,
+        );
+        if (index === -1) return false;
+        recorded.splice(index, 1);
+        return true;
+      }),
   });
   const provider = ManagedEndpointProvider.ManagedEndpointProvider.of({
-    provision: () => Effect.die("unused"),
-    reconcileOrigin: () => Effect.die("unused"),
-    prepareDeprovision: () => Effect.die("unused"),
-    deprovision: () => Effect.die("unused"),
+    provision: ({ environmentId }) =>
+      Effect.succeed({
+        endpoint: {
+          httpBaseUrl: `https://${environmentId}.example.test/`,
+          wsBaseUrl: `wss://${environmentId}.example.test/ws`,
+          providerKind: "cloudflare_tunnel",
+        },
+        runtime: { providerKind: "cloudflare_tunnel", connectorToken: "token" },
+      }),
+    reconcileOrigin: () => Effect.succeed("ready"),
+    prepareDeprovision: (key) => Effect.succeed(findAllocation(key) ?? null),
+    deprovision: (request) =>
+      Effect.sync(() => {
+        const index = recorded.findIndex(
+          (entry) =>
+            entry.userId === request.userId && entry.environmentId === request.environmentId,
+        );
+        if (index !== -1) recorded.splice(index, 1);
+        return true;
+      }),
     release: (request) =>
       Effect.gen(function* () {
         releases.push(request);
-        if (input?.releaseDelayMs !== undefined) {
-          yield* TestClock.adjust(input.releaseDelayMs);
-        }
-        if (request.expectedTunnelId === input?.skipTunnelId) {
-          return false;
-        }
         if (request.expectedTunnelId !== undefined) {
           yield* tunnelClient.delete(request.expectedTunnelId).pipe(
             Effect.mapError(
@@ -248,6 +361,7 @@ function harness(input?: {
   return {
     listRequests,
     deleted,
+    disconnected,
     releases,
     layer: ManagedEndpointReaper.layer.pipe(
       Layer.provide(
@@ -295,6 +409,7 @@ describe("ManagedEndpointReaper", () => {
         failed: 0,
       });
       expect(state.deleted).toEqual(["down-1", "inactive-1"]);
+      expect(state.disconnected).toEqual([]);
       expect(state.releases.some((release) => release.markReleased === true)).toBe(false);
       expect(state.releases.map((request) => request.expectedTunnelId)).toEqual([
         "down-1",
@@ -433,68 +548,57 @@ describe("ManagedEndpointReaper", () => {
       }).pipe(Effect.provide(state.layer));
     });
 
-    it.effect.each([{ stage: "prod", expected: 2 }] as const)(
-      "applies the grace-period override only off prod ($stage)",
-      ({ stage, expected }) => {
-        const stageLegacyTunnels = legacyTunnels.map((entry) => ({
-          ...entry,
-          name: entry.name!.replace(PREFIX, `checoderelay-managedendpoint-${stage}-`),
-        }));
-        const state = harness({
-          namespace: stage,
-          tunnels: stageLegacyTunnels,
-          allocations: legacyOwners,
-          legacyCleanupMode: "dry-run",
-          legacyTunnelGraceMinutes: 10,
-        });
-        return Effect.gen(function* () {
-          yield* TestClock.setTime(NOW_MILLIS);
-          const reaper = yield* ManagedEndpointReaper.ManagedEndpointReaper;
-          expect((yield* reaper.sweep).wouldDeleteLegacy).toBe(expected);
-        }).pipe(Effect.provide(state.layer));
-      },
-    );
-  });
-
-  it.effect.each([["a structured Cloudflare rate limit error", undefined]] as const)(
-    "stops the sweep after %s",
-    ([, rateLimitCause]) => {
+    it.effect("applies the grace-period override only off prod (prod)", () => {
       const state = harness({
-        tunnels: [
-          tunnel({
-            id: "limited",
-            suffix: "aaaaaaaaaaaaaaaa",
-            status: "down",
-            timestamp: "2026-08-25T11:00:00.000Z",
-          }),
-          tunnel({
-            id: "next",
-            suffix: "bbbbbbbbbbbbbbbb",
-            status: "down",
-            timestamp: "2026-08-25T11:00:00.000Z",
-          }),
-        ],
-        allocations: [
-          allocation({ tunnelId: "limited", recoveryEnabled: true }),
-          allocation({ tunnelId: "next", recoveryEnabled: true }),
-        ],
-        rateLimitedTunnelId: "limited",
-        rateLimitCause,
+        namespace: "prod",
+        tunnels: legacyTunnels,
+        allocations: legacyOwners,
+        legacyCleanupMode: "dry-run",
+        legacyTunnelGraceMinutes: 10,
       });
-
       return Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MILLIS);
         const reaper = yield* ManagedEndpointReaper.ManagedEndpointReaper;
-        expect(yield* reaper.sweep).toMatchObject({
-          attempted: 1,
-          deleted: 0,
-          failed: 1,
-          truncated: true,
-        });
-        expect(state.deleted).toEqual([]);
+        expect((yield* reaper.sweep).wouldDeleteLegacy).toBe(2);
       }).pipe(Effect.provide(state.layer));
-    },
-  );
+    });
+  });
+
+  it.effect("stops the sweep after a structured Cloudflare rate limit error", () => {
+    const state = harness({
+      tunnels: [
+        tunnel({
+          id: "limited",
+          suffix: "aaaaaaaaaaaaaaaa",
+          status: "down",
+          timestamp: "2026-08-25T11:00:00.000Z",
+        }),
+        tunnel({
+          id: "next",
+          suffix: "bbbbbbbbbbbbbbbb",
+          status: "down",
+          timestamp: "2026-08-25T11:00:00.000Z",
+        }),
+      ],
+      allocations: [
+        allocation({ tunnelId: "limited", recoveryEnabled: true }),
+        allocation({ tunnelId: "next", recoveryEnabled: true }),
+      ],
+      rateLimitedTunnelId: "limited",
+    });
+
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MILLIS);
+      const reaper = yield* ManagedEndpointReaper.ManagedEndpointReaper;
+      expect(yield* reaper.sweep).toMatchObject({
+        attempted: 1,
+        deleted: 0,
+        failed: 1,
+        truncated: true,
+      });
+      expect(state.deleted).toEqual([]);
+    }).pipe(Effect.provide(state.layer));
+  });
 
   it.effect("collects every page before deletions shift Cloudflare pagination", () => {
     const entries = Array.from({ length: 120 }, (_, index) =>

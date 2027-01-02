@@ -89,8 +89,8 @@ const snapshot = (
   probe: ProviderProbeResult,
   listed?: ReadonlyArray<ServerProviderModel>,
   agents?: ProviderOptionDescriptor,
-) =>
-  buildServerProvider({
+): ServerProviderDraft => ({
+  ...buildServerProvider({
     // Gives the snapshot its version advisory; Kiro runs no enrichment pass.
     driver: KIRO_DRIVER_KIND,
     presentation: KIRO_PRESENTATION,
@@ -100,7 +100,9 @@ const snapshot = (
     // `/compact` runs `_kiro/session/compact`; see kiroCompactSession.
     slashCommands: [COMPACT_SLASH_COMMAND],
     probe,
-  });
+  }),
+  supportsTextGeneration: false,
+});
 
 export const buildInitialKiroProviderSnapshot = Effect.fn(
   "KiroProvider.buildInitialKiroProviderSnapshot",
@@ -472,11 +474,22 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
   }
 
   const probeEnvironment = providerProbeEnvironment(environment);
-  const versionResult = yield* runKiroCli(settings, ["--version"], probeEnvironment).pipe(
-    Effect.timeoutOption(
-      resolveProviderProbeTimeoutMs("kiro", VERSION_PROBE_TIMEOUT_MS, environment),
-    ),
-    Effect.result,
+  const [versionResult, whoamiResult] = yield* Effect.all(
+    [
+      runKiroCli(settings, ["--version"], probeEnvironment).pipe(
+        Effect.timeoutOption(
+          resolveProviderProbeTimeoutMs("kiro", VERSION_PROBE_TIMEOUT_MS, environment),
+        ),
+        Effect.result,
+      ),
+      runKiroCli(settings, ["whoami", "--format", "json"], probeEnvironment).pipe(
+        Effect.timeoutOption(
+          resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment),
+        ),
+        Effect.result,
+      ),
+    ],
+    { concurrency: 2 },
   );
   if (Result.isFailure(versionResult) || Option.isNone(versionResult.success)) {
     const missing = Result.isFailure(versionResult) && isCommandMissingCause(versionResult.failure);
@@ -502,14 +515,6 @@ export const checkKiroProviderStatus = Effect.fn("checkKiroProviderStatus")(func
     });
   }
 
-  const whoamiResult = yield* runKiroCli(
-    settings,
-    ["whoami", "--format", "json"],
-    probeEnvironment,
-  ).pipe(
-    Effect.timeoutOption(resolveProviderProbeTimeoutMs("kiro", AUTH_PROBE_TIMEOUT_MS, environment)),
-    Effect.result,
-  );
   const auth = kiroAuthFromWhoami(
     Result.isSuccess(whoamiResult) ? Option.getOrUndefined(whoamiResult.success) : undefined,
     environment,

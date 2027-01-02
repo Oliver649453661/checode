@@ -47,6 +47,7 @@ import { loadPreferences, preferencesAtom } from "./state/preferences.ts";
 import { resolveAndroidNavigationStyle } from "./state/preferences.logic.ts";
 import { appAtomRegistry } from "./state/registry.ts";
 import { workspaceConnections } from "./state/threadList.ts";
+import { installMovedThreadDrafts } from "./state/movedThreadDrafts.ts";
 import { startThreadOutbox } from "./state/threadOutbox.ts";
 import { chePlatform } from "./platform/native.ts";
 import { androidSymbolIcons } from "./ui/icons/androidSymbols.ts";
@@ -153,10 +154,12 @@ export function App() {
     void loadPreferences();
     installAppLinks();
     void startThreadOutbox();
+    const stopMovedThreadDrafts = installMovedThreadDrafts();
     const stopShortcuts = installAppShortcuts();
     const stopShares = installIncomingShareRuntime();
     const stopSplitSync = subscribeTabSplitLayout(syncComposeTabVisibility);
     return () => {
+      stopMovedThreadDrafts();
       stopShortcuts();
       stopShares();
       stopSplitSync();

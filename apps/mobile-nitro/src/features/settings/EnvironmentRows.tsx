@@ -496,7 +496,7 @@ export function ConnectionEnvironmentRow(props: {
               >
                 <Icon name="checkmark" size={13} color={theme.primaryForeground} />
                 <Text fontSize={12} fontWeight="bold" color={theme.primaryForeground}>
-                  {m(msg("Save")).toLocaleUpperCase()}
+                  {m(msg("Save")).toUpperCase()}
                 </Text>
               </Pressable>
             )}
@@ -758,13 +758,14 @@ function Card(props: { readonly children: React.ReactNode; readonly padding?: nu
  */
 export function CloudEnvironmentRows(props: {
   readonly connected: ReadonlyArray<EnvironmentPresentation>;
+  readonly addRelayRoute?: boolean;
   readonly onOpenEnvironment?: (environmentId: EnvironmentId) => void;
   readonly showHeader?: boolean;
 }) {
   const theme = useTheme();
   const m = useMessages();
   const account = useAtomValue(cloudAccountAtom);
-  const available = useAtomValue(availableRelayEnvironmentsAtom);
+  const available = useAtomValue(availableRelayEnvironmentsAtom(props.addRelayRoute === true));
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const signedIn = account !== null;
   if (!signedIn && props.connected.length === 0) return null;

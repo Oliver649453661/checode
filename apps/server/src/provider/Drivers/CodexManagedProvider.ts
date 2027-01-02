@@ -3,6 +3,7 @@ import {
   ProviderSetupError,
   TextGenerationError,
   type CodexSettings,
+  type ServerProvider,
 } from "@cheche/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +14,7 @@ import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import * as ProviderHost from "@cheche/provider-core/server/ProviderHost";
+import * as HostProcess from "@cheche/shared/HostProcess";
 import { chatGptModels } from "../CodexChatGptModels.ts";
 import { makeCodexManagedRuntime } from "../CodexManagedRuntime.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -33,6 +35,10 @@ import { withInstanceIdentity } from "@cheche/provider-core/server/instanceIdent
 import { HttpClient } from "effect/http";
 const DRIVER = ProviderDriverKind.make("codex");
 
+// Auth changes and turns refresh healthy instances. Failed usage probes have a separate retry.
+export const shouldRefreshCodexProviderOnInterval = (current: ServerProvider) =>
+  current.auth.status !== "unauthenticated" && (!current.installed || current.status !== "ready");
+
 export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(function* (
   input: ProviderDriverCreateInput<CodexSettings>,
 ) {
@@ -47,7 +53,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     instanceId,
     enabled,
     config,
-    environment: yield* mergeProviderInstanceEnvironment(input.environment),
+    environment: yield* mergeProviderInstanceEnvironment(
+      input.environment,
+      yield* HostProcess.Environment,
+    ),
   });
   const continuationIdentity = codexContinuationIdentity(runtime.homeLayout);
   const stamp = withInstanceIdentity({
@@ -66,6 +75,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.map((draft) =>
       stamp({
         ...draft,
+        auth: { ...draft.auth, subscriptionSharing: true },
         models: [],
         setup,
         runtimePaths,
@@ -225,6 +235,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    refreshOnInterval: shouldRefreshCodexProviderOnInterval,
   }).pipe(
     Effect.mapError(
       (cause) =>
@@ -250,6 +261,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     onUsageLimits: (update) => snapshot.applyUsageLimits(update),
     models,
     resolveRuntime: runtime.resolve,
+    homeLayout: runtime.homeLayout,
   }).pipe(
     Effect.mapError(
       (cause) =>

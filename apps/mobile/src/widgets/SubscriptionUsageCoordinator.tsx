@@ -9,7 +9,10 @@ import { environmentCatalog } from "../connection/catalog";
 import { environmentPresentations } from "../state/presentation";
 import { republishAgentActivityWidget } from "./publishAgentActivityWidget";
 import { publishSubscriptionUsage } from "./publishSubscriptionUsage";
-import { buildSubscriptionUsageSnapshot } from "./subscriptionUsageSnapshot";
+import {
+  buildSubscriptionUsageSnapshot,
+  sameSubscriptionUsageSnapshot,
+} from "./subscriptionUsageSnapshot";
 import { useSubscriptionUsageWidgetInstalled } from "./subscriptionUsageWidgetPresence";
 import { createWidgetTheme } from "./widgetTheme";
 import type { MessageResolver } from "../i18n/messages";
@@ -26,7 +29,7 @@ function makeSnapshotAtom(resolve: MessageResolver) {
       Platform.OS === "android" ? Infinity : 6,
       resolve,
     ),
-  ).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
+  ).pipe(Atom.withEquality(sameSubscriptionUsageSnapshot));
 }
 
 function snapshotAtom(locale: string, resolve: MessageResolver) {

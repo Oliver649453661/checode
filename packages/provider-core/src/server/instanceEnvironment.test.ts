@@ -6,9 +6,47 @@ import * as Path from "effect/Path";
 import * as HostProcess from "@cheche/shared/HostProcess";
 
 import {
+  mergeEnvironmentVariables,
   mergeProviderInstanceEnvironment,
+  normalizeProviderEnvironmentKeys,
+  omitEnvironmentKeys,
+  readEnvironmentValue,
+  resolveInAppProviderEnvironment,
   withVendorCliInstallPath,
 } from "./instanceEnvironment.ts";
+
+describe("normalizeProviderEnvironmentKeys", () => {
+  it("canonicalizes only requested Windows names, preserving explicit overrides and the source", () => {
+    const keys = new Set(["USERPROFILE", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_CONTENT"]);
+    const env = {
+      UserProfile: "profile",
+      Xdg_Config_Home: "host",
+      XDG_CONFIG_HOME: "instance",
+      Opencode_Config_Content: "{}",
+      Path: "bin",
+    };
+    expect(normalizeProviderEnvironmentKeys(env, "linux", keys)).toBe(env);
+    expect(normalizeProviderEnvironmentKeys(env, "win32", keys)).toEqual({
+      USERPROFILE: "profile",
+      XDG_CONFIG_HOME: "instance",
+      OPENCODE_CONFIG_CONTENT: "{}",
+      Path: "bin",
+    });
+    expect(env.UserProfile).toBe("profile");
+    expect(
+      normalizeProviderEnvironmentKeys(
+        {
+          UserProfile: undefined,
+          userprofile: "profile",
+          Xdg_Config_Home: "old",
+          XDG_CONFIG_HOME: undefined,
+        },
+        "win32",
+        keys,
+      ),
+    ).toStrictEqual({ USERPROFILE: "profile", XDG_CONFIG_HOME: undefined });
+  });
+});
 
 describe("mergeProviderInstanceEnvironment", () => {
   it.effect.each(["win32", "linux"] as const)(
@@ -35,47 +73,47 @@ describe("mergeProviderInstanceEnvironment", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([{ value: "~/.account", tail: ".account" }])(
-    "expands configured provider homes set to $value",
-    ({ value, tail }) =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const baseEnv = {
-          CODEX_HOME: "~/.inherited-codex",
-          CLAUDE_CONFIG_DIR: "~/.inherited-claude",
-          GROK_HOME: "~/.inherited-grok",
-        };
-        const environment = yield* mergeProviderInstanceEnvironment(
-          [
-            { name: "CODEX_HOME", value, sensitive: false },
-            { name: "CLAUDE_CONFIG_DIR", value, sensitive: false },
-            { name: "GROK_HOME", value, sensitive: false },
-            { name: "PI_CODING_AGENT_DIR", value, sensitive: false },
-            { name: "OPENCODE_CONFIG_DIR", value, sensitive: false },
-            { name: "XDG_DATA_HOME", value, sensitive: false },
-            { name: "CUSTOM_VALUE", value, sensitive: false },
-          ],
-          baseEnv,
-        );
+  it.effect("expands configured provider homes set to ~/.account", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const value = "~/.account";
+      const tail = ".account";
+      const baseEnv = {
+        CODEX_HOME: "~/.inherited-codex",
+        CLAUDE_CONFIG_DIR: "~/.inherited-claude",
+        GROK_HOME: "~/.inherited-grok",
+      };
+      const environment = yield* mergeProviderInstanceEnvironment(
+        [
+          { name: "CODEX_HOME", value, sensitive: false },
+          { name: "CLAUDE_CONFIG_DIR", value, sensitive: false },
+          { name: "GROK_HOME", value, sensitive: false },
+          { name: "PI_CODING_AGENT_DIR", value, sensitive: false },
+          { name: "OPENCODE_CONFIG_DIR", value, sensitive: false },
+          { name: "XDG_DATA_HOME", value, sensitive: false },
+          { name: "CUSTOM_VALUE", value, sensitive: false },
+        ],
+        baseEnv,
+      );
 
-        expect(environment).toEqual({
-          CODEX_HOME: path.join("/home/ada", tail),
-          CLAUDE_CONFIG_DIR: path.join("/home/ada", tail),
-          GROK_HOME: path.join("/home/ada", tail),
-          PI_CODING_AGENT_DIR: path.join("/home/ada", tail),
-          OPENCODE_CONFIG_DIR: path.join("/home/ada", tail),
-          XDG_DATA_HOME: path.join("/home/ada", tail),
-          CUSTOM_VALUE: value,
-        });
-        expect(baseEnv).toEqual({
-          CODEX_HOME: "~/.inherited-codex",
-          CLAUDE_CONFIG_DIR: "~/.inherited-claude",
-          GROK_HOME: "~/.inherited-grok",
-        });
-      }).pipe(
-        Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
-        Effect.provide(NodeServices.layer),
-      ),
+      expect(environment).toEqual({
+        CODEX_HOME: path.join("/home/ada", tail),
+        CLAUDE_CONFIG_DIR: path.join("/home/ada", tail),
+        GROK_HOME: path.join("/home/ada", tail),
+        PI_CODING_AGENT_DIR: path.join("/home/ada", tail),
+        OPENCODE_CONFIG_DIR: path.join("/home/ada", tail),
+        XDG_DATA_HOME: path.join("/home/ada", tail),
+        CUSTOM_VALUE: value,
+      });
+      expect(baseEnv).toEqual({
+        CODEX_HOME: "~/.inherited-codex",
+        CLAUDE_CONFIG_DIR: "~/.inherited-claude",
+        GROK_HOME: "~/.inherited-grok",
+      });
+    }).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 
   it.effect(
@@ -193,13 +231,127 @@ describe("mergeProviderInstanceEnvironment", () => {
         ),
       ).toEqual({ CODEX_HOME: path.join("/home/ada", "corp") });
       // Upper case sorts first, so it also wins where a spawn merges the parent environment back.
-      expect(yield* merge("win32")).toEqual({ HTTPS_PROXY: "http://gateway", PATH: "/bin" });
+      expect(yield* merge("win32")).toEqual({
+        HTTPS_PROXY: "http://gateway",
+        NO_PROXY: "localhost,127.0.0.1,::1,[::1]",
+        NODE_USE_ENV_PROXY: "1",
+        PATH: "/bin",
+      });
       expect(yield* merge("linux")).toEqual({
         HTTPS_PROXY: "http://mine",
         Https_Proxy: "http://gateway",
         PATH: "/bin",
       });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "strips inherited ELECTRON_RUN_AS_NODE, guards loopback NO_PROXY, and honors explicit proxy clears",
+    () =>
+      Effect.gen(function* () {
+        expect(
+          yield* mergeProviderInstanceEnvironment(undefined, {
+            ELECTRON_RUN_AS_NODE: "1",
+            PATH: "/bin",
+          }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+        ).toEqual({ PATH: "/bin" });
+
+        expect(
+          yield* mergeProviderInstanceEnvironment(
+            [{ name: "NO_PROXY", value: "corp.local", sensitive: false }],
+            {
+              Electron_Run_As_Node: "1",
+              HTTP_PROXY: "http://127.0.0.1:7897",
+              no_proxy: "stale.local",
+            },
+          ).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+        ).toEqual({
+          HTTP_PROXY: "http://127.0.0.1:7897",
+          NO_PROXY: "localhost,127.0.0.1,::1,[::1],corp.local",
+          NODE_USE_ENV_PROXY: "1",
+        });
+
+        expect(
+          yield* mergeProviderInstanceEnvironment(
+            [
+              { name: "HTTP_PROXY", value: "", sensitive: false },
+              { name: "HTTPS_PROXY", value: "", sensitive: false },
+            ],
+            {
+              HTTP_PROXY: "http://127.0.0.1:7897",
+              HTTPS_PROXY: "http://127.0.0.1:7897",
+              ALL_PROXY: "http://127.0.0.1:7897",
+              NODE_USE_ENV_PROXY: "1",
+            },
+          ).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+        ).toEqual({
+          HTTP_PROXY: "",
+          HTTPS_PROXY: "",
+          ALL_PROXY: "",
+          NODE_USE_ENV_PROXY: "0",
+        });
+
+        expect(
+          yield* mergeProviderInstanceEnvironment(
+            [{ name: "ALL_PROXY", value: "", sensitive: false }],
+            {
+              HTTP_PROXY: "http://127.0.0.1:7897",
+              HTTPS_PROXY: "http://127.0.0.1:7897",
+              ALL_PROXY: "socks5://127.0.0.1:7897",
+            },
+          ).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+        ).toEqual({
+          HTTP_PROXY: "http://127.0.0.1:7897",
+          HTTPS_PROXY: "http://127.0.0.1:7897",
+          ALL_PROXY: "",
+          NO_PROXY: "localhost,127.0.0.1,::1,[::1]",
+          NODE_USE_ENV_PROXY: "1",
+        });
+      }),
+  );
+
+  it.effect("normalizes scheme-less host:port proxy overrides for Node NODE_USE_ENV_PROXY", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* mergeProviderInstanceEnvironment(
+          [
+            { name: "HTTP_PROXY", value: "127.0.0.1:7897", sensitive: false },
+            { name: "HTTPS_PROXY", value: "127.0.0.1:7897", sensitive: false },
+          ],
+          {},
+        ).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+      ).toEqual({
+        HTTP_PROXY: "http://127.0.0.1:7897",
+        HTTPS_PROXY: "http://127.0.0.1:7897",
+        NO_PROXY: "localhost,127.0.0.1,::1,[::1]",
+        NODE_USE_ENV_PROXY: "1",
+      });
+    }),
+  );
+
+  it.effect("lets instance overrides win over in-app DataHome temp and cache defaults", () =>
+    Effect.gen(function* () {
+      const env = yield* resolveInAppProviderEnvironment(
+        "D:\\Checode",
+        [
+          { name: "TEMP", value: "C:\\CustomTemp", sensitive: false },
+          { name: "NPM_CONFIG_CACHE", value: "F:\\CustomNpm", sensitive: false },
+        ],
+        {
+          ELECTRON_RUN_AS_NODE: "1",
+          TEMP: "C:\\Users\\dev\\AppData\\Local\\Temp",
+          TMPDIR: "E:\\Dev\\tmp",
+          NPM_CONFIG_CACHE: "C:\\Users\\dev\\AppData\\Local\\npm-cache",
+          Path: "C:\\Windows\\System32",
+        },
+      ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+      expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(env.TEMP).toBe("C:\\CustomTemp");
+      expect(env.TMP).toBe("D:\\Checode\\tmp");
+      expect(env.TMPDIR).toBe("E:\\Dev\\tmp");
+      expect(env.NPM_CONFIG_CACHE).toBe("F:\\CustomNpm");
+      expect(env.PATH).toBe("D:\\Checode\\providers\\shims;C:\\Windows\\System32");
+    }),
   );
 });
 
@@ -250,4 +402,63 @@ describe("withVendorCliInstallPath", () => {
       });
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
+
+  it.effect("deduplicates duplicate Windows PATH spellings when appending vendor CLI dirs", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* withVendorCliInstallPath({
+          PATH: "C:\\Windows",
+          Path: "C:\\Stale",
+          USERPROFILE: "C:\\Users\\ada",
+        }),
+      ).toEqual({
+        PATH: "C:\\Windows;C:\\Users\\ada\\.local\\bin;C:\\Users\\ada\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin;C:\\Users\\ada\\AppData\\Local\\agy\\bin",
+        USERPROFILE: "C:\\Users\\ada",
+      });
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+});
+
+describe("mergeEnvironmentVariables / readEnvironmentValue / omitEnvironmentKeys", () => {
+  it("handles Windows case-insensitive merges, reads, and removals while preserving exact POSIX keys", () => {
+    const base = {
+      SystemDrive: "C:",
+      gh_token: "old",
+      npm_config_cache: "C:\\old-cache",
+    };
+    expect(readEnvironmentValue(base, "GH_TOKEN", "win32")).toBe("old");
+    expect(readEnvironmentValue(base, "GH_TOKEN", "linux")).toBeUndefined();
+
+    expect(
+      mergeEnvironmentVariables(base, { GH_TOKEN: "new", NPM_CONFIG_CACHE: undefined }, "win32"),
+    ).toEqual({
+      SystemDrive: "C:",
+      GH_TOKEN: "new",
+    });
+
+    const overrides = {
+      GH_TOKEN: "stale",
+      Gh_Token: "",
+      Npm_Config_Cache: "stale",
+      NPM_CONFIG_CACHE: undefined,
+    };
+    expect(mergeEnvironmentVariables(base, overrides, "win32")).toEqual({
+      SystemDrive: "C:",
+      Gh_Token: "",
+    });
+    expect(mergeEnvironmentVariables(base, overrides, "linux")).toEqual({
+      ...base,
+      GH_TOKEN: "stale",
+      Gh_Token: "",
+      Npm_Config_Cache: "stale",
+    });
+
+    expect(
+      omitEnvironmentKeys(
+        { SystemDrive: "C:", opencode_password: "secret", OPENCODE_CONFIG_CONTENT: "{}" },
+        new Set(["OPENCODE_PASSWORD", "OPENCODE_CONFIG_CONTENT"]),
+        "win32",
+      ),
+    ).toEqual({ SystemDrive: "C:" });
+  });
 });

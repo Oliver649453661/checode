@@ -1,5 +1,6 @@
 import type { PreparedConnection } from "@cheche/client-runtime/connection";
-import type { EnvironmentId } from "@cheche/contracts";
+import { type EnvironmentId, GoogleAccountVerificationUrl } from "@cheche/contracts";
+import * as Schema from "effect/Schema";
 import { isLoopbackHost } from "@cheche/shared/preview";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -56,4 +57,32 @@ export function readChatGptSignInRouting(environmentId: EnvironmentId) {
     remoteWeb: clientCallback && !window.desktopBridge,
     primaryAuthEnvironmentId,
   };
+}
+
+const isGoogleVerificationLink = Schema.is(GoogleAccountVerificationUrl);
+const challengeParams = new Set(["plt", "continue", "sarp", "scc", "flowName", "authuser"]);
+const verificationNotice =
+  /\b(?:validation_required|verification_required|verification (?:is )?required|verify your (?:google )?account)\b/i;
+
+/** Only offer the account challenge, never a URL chosen by arbitrary diagnostic text. */
+export function antigravityVerification(message: string | null | undefined) {
+  if (!message || message.length > 32_768) return null;
+  const link = message
+    .match(/https:\/\/accounts\.google\.com\/(?:v3\/)?signin\/continue\?[^\s"'<>\])]+/)?.[0]
+    ?.replaceAll(/\\u0026/gi, "&");
+  if (link && isGoogleVerificationLink(link)) {
+    const url = new URL(link);
+    const destinations = url.searchParams.getAll("continue");
+    if (
+      url.searchParams.get("plt")?.trim() &&
+      [...url.searchParams.keys()].every((key) => challengeParams.has(key)) &&
+      (destinations.length === 0 ||
+        (destinations.length === 1 &&
+          destinations[0] ===
+            "https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"))
+    ) {
+      return { url: url.href };
+    }
+  }
+  return verificationNotice.test(message) ? { url: null } : null;
 }

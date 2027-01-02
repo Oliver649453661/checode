@@ -113,41 +113,39 @@ describe("projectedSubagentsToRuntime workflow expansion", () => {
     expect(formatSubagentEffort({ modelSlug, modelSelection, provider })).toBe("xhigh");
   });
 
-  it.each(["completed"] as const)(
-    "settles unfinished members when the coordinator is %s",
-    (status) => {
-      const groups = groupsOf([
-        subagent({
-          status,
-          completedAt: at("2026-08-01T10:00:09.000Z"),
-          workflow: {
-            phases: [],
-            agents: [
-              member(),
-              member({ index: 2, state: "queued" }),
-              member({
-                index: 3,
-                state: "completed",
-                startedAt: Date.UTC(2026, 7, 1, 10, 0, 0),
-                durationMs: 1500,
-              }),
-            ],
-          },
-        }),
-      ]);
-      expect(groups[0]?.workflow.status).toBe(status);
-      const members = groups[0]?.phases.flatMap((phase) => phase.members);
-      expect(members?.map((agent) => agent.status)).toEqual([status, status, "completed"]);
-      expect(members?.map((agent) => agent.completedAt)).toEqual([
-        "2026-08-01T10:00:09.000Z",
-        "2026-08-01T10:00:09.000Z",
-        "2026-08-01T10:00:01.500Z",
-      ]);
-      expect(members?.[0]?.model).toBeNull();
-      expect(members?.[0]?.effort).toBeNull();
-      expect(members?.[0]?.speed).toBeUndefined();
-    },
-  );
+  it("settles unfinished members when the coordinator is completed", () => {
+    const status = "completed" as const;
+    const groups = groupsOf([
+      subagent({
+        status,
+        completedAt: at("2026-08-01T10:00:09.000Z"),
+        workflow: {
+          phases: [],
+          agents: [
+            member(),
+            member({ index: 2, state: "queued" }),
+            member({
+              index: 3,
+              state: "completed",
+              startedAt: Date.UTC(2026, 7, 1, 10, 0, 0),
+              durationMs: 1500,
+            }),
+          ],
+        },
+      }),
+    ]);
+    expect(groups[0]?.workflow.status).toBe(status);
+    const members = groups[0]?.phases.flatMap((phase) => phase.members);
+    expect(members?.map((agent) => agent.status)).toEqual([status, status, "completed"]);
+    expect(members?.map((agent) => agent.completedAt)).toEqual([
+      "2026-08-01T10:00:09.000Z",
+      "2026-08-01T10:00:09.000Z",
+      "2026-08-01T10:00:01.500Z",
+    ]);
+    expect(members?.[0]?.model).toBeNull();
+    expect(members?.[0]?.effort).toBeNull();
+    expect(members?.[0]?.speed).toBeUndefined();
+  });
 });
 
 describe("deriveWorkflowGroups over a dynamic workflow", () => {

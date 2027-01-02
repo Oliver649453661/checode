@@ -23,6 +23,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -153,6 +154,17 @@ export class WorkspaceFileSystem extends Context.Service<
     >;
   }
 >()("che/workspace/WorkspaceFileSystem") {}
+
+const isWindowsTransientReadLock = (error: WorkspaceFileSystemError): boolean => {
+  if (
+    error._tag !== "WorkspaceFileSystemOperationError" ||
+    (error.operation !== "open" && error.operation !== "read")
+  ) {
+    return false;
+  }
+  const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+};
 
 const UTF8_BOM = "\uFEFF";
 
@@ -541,6 +553,7 @@ export const make = Effect.gen(function* () {
                 }),
             }),
     );
+    const isWindows = yield* HostProcess.isWindows;
     return yield* inReadLane(read).pipe(
       Effect.catchTags({
         TimeoutError: (cause) =>
@@ -555,6 +568,12 @@ export const make = Effect.gen(function* () {
             }),
           ),
       }),
+      // Antivirus and indexers on Windows can briefly hold a handle lock during open/read.
+      Effect.retry({
+        times: isWindows ? 2 : 0,
+        schedule: Schedule.exponential("25 millis"),
+        while: isWindowsTransientReadLock,
+      }),
     );
   });
 
@@ -568,7 +587,7 @@ export const make = Effect.gen(function* () {
     });
     const realWorkspaceRoot = yield* Effect.tryPromise({
       // Resolve `..` in cwd the way the relative path was resolved, before following links.
-      try: () => NodeFSP.realpath(path.resolve(input.cwd)),
+      try: () => realpathWithFallback(path.resolve(input.cwd)),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,
@@ -587,7 +606,7 @@ export const make = Effect.gen(function* () {
         for (let depth = segments.length; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
-            return path.join(await NodeFSP.realpath(candidate), ...segments.slice(depth));
+            return path.join(await realpathWithFallback(candidate), ...segments.slice(depth));
           } catch (error) {
             // Only a missing entry is skipped; one that exists but cannot resolve is a dangling link.
             const exists = await NodeFSP.lstat(candidate).then(
@@ -669,16 +688,62 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
+    type WorkspaceFileHandle = Awaited<ReturnType<typeof NodeFSP.open>>;
+    async function readStart(handle: WorkspaceFileHandle, length: number): Promise<Buffer> {
+      const buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await handle.read(buffer, offset, length - offset, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+      }
+      return buffer.subarray(0, offset);
+    }
+
+    async function restoreStart(
+      handle: WorkspaceFileHandle,
+      size: number,
+      start: Buffer,
+    ): Promise<void> {
+      // Truncate first so blocks taken by the failed write are freed before restoring.
+      await handle.truncate(size);
+      let offset = 0;
+      while (offset < start.length) {
+        offset += (await handle.write(start, offset, start.length - offset, offset)).bytesWritten;
+      }
+    }
+
+    // Writes in place: a full disk still takes a save that does not grow the file, and hard links and
+    // permissions stay intact without losing the old contents on a partial write.
+    async function replaceContents(filePath: string, contents: string): Promise<void> {
+      const handle = await NodeFSP.open(
+        filePath,
+        NodeFS.constants.O_RDWR | NodeFS.constants.O_CREAT | (NodeFS.constants.O_NOFOLLOW ?? 0),
+      );
+      try {
+        const { size } = await handle.stat();
+        const length = Buffer.byteLength(contents);
+        const overwritten = await readStart(handle, Math.min(size, length));
+        try {
+          await NodeFSP.writeFile(handle, contents);
+          if (size > length) await handle.truncate(length);
+        } catch (error) {
+          await restoreStart(handle, size, overwritten).catch((restoreError) => {
+            throw new AggregateError(
+              [error, restoreError],
+              "The write failed and the old text could not be put back, so the file may hold part of the new text.",
+              { cause: error },
+            );
+          });
+          throw error;
+        }
+      } finally {
+        await handle.close();
+      }
+    }
+
     yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
+      try: () => replaceContents(realTargetPath, contents),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,

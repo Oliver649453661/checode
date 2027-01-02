@@ -14,17 +14,23 @@ export function ThreadHoverCardPopup({ className, ...props }: ComponentProps<typ
 /** A thread hover card on `render`, drawn by the shared tooltip so a list of rows mounts none. */
 export function ThreadHoverCardTrigger({
   card,
+  cardKey,
   side = "right",
   align = "start",
   sideOffset = 4,
   ...props
-}: Omit<ComponentProps<typeof SharedTooltipTrigger>, "label" | "variant" | "className"> & {
-  card: ReactNode;
+}: Omit<
+  ComponentProps<typeof SharedTooltipTrigger>,
+  "label" | "contentKey" | "variant" | "className"
+> & {
+  card: ReactNode | (() => ReactNode);
+  cardKey?: unknown;
 }) {
   return (
     <SharedTooltipTrigger
       {...props}
       label={card}
+      contentKey={cardKey}
       side={side}
       align={align}
       sideOffset={sideOffset}

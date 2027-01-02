@@ -1,3 +1,4 @@
+import { foldLatinDiacritics } from "@cheche/shared/path";
 import { type ReactNode, useState } from "react";
 import { TextInput, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -6,6 +7,14 @@ import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
 import { ListSection } from "../../components/ui/ListSection";
 
 const SHOWN_ROWS = 6;
+
+function foldSearchText(text: string) {
+  return text
+    .toLowerCase()
+    .normalize("NFC")
+    .replace(/\p{Script=Latin}\p{M}*/gu, (letter) => foldLatinDiacritics(letter))
+    .replace(/ς/g, "σ");
+}
 
 type CatalogEntry = { readonly id: string; readonly name: string };
 
@@ -41,10 +50,10 @@ export function CatalogPicker<Entry extends CatalogEntry>({
 }) {
   const [query, setQuery] = useState("");
   const [showAll, setShowAll] = useState(false);
-  const needle = query.trim().toLowerCase();
+  const needle = foldSearchText(query.trim());
   const selected = items.find((entry) => entry.id === value);
   const matches = items.filter((entry) =>
-    `${entry.name} ${entry.id}`.toLowerCase().includes(needle),
+    foldSearchText(`${entry.name} ${entry.id}`).includes(needle),
   );
   const shown = showAll ? matches : matches.slice(0, SHOWN_ROWS);
   const row = (entry: Entry) => {

@@ -1285,7 +1285,7 @@ export function buildRemoteNodeEnvScript(input?: RemoteCheRunnerOptions): string
   );
 }
 
-export function buildRemoteLaunchScript(input?: RemoteCheRunnerOptions): string {
+function buildRemoteLaunchScript(input?: RemoteCheRunnerOptions): string {
   return applyScriptPlaceholders(REMOTE_LAUNCH_SCRIPT, {
     Che_UPDATE_MARKER_FILE: DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
     Che_UPDATE_TTL_MS: String(DESKTOP_UPDATE_IN_PROGRESS_TTL_MS),
@@ -1414,7 +1414,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
   },
 );
 
-export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingToken")(function* (
+const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingToken")(function* (
   target: DesktopSshEnvironmentTarget,
   input?: SshAuth.SshAuthOptions,
   runner?: RemoteCheRunnerOptions,
@@ -1790,7 +1790,13 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     process: child,
     scope,
   };
-  // Readiness cancels the exit waiter, but diagnostics must drain until the tunnel closes.
+  // Keep both pipes flowing through teardown. A mux client can hold its channel open
+  // until the last stdout bytes are read, even after the readiness waiter is gone.
+  yield* child.stdout.pipe(
+    Stream.runDrain,
+    Effect.ignore,
+    Effect.forkIn(scope, { startImmediately: true }),
+  );
   let stderrTail = "";
   const stderrDrain = yield* child.stderr.pipe(
     Stream.decodeText(),
@@ -1801,7 +1807,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     ),
     // Diagnostics are best-effort: a failed read must not hide the real exit.
     Effect.ignore,
-    Effect.forkIn(scope),
+    Effect.forkIn(scope, { startImmediately: true }),
   );
   const exitFailure = Effect.all(
     [Fiber.join(stderrDrain), child.exitCode.pipe(Effect.map(Number))],
@@ -1994,7 +2000,12 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     Effect.ignore,
   );
 
-  yield* Scope.addFinalizer(managerScope, closeAllTunnels);
+  yield* Scope.addFinalizer(
+    managerScope,
+    closeAllTunnels.pipe(
+      Effect.andThen(Effect.sync(SshAuth.cleanupDefaultSshAskpassRuntimeDirectories)),
+    ),
+  );
 
   const promptForPassword = Effect.fn("ssh/tunnel.promptForPassword")(function* (
     target: DesktopSshEnvironmentTarget,

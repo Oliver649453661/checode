@@ -34,6 +34,69 @@ function clerkToken(subject: string, nonce: string): string {
   return `${encode({ alg: "RS256" })}.${encode({ sub: subject, nonce })}.c2lnbmF0dXJl`;
 }
 
+function memoryAccessTokenStore(
+  initial: ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry> = [],
+) {
+  let entries = initial;
+  const store: ManagedRelay.ManagedRelayAccessTokenStore = {
+    load: Effect.sync(() => entries),
+    save: (next) =>
+      Effect.sync(() => {
+        entries = next;
+      }),
+    clear: Effect.sync(() => {
+      entries = [];
+    }),
+  };
+  return { store, read: () => entries };
+}
+
+function statusJsonResponse(withDescriptor = false) {
+  return Response.json({
+    environmentId: "env-1",
+    endpoint: {
+      httpBaseUrl: "https://desktop.example.test/",
+      wsBaseUrl: "wss://desktop.example.test/ws",
+      providerKind: "cloudflare_tunnel",
+    },
+    status: "online",
+    checkedAt: "2026-09-04T00:00:00.000Z",
+    ...(withDescriptor
+      ? {
+          descriptor: {
+            environmentId: "env-1",
+            label: "Desktop",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          },
+        }
+      : {}),
+  });
+}
+
+function tokenExchangeResponse(accessToken: string, scope: string) {
+  return Response.json({
+    access_token: accessToken,
+    issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+    token_type: "DPoP",
+    expires_in: 1_800,
+    scope,
+  });
+}
+
+const cachedStatusToken = (
+  accessToken: string,
+): ManagedRelay.ManagedRelayAccessTokenCacheEntry => ({
+  accountId: "user-1",
+  clientId: "che-mobile",
+  relayUrl: "https://relay.example.test",
+  thumbprint: "client-thumbprint",
+  scopes: [RelayEnvironmentStatusScope],
+  accessToken,
+  expiresAtMillis: Number.MAX_SAFE_INTEGER,
+});
+
 describe("ManagedRelayClient", () => {
   it.effect("rejects unsafe relay URLs before sending credentials", () => {
     let requestCount = 0;
@@ -62,54 +125,20 @@ describe("ManagedRelayClient", () => {
     const releaseExchange = Promise.withResolvers<void>();
     let tokenExchangeCount = 0;
     const statusTokens: Array<string | null> = [];
-    let persistedTokens: ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry> = [
-      {
-        accountId: "user-1",
-        clientId: "che-mobile",
-        relayUrl: "https://relay.example.test",
-        thumbprint: "client-thumbprint",
-        scopes: [RelayEnvironmentStatusScope],
-        accessToken: "cached-status-token",
-        expiresAtMillis: Number.MAX_SAFE_INTEGER,
-      },
-    ];
-    const accessTokenStore: ManagedRelay.ManagedRelayAccessTokenStore = {
-      load: Effect.sync(() => persistedTokens),
-      save: (entries) =>
-        Effect.sync(() => {
-          persistedTokens = entries;
-        }),
-      clear: Effect.sync(() => {
-        persistedTokens = [];
-      }),
-    };
+    const tokens = memoryAccessTokenStore([cachedStatusToken("cached-status-token")]);
     const fetchFn = ((input, init) => {
       if (String(input).endsWith("/v1/client/dpop-token")) {
         tokenExchangeCount += 1;
         exchangeStarted.resolve();
         return releaseExchange.promise.then(() =>
-          Response.json({
-            access_token: "expanded-scope-token",
-            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-            token_type: "DPoP",
-            expires_in: 1_800,
-            scope: `${RelayEnvironmentStatusScope} ${RelayEnvironmentConnectScope}`,
-          }),
+          tokenExchangeResponse(
+            "expanded-scope-token",
+            `${RelayEnvironmentStatusScope} ${RelayEnvironmentConnectScope}`,
+          ),
         );
       }
       statusTokens.push(new Headers(init?.headers).get("authorization"));
-      return Promise.resolve(
-        Response.json({
-          environmentId: "env-1",
-          endpoint: {
-            httpBaseUrl: "https://desktop.example.test/",
-            wsBaseUrl: "wss://desktop.example.test/ws",
-            providerKind: "cloudflare_tunnel",
-          },
-          status: "online",
-          checkedAt: "2026-09-04T00:00:00.000Z",
-        }),
-      );
+      return Promise.resolve(statusJsonResponse());
     }) satisfies typeof globalThis.fetch;
 
     return Effect.gen(function* () {
@@ -139,66 +168,31 @@ describe("ManagedRelayClient", () => {
       yield* Fiber.join(firstMiss);
       yield* Fiber.join(secondMiss);
       expect(tokenExchangeCount).toBe(1);
-      expect(persistedTokens.map((token) => token.accessToken)).toEqual([
+      expect(tokens.read().map((token) => token.accessToken)).toEqual([
         "cached-status-token",
         "expanded-scope-token",
       ]);
       yield* relayClient.resetTokenCache;
-      expect(persistedTokens).toEqual([]);
+      expect(tokens.read()).toEqual([]);
       yield* relayClient.getEnvironmentStatus(expandedScopeInput);
       expect(tokenExchangeCount).toBe(2);
     }).pipe(
       Effect.ensuring(Effect.sync(() => releaseExchange.resolve())),
-      Effect.provide(layerManagedRelayTest(fetchFn, undefined, accessTokenStore)),
+      Effect.provide(layerManagedRelayTest(fetchFn, undefined, tokens.store)),
     );
   });
 
   it.effect("reuses a persisted token across runtimes and Clerk session token rotation", () => {
     let tokenExchangeCount = 0;
-    let persistedTokens: ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry> = [];
-    const accessTokenStore: ManagedRelay.ManagedRelayAccessTokenStore = {
-      load: Effect.sync(() => persistedTokens),
-      save: (entries) =>
-        Effect.sync(() => {
-          persistedTokens = entries;
-        }),
-      clear: Effect.sync(() => {
-        persistedTokens = [];
-      }),
-    };
+    const tokens = memoryAccessTokenStore();
     const fetchFn = ((input) => {
-      const url = String(input);
-      if (url.endsWith("/v1/client/dpop-token")) {
+      if (String(input).endsWith("/v1/client/dpop-token")) {
         tokenExchangeCount += 1;
         return Promise.resolve(
-          Response.json({
-            access_token: "persisted-relay-token",
-            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-            token_type: "DPoP",
-            expires_in: 1_800,
-            scope: RelayEnvironmentStatusScope,
-          }),
+          tokenExchangeResponse("persisted-relay-token", RelayEnvironmentStatusScope),
         );
       }
-      return Promise.resolve(
-        Response.json({
-          environmentId: "env-1",
-          endpoint: {
-            httpBaseUrl: "https://desktop.example.test/",
-            wsBaseUrl: "wss://desktop.example.test/ws",
-            providerKind: "cloudflare_tunnel",
-          },
-          status: "online",
-          checkedAt: "2026-06-05T20:00:00.000Z",
-          descriptor: {
-            environmentId: "env-1",
-            label: "Desktop",
-            platform: { os: "darwin", arch: "arm64" },
-            serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
-          },
-        }),
-      );
+      return Promise.resolve(statusJsonResponse(true));
     }) satisfies typeof globalThis.fetch;
     const statusInput = (token: string) =>
       ({
@@ -211,15 +205,15 @@ describe("ManagedRelayClient", () => {
       yield* Effect.gen(function* () {
         const relayClient = yield* ManagedRelay.ManagedRelayClient;
         yield* relayClient.getEnvironmentStatus(statusInput(clerkToken("user-1", "session-1")));
-      }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, accessTokenStore)));
+      }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, tokens.store)));
 
       expect(tokenExchangeCount).toBe(1);
-      expect(persistedTokens).toHaveLength(1);
+      expect(tokens.read()).toHaveLength(1);
 
       yield* Effect.gen(function* () {
         const relayClient = yield* ManagedRelay.ManagedRelayClient;
         yield* relayClient.getEnvironmentStatus(statusInput(clerkToken("user-1", "session-2")));
-      }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, accessTokenStore)));
+      }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, tokens.store)));
 
       expect(tokenExchangeCount).toBe(1);
     });
@@ -228,39 +222,12 @@ describe("ManagedRelayClient", () => {
   it.effect("refreshes a persisted DPoP token once when the relay rejects it", () => {
     let tokenExchangeCount = 0;
     const statusTokens: Array<string | null> = [];
-    let persistedTokens: ReadonlyArray<ManagedRelay.ManagedRelayAccessTokenCacheEntry> = [
-      {
-        accountId: "user-1",
-        clientId: "che-mobile",
-        relayUrl: "https://relay.example.test",
-        thumbprint: "client-thumbprint",
-        scopes: [RelayEnvironmentStatusScope],
-        accessToken: "stale-relay-token",
-        expiresAtMillis: Number.MAX_SAFE_INTEGER,
-      },
-    ];
-    const accessTokenStore: ManagedRelay.ManagedRelayAccessTokenStore = {
-      load: Effect.sync(() => persistedTokens),
-      save: (entries) =>
-        Effect.sync(() => {
-          persistedTokens = entries;
-        }),
-      clear: Effect.sync(() => {
-        persistedTokens = [];
-      }),
-    };
+    const tokens = memoryAccessTokenStore([cachedStatusToken("stale-relay-token")]);
     const fetchFn = ((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/client/dpop-token")) {
+      if (String(input).endsWith("/v1/client/dpop-token")) {
         tokenExchangeCount += 1;
         return Promise.resolve(
-          Response.json({
-            access_token: "fresh-relay-token",
-            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-            token_type: "DPoP",
-            expires_in: 1_800,
-            scope: RelayEnvironmentStatusScope,
-          }),
+          tokenExchangeResponse("fresh-relay-token", RelayEnvironmentStatusScope),
         );
       }
 
@@ -279,25 +246,7 @@ describe("ManagedRelayClient", () => {
           ),
         );
       }
-      return Promise.resolve(
-        Response.json({
-          environmentId: "env-1",
-          endpoint: {
-            httpBaseUrl: "https://desktop.example.test/",
-            wsBaseUrl: "wss://desktop.example.test/ws",
-            providerKind: "cloudflare_tunnel",
-          },
-          status: "online",
-          checkedAt: "2026-06-05T20:00:00.000Z",
-          descriptor: {
-            environmentId: "env-1",
-            label: "Desktop",
-            platform: { os: "darwin", arch: "arm64" },
-            serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
-          },
-        }),
-      );
+      return Promise.resolve(statusJsonResponse(true));
     }) satisfies typeof globalThis.fetch;
 
     return Effect.gen(function* () {
@@ -311,11 +260,7 @@ describe("ManagedRelayClient", () => {
       expect(result.status).toBe("online");
       expect(statusTokens).toEqual(["DPoP stale-relay-token", "DPoP fresh-relay-token"]);
       expect(tokenExchangeCount).toBe(1);
-      expect(persistedTokens).toMatchObject([
-        {
-          accessToken: "fresh-relay-token",
-        },
-      ]);
-    }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, accessTokenStore)));
+      expect(tokens.read()).toMatchObject([{ accessToken: "fresh-relay-token" }]);
+    }).pipe(Effect.provide(layerManagedRelayTest(fetchFn, undefined, tokens.store)));
   });
 });

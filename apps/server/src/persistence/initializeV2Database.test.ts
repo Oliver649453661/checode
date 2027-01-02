@@ -127,6 +127,7 @@ it.effect("includes committed WAL data and does not publish a failed snapshot", 
   return Effect.gen(function* () {
     NodeFS.writeFileSync(sourcePath, "invalid SQLite");
     const failure = yield* Effect.flip(initializeV2Database(destinationPath));
+    assert.equal(failure._tag, "V2DatabaseImportError");
     assert.isFalse(Predicate.isTagged(failure.cause, "V2DatabaseImportError"));
     assert.isFalse(NodeFS.existsSync(destinationPath));
     NodeFS.unlinkSync(sourcePath);

@@ -9,7 +9,15 @@ import {
   sortWorkingThreadsBySend,
 } from "@cheche/client-runtime/state/thread-inbox";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Animated, Modal, Pressable, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import Reanimated, { ReduceMotion, useAnimatedStyle, withTiming } from "react-native-reanimated";
@@ -124,24 +132,20 @@ function DragHandle(props: {
   canMoveDown: boolean;
 }) {
   const gt = useGT();
-  const latest = useRef(props);
-  /* oxlint-disable react/refs -- The pan gesture captures its callbacks once per `disabled` change; they read the latest handlers when native gesture events fire. */
-  latest.current = props;
-  const gesture = useMemo(
-    () =>
-      // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pan is a gesture factory, not a React component.
-      Gesture.Pan()
-        .enabled(!props.disabled)
-        .minDistance(0)
-        .shouldCancelWhenOutside(false)
-        .runOnJS(true)
-        .onStart(() => latest.current.onStart())
-        .onUpdate((event) => latest.current.onMove(event.translationY))
-        .onEnd((event) => latest.current.onMove(event.translationY))
-        .onFinalize((_, success) => latest.current.onEnd(!success)),
-    [props.disabled, latest],
-  );
-  /* oxlint-enable react/refs */
+  const onStart = useEffectEvent(() => props.onStart());
+  const onMove = useEffectEvent((translation: number) => props.onMove(translation));
+  const onEnd = useEffectEvent((cancelled: boolean) => props.onEnd(cancelled));
+  const gesture =
+    // oxlint-disable-next-line react/capitalized-calls -- Gesture.Pan is a gesture factory, not a React component.
+    Gesture.Pan()
+      .enabled(!props.disabled)
+      .minDistance(0)
+      .shouldCancelWhenOutside(false)
+      .runOnJS(true)
+      .onStart(() => onStart())
+      .onUpdate((event) => onMove(event.translationY))
+      .onEnd((event) => onMove(event.translationY))
+      .onFinalize((_, success) => onEnd(!success));
   return (
     <GestureDetector gesture={gesture}>
       <View
@@ -291,11 +295,14 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const geometry = useRef({ height: 0, offset: 0 });
   const drag = useRef<Drag | null>(null);
   const frame = useRef<number | null>(null);
+  const lastFrameTime = useRef(0);
   const [preview, setPreview] = useState<Drag | null>(null);
   const [translateY] = useState(() => new Animated.Value(0));
   const latest = useRef({ rows, planners, configs, moveThread, activeAutoSorted });
-  // oxlint-disable-next-line react/refs -- The autoscroll rAF loop started at drag start reads the current rows and planners on every frame.
-  latest.current = { rows, planners, configs, moveThread, activeAutoSorted };
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- keeps latest row geometry and move handlers readable by the active drag gesture and autoscroll loop
+  useLayoutEffect(() => {
+    latest.current = { rows, planners, configs, moveThread, activeAutoSorted };
+  }, [rows, planners, configs, moveThread, activeAutoSorted]);
 
   function stop() {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
@@ -308,10 +315,15 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       (row) => `${row.key}:${row.height}:${row.thread?.pinOrderKey}:${row.thread?.activeOrderKey}`,
     )
     .join("|");
+  const lastOrderVersion = useRef(orderVersion);
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- cancels the in-progress drag gesture when the thread order changes underneath it
   useEffect(() => {
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies, react/set-state-in-effect -- A changed thread order cancels the in-progress drag and clears its preview; stop only touches refs and state setters.
-    stop();
+    if (lastOrderVersion.current === orderVersion) return;
+    lastOrderVersion.current = orderVersion;
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
+    drag.current = null;
+    setPreview(null);
   }, [orderVersion]);
   // oxlint-disable-next-line checode/no-unreasoned-state-sync -- cancels the pending drag animation frame on unmount
   useEffect(
@@ -321,7 +333,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     [],
   );
 
-  function update(translation: number) {
+  function applyTranslation(translation: number) {
     const current = drag.current;
     if (current === null) return;
     current.translation = translation;
@@ -357,14 +369,61 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       } else if (latest.current.planners[target.section](keyOf(current.thread), candidate) !== null)
         destination = candidate;
     }
-    if (
-      current.destination?.targetId !== destination?.targetId ||
-      current.destination?.section !== destination?.section ||
-      current.destination?.placement !== destination?.placement
-    ) {
+    const prev = current.destination;
+    const sameDestination =
+      prev === destination ||
+      (prev !== null &&
+        destination !== null &&
+        prev.targetId === destination.targetId &&
+        prev.section === destination.section &&
+        prev.placement === destination.placement);
+    if (!sameDestination) {
       current.destination = destination;
       setPreview({ ...current });
     }
+  }
+  function nextScrollOffset(dt: number) {
+    const bounds = geometry.current;
+    const current = drag.current;
+    if (!current) return bounds.offset;
+    const y = current.startY + current.translation;
+    const speed =
+      y < 48
+        ? -Math.min(1, (48 - y) / 48)
+        : y > bounds.height - 48
+          ? Math.min(1, (y - bounds.height + 48) / 48)
+          : 0;
+    const tail = latest.current.rows.at(-1);
+    const maximum = Math.max(0, (tail ? tail.offset + tail.height : 0) - bounds.height);
+    return Math.max(0, Math.min(maximum, bounds.offset + speed * dt * 0.5));
+  }
+  function armAutoscroll() {
+    // Geometry can also leave an offset out of range with a neutral finger.
+    if (frame.current !== null || nextScrollOffset(1) === geometry.current.offset) return;
+    // oxlint-disable-next-line react/purity -- oxc#27309: armAutoscroll only runs from pan gesture callbacks, never during render.
+    lastFrameTime.current = performance.now();
+    const tick = () => {
+      frame.current = null;
+      const current = drag.current;
+      if (!current) return;
+      const timestamp = performance.now();
+      const dt = Math.min(timestamp - lastFrameTime.current, 32);
+      lastFrameTime.current = timestamp;
+      const bounds = geometry.current;
+      const offset = nextScrollOffset(dt);
+      if (offset !== bounds.offset) {
+        bounds.offset = offset;
+        list.current?.scrollToOffset({ offset, animated: false });
+        applyTranslation(current.translation);
+      }
+      if (frame.current === null && nextScrollOffset(1) !== bounds.offset)
+        frame.current = requestAnimationFrame(tick);
+    };
+    frame.current = requestAnimationFrame(tick);
+  }
+  function update(translation: number) {
+    applyTranslation(translation);
+    armAutoscroll();
   }
   function start(row: Row) {
     if (!row.thread || preview !== null) return;
@@ -378,33 +437,6 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     };
     setPreview({ ...drag.current });
     update(0);
-    // oxlint-disable-next-line react/purity -- runs in an event handler (oxc#27309)
-    let last = performance.now();
-    const tick = () => {
-      const current = drag.current;
-      if (!current) return;
-      const timestamp = performance.now();
-      const dt = Math.min(timestamp - last, 32);
-      last = timestamp;
-      const bounds = geometry.current;
-      const y = current.startY + current.translation;
-      const speed =
-        y < 48
-          ? -Math.min(1, (48 - y) / 48)
-          : y > bounds.height - 48
-            ? Math.min(1, (y - bounds.height + 48) / 48)
-            : 0;
-      const tail = latest.current.rows.at(-1);
-      const maximum = Math.max(0, (tail ? tail.offset + tail.height : 0) - bounds.height);
-      const offset = Math.max(0, Math.min(maximum, bounds.offset + speed * dt * 0.5));
-      if (offset !== bounds.offset) {
-        bounds.offset = offset;
-        list.current?.scrollToOffset({ offset, animated: false });
-        update(current.translation);
-      }
-      frame.current = requestAnimationFrame(tick);
-    };
-    frame.current = requestAnimationFrame(tick);
   }
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
   const sourceRow = visiblePreview
@@ -447,6 +479,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
               <View
                 onLayout={(event) => {
                   geometry.current.height = event.nativeEvent.layout.height;
+                  armAutoscroll();
                 }}
                 className="flex-1"
                 style={{ overflow: "hidden" }}
@@ -471,6 +504,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                   scrollEnabled={visiblePreview === null}
                   onScroll={(event) => {
                     geometry.current.offset = event.nativeEvent.contentOffset.y;
+                    armAutoscroll();
                   }}
                   scrollEventThrottle={16}
                   getFixedItemSize={(row) => row.height}

@@ -8,7 +8,26 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { previewThreads } from "../threadRowPreviewThreads.ts";
-import { groupDifferences, threadGroupRows } from "./threadGroups.ts";
+import {
+  groupDifferences,
+  groupIconDraft,
+  groupIconEdit,
+  savedGroupIcons,
+  threadGroupRows,
+} from "./threadGroups.ts";
+
+it("saves icon removal while rejecting invalid edits and duplicate saves", () => {
+  const group = { id: "a", name: "Alpha" };
+  const icons = { a: { kind: "emoji", emoji: "⭐" }, b: { kind: "emoji", emoji: "🎯" } } as const;
+  const draft = groupIconDraft(group, icons.a);
+  const removed = { ...draft, mode: "lucide" as const, iconName: undefined };
+  const edit = groupIconEdit(removed, false);
+  expect(edit).toEqual({ disabled: false, next: undefined });
+  if (!edit.disabled) expect(savedGroupIcons(icons, group.id, edit.next)).toEqual({ b: icons.b });
+  expect(groupIconEdit(removed, true).disabled).toBe(true);
+  expect(groupIconEdit({ ...draft, emoji: "⭐🎯" }, false)).toEqual({ disabled: true, next: null });
+  expect(groupIconEdit({ ...draft, emoji: "👩‍💻" }, false).disabled).toBe(false);
+});
 
 function makeMember(
   overrides: {

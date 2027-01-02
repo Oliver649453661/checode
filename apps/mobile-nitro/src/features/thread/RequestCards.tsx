@@ -273,6 +273,7 @@ export function PendingApprovalCard(props: {
 export function PendingUserInputCard(props: {
   readonly threadRef: ScopedThreadRef;
   readonly request: ThreadPendingUserInput;
+  readonly pendingInputCount: number;
   readonly canOperate: boolean;
   /** Present while a run can be stopped; the card's Stop stands in for the composer's. */
   readonly onStop: (() => void) | null;
@@ -287,6 +288,14 @@ export function PendingUserInputCard(props: {
   const canRespond = request.responseCapability !== "not_resumable";
   const disabled = !canRespond || responding;
   const count = request.questions.length;
+  const questionLabel = m(
+    msg`${plural({ count }, { one: gtPart`${{ count }} question`, other: gtPart`${{ count }} questions` })}`,
+  );
+  const firstTopic = request.questions[0]?.header.trim();
+  const requestHeading =
+    props.pendingInputCount > 1
+      ? m(msg`${{ count: props.pendingInputCount }} requests pending`)
+      : null;
   const stop =
     props.onStop === null ? null : (
       <Pressable
@@ -319,14 +328,22 @@ export function PendingUserInputCard(props: {
           onPress={() => setCollapsed(false)}
           layout={{ flex: 1, minHeight: 40, flexDirection: "row", alignItems: "center", gap: 8 }}
         >
-          <Eyebrow>{m(msg("User input needed"))}</Eyebrow>
-          <Text fontSize={12} color={theme.muted}>
-            {m(
-              msg`${plural({ count }, { one: gtPart`${{ count }} question`, other: gtPart`${{ count }} questions` })}`,
-            )}
+          <Icon name="text.bubble" size={17} color={theme.iconSubtle} />
+          <Text
+            fontSize={14}
+            fontWeight="bold"
+            color={theme.foreground}
+            numberOfLines={1}
+            layout={{ flex: 1 }}
+          >
+            {firstTopic || questionLabel}
           </Text>
-          <View layout={{ flex: 1 }} />
-          <Icon name="chevron.up" size={12} color={theme.iconSubtle} />
+          {requestHeading || (firstTopic && count > 1) ? (
+            <Text fontSize={12} color={theme.muted}>
+              {requestHeading ?? questionLabel}
+            </Text>
+          ) : null}
+          <Icon name="chevron.up" size={14} color={theme.iconSubtle} />
         </Pressable>
         {stop}
       </View>
@@ -338,19 +355,22 @@ export function PendingUserInputCard(props: {
       <View layout={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
         <Pressable
           onPress={() => setCollapsed(true)}
-          layout={{ flex: 1, flexDirection: "row", alignItems: "flex-start", gap: 8 }}
+          layout={{ flex: 1, minHeight: 40, flexDirection: "row", alignItems: "center", gap: 8 }}
         >
-          <View layout={{ flex: 1, gap: 10 }}>
-            <Eyebrow>{m(msg("User input needed"))}</Eyebrow>
-            <Text fontSize={18} fontWeight="bold" color={theme.foreground}>
-              {m(msg("Fill in the pending answers"))}
+          <Icon name="text.bubble" size={18} color={theme.iconSubtle} />
+          <Text fontSize={16} fontWeight="bold" color={theme.foreground} layout={{ flex: 1 }}>
+            {questionLabel}
+          </Text>
+          {requestHeading ? (
+            <Text fontSize={12} color={theme.muted}>
+              {requestHeading}
             </Text>
-          </View>
+          ) : null}
           <View
             layout={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}
             style={{ background: theme.subtleStrong, cornerRadius: 16 }}
           >
-            <Icon name="chevron.down" size={13} color={theme.iconSubtle} />
+            <Icon name="chevron.down" size={15} color={theme.iconSubtle} />
           </View>
         </Pressable>
         {stop}

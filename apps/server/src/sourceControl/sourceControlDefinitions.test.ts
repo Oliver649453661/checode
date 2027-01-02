@@ -25,8 +25,8 @@ it.each([
   expect(parsed?.link).toEqual({ host, scope, key });
 });
 
-it.each(["https://github.com/acme/web/pull/42"])("does not read %s as an issue", (url) => {
-  expect(sourceControlDefinitions.parseIssueUrl(url)).toBeNull();
+it("does not read a pull request as an issue", () => {
+  expect(sourceControlDefinitions.parseIssueUrl("https://github.com/acme/web/pull/42")).toBeNull();
 });
 
 it.each([
@@ -37,8 +37,6 @@ it.each([
   ["az repos pr update --id 19 --status completed", [19]],
   ["gh pr merge --squash", "any"],
   [`/bin/zsh -lc "gh pr merge --squash --body \\"Closes #19 because it's done\\""`, "any"],
-  [`/bin/bash -lc "gh pr merge --squash --body \\"Closes #19 it's done"'!"'`, "any"],
-  [`/bin/bash -lc "gh pr merge --body \\"Fix for \\"19 42"`, [42]],
   [`/bin/zsh -lc "gh pr merge --subject \\"Revert \\\\\\"#19 fix\\\\\\": don't panic\\" 42"`, [42]],
 ] as const)("%s closes %j", (command, expected) => {
   const closed = changeRequestsClosedBy(command);

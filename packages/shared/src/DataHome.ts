@@ -72,12 +72,43 @@ export function withCheDataHomeEnv(
   return env;
 }
 
+function readEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+  caseInsensitive: boolean,
+): string | undefined {
+  if (!caseInsensitive) return env[name];
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper && env[key] !== undefined) {
+      return env[key];
+    }
+  }
+  return undefined;
+}
+
+const ENSURED_DIR_TTL_MS = 60_000;
+const ensuredDirectories = new Map<string, number>();
+
+function ensureDirectoryCached(dir: string): void {
+  const now = Date.now();
+  const cachedAt = ensuredDirectories.get(dir);
+  if (cachedAt !== undefined && now - cachedAt < ENSURED_DIR_TTL_MS) return;
+  try {
+    NodeFS.mkdirSync(dir, { recursive: true });
+    if (ensuredDirectories.size >= 128) ensuredDirectories.clear();
+    ensuredDirectories.set(dir, now);
+  } catch {}
+}
+
 /** Unified environment resolver (`CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME`). */
 export function resolveConfiguredCheDataHomeEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
+  const caseInsensitive = NodePath.sep === "\\";
   for (const key of CHE_DATA_HOME_ENV_KEYS) {
-    const raw = env[key]?.trim();
+    const raw = readEnvCaseInsensitive(env, key, caseInsensitive)?.trim();
     if (raw && raw.length > 0) {
       return raw;
     }
@@ -109,6 +140,14 @@ function defaultIsDriveMounted(
 
 /** Extracts a Windows drive letter across standard, `\\?\`, and loopback `$` UNC paths. */
 export function extractWindowsDriveLetter(rawPath: string): string | undefined {
+  if (rawPath.length >= 2 && rawPath.charCodeAt(1) === 58 /* : */) {
+    const c0 = rawPath.charCodeAt(0);
+    if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+      if (rawPath.length === 2 || rawPath.charCodeAt(2) === 92 || rawPath.charCodeAt(2) === 47) {
+        return c0 >= 97 ? String.fromCharCode(c0 - 32) : rawPath[0];
+      }
+    }
+  }
   const trimmed = rawPath.trim().replace(/^"(.*)"$/, "$1");
   const deviceMatch = /^(?:\\\\[?.]\\)?([A-Za-z]):(?:[\\/]|$)/.exec(trimmed);
   if (deviceMatch?.[1] !== undefined) {
@@ -196,11 +235,28 @@ export function assertValidDataRoot(
   return NodePath.resolve(normalized);
 }
 
-let cachedFixedDriveLetters: readonly string[] | undefined;
+const DATA_HOME_CACHE_SYMBOL = Symbol.for("checode.dataHomeCache");
+
+interface DataHomeProcessCache {
+  fixedDriveLetters: readonly string[] | undefined;
+  windowsAutoBaseDir: { readonly key: string; readonly selection: DiscoveredDataHome } | undefined;
+}
+
+// Shared across separate bundles in one process (e.g. Electron compileCache.cjs and main.cjs).
+function getDataHomeCache(): DataHomeProcessCache {
+  const holder = globalThis as Record<PropertyKey, unknown>;
+  let cache = holder[DATA_HOME_CACHE_SYMBOL] as DataHomeProcessCache | undefined;
+  if (cache === undefined) {
+    cache = { fixedDriveLetters: undefined, windowsAutoBaseDir: undefined };
+    holder[DATA_HOME_CACHE_SYMBOL] = cache;
+  }
+  return cache;
+}
 
 function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
   if (platform !== "win32") return [];
-  if (cachedFixedDriveLetters !== undefined) return cachedFixedDriveLetters;
+  const cache = getDataHomeCache();
+  if (cache.fixedDriveLetters !== undefined) return cache.fixedDriveLetters;
   try {
     const output = NodeChildProcess.execFileSync(
       windowsPowerShellPath(process.env),
@@ -221,7 +277,7 @@ function queryFixedDriveLetters(platform: NodeJS.Platform): readonly string[] {
       .split(/\r?\n/)
       .map((line) => line.trim().replace(/:$/, "").toUpperCase())
       .filter((letter) => /^[D-Z]$/.test(letter));
-    cachedFixedDriveLetters = letters;
+    cache.fixedDriveLetters = letters;
     return letters;
   } catch {
     return DATA_DRIVE_LETTERS;
@@ -555,10 +611,6 @@ export function resolveDataHome(
   return materialize(chosen.root, chosen.resolvedBy, platform, isDriveMounted, locatorFile);
 }
 
-let cachedWindowsAutoBaseDir:
-  | { readonly key: string; readonly selection: DiscoveredDataHome }
-  | undefined;
-
 /**
  * Priority: `CHECODE_DATA_HOME` > `CHECODE_HOME` > `CHE_HOME` > `locator.json` > sticky `location.json` > initial fixed drive.
  */
@@ -622,15 +674,18 @@ export function resolveDefaultCheBaseDir(
       return joiner(options.homeDirectory, ".che");
     }
   }
+  const cache = getDataHomeCache();
   const cacheKey = `${options.homeDirectory}|${exeDir ?? ""}`;
   const cacheable = useHostDrives && options.locatorFile === undefined;
   const cached =
-    cacheable && cachedWindowsAutoBaseDir?.key === cacheKey
-      ? cachedWindowsAutoBaseDir.selection
+    cacheable && cache.windowsAutoBaseDir?.key === cacheKey
+      ? cache.windowsAutoBaseDir.selection
       : undefined;
   const cachedLetter = cached && extractWindowsDriveLetter(cached.root);
+  // Keep a cached sticky root even when offline so assertValidDataRoot throws instead of falling back.
   const chosen =
-    cached && cachedLetter && isDriveMounted(cachedLetter)
+    cached &&
+    (cached.resolvedBy === "sticky" || (cachedLetter !== undefined && isDriveMounted(cachedLetter)))
       ? cached
       : discoverDataHome(platform, { ...options, exeDir });
   const root = assertValidDataRoot(chosen.root, { platform, isDriveMounted });
@@ -639,8 +694,13 @@ export function resolveDefaultCheBaseDir(
     if (effectiveLocatorFile !== undefined)
       writeDataHomeLocatorBestEffort(effectiveLocatorFile, root);
   }
-  if (cacheable && chosen.resolvedBy !== "portable")
-    cachedWindowsAutoBaseDir = { key: cacheKey, selection: chosen };
+  if (
+    cacheable &&
+    chosen.resolvedBy !== "portable" &&
+    (options.persistMarker !== false || chosen.resolvedBy !== "auto-drive")
+  ) {
+    cache.windowsAutoBaseDir = { key: cacheKey, selection: chosen };
+  }
   return root;
 }
 
@@ -705,27 +765,85 @@ export function resolveCliDataRoot(
   return options.platform === "win32" ? assertValidDataRoot(root, { platform: "win32" }) : root;
 }
 
-/** Redirects temp & npm cache variables onto `<baseDir>/tmp` & `<baseDir>/cache/npm` on non-C Windows drives. */
+const DATA_HOME_TEMP_KEYS = ["TMP", "TEMP", "TMPDIR"] as const;
+const DATA_HOME_TEMP_ENV_KEYS = new Set<string>([...DATA_HOME_TEMP_KEYS, "NPM_CONFIG_CACHE"]);
+
+function applyWindowsDataHomeEnv(
+  baseDir: string,
+  baseEnv: NodeJS.ProcessEnv,
+  prependShims: boolean,
+): NodeJS.ProcessEnv {
+  const redirectTemp = isNonSystemWindowsDrivePath(baseDir);
+  const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir) || baseDir.startsWith("\\\\");
+  if (!redirectTemp && !prependShims) return baseEnv;
+
+  const next: NodeJS.ProcessEnv = {};
+  const existingTemp: Partial<Record<string, string>> = {};
+  let existingPath: string | undefined;
+  let canonicalPath: string | undefined;
+
+  // Single pass over baseEnv: copy unaffected keys while deduplicating temp/cache and PATH casings.
+  for (const key in baseEnv) {
+    const value = baseEnv[key];
+    if (value === undefined) continue;
+    const len = key.length;
+    if (len === 3 || len === 4 || len === 6 || len === 16) {
+      const upper = isWinPath ? key.toUpperCase() : key;
+      if (redirectTemp && DATA_HOME_TEMP_ENV_KEYS.has(upper)) {
+        if (key === upper || existingTemp[upper] === undefined) {
+          existingTemp[upper] = value;
+        }
+        continue;
+      }
+      if (prependShims && upper === "PATH") {
+        if (key === "PATH") canonicalPath = value;
+        else if (key === "Path" || existingPath === undefined) existingPath = value;
+        continue;
+      }
+    }
+    next[key] = value;
+  }
+
+  if (redirectTemp) {
+    const tmpDir = NodePath.win32.join(baseDir, "tmp");
+    let ensuredTmp = false;
+    for (const key of DATA_HOME_TEMP_KEYS) {
+      const current = existingTemp[key];
+      if (current !== undefined && isNonSystemWindowsDrivePath(current)) {
+        next[key] = current;
+      } else {
+        if (!ensuredTmp) {
+          ensureDirectoryCached(tmpDir);
+          ensuredTmp = true;
+        }
+        next[key] = tmpDir;
+      }
+    }
+    const currentNpmCache = existingTemp.NPM_CONFIG_CACHE;
+    if (currentNpmCache !== undefined && isNonSystemWindowsDrivePath(currentNpmCache)) {
+      next.NPM_CONFIG_CACHE = currentNpmCache;
+    } else {
+      const npmCacheDir = NodePath.win32.join(baseDir, "cache", "npm");
+      ensureDirectoryCached(npmCacheDir);
+      next.NPM_CONFIG_CACHE = npmCacheDir;
+    }
+  }
+
+  if (prependShims) {
+    const shimsDir = managedProviderShimsDir(baseDir);
+    ensureDirectoryCached(shimsDir);
+    next.PATH = prependShimsToPath(shimsDir, canonicalPath ?? existingPath ?? "", isWinPath);
+  }
+
+  return next;
+}
+
+/** Redirects missing or system-drive temp & npm cache vars onto `<baseDir>` while preserving existing non-C paths. */
 export function applyDataHomeTempEnvironment(
   baseDir: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  if (!isNonSystemWindowsDrivePath(baseDir)) {
-    return baseEnv;
-  }
-  const tmpDir = NodePath.win32.join(baseDir, "tmp");
-  const npmCacheDir = NodePath.win32.join(baseDir, "cache", "npm");
-  try {
-    NodeFS.mkdirSync(tmpDir, { recursive: true });
-    NodeFS.mkdirSync(npmCacheDir, { recursive: true });
-  } catch {}
-  return {
-    ...baseEnv,
-    TMP: tmpDir,
-    TEMP: tmpDir,
-    TMPDIR: tmpDir,
-    NPM_CONFIG_CACHE: npmCacheDir,
-  };
+  return applyWindowsDataHomeEnv(baseDir, baseEnv, false);
 }
 
 export function managedProvidersRoot(baseDir: string): string {
@@ -736,38 +854,48 @@ function managedProviderShimsDir(baseDir: string): string {
   return pathModuleFor(baseDir).join(baseDir, "providers", "shims");
 }
 
-/** Prepends `<baseDir>/providers/shims` to `PATH` (when present) and redirects Windows temp off C:. */
+function normalizeWindowsPathEntry(entry: string): string {
+  let start = 0;
+  let end = entry.length;
+  while (start < end && entry.charCodeAt(start) <= 32) start += 1;
+  while (end > start && entry.charCodeAt(end - 1) <= 32) end -= 1;
+  if (end - start >= 2 && entry.charCodeAt(start) === 34 && entry.charCodeAt(end - 1) === 34) {
+    start += 1;
+    end -= 1;
+  }
+  while (end > start) {
+    const c = entry.charCodeAt(end - 1);
+    if (c === 92 || c === 47) end -= 1;
+    else break;
+  }
+  return entry.slice(start, end).toLowerCase();
+}
+
+const shimsPathCache = new Map<string, string>();
+
+function prependShimsToPath(shimsDir: string, existing: string, isWinPath: boolean): string {
+  const cacheKey = `${isWinPath ? "w" : "p"}\0${shimsDir}\0${existing}`;
+  const cached = shimsPathCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const sep = isWinPath ? ";" : ":";
+  const parts = existing.split(sep).filter((entry) => entry.length > 0);
+  const normalizedShimsDir = isWinPath ? normalizeWindowsPathEntry(shimsDir) : shimsDir;
+  const alreadyPresent = isWinPath
+    ? parts.some((entry) => normalizeWindowsPathEntry(entry) === normalizedShimsDir)
+    : parts.includes(shimsDir);
+  const resolved = alreadyPresent ? existing : [shimsDir, ...parts].join(sep);
+  if (shimsPathCache.size >= 64) shimsPathCache.clear();
+  shimsPathCache.set(cacheKey, resolved);
+  return resolved;
+}
+
+/** Prepends `<baseDir>/providers/shims` to `PATH` and redirects system-drive temp/npm cache off C:. */
 export function withInAppProviderEnvironment(
   baseDir: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   if (!baseDir.trim()) return baseEnv;
-  const next = { ...applyDataHomeTempEnvironment(baseDir, baseEnv) };
-  const shimsDir = managedProviderShimsDir(baseDir);
-  try {
-    NodeFS.mkdirSync(shimsDir, { recursive: true });
-  } catch {}
-  const isWinPath = /^[A-Za-z]:[\\/]/.test(baseDir) || baseDir.startsWith("\\\\");
-  const sep = isWinPath ? ";" : ":";
-  const pathKeys = Object.keys(next).filter((k) => k.toUpperCase() === "PATH");
-  const canonicalKey = isWinPath ? "PATH" : (pathKeys[0] ?? "PATH");
-  const existing =
-    (isWinPath ? (next["PATH"] ?? next["Path"] ?? next["path"]) : next[canonicalKey]) ?? "";
-  if (isWinPath) {
-    for (const key of pathKeys) {
-      if (key !== canonicalKey) delete next[key];
-    }
-  }
-  const parts = existing.split(sep).filter((entry) => entry.length > 0);
-  const alreadyPresent = isWinPath
-    ? parts.some((entry) => entry.toLowerCase() === shimsDir.toLowerCase())
-    : parts.includes(shimsDir);
-  if (!alreadyPresent) {
-    next[canonicalKey] = [shimsDir, ...parts].join(sep);
-  } else if (isWinPath && next[canonicalKey] === undefined) {
-    next[canonicalKey] = existing;
-  }
-  return next;
+  return applyWindowsDataHomeEnv(baseDir, baseEnv, true);
 }
 
 const MANAGED_BINARY_CANDIDATES = {
@@ -811,11 +939,12 @@ interface SetupRecordsCacheEntry {
   readonly mtimeMs: number;
   readonly size: number;
   readonly versions: ReadonlyMap<string, string>;
+  readonly resolvedBinaries: Map<LocalCli, string | undefined>;
 }
 
 const setupRecordsCache = new Map<string, SetupRecordsCacheEntry>();
 
-function readManagedCliVersion(recordsPath: string, cliId: LocalCli): string | undefined {
+function readSetupRecordsEntry(recordsPath: string): SetupRecordsCacheEntry | undefined {
   let stat: NodeFS.Stats;
   try {
     stat = NodeFS.statSync(recordsPath);
@@ -825,7 +954,7 @@ function readManagedCliVersion(recordsPath: string, cliId: LocalCli): string | u
   }
   const cached = setupRecordsCache.get(recordsPath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.versions.get(cliId);
+    return cached;
   }
   try {
     const parsed = JSON.parse(NodeFS.readFileSync(recordsPath, "utf8")) as Record<
@@ -840,8 +969,14 @@ function readManagedCliVersion(recordsPath: string, cliId: LocalCli): string | u
       }
     }
     if (setupRecordsCache.size >= 32) setupRecordsCache.clear();
-    setupRecordsCache.set(recordsPath, { mtimeMs: stat.mtimeMs, size: stat.size, versions });
-    return versions.get(cliId);
+    const entry: SetupRecordsCacheEntry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      versions,
+      resolvedBinaries: new Map(),
+    };
+    setupRecordsCache.set(recordsPath, entry);
+    return entry;
   } catch {
     setupRecordsCache.delete(recordsPath);
     return undefined;
@@ -856,13 +991,25 @@ export function resolveManagedProviderExecutable(
   const p = pathModuleFor(baseDir);
   const providersRoot = p.join(baseDir, "providers");
   const recordsPath = p.join(providersRoot, "setup.json");
-  const version = readManagedCliVersion(recordsPath, cliId);
-  if (!version) return undefined;
+  const entry = readSetupRecordsEntry(recordsPath);
+  if (!entry) return undefined;
+  if (entry.resolvedBinaries.has(cliId)) {
+    const cached = entry.resolvedBinaries.get(cliId);
+    if (cached === undefined || isRegularFile(cached)) return cached;
+  }
+  const version = entry.versions.get(cliId);
+  if (!version) {
+    entry.resolvedBinaries.set(cliId, undefined);
+    return undefined;
+  }
   const verRoot = p.join(providersRoot, "bin", cliId, "versions", version);
   const candidates: readonly string[] = MANAGED_BINARY_CANDIDATES[cliId];
   for (const rel of candidates) {
     const direct = p.join(verRoot, ...rel.split("/"));
-    if (isRegularFile(direct)) return direct;
+    if (isRegularFile(direct)) {
+      entry.resolvedBinaries.set(cliId, direct);
+      return direct;
+    }
   }
   const targetNames = new Set(candidates.map((rel) => p.basename(rel).toLowerCase()));
   const queue: Array<{ readonly dir: string; readonly depth: number }> = [
@@ -877,16 +1024,69 @@ export function resolveManagedProviderExecutable(
     } catch {
       continue;
     }
-    for (const entry of entries) {
-      const full = p.join(current.dir, entry);
+    for (const child of entries) {
+      const full = p.join(current.dir, child);
       if (isRegularFile(full)) {
-        if (targetNames.has(entry.toLowerCase())) return full;
+        if (targetNames.has(child.toLowerCase())) {
+          entry.resolvedBinaries.set(cliId, full);
+          return full;
+        }
       } else {
         queue.push({ dir: full, depth: current.depth + 1 });
       }
     }
   }
+  entry.resolvedBinaries.set(cliId, undefined);
   return undefined;
+}
+
+interface PathDirCacheEntry {
+  readonly mtimeMs: number;
+  readonly names: ReadonlySet<string>;
+  readonly lowerToActual: ReadonlyMap<string, string>;
+}
+
+const pathDirListingCache = new Map<string, PathDirCacheEntry>();
+
+function readPathDirListing(dir: string): PathDirCacheEntry | undefined {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(dir);
+  } catch {
+    pathDirListingCache.delete(dir);
+    return undefined;
+  }
+  if (!stat.isDirectory()) return undefined;
+  const cached = pathDirListingCache.get(dir);
+  if (cached && cached.mtimeMs === stat.mtimeMs) return cached;
+  let entries: string[];
+  try {
+    entries = NodeFS.readdirSync(dir);
+  } catch {
+    pathDirListingCache.delete(dir);
+    return undefined;
+  }
+  const names = new Set<string>();
+  const lowerToActual = new Map<string, string>();
+  for (const name of entries) {
+    names.add(name);
+    const lower = name.toLowerCase();
+    if (!lowerToActual.has(lower)) lowerToActual.set(lower, name);
+  }
+  if (pathDirListingCache.size >= 256) pathDirListingCache.clear();
+  const next: PathDirCacheEntry = { mtimeMs: stat.mtimeMs, names, lowerToActual };
+  pathDirListingCache.set(dir, next);
+  return next;
+}
+
+function windowsPathExtensions(env: NodeJS.ProcessEnv): readonly string[] {
+  const raw = readEnvCaseInsensitive(env, "PATHEXT", true)?.trim();
+  if (!raw) return [".exe", ".cmd", ".bat", ".com"];
+  const exts = raw
+    .split(";")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.startsWith(".") && entry.length > 1);
+  return exts.length > 0 ? exts : [".exe", ".cmd", ".bat", ".com"];
 }
 
 function isCommandOnPath(
@@ -894,16 +1094,26 @@ function isCommandOnPath(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): string | undefined {
-  const rawPath = env["PATH"] ?? env["Path"] ?? env["path"] ?? "";
+  const isWin = platform === "win32";
+  const rawPath = readEnvCaseInsensitive(env, "PATH", isWin) ?? "";
   if (!rawPath) return undefined;
-  const sep = platform === "win32" ? ";" : ":";
-  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ".com"] : [""];
-  const joiner = platform === "win32" ? NodePath.win32.join : NodePath.join;
+  const sep = isWin ? ";" : ":";
+  const exts = isWin ? windowsPathExtensions(env) : [""];
+  const joiner = isWin ? NodePath.win32.join : NodePath.join;
+  const lowerCommand = commandName.toLowerCase();
   for (const rawDir of rawPath.split(sep)) {
     const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
+    const listing = readPathDirListing(dir);
+    if (!listing) continue;
     for (const ext of exts) {
-      const candidate = joiner(dir, `${commandName}${ext}`);
+      const targetName = isWin
+        ? listing.lowerToActual.get(`${lowerCommand}${ext}`)
+        : listing.names.has(`${commandName}${ext}`)
+          ? `${commandName}${ext}`
+          : undefined;
+      if (targetName === undefined) continue;
+      const candidate = joiner(dir, targetName);
       if (isExecutableFile(candidate, platform)) return candidate;
     }
   }
@@ -934,11 +1144,16 @@ export function findOffPathProviderExecutable(
 ): string | undefined {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? defaultPlatform();
-  const home = options?.homeDirectory ?? env["USERPROFILE"] ?? env["HOME"] ?? NodeOS.homedir();
+  const isWin = platform === "win32";
+  const home =
+    options?.homeDirectory ??
+    readEnvCaseInsensitive(env, "USERPROFILE", isWin) ??
+    readEnvCaseInsensitive(env, "HOME", isWin) ??
+    NodeOS.homedir();
 
-  const localAppData = env["LOCALAPPDATA"]?.trim();
-  const appData = env["APPDATA"]?.trim();
-  const programFiles = env["ProgramFiles"]?.trim();
+  const localAppData = readEnvCaseInsensitive(env, "LOCALAPPDATA", isWin)?.trim();
+  const appData = readEnvCaseInsensitive(env, "APPDATA", isWin)?.trim();
+  const programFiles = readEnvCaseInsensitive(env, "ProgramFiles", isWin)?.trim();
 
   const fallbacks: string[] = [];
   if (platform === "win32") {
@@ -973,11 +1188,15 @@ export function findOffPathProviderExecutable(
     } else if (cliId === "gemini") {
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "gemini.cmd"));
     } else if (cliId === "pi") {
-      const agentDir = env["PI_CODING_AGENT_DIR"] || NodePath.win32.join(home, ".pi", "agent");
+      const agentDir =
+        readEnvCaseInsensitive(env, "PI_CODING_AGENT_DIR", true) ||
+        NodePath.win32.join(home, ".pi", "agent");
       fallbacks.push(NodePath.win32.join(agentDir, "bin", "pi.cmd"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "pi.cmd"));
     } else if (cliId === "grok") {
-      const grokHome = env["GROK_HOME"]?.trim() || (home ? NodePath.win32.join(home, ".grok") : "");
+      const grokHome =
+        readEnvCaseInsensitive(env, "GROK_HOME", true)?.trim() ||
+        (home ? NodePath.win32.join(home, ".grok") : "");
       if (grokHome) fallbacks.push(NodePath.win32.join(grokHome, "bin", "grok.exe"));
       if (home) fallbacks.push(NodePath.win32.join(home, ".local", "bin", "grok.exe"));
       if (appData) fallbacks.push(NodePath.win32.join(appData, "npm", "grok.cmd"));

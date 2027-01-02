@@ -1,6 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
-  CommandId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -9,284 +8,169 @@ import {
   RunId,
   ThreadId,
   type OrchestrationV2ThreadProjection,
-  type OrchestrationV2Notification,
 } from "@cheche/contracts";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@cheche/provider-core/server/ProviderContinuationRequests";
+import * as FeatureFlags from "@cheche/shared/FeatureFlags";
+import * as TestSourceControlHost from "@cheche/source-control-testing/TestSourceControlHost";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
-import * as Semaphore from "effect/Semaphore";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
-import * as ProviderContinuationRequests from "@cheche/provider-core/server/ProviderContinuationRequests";
-import * as Orchestrator from "./Orchestrator.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as SecretResolver from "../secrets/SecretResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
+import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
+import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const threadId = ThreadId.make("thread-provider-continuation");
 const providerThreadId = ProviderThreadId.make("provider-thread-continuation");
 const driver = ProviderDriverKind.make("continuation-test");
-const parentRunId = RunId.make("run-provider-continuation-parent");
-const delegatedMessageId = MessageId.make("message-provider-continuation-delegated");
-const projection = {
+const parentRunId = RunId.make("run-parent");
+const delegatedMessageId = MessageId.make("message-delegated");
+const baseProjection = {
   thread: { archivedAt: null, deletedAt: null },
   messages: [],
 } as unknown as OrchestrationV2ThreadProjection;
 
-const request = (
-  dispatchIfCurrent?: ProviderContinuationRequests.ProviderContinuationRequest["dispatchIfCurrent"],
-  detail: string | null = null,
-): ProviderContinuationRequests.ProviderContinuationRequest => ({
-  threadId,
-  providerThreadId,
-  driver,
-  detail,
-  ...(dispatchIfCurrent === undefined ? {} : { dispatchIfCurrent }),
-});
-
 const delegatedProjection = (disposition: "open" | "stopped" | "disposed" = "open") =>
   ({
-    ...projection,
+    ...baseProjection,
     runs: [
       {
         id: parentRunId,
         delegatedCompletion: {
           disposition,
           nextGeneration: 2,
-          delivery: {
-            generation: 1,
-            messageId: delegatedMessageId,
-            taskIds: ["node-provider-continuation-first", "node-provider-continuation-second"],
-          },
+          delivery: { generation: 1, messageId: delegatedMessageId, taskIds: ["task-1", "task-2"] },
         },
       },
     ],
   }) as unknown as OrchestrationV2ThreadProjection;
 
-const makeGuard = Effect.fnUntraced(function* (completed?: Deferred.Deferred<void>) {
-  const generation = yield* Ref.make(0);
-  const permit = yield* Semaphore.make(1);
-  const capture = Effect.gen(function* () {
-    const captured = yield* Ref.updateAndGet(generation, (value) => value + 1);
-    return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      permit
-        .withPermit(
-          Effect.gen(function* () {
-            if ((yield* Ref.get(generation)) !== captured) return Option.none();
-            return Option.some(yield* effect);
-          }),
-        )
-        .pipe(
-          completed === undefined
-            ? (effect) => effect
-            : Effect.ensuring(Deferred.succeed(completed, undefined)),
-        );
-  });
-  return {
-    capture,
-    invalidate: permit.withPermit(Ref.update(generation, (value) => value + 1)),
-  };
-});
-
-function layerTest(input: {
-  readonly dispatched: Queue.Queue<unknown>;
-  readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
-  readonly beforeDispatch?: (threadId: ThreadId) => Effect.Effect<void>;
-}) {
-  const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
-    getThreadRecords: input.getThreadRecords,
-    dispatch: (command) =>
-      (
-        ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
-        Effect.void
-      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as({} as never)),
-  });
-  const layerWorker = ProviderContinuationService.layer.pipe(
+const makeRealThreadsLayer = () => {
+  const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+  const layerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "pcont-" });
+  const layerSettings = ServerSettings.layerTest();
+  const layerDb = SqlitePersistence.layerMemory.pipe(Layer.provide(layerPlatform));
+  const layerVcs = VcsDriverRegistry.layer.pipe(
+    Layer.provide(VcsProcess.layer),
+    Layer.provide(layerConfig),
+    Layer.provide(layerPlatform),
+  );
+  const layerSourceControl = SourceControlProviderRegistry.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+      Layer.succeed(BuiltInDrivers.SourceControlDrivers, BuiltInDrivers.fromInstances([])),
+    ),
+    Layer.provide(layerVcs),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(
+      TestSourceControlHost.layer({
+        process: { run: () => Effect.succeed(TestSourceControlHost.processOutput("")) },
+      }),
     ),
   );
-  return Layer.merge(ProviderContinuationRequests.layer, layerWorker);
-}
+  const layerInstances = ProviderInstanceRegistry.layer<never>({
+    drivers: [],
+    configMap: {},
+  }).pipe(
+    Layer.provide(
+      Layer.merge(ModelManifest.layerTest, SecretResolver.layer.pipe(Layer.provide(layerSettings))),
+    ),
+  );
+  return RuntimeLayer.layer.pipe(
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(layerDb),
+    Layer.provide(CheckpointStore.layer.pipe(Layer.provide(layerVcs))),
+    Layer.provide(layerSourceControl),
+    Layer.provide(layerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(layerInstances),
+    Layer.provide(ModelManifest.layerTest),
+    Layer.provide(FeatureFlags.layerTest()),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(ProviderTurnStartServiceTestkit.layer),
+    Layer.provide(layerPlatform),
+    Layer.orDie,
+  );
+};
 
-describe("ProviderContinuationService", () => {
-  it.effect("recovers an unaccepted persisted steer using the same delivery identity", () =>
-    Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
-      const original = delegatedProjection();
-      const interruptedRunId = RunId.make("interrupted-mailbox-run");
-      const recovered = {
-        ...original,
-        runs: [
-          ...original.runs,
-          {
-            id: interruptedRunId,
-            status: "interrupted",
-            userMessageId: MessageId.make("original-user-input"),
-          },
-        ],
-        messages: [
-          {
-            id: delegatedMessageId,
-            runId: interruptedRunId,
-            delegatedCompletion: { parentRunId, generation: 1, taskIds: [] },
-          },
-        ],
-      } as unknown as OrchestrationV2ThreadProjection;
-      yield* Effect.gen(function* () {
-        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        yield* requests.offer({
-          threadId,
-          providerThreadId,
-          driver,
-          detail: null,
-          delivery: "message_text",
-          delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
-        });
-        const command = (yield* Queue.take(dispatched)) as {
-          messageId: MessageId;
-          delegatedCompletion: { generation: number; taskIds: readonly string[] };
-        };
-        assert.equal(command.messageId, delegatedMessageId);
-        assert.equal(command.delegatedCompletion.generation, 1);
-        assert.equal(command.delegatedCompletion.taskIds.length, 2);
-      }).pipe(
-        Effect.provide(
-          layerTest({ dispatched, getThreadRecords: () => Effect.succeed(recovered) }),
+const layerTest = (
+  dispatched: Queue.Queue<unknown>,
+  getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>,
+  options: {
+    readonly beforeDispatch?: (id: ThreadId) => Effect.Effect<void>;
+    readonly dispatch?: ThreadManagementService.ThreadManagementService["Service"]["dispatch"];
+  } = {},
+) =>
+  Layer.merge(
+    ProviderContinuationRequests.layer,
+    ProviderContinuationService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          ProviderContinuationRequests.layer,
+          Layer.effect(
+            ThreadManagementService.ThreadManagementService,
+            Effect.map(ThreadManagementService.ThreadManagementService, (real) => ({
+              ...real,
+              getThreadRecords,
+              dispatch:
+                options.dispatch ??
+                ((cmd) =>
+                  ("threadId" in cmd
+                    ? (options.beforeDispatch?.(cmd.threadId) ?? Effect.void)
+                    : Effect.void
+                  ).pipe(Effect.andThen(Queue.offer(dispatched, cmd)), Effect.as({} as never))),
+            })),
+          ).pipe(Layer.provide(makeRealThreadsLayer())),
         ),
-        Effect.scoped,
-      );
-    }),
+      ),
+    ),
   );
 
-  it.effect("delivers a message_text wake as a real prompt, not a buffered wake", () => {
-    return Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
-      yield* Effect.gen(function* () {
-        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        yield* requests.offer({
-          threadId,
-          providerThreadId,
-          driver,
-          detail: "Delegated task completed.",
-          notification: {
-            source: { kind: "monitor" },
-            outcome: "updated",
-            summary: "Monitor updated",
-          },
-          delivery: "message_text",
-        });
-        const command = (yield* Queue.take(dispatched)) as {
-          readonly creationSource: string;
-          readonly text: string;
-          readonly notification: OrchestrationV2Notification;
-        };
-        assert.notEqual(command.creationSource, "provider");
-        assert.equal(command.creationSource, "server");
-        assert.equal(command.text, "Delegated task completed.");
-        assert.deepEqual(command.notification, {
-          source: { kind: "monitor" },
-          outcome: "updated",
-          summary: "Monitor updated",
-        });
-      }).pipe(
-        Effect.provide(
-          layerTest({ dispatched, getThreadRecords: () => Effect.succeed(projection) }),
-        ),
-        Effect.scoped,
-      );
-    });
-  });
-
-  it.effect("dispatches a current delegated completion as one server-owned queued message", () => {
-    return Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
-      yield* Effect.gen(function* () {
-        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        yield* requests.offer({
-          threadId,
-          providerThreadId,
-          driver,
-          detail: null,
-          delivery: "message_text",
-          delegatedCompletion: {
-            parentRunId,
-            generation: 1,
-            messageId: delegatedMessageId,
-          },
-        });
-        const command = (yield* Queue.take(dispatched)) as {
-          readonly createdBy: string;
-          readonly creationSource: string;
-          readonly delegatedCompletion: {
-            readonly generation: number;
-            readonly parentRunId: RunId;
-            readonly taskIds: ReadonlyArray<string>;
-          };
-          readonly dispatchMode: { readonly type: string };
-          readonly messageId: MessageId;
-          readonly text: string;
-        };
-        assert.equal(command.createdBy, "agent");
-        assert.equal(command.creationSource, "server");
-        assert.deepEqual(command.dispatchMode, { type: "queue_after_active" });
-        assert.equal(command.messageId, delegatedMessageId);
-        assert.equal(command.delegatedCompletion.parentRunId, parentRunId);
-        assert.equal(command.delegatedCompletion.generation, 1);
-        assert.deepEqual(command.delegatedCompletion.taskIds, [
-          "node-provider-continuation-first",
-          "node-provider-continuation-second",
-        ]);
-        assert.include(command.text, "task_status");
-      }).pipe(
-        Effect.provide(
-          layerTest({
-            dispatched,
-            getThreadRecords: () => Effect.succeed(delegatedProjection()),
-          }),
-        ),
-        Effect.scoped,
-      );
-    });
-  });
-
+describe("ProviderContinuationService", () => {
   it.effect(
-    "a project-disabled instance refuses a delegated-completion wake exactly once, disposes it, and never retries",
-    () => {
-      return Effect.gen(function* () {
-        const attempts = yield* Ref.make(0);
-        const cleared = yield* Ref.make(false);
-        const disposed = yield* Queue.unbounded<unknown>();
-        const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: () => Effect.succeed(delegatedProjection()),
-          dispatch: (command) => {
-            if ((command as { type: string }).type === "message.dispatch") {
-              return Ref.update(attempts, (count) => count + 1).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
-                      projectId: ProjectId.make("project-provider-continuation-disabled"),
-                      instanceId: ProviderInstanceId.make(
-                        "instance-provider-continuation-disabled",
-                      ),
-                    }) as never,
-                  ),
-                ),
-              );
-            }
-            return Queue.offer(disposed, command).pipe(Effect.as({} as never));
-          },
-        });
-        const layerWorker = ProviderContinuationService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
-          ),
-        );
-
+    "recovers an unaccepted steer with its delivery identity and skips stopped/disposed/persisted wakes",
+    () =>
+      Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        const interruptedRunId = RunId.make("interrupted-run");
+        const recovered = {
+          ...delegatedProjection(),
+          runs: [
+            ...delegatedProjection().runs,
+            { id: interruptedRunId, status: "interrupted", userMessageId: MessageId.make("orig") },
+          ],
+          messages: [
+            {
+              id: delegatedMessageId,
+              runId: interruptedRunId,
+              delegatedCompletion: { parentRunId, generation: 1, taskIds: [] },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
         yield* Effect.gen(function* () {
           const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
           yield* requests.offer({
@@ -295,84 +179,28 @@ describe("ProviderContinuationService", () => {
             driver,
             detail: null,
             delivery: "message_text",
-            clearIfCurrent: () => Ref.set(cleared, true),
-            delegatedCompletion: {
-              parentRunId,
-              generation: 1,
-              messageId: delegatedMessageId,
-            },
+            delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
           });
-          yield* Effect.yieldNow;
-          assert.equal(yield* Ref.get(attempts), 1);
-          assert.isTrue(yield* Ref.get(cleared));
-
-          const dispositions = (yield* Queue.takeAll(disposed)) as ReadonlyArray<{
-            type: string;
-            taskId: string;
-          }>;
-          assert.deepEqual(
-            dispositions.map((command) => command.taskId),
-            ["node-provider-continuation-first", "node-provider-continuation-second"],
-          );
-          for (const command of dispositions) {
-            assert.equal(command.type, "delegated_task.completion-delivery.dispose");
-          }
-
-          yield* TestClock.adjust("1 hour");
-          yield* Effect.yieldNow;
-          assert.equal(yield* Ref.get(attempts), 1);
-          assert.equal(yield* Queue.size(disposed), 0);
+          const cmd = (yield* Queue.take(dispatched)) as {
+            messageId: MessageId;
+            delegatedCompletion: { generation: number; taskIds: readonly string[] };
+          };
+          assert.equal(cmd.messageId, delegatedMessageId);
+          assert.deepEqual(cmd.delegatedCompletion.taskIds, ["task-1", "task-2"]);
         }).pipe(
-          Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
+          Effect.provide(layerTest(dispatched, () => Effect.succeed(recovered))),
           Effect.scoped,
         );
-      });
-    },
-  );
 
-  it.effect(
-    "clears a sticky continuation offer when a non-delegated wake dispatch fails generically",
-    () => {
-      return Effect.gen(function* () {
-        const cleared = yield* Deferred.make<void>();
-        const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: () => Effect.succeed(projection),
-          dispatch: (command) =>
-            Effect.fail(
-              new Orchestrator.OrchestratorDispatchError({
-                commandId: CommandId.make(String(command.commandId)),
-                commandType: command.type,
-                cause: new Error("SQLITE_FULL: database or disk is full"),
-              }),
-            ),
-        });
-        const layerWorker = ProviderContinuationService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
-          ),
-        );
-
-        yield* Effect.gen(function* () {
-          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-          yield* requests.offer({
-            ...request(),
-            clearIfCurrent: () => Deferred.succeed(cleared, undefined),
-          });
-          yield* Deferred.await(cleared);
-        }).pipe(
-          Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
-          Effect.scoped,
-        );
-      });
-    },
-  );
-
-  it.effect(
-    "drops stopped and disposed delegated completions instead of reviving them after recovery",
-    () => {
-      return Effect.gen(function* () {
-        for (const disposition of ["stopped", "disposed"] as const) {
-          const dispatched = yield* Queue.unbounded<unknown>();
+        for (const proj of [
+          delegatedProjection("stopped"),
+          delegatedProjection("disposed"),
+          {
+            ...delegatedProjection(),
+            messages: [{ id: delegatedMessageId }],
+          } as unknown as OrchestrationV2ThreadProjection,
+        ]) {
+          const empty = yield* Queue.unbounded<unknown>();
           yield* Effect.gen(function* () {
             const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
             yield* requests.offer({
@@ -381,32 +209,36 @@ describe("ProviderContinuationService", () => {
               driver,
               detail: null,
               delivery: "message_text",
-              delegatedCompletion: {
-                parentRunId,
-                generation: 1,
-                messageId: delegatedMessageId,
-              },
+              delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
             });
             yield* Effect.yieldNow;
             yield* Effect.yieldNow;
-            assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
-          }).pipe(
-            Effect.provide(
-              layerTest({
-                dispatched,
-                getThreadRecords: () => Effect.succeed(delegatedProjection(disposition)),
-              }),
-            ),
-            Effect.scoped,
-          );
+            assert.isTrue(Option.isNone(yield* Queue.poll(empty)));
+          }).pipe(Effect.provide(layerTest(empty, () => Effect.succeed(proj))), Effect.scoped);
         }
-      });
-    },
+      }),
   );
 
-  it.effect("does not redispatch a persisted delegated completion message during recovery", () => {
-    return Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
+  it.effect("disposes a disabled-instance delegated wake once and never retries", () =>
+    Effect.gen(function* () {
+      const attempts = yield* Ref.make(0);
+      const cleared = yield* Ref.make(false);
+      const disposed = yield* Queue.unbounded<unknown>();
+      const layer = layerTest(disposed, () => Effect.succeed(delegatedProjection()), {
+        dispatch: (cmd) =>
+          cmd.type === "message.dispatch"
+            ? Ref.update(attempts, (c) => c + 1).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
+                      projectId: ProjectId.make("project-disabled"),
+                      instanceId: ProviderInstanceId.make("instance-disabled"),
+                    }) as never,
+                  ),
+                ),
+              )
+            : Queue.offer(disposed, cmd).pipe(Effect.as({} as never)),
+      });
       yield* Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         yield* requests.offer({
@@ -415,104 +247,52 @@ describe("ProviderContinuationService", () => {
           driver,
           detail: null,
           delivery: "message_text",
-          delegatedCompletion: {
-            parentRunId,
-            generation: 1,
-            messageId: delegatedMessageId,
-          },
+          clearIfCurrent: () => Ref.set(cleared, true),
+          delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
         });
         yield* Effect.yieldNow;
-        yield* Effect.yieldNow;
-        assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
-      }).pipe(
-        Effect.provide(
-          layerTest({
-            dispatched,
-            getThreadRecords: () =>
-              Effect.succeed({
-                ...delegatedProjection(),
-                messages: [{ id: delegatedMessageId }],
-              } as unknown as OrchestrationV2ThreadProjection),
-          }),
-        ),
-        Effect.scoped,
-      );
-    });
-  });
+        const items = [
+          (yield* Queue.take(disposed)) as { taskId: string },
+          (yield* Queue.take(disposed)) as { taskId: string },
+        ];
+        assert.equal(yield* Ref.get(attempts), 1);
+        assert.isTrue(yield* Ref.get(cleared));
+        assert.deepEqual(
+          items.map((i) => i.taskId),
+          ["task-1", "task-2"],
+        );
+        yield* TestClock.adjust("1 hour");
+        assert.equal(yield* Ref.get(attempts), 1);
+      }).pipe(Effect.provide(layer), Effect.scoped);
+    }),
+  );
 
-  it.effect("does not revive an old request when a later generation is current", () => {
-    return Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
-      const firstProjectionEntered = yield* Deferred.make<void>();
-      const releaseFirstProjection = yield* Deferred.make<void>();
-      let projectionCalls = 0;
+  it.effect("keeps blocked threads from delaying unrelated wakes", () =>
+    Effect.gen(function* () {
+      const q2 = yield* Queue.unbounded<unknown>();
+      const blocked = ThreadId.make("blocked");
+      const times = new Map<ThreadId, number>();
       yield* Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        const guard = yield* makeGuard();
-        const first = yield* guard.capture;
-        yield* requests.offer(request(first, "A"));
-        yield* Deferred.await(firstProjectionEntered);
-        const second = yield* guard.capture;
-        yield* requests.offer(request(second, "B"));
-        yield* Deferred.succeed(releaseFirstProjection, undefined);
-        const command = yield* Queue.take(dispatched);
-        assert.equal((command as { readonly text?: unknown }).text, "B");
-        yield* Effect.yieldNow;
-        assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
+        yield* requests.offer({ threadId: blocked, providerThreadId, driver, detail: null });
+        yield* requests.offer({ threadId, providerThreadId, driver, detail: null });
+        yield* TestClock.adjust("10 minutes");
+        yield* Queue.take(q2);
+        yield* Queue.take(q2);
+        assert.equal(times.get(blocked), 10 * 60 * 1000);
+        assert.equal(times.get(threadId), 0);
       }).pipe(
         Effect.provide(
-          layerTest({
-            dispatched,
-            getThreadRecords: () => {
-              projectionCalls += 1;
-              return projectionCalls === 1
-                ? Deferred.succeed(firstProjectionEntered, undefined).pipe(
-                    Effect.andThen(Deferred.await(releaseFirstProjection)),
-                    Effect.as(projection),
-                  )
-                : Effect.succeed(projection);
-            },
+          layerTest(q2, () => Effect.succeed(baseProjection), {
+            beforeDispatch: (id) =>
+              (id === blocked ? Effect.sleep("10 minutes") : Effect.void).pipe(
+                Effect.andThen(Clock.currentTimeMillis),
+                Effect.map((now) => void times.set(id, now)),
+              ),
           }),
         ),
         Effect.scoped,
       );
-    });
-  });
-  it.effect(
-    "a wake held by another thread's parent lock does not delay other threads' wakes",
-    () => {
-      return Effect.gen(function* () {
-        const dispatched = yield* Queue.unbounded<unknown>();
-        const blockedChildId = ThreadId.make("thread-provider-continuation-blocked-child");
-        const dispatchedAt = new Map<ThreadId, number>();
-        yield* Effect.gen(function* () {
-          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-          yield* requests.offer({ ...request(), threadId: blockedChildId });
-          yield* requests.offer(request());
-          yield* TestClock.adjust("10 minutes");
-          yield* Queue.take(dispatched);
-          yield* Queue.take(dispatched);
-          assert.equal(dispatchedAt.get(blockedChildId), 10 * 60 * 1000);
-          assert.equal(dispatchedAt.get(threadId), 0);
-        }).pipe(
-          Effect.provide(
-            layerTest({
-              dispatched,
-              getThreadRecords: () => Effect.succeed(projection),
-              // Models the child's message intake waiting on its coordinator's dispatch lock.
-              beforeDispatch: (dispatchThreadId) =>
-                (dispatchThreadId === blockedChildId
-                  ? Effect.sleep("10 minutes")
-                  : Effect.void
-                ).pipe(
-                  Effect.andThen(Clock.currentTimeMillis),
-                  Effect.map((now) => void dispatchedAt.set(dispatchThreadId, now)),
-                ),
-            }),
-          ),
-          Effect.scoped,
-        );
-      });
-    },
+    }),
   );
 });

@@ -1,6 +1,10 @@
 import { canShareWithGuest } from "@cheche/client-runtime/state/guest-share";
-import { threadRuntimeCanArchive } from "@cheche/client-runtime/state/models";
-import { threadCanStartHandoff } from "@cheche/client-runtime/state/peerLinks";
+import {
+  type EnvironmentProject,
+  type EnvironmentThreadShell,
+  threadRuntimeCanArchive,
+} from "@cheche/client-runtime/state/models";
+import { threadCanChangeProject } from "@cheche/client-runtime/state/peerLinks";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@cheche/client-runtime/state/runtime";
 import {
@@ -111,6 +115,7 @@ const ACTION_ICONS: Readonly<Record<string, string>> = {
   threadRows: "text.alignleft",
   environments: "desktopcomputer",
   scheduledTasks: "clock",
+  tools: "wrench.and.screwdriver",
   usage: "chart.bar.xaxis",
   archive: "archivebox",
   triage: "stethoscope",
@@ -277,15 +282,300 @@ function closeWithAction(action?: () => void) {
   dismissCommandPalette();
 }
 
-function CommandPaletteContent() {
+function buildCommandPaletteItems(input: {
+  readonly activeThread: EnvironmentThreadShell | null;
+  readonly activeThreadRef: ScopedThreadRef | null;
+  readonly canMoveWorkspace: boolean;
+  readonly shareWithGuestAllowed: boolean;
+  readonly canTriage: boolean;
+  readonly triageEnvironmentId: EnvironmentId | null;
+  readonly labelByEnvironmentId: ReadonlyMap<EnvironmentId, string>;
+  readonly m: ReturnType<typeof useMessages>;
+  readonly environmentCount: number;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+}): CommandPaletteItem[] {
+  const {
+    activeThread,
+    activeThreadRef,
+    canMoveWorkspace,
+    shareWithGuestAllowed,
+    canTriage,
+    triageEnvironmentId,
+    labelByEnvironmentId,
+    m,
+    environmentCount,
+    projects,
+    threads,
+  } = input;
+  const runCommand = (cmd: HardwareKeyboardCommand) => paletteCommandRunner?.(cmd);
+  const actions: CommandPaletteItem[] = [
+    {
+      key: "newTask",
+      kind: "action",
+      title: m(msg("New thread in…")),
+      searchTerms: ["new task", "chat", "create", "project"],
+      run: () => runCommand("newTask"),
+    },
+    {
+      key: "addProject",
+      kind: "action",
+      title: m(msg("Add project")),
+      searchTerms: ["folder", "clone", "repository", "git"],
+      run: () => openTabDetail("Chats", "AddProject"),
+    },
+    {
+      key: "settings",
+      kind: "action",
+      title: m(msg("Open settings")),
+      searchTerms: ["preferences", "configuration"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "Settings" } }),
+    },
+    {
+      key: "appearance",
+      kind: "action",
+      title: m(msg("Appearance")),
+      searchTerms: ["theme", "colors", "dark", "light"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "Appearance" } }),
+    },
+    {
+      key: "threadRows",
+      kind: "action",
+      title: m(msg("Thread rows")),
+      searchTerms: [
+        "customize",
+        "layout",
+        "sidebar",
+        "card",
+        "branch",
+        "worktree",
+        "environment",
+        "row height",
+      ],
+      run: () => openAppLink({ kind: "settings", screen: { name: "ThreadRows" } }),
+    },
+    {
+      key: "environments",
+      kind: "action",
+      title: m(msg("Manage environments")),
+      searchTerms: ["connections", "server", "remote"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "Environments" } }),
+    },
+    {
+      key: "scheduledTasks",
+      kind: "action",
+      title: m(msg("Scheduled tasks")),
+      searchTerms: ["schedule", "automations", "recurring"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "ScheduledTasks" } }),
+    },
+    {
+      key: "tools",
+      kind: "action",
+      title: m(msg("MCP servers")),
+      searchTerms: ["tools", "mcp", "sign in", "oauth"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "Tools" } }),
+    },
+    {
+      key: "usage",
+      kind: "action",
+      title: m(msg({ context: "command, opens usage settings" })`Usage`),
+      searchTerms: ["limits", "accounts", "quota"],
+      run: () => openAppLink({ kind: "usage" }),
+    },
+    {
+      key: "archive",
+      kind: "action",
+      title: m(msg("Archived threads")),
+      searchTerms: ["restore", "history"],
+      run: () => openAppLink({ kind: "settings", screen: { name: "Archive" } }),
+    },
+  ];
+
+  if (canToggleActiveInspector()) {
+    actions.push({
+      key: "toggleInspector",
+      kind: "action",
+      title: m(msg("Toggle inspector")),
+      searchTerms: ["inspector", "pane", "sidebar", "right", "files", "git", "panel"],
+      run: () => runCommand("toggleInspector"),
+    });
+  }
+  if (canToggleActiveSidebar()) {
+    actions.push({
+      key: "toggleSidebar",
+      kind: "action",
+      title: m(msg("Toggle sidebar")),
+      searchTerms: ["sidebar", "pane", "left", "split", "list"],
+      run: () => runCommand("toggleSidebar"),
+    });
+  }
+
+  if (canTriage && triageEnvironmentId !== null) {
+    const label = labelByEnvironmentId.get(triageEnvironmentId);
+    actions.push({
+      key: "triage",
+      kind: "action",
+      title: m(msg("Triage an issue")),
+      detail: label ? m(msg`On ${{ environment: label }}`) : m(msg("On this machine")),
+      searchTerms: ["triage", "bug", "issue", "report", "broken", "debug", "help", "support"],
+      run: () => void startTriage(triageEnvironmentId),
+    });
+  }
+
+  const projectByKey = new Map(
+    projects.map((project) => [scopedKey(project.environmentId, project.id), project] as const),
+  );
+  const activeProject = activeThread
+    ? (projectByKey.get(scopedKey(activeThread.environmentId, activeThread.projectId)) ?? null)
+    : null;
+
+  if (activeProject) {
+    actions.unshift({
+      key: "newThread",
+      kind: "action",
+      title: m(msg`New thread in ${{ project: activeProject.title }}`),
+      searchTerms: ["new task", "chat", "create"],
+      run: () => {
+        beginNewChat();
+        selectNewChatProject(activeProject.environmentId, activeProject.id);
+        openNewChatWithDraft();
+      },
+    });
+  }
+
+  if (activeThreadRef) {
+    const threadActions = [
+      ["agents", m(msg("Agents")), ["agents", "subagents", "workers"]],
+      ["files", m(msg("Go to file")), ["open", "files", "browse", "search"]],
+      ["terminal", m(msg("Open terminal")), ["shell", "console"]],
+      ["review", m(msg("Review changes")), ["diff", "git", "pull request"]],
+      ["copyThreadReference", m(msg("Copy PR link or thread")), ["reference", "clipboard"]],
+    ] as const;
+    actions.push(
+      ...threadActions.map(([command, title, searchTerms]) => ({
+        key: command,
+        kind: "action" as const,
+        title,
+        searchTerms,
+        run: () => runCommand(command),
+      })),
+    );
+    if (shareWithGuestAllowed) {
+      actions.push({
+        key: "shareWithGuest",
+        kind: "action",
+        title: m(msg("Share with guest")),
+        searchTerms: ["share", "guest", "invite", "link", "teammate"],
+        run: () => openTabDetail("Chats", "ThreadGuestShare", activeThreadRef),
+      });
+    }
+    if (
+      canMoveWorkspace &&
+      activeThread != null &&
+      threadCanChangeProject(activeThread) &&
+      threadRuntimeCanArchive(activeThread.runtime)
+    ) {
+      actions.push({
+        key: "moveWorkspace",
+        kind: "action",
+        title: m(msg("Move to project…")),
+        searchTerms: ["move", "project", "workspace", "folder"],
+        run: () =>
+          openTabDetail("Chats", "ThreadWorkspace", { ...activeThreadRef, mode: "project" }),
+      });
+    }
+  }
+
+  const projectItems: CommandPaletteItem[] = projects
+    .filter((project) => project.archivedAt == null)
+    .map((project) => {
+      const pathTerm = projectSearchPathTerm(project.workspaceRoot);
+      return {
+        key: `project:${scopedKey(project.environmentId, project.id)}`,
+        kind: "project",
+        project,
+        title: project.title,
+        detail: m(
+          msg`New thread · ${{ environment: labelByEnvironmentId.get(project.environmentId) ?? project.environmentId }}`,
+        ),
+        searchTerms: [...(pathTerm ? [pathTerm] : []), "new thread", "project"],
+        run: () => {
+          beginNewChat();
+          selectNewChatProject(project.environmentId, project.id);
+          openNewChatWithDraft();
+        },
+      };
+    });
+
+  const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads).map((thread) => {
+    const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
+    const environment =
+      labelByEnvironmentId.get(thread.environmentId) ?? String(thread.environmentId);
+    return {
+      key: scopedKey(thread.environmentId, thread.id),
+      kind: "thread",
+      title: thread.title || m(msg("Untitled thread")),
+      detail: [project?.title, environment].filter(Boolean).join(" · "),
+      searchTerms: [],
+      threadSearch: threadSearchSubject(
+        thread,
+        project?.isScratch ? null : project?.title,
+        environmentCount > 1 ? environment : null,
+      ),
+      ...(thread.environmentId === activeThread?.environmentId && thread.id === activeThread.id
+        ? { secondary: true }
+        : {}),
+      run: () =>
+        openAppLink({
+          kind: "thread",
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        }),
+    };
+  });
+
+  threadItems.sort(
+    (left, right) =>
+      (right.threadSearch ? threadRecentUse(right.threadSearch) : 0) -
+      (left.threadSearch ? threadRecentUse(left.threadSearch) : 0),
+  );
+  return [...actions, ...projectItems, ...threadItems];
+}
+
+function rankCommandPaletteMessageKeys(
+  items: ReadonlyArray<CommandPaletteItem>,
+  matches: ReadonlyArray<EnvironmentThreadSearchMatch>,
+  query: string,
+  now: number,
+): ReadonlyArray<string> {
+  const subjectByKey = new Map(
+    items.flatMap((item) => (item.threadSearch ? [[item.key, item.threadSearch] as const] : [])),
+  );
+  const keyOf = (match: EnvironmentThreadSearchMatch) =>
+    scopedKey(match.environmentId, match.threadId);
+  return rankMessageMatches(
+    matches,
+    (match) => subjectByKey.get(keyOf(match)),
+    foldSearchQuery(query),
+    now,
+    { withoutTitleMatches: true },
+  ).map(keyOf);
+}
+
+/** The sheet's root outlives a dismissal; its content mounts only while open, so nothing subscribes after. */
+function CommandPaletteHost() {
+  return useAtomValue(commandPaletteOpenAtom) ? <OpenCommandPaletteContent /> : null;
+}
+
+function OpenCommandPaletteContent() {
   const theme = useTheme();
   const m = useMessages();
   const insets = useSafeArea("left", "right", "bottom");
-  const isOpen = useAtomValue(commandPaletteOpenAtom);
   const query = useAtomValue(queryAtom);
   const now = useAtomValue(openedAtAtom);
   const activeRoute = useAtomValue(activeNavigationRouteAtom);
-  const presentations = [...useAtomValue(environmentPresentations.presentationsAtom).values()];
+  const presentationsMap = useAtomValue(environmentPresentations.presentationsAtom);
+  const presentations = useMemo(() => [...presentationsMap.values()], [presentationsMap]);
   const projects = useAtomValue(environmentProjects.projectsAtom);
   const threads = useAtomValue(environmentThreadShells.threadShellsAtom);
   const draft = useAtomValue(newChatDraftAtom);
@@ -294,14 +584,15 @@ function CommandPaletteContent() {
   const inputRef = useRef<TextInputRef | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
     const timer = setTimeout(() => inputRef.current?.focus(), 60);
     return () => clearTimeout(timer);
-  }, [isOpen]);
+  }, []);
 
   const activeThreadRef: ScopedThreadRef | null = activeRoute.threadRef;
   const activeThread = useAtomValue(
-    activeThreadRef ? environmentThreadShells.threadShellAtom(activeThreadRef) : NO_THREAD_SHELL,
+    activeThreadRef
+      ? environmentThreadShells.quietThreadShellAtom(activeThreadRef)
+      : NO_THREAD_SHELL,
   );
   const connectedEnvironments = useMemo(
     () => presentations.filter((entry) => entry.connection.phase === "connected"),
@@ -333,10 +624,14 @@ function CommandPaletteContent() {
     [labelByEnvironmentId, presentations.length, searchEnvironmentIds],
   );
 
+  const searchOptions = useMemo(
+    () => (environmentLabels ? { environmentLabels } : {}),
+    [environmentLabels],
+  );
   const search = useThreadSearch(
-    isOpen ? searchEnvironmentIds : [],
+    searchEnvironmentIds,
     query.startsWith(">") ? "" : query,
-    environmentLabels ? { environmentLabels } : {},
+    searchOptions,
   );
 
   const draftEnvironmentId = activeRoute.name === "NewChat" ? (draft?.environmentId ?? null) : null;
@@ -355,15 +650,15 @@ function CommandPaletteContent() {
     appAtomRegistry.get(serverEnvironment.configValueAtom(triageEnvironmentId))?.environment
       .capabilities.triage === true;
   const canTriage = triagePermitted && triageCapable;
-  const activeServerConfig = useAtomValue(
-    serverEnvironment.configValueAtom(activeThreadRef?.environmentId ?? null),
-  );
   const guestSharePermitted = useAtomValue(
     serverEnvironment.createGuestShare.permissionAtom(activeThreadRef?.environmentId ?? null),
   );
-  const shareWithGuestAllowed =
-    activeThreadRef !== null &&
-    canShareWithGuest(guestSharePermitted, activeServerConfig ?? undefined);
+  // Selected, so a provider status push that replaces the config leaves the palette alone.
+  const shareWithGuestAllowed = useAtomValue(
+    serverEnvironment.configValueAtom(activeThreadRef?.environmentId ?? null),
+    (config) =>
+      activeThreadRef !== null && canShareWithGuest(guestSharePermitted, config ?? undefined),
+  );
   const canMoveWorkspace = useCanMoveThreadWorkspace(activeThreadRef?.environmentId ?? null);
 
   const contentMatchByKey = useMemo(
@@ -376,261 +671,40 @@ function CommandPaletteContent() {
     [search.matches],
   );
 
-  const items = useMemo((): CommandPaletteItem[] => {
-    const runCommand = (cmd: HardwareKeyboardCommand) => paletteCommandRunner?.(cmd);
-    const actions: CommandPaletteItem[] = [
-      {
-        key: "newTask",
-        kind: "action",
-        title: m(msg("New thread in…")),
-        searchTerms: ["new task", "chat", "create", "project"],
-        run: () => runCommand("newTask"),
-      },
-      {
-        key: "addProject",
-        kind: "action",
-        title: m(msg("Add project")),
-        searchTerms: ["folder", "clone", "repository", "git"],
-        run: () => openTabDetail("Chats", "AddProject"),
-      },
-      {
-        key: "settings",
-        kind: "action",
-        title: m(msg("Open settings")),
-        searchTerms: ["preferences", "configuration"],
-        run: () => openAppLink({ kind: "settings", screen: { name: "Settings" } }),
-      },
-      {
-        key: "appearance",
-        kind: "action",
-        title: m(msg("Appearance")),
-        searchTerms: ["theme", "colors", "dark", "light"],
-        run: () => openAppLink({ kind: "settings", screen: { name: "Appearance" } }),
-      },
-      {
-        key: "threadRows",
-        kind: "action",
-        title: m(msg("Thread rows")),
-        searchTerms: [
-          "customize",
-          "layout",
-          "sidebar",
-          "card",
-          "branch",
-          "worktree",
-          "environment",
-          "row height",
-        ],
-        run: () => openAppLink({ kind: "settings", screen: { name: "ThreadRows" } }),
-      },
-      {
-        key: "environments",
-        kind: "action",
-        title: m(msg("Manage environments")),
-        searchTerms: ["connections", "server", "remote"],
-        run: () => openAppLink({ kind: "settings", screen: { name: "Environments" } }),
-      },
-      {
-        key: "scheduledTasks",
-        kind: "action",
-        title: m(msg("Scheduled tasks")),
-        searchTerms: ["schedule", "automations", "recurring"],
-        run: () => openAppLink({ kind: "settings", screen: { name: "ScheduledTasks" } }),
-      },
-      {
-        key: "usage",
-        kind: "action",
-        title: m(msg({ context: "command, opens usage settings" })`Usage`),
-        searchTerms: ["limits", "accounts", "quota"],
-        run: () => openAppLink({ kind: "usage" }),
-      },
-      {
-        key: "archive",
-        kind: "action",
-        title: m(msg("Archived threads")),
-        searchTerms: ["restore", "history"],
-        run: () => openAppLink({ kind: "settings", screen: { name: "Archive" } }),
-      },
-    ];
+  const items = useMemo(
+    () =>
+      buildCommandPaletteItems({
+        activeThread,
+        activeThreadRef,
+        canMoveWorkspace,
+        shareWithGuestAllowed,
+        canTriage,
+        triageEnvironmentId,
+        labelByEnvironmentId,
+        m,
+        environmentCount: presentations.length,
+        projects,
+        threads,
+      }),
+    [
+      activeThread,
+      activeThreadRef,
+      canMoveWorkspace,
+      shareWithGuestAllowed,
+      canTriage,
+      triageEnvironmentId,
+      labelByEnvironmentId,
+      m,
+      presentations.length,
+      projects,
+      threads,
+    ],
+  );
 
-    if (canToggleActiveInspector()) {
-      actions.push({
-        key: "toggleInspector",
-        kind: "action",
-        title: m(msg("Toggle inspector")),
-        searchTerms: ["inspector", "pane", "sidebar", "right", "files", "git", "panel"],
-        run: () => runCommand("toggleInspector"),
-      });
-    }
-    if (canToggleActiveSidebar()) {
-      actions.push({
-        key: "toggleSidebar",
-        kind: "action",
-        title: m(msg("Toggle sidebar")),
-        searchTerms: ["sidebar", "pane", "left", "split", "list"],
-        run: () => runCommand("toggleSidebar"),
-      });
-    }
-
-    if (canTriage && triageEnvironmentId !== null) {
-      const label = labelByEnvironmentId.get(triageEnvironmentId);
-      actions.push({
-        key: "triage",
-        kind: "action",
-        title: m(msg("Triage an issue")),
-        detail: label ? m(msg`On ${{ environment: label }}`) : m(msg("On this machine")),
-        searchTerms: ["triage", "bug", "issue", "report", "broken", "debug", "help", "support"],
-        run: () => void startTriage(triageEnvironmentId),
-      });
-    }
-
-    const projectByKey = new Map(
-      projects.map((project) => [scopedKey(project.environmentId, project.id), project] as const),
-    );
-    const activeProject = activeThread
-      ? (projectByKey.get(scopedKey(activeThread.environmentId, activeThread.projectId)) ?? null)
-      : null;
-
-    if (activeProject) {
-      actions.unshift({
-        key: "newThread",
-        kind: "action",
-        title: m(msg`New thread in ${{ project: activeProject.title }}`),
-        searchTerms: ["new task", "chat", "create"],
-        run: () => {
-          beginNewChat();
-          selectNewChatProject(activeProject.environmentId, activeProject.id);
-          openNewChatWithDraft();
-        },
-      });
-    }
-
-    if (activeThreadRef) {
-      const threadActions = [
-        ["agents", m(msg("Agents")), ["agents", "subagents", "workers"]],
-        ["files", m(msg("Go to file")), ["open", "files", "browse", "search"]],
-        ["terminal", m(msg("Open terminal")), ["shell", "console"]],
-        ["review", m(msg("Review changes")), ["diff", "git", "pull request"]],
-        ["copyThreadReference", m(msg("Copy PR link or thread")), ["reference", "clipboard"]],
-      ] as const;
-      actions.push(
-        ...threadActions.map(([command, title, searchTerms]) => ({
-          key: command,
-          kind: "action" as const,
-          title,
-          searchTerms,
-          run: () => runCommand(command),
-        })),
-      );
-      if (shareWithGuestAllowed) {
-        actions.push({
-          key: "shareWithGuest",
-          kind: "action",
-          title: m(msg("Share with guest")),
-          searchTerms: ["share", "guest", "invite", "link", "teammate"],
-          run: () => openTabDetail("Chats", "ThreadGuestShare", activeThreadRef),
-        });
-      }
-      if (
-        canMoveWorkspace &&
-        activeThread != null &&
-        activeThread.lineage.relationshipToParent !== "subagent" &&
-        threadCanStartHandoff(activeThread.handoff) &&
-        threadRuntimeCanArchive(activeThread.runtime)
-      ) {
-        actions.push({
-          key: "moveWorkspace",
-          kind: "action",
-          title: m(msg("Move to project…")),
-          searchTerms: ["move", "project", "workspace", "folder"],
-          run: () =>
-            openTabDetail("Chats", "ThreadWorkspace", { ...activeThreadRef, mode: "project" }),
-        });
-      }
-    }
-
-    const projectItems: CommandPaletteItem[] = projects
-      .filter((project) => project.archivedAt == null)
-      .map((project) => {
-        const pathTerm = projectSearchPathTerm(project.workspaceRoot);
-        return {
-          key: `project:${scopedKey(project.environmentId, project.id)}`,
-          kind: "project",
-          project,
-          title: project.title,
-          detail: m(
-            msg`New thread · ${{ environment: labelByEnvironmentId.get(project.environmentId) ?? project.environmentId }}`,
-          ),
-          searchTerms: [...(pathTerm ? [pathTerm] : []), "new thread", "project"],
-          run: () => {
-            beginNewChat();
-            selectNewChatProject(project.environmentId, project.id);
-            openNewChatWithDraft();
-          },
-        };
-      });
-
-    const threadItems: CommandPaletteItem[] = filterSearchableThreads(threads).map((thread) => {
-      const project = projectByKey.get(scopedKey(thread.environmentId, thread.projectId));
-      const environment =
-        labelByEnvironmentId.get(thread.environmentId) ?? String(thread.environmentId);
-      return {
-        key: scopedKey(thread.environmentId, thread.id),
-        kind: "thread",
-        title: thread.title || m(msg("Untitled thread")),
-        detail: [project?.title, environment].filter(Boolean).join(" · "),
-        searchTerms: [],
-        threadSearch: threadSearchSubject(
-          thread,
-          project?.isScratch ? null : project?.title,
-          presentations.length > 1 ? environment : null,
-        ),
-        ...(thread.environmentId === activeThread?.environmentId && thread.id === activeThread.id
-          ? { secondary: true }
-          : {}),
-        run: () =>
-          openAppLink({
-            kind: "thread",
-            environmentId: thread.environmentId,
-            threadId: thread.id,
-          }),
-      };
-    });
-
-    threadItems.sort(
-      (left, right) =>
-        (right.threadSearch ? threadRecentUse(right.threadSearch) : 0) -
-        (left.threadSearch ? threadRecentUse(left.threadSearch) : 0),
-    );
-    return [...actions, ...projectItems, ...threadItems];
-  }, [
-    activeThread,
-    activeThreadRef,
-    canMoveWorkspace,
-    shareWithGuestAllowed,
-    canTriage,
-    labelByEnvironmentId,
-    m,
-    presentations.length,
-    projects,
-    threads,
-    triageEnvironmentId,
-  ]);
-
-  const rankedMessageKeys = useMemo(() => {
-    const subjectByKey = new Map(
-      items.flatMap((item) => (item.threadSearch ? [[item.key, item.threadSearch] as const] : [])),
-    );
-    const keyOf = (match: EnvironmentThreadSearchMatch) =>
-      scopedKey(match.environmentId, match.threadId);
-    return rankMessageMatches(
-      search.matches,
-      (match) => subjectByKey.get(keyOf(match)),
-      foldSearchQuery(query),
-      now,
-      { withoutTitleMatches: true },
-    ).map(keyOf);
-  }, [items, now, query, search.matches]);
+  const rankedMessageKeys = useMemo(
+    () => rankCommandPaletteMessageKeys(items, search.matches, query, now),
+    [items, now, query, search.matches],
+  );
 
   const [shownOrder, setShownOrder] = useState<ShownOrder | null>(null);
   const messageOrder = nextShownOrder(
@@ -680,7 +754,14 @@ function CommandPaletteContent() {
           environmentId: thread.environmentId,
           input: {
             threadId: thread.id,
-            visitedAt: thread.updatedAt,
+            // Read the live shell's timestamp on pick so a stale row never rewinds visitedAt.
+            visitedAt:
+              appAtomRegistry.get(
+                environmentThreadShells.threadShellAtom({
+                  environmentId: thread.environmentId,
+                  threadId: thread.id,
+                }),
+              )?.updatedAt ?? thread.updatedAt,
             opened: true,
             searchQuery: pickedQuery(query),
           },
@@ -722,6 +803,14 @@ function CommandPaletteContent() {
       }
     };
   });
+
+  // The dispatcher closes over this mount's results.
+  useEffect(
+    () => () => {
+      paletteKeyDispatcher = null;
+    },
+    [],
+  );
 
   const [dataSource] = useState(() =>
     createListDataSource<PaletteListRow>({
@@ -799,8 +888,6 @@ function CommandPaletteContent() {
     dataSource.replaceData(listItems);
   }, [dataSource, listItems]);
 
-  if (!isOpen) return null;
-
   return (
     <PaletteHandlersContext.Provider value={handlersRef}>
       <View
@@ -877,7 +964,7 @@ export function openCommandPalette(): void {
     paletteController = new ViewController();
     renderRoot(
       <RegistryContext.Provider value={appAtomRegistry}>
-        <CommandPaletteContent />
+        <CommandPaletteHost />
       </RegistryContext.Provider>,
       paletteController,
     );

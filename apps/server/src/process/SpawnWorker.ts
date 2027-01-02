@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - worker threads and Node streams implement the platform spawner boundary.
 import * as NodeEvents from "node:events";
 import type * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodeStream from "node:stream";
 import * as NodeWorkerThreads from "node:worker_threads";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,8 +15,9 @@ import { windowsSystem32Path } from "@cheche/shared/windowsSystem";
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
 // stalls. Workers own the children, so only the worker waits.
-const MAX_WORKERS = 4;
-const MAX_IDLE_WORKERS = 1;
+const MAX_WORKERS = Math.min(16, Math.max(4, NodeOS.availableParallelism()));
+const MAX_IDLE_WORKERS = Math.min(4, MAX_WORKERS);
+const EXTRA_IDLE_WORKER_GRACE_MS = 30_000;
 
 type ToWorker =
   | {
@@ -225,6 +228,10 @@ class WorkerChild
       this.worker.post({ type: "write", id: this.id, fd, data }, [data.buffer]);
     };
     const final = (callback: (error?: Error | null) => void) => {
+      if (this.worker.closed) {
+        callback();
+        return;
+      }
       this.#finals.set(fd, callback);
       this.worker.post({ type: "end", id: this.id, fd });
     };
@@ -298,6 +305,17 @@ class WorkerChild
 
   /** The worker is gone: end output so readers finish, and let the exit report the kill. */
   abandon(): void {
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    for (const [fd, callbacks] of this.#writes) {
+      const stream = this.stdio[fd];
+      if (stream && stream.listenerCount("error") === 0) stream.on("error", () => {});
+      for (const callback of callbacks) callback(epipe);
+    }
+    this.#writes.clear();
+    for (const [, callback] of this.#finals) {
+      callback();
+    }
+    this.#finals.clear();
     // Not destroy(error): Effect leaves an unread stderr's pipe without an error listener.
     for (const stream of this.stdio) {
       if (stream && "push" in stream && !stream.readableEnded) stream.push(null);
@@ -315,6 +333,14 @@ class SpawnWorker {
   /** Launches sent but not yet answered; the worker is inside CreateProcess for one of them. */
   launching = 0;
   closed = false;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
 
   constructor(pool: SpawnWorkerPool) {
     this.pool = pool;
@@ -339,6 +365,7 @@ class SpawnWorker {
     args: ReadonlyArray<string>,
     options: NodeChildProcess.SpawnOptions,
   ): WorkerChild {
+    this.clearIdleTimer();
     const io = options.stdio;
     const stdio =
       typeof io === "string" || io === undefined ? [io ?? "pipe", io ?? "pipe", io ?? "pipe"] : io;
@@ -362,7 +389,12 @@ class SpawnWorker {
       command,
       args: [...args],
       // A worker's process.env is a copy from when it started; children get the server's current one.
-      options: { ...rest, stdio, env: rest.env ?? { ...process.env } },
+      options: {
+        ...rest,
+        windowsHide: rest.windowsHide ?? true,
+        stdio,
+        env: rest.env ?? { ...process.env },
+      },
     });
     return child;
   }
@@ -451,6 +483,7 @@ class SpawnWorker {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearIdleTimer();
     this.pool.workers.delete(this);
     void this.worker.terminate().then(() => {
       // The thread may have died holding the lock, or between its unlock and notify, or after
@@ -465,6 +498,7 @@ class SpawnWorkerPool {
   readonly workers = new Set<SpawnWorker>();
   readonly platform: NodeJS.Platform;
   #nextId = 0;
+  #closed = false;
 
   constructor(platform: NodeJS.Platform) {
     this.platform = platform;
@@ -493,7 +527,7 @@ class SpawnWorkerPool {
         process.kill(pid, "SIGKILL");
       } catch {}
     };
-    if (this.platform !== "win32") {
+    if (this.platform !== "win32" || this.#closed) {
       killPid();
       done();
       return;
@@ -525,15 +559,32 @@ class SpawnWorkerPool {
   }
 
   release(worker: SpawnWorker): void {
-    if (worker.children.size > 0 || worker.launching > 0) return;
+    if (this.#closed || worker.closed || worker.children.size > 0 || worker.launching > 0) return;
     const idle = [...this.workers].filter(
-      (candidate) => candidate.children.size === 0 && candidate.launching === 0,
+      (candidate) =>
+        !candidate.closed && candidate.children.size === 0 && candidate.launching === 0,
     );
-    if (idle.length > MAX_IDLE_WORKERS) worker.close();
+    if (idle.length <= MAX_IDLE_WORKERS) {
+      worker.clearIdleTimer();
+      return;
+    }
+    if (worker.idleTimer !== undefined) return;
+    // @effect-diagnostics-next-line globalTimers:off -- Unreffed worker pool grace timer outside Effect.
+    worker.idleTimer = setTimeout(() => {
+      worker.idleTimer = undefined;
+      if (this.#closed || worker.closed || worker.children.size > 0 || worker.launching > 0) return;
+      const currentIdle = [...this.workers].filter(
+        (candidate) =>
+          !candidate.closed && candidate.children.size === 0 && candidate.launching === 0,
+      );
+      if (currentIdle.length > MAX_IDLE_WORKERS) worker.close();
+    }, EXTRA_IDLE_WORKER_GRACE_MS);
+    worker.idleTimer.unref();
   }
 
   close(): void {
-    for (const worker of this.workers) worker.close();
+    this.#closed = true;
+    for (const worker of Array.from(this.workers)) worker.close();
   }
 }
 
@@ -577,4 +628,4 @@ export const layerServer = Layer.unwrap(
     if (platform === "linux" && !(yield* Effect.promise(supportsEnvChdir))) return layer;
     return NodeChildProcessSpawner.layer;
   }),
-);
+).pipe(Layer.provide(NodeServices.layer));

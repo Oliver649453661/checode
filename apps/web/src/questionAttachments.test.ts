@@ -6,6 +6,7 @@ import { ApprovalRequestId, EnvironmentId, RuntimeRequestId, ThreadId } from "@c
 import { threadContextRecord } from "@cheche/shared/composerContextReferences";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { readAttachmentUpload, useAttachmentUploadStore } from "./lib/attachmentUploadQueue";
 import { formatInlineContextReference } from "./lib/composerContextReferences";
 import { threadContextReference } from "./lib/composerContextRecords";
 import {
@@ -18,43 +19,50 @@ import {
   useQuestionAttachmentPreparation,
 } from "./questionAttachments";
 
-const release = vi.hoisted(() => vi.fn());
-vi.mock("./lib/attachmentUploadQueue", () => ({ releaseDraftAttachments: release }));
 const environmentId = EnvironmentId.make("environment-1");
 const threadId = ThreadId.make("thread-1");
 const requestId = ApprovalRequestId.make("request-1");
+
+const makeImage = (id: string, name: string, previewUrl: string) => ({
+  type: "image" as const,
+  id,
+  name,
+  mimeType: "image/png",
+  sizeBytes: 5,
+  previewUrl,
+  file: new File([id], name, { type: "image/png" }),
+});
+
+const makeFile = (id: string, name: string, contents: string) => ({
+  type: "file" as const,
+  id,
+  name,
+  mimeType: "text/plain",
+  sizeBytes: contents.length,
+  file: new File([contents], name, { type: "text/plain" }),
+});
+
 beforeEach(() => {
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  useAttachmentUploadStore.setState({ uploadsByImageId: {} });
   useQuestionAttachmentPreparation.setState({ counts: {} });
   usePendingUserInputAnswers.setState({}, true);
-  release.mockClear();
 });
+
 it("keeps question files separate from the normal draft and other questions", () => {
-  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  using revoke = vi.spyOn(URL, "revokeObjectURL");
   const store = useComposerDraftStore.getState();
   const first = questionAttachmentDraftId(environmentId, threadId, requestId, "first");
   const second = questionAttachmentDraftId(environmentId, threadId, requestId, "second");
   store.setPrompt({ environmentId, threadId }, "Unsent prompt");
-  const image = {
-    type: "image" as const,
-    id: "image-1",
-    name: "image.png",
-    mimeType: "image/png",
-    sizeBytes: 5,
-    previewUrl: "blob:question-image",
-    file: new File(["image"], "image.png", { type: "image/png" }),
-  };
+  const image = makeImage("image-1", "image.png", "blob:question-image");
   store.addImages(first, [image]);
-  store.addFiles(second, [
-    {
-      type: "file",
-      id: "file-1",
-      name: "spec.txt",
-      mimeType: "text/plain",
-      sizeBytes: 4,
-      file: new File(["spec"], "spec.txt", { type: "text/plain" }),
+  store.addFiles(second, [makeFile("file-1", "spec.txt", "spec")]);
+  useAttachmentUploadStore.setState({
+    uploadsByImageId: {
+      [image.id]: { status: "uploading", environmentId, progress: 0.5 },
     },
-  ]);
+  });
   changeQuestionAttachmentPreparation(first, 1);
   expect(store.getComposerDraft(first)?.images).toHaveLength(1);
   expect(store.getComposerDraft(second)?.files).toHaveLength(1);
@@ -63,9 +71,8 @@ it("keeps question files separate from the normal draft and other questions", ()
   expect(store.getComposerDraft(second)?.files).toHaveLength(1);
   expect(store.getComposerDraft({ environmentId, threadId })?.prompt).toBe("Unsent prompt");
   expect(useQuestionAttachmentPreparation.getState().counts[first]).toBeUndefined();
-  expect(release).toHaveBeenCalledWith([image]);
+  expect(readAttachmentUpload(image.id)).toBeUndefined();
   expect(revoke).toHaveBeenCalledWith(image.previewUrl);
-  revoke.mockRestore();
 });
 
 it("keeps a download held before its attachments were set aside out of the next answer", () => {
@@ -105,7 +112,7 @@ it("clears attachment drafts for requests the thread resolved, wherever they wer
     threadId,
   )([
     { id: pending, status: "pending" },
-    { id: resolved, status: "resolved" },
+    { id: resolved, status: "resolved", answers: { first: "Sent" } },
   ]);
 
   expect(store.getComposerDraft(keep)?.prompt).toBe("Answer context");
@@ -118,64 +125,46 @@ it("clears attachment drafts for requests the thread resolved, wherever they wer
 });
 
 // Stop cancels an open question; a provider timeout expires it. Neither sends the answer.
-it.each(["cancelled"] as const)(
-  "returns typed answers and their thread chips to the thread draft when a question is %s",
-  (status) => {
-    const store = useComposerDraftStore.getState();
-    const request = RuntimeRequestId.make("stopped");
-    const reference = threadContextRecord(
-      { environmentId, threadId: ThreadId.make("reference-thread") },
-      "Reference work",
-    );
-    const answer = `Purple, like ${formatInlineContextReference(threadContextReference(reference))}`;
-    store.setPrompt({ environmentId, threadId }, "Earlier draft");
-    const questionDraft = questionAttachmentDraftId(environmentId, threadId, request, "first");
-    store.setThreadContexts(questionDraft, [reference]);
-    store.addFiles(questionDraft, [
-      {
-        type: "file",
-        id: "notes",
-        name: "notes.txt",
-        mimeType: "text/plain",
-        sizeBytes: 5,
-        file: new File(["notes"], "notes.txt", { type: "text/plain" }),
-      },
-    ]);
-    const photo = {
-      type: "image" as const,
-      id: "photo",
-      name: "photo.png",
-      mimeType: "image/png",
-      sizeBytes: 5,
-      previewUrl: "blob:photo",
-      file: new File(["photo"], "photo.png", { type: "image/png" }),
-    };
-    store.addImages(questionDraft, [photo]);
-    const savedPhoto = {
-      id: "photo",
-      name: "photo.png",
-      mimeType: "image/png",
-      sizeBytes: 5,
-      dataUrl: "data:image/png;base64,cGhvdG8=",
-    };
-    void store.syncPersistedAttachments(questionDraft, [savedPhoto]);
-    usePendingUserInputAnswers.setState({
-      [userInputDraftKey(environmentId, threadId, request)]: {
-        first: { customAnswer: answer },
-        second: { customAnswer: "  " },
-        third: { customAnswer: "Also this" },
-      },
-    });
+it("returns typed answers and their thread chips to the thread draft when a question is cancelled", () => {
+  const store = useComposerDraftStore.getState();
+  const request = RuntimeRequestId.make("stopped");
+  const reference = threadContextRecord(
+    { environmentId, threadId: ThreadId.make("reference-thread") },
+    "Reference work",
+  );
+  const answer = `Purple, like ${formatInlineContextReference(threadContextReference(reference))}`;
+  store.setPrompt({ environmentId, threadId }, "Earlier draft");
+  const questionDraft = questionAttachmentDraftId(environmentId, threadId, request, "first");
+  store.setThreadContexts(questionDraft, [reference]);
+  store.addFiles(questionDraft, [makeFile("notes", "notes.txt", "notes")]);
+  store.addImages(questionDraft, [makeImage("photo", "photo.png", "blob:photo")]);
+  const savedPhoto = {
+    id: "photo",
+    name: "photo.png",
+    mimeType: "image/png",
+    sizeBytes: 5,
+    dataUrl: "data:image/png;base64,cGhvdG8=",
+  };
+  void store.syncPersistedAttachments(questionDraft, [savedPhoto]);
+  usePendingUserInputAnswers.setState({
+    [userInputDraftKey(environmentId, threadId, request)]: {
+      first: { customAnswer: answer },
+      second: { customAnswer: "  " },
+      third: { customAnswer: "Also this" },
+    },
+  });
 
-    makeThreadRequestsResolvedAnnouncer(environmentId, threadId)([{ id: request, status }]);
+  makeThreadRequestsResolvedAnnouncer(
+    environmentId,
+    threadId,
+  )([{ id: request, status: "cancelled" }]);
 
-    expect(store.getComposerDraft({ environmentId, threadId })).toMatchObject({
-      prompt: `Earlier draft\n\n${answer}\n\nAlso this`,
-      threadContexts: [reference],
-      files: [expect.objectContaining({ name: "notes.txt" })],
-      images: [expect.objectContaining({ id: "photo" })],
-      persistedAttachments: [savedPhoto],
-    });
-    expect(usePendingUserInputAnswers.getState()).toEqual({});
-  },
-);
+  expect(store.getComposerDraft({ environmentId, threadId })).toMatchObject({
+    prompt: `Earlier draft\n\n${answer}\n\nAlso this`,
+    threadContexts: [reference],
+    files: [expect.objectContaining({ name: "notes.txt" })],
+    images: [expect.objectContaining({ id: "photo" })],
+    persistedAttachments: [savedPhoto],
+  });
+  expect(usePendingUserInputAnswers.getState()).toEqual({});
+});

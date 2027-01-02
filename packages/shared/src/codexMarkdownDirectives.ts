@@ -257,6 +257,11 @@ function transformCodexDirectives(node: MarkdownAstNode, source: string, insideL
   }
 }
 
+export const hasCodexDirectiveMarker = (markdown: string) =>
+  markdown.includes(`:${CODEX_FILE_CITATION_NAME}`) ||
+  markdown.includes(`:${CODEX_FOLLOW_UP_NAME}`) ||
+  markdown.includes(`::${CODEX_ARTIFACT_TEMPLATE_NAME}`);
+
 // Remark consumes one leading BOM and excludes it from AST offsets, so the
 // transform slices a once-stripped source and matches shift back past the BOM.
 const bomLength = (markdown: string) => (markdown.startsWith("\uFEFF") ? 1 : 0);
@@ -322,16 +327,19 @@ function renderDirectiveMatches(
 ): string {
   const matches: DirectiveMatch[] = [];
   collectDirectiveMatches(parseCodexMarkdown(markdown), matches, bomLength(markdown));
-  let rendered = markdown;
-  for (const match of matches.sort((left, right) => right.start - left.start)) {
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const match of matches.sort((left, right) => left.start - right.start)) {
     const replacement = match.labelRange
       ? renderLabel(markdown.slice(...match.labelRange))
       : replacementFor(match);
     if (replacement !== undefined) {
-      rendered = rendered.slice(0, match.start) + replacement + rendered.slice(match.end);
+      chunks.push(markdown.slice(cursor, match.start), replacement);
+      cursor = match.end;
     }
   }
-  return rendered;
+  chunks.push(markdown.slice(cursor));
+  return chunks.join("");
 }
 
 export function renderCodexInlineDirectivesAsMarkdown(markdown: string): string {

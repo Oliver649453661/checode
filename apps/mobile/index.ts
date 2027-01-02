@@ -8,12 +8,15 @@ import "./src/features/files/text-decoder-polyfill";
 import "./src/features/observability/observe";
 import { registerRootComponent } from "expo";
 import "react-native-gesture-handler";
-import { LogBox } from "react-native";
+import { LogBox, Platform } from "react-native";
 import { featureFlags } from "react-native-screens";
 
-import App from "./src/App";
 import { loadConnectionTracesSetting } from "./src/features/observability/diagnosticsSetting";
 import { resolveTracingConfig } from "./src/features/observability/tracing";
+import { startLaunchReads } from "./src/persistence/mobile-secure-storage";
+
+if (Platform.OS === "android") startLaunchReads();
+const App = (require("./src/App") as typeof import("./src/App") | undefined)?.default;
 
 // Start only after the runtime graph is initialized and only for builds with a trace relay.
 if (resolveTracingConfig() !== null) void loadConnectionTracesSetting();
@@ -25,4 +28,4 @@ if (process.env.EXPO_PUBLIC_SHOWCASE === "1") {
   LogBox.ignoreAllLogs();
 }
 
-registerRootComponent(App);
+if (App) registerRootComponent(App);

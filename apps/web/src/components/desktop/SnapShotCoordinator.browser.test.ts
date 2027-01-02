@@ -4,6 +4,12 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { hydrateImagesFromPersisted, useComposerDraftStore } from "../../composerDraftStore";
 import {
+  beginSnapShotAnimation,
+  dismissAllSnapShotAnimations,
+  getPendingSnapShotAnimations,
+  scheduleSnapShotAnimationDestination,
+} from "../../lib/snapShotAnimation";
+import {
   questionAttachmentDraftId,
   trackOpenQuestionAttachmentDraft,
 } from "../../questionAttachments";
@@ -12,40 +18,33 @@ import {
   resolveSnapShotAttachmentTarget,
   resolveSnapShotDeliveryTarget,
 } from "./SnapShotCoordinator";
-import {
-  beginSnapShotAnimation,
-  dismissAllSnapShotAnimations,
-  getPendingSnapShotAnimations,
-  scheduleSnapShotAnimationDestination,
-} from "../../lib/snapShotAnimation";
-
-vi.mock(import("../../hooks/useSettings"), { spy: true });
-vi.mock(import("../../hooks/useHandleNewThread"), { spy: true });
-vi.mock(import("../../lib/snapShotSound"), { spy: true });
-vi.mock(import("../../lib/imageCompression"), { spy: true });
-
-const storage = vi.hoisted(() => {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: vi.fn((key: string, value: string) => {
-      values.set(key, value);
-    }),
-    removeItem: (key: string) => {
-      values.delete(key);
-    },
-    clear: () => values.clear(),
-  };
-  vi.stubGlobal("localStorage", storage);
-  return storage;
-});
 
 const environmentId = EnvironmentId.make("snap-shot-environment");
+const capture = {
+  id: "12345678-1234-1234-1234-123456789abc",
+  name: "window.png",
+  mimeType: "image/png" as const,
+  sizeBytes: 3,
+  dataUrl: "data:image/png;base64,AQID",
+  source: {
+    kind: "snap-shot" as const,
+    capturedAt: "2026-09-01T00:00:00.000Z",
+    appName: "Editor",
+    windowTitle: "main.ts",
+  },
+};
 
-// Tests stub globals and spy on module exports freely; disposing restores all of them.
+function makeBridge() {
+  const acknowledgeSnapShot = vi.fn(async () => undefined);
+  const bridge = {
+    readSnapShot: async () => capture,
+    acknowledgeSnapShot,
+  } as unknown as DesktopBridge;
+  return { bridge, acknowledgeSnapShot };
+}
+
 function setup(): Disposable {
-  storage.clear();
-  vi.stubGlobal("localStorage", storage);
+  localStorage.clear();
   useComposerDraftStore.setState({
     draftsByThreadKey: {},
     draftThreadsByThreadKey: {},
@@ -56,6 +55,7 @@ function setup(): Disposable {
   return {
     [Symbol.dispose]() {
       dismissAllSnapShotAnimations();
+      localStorage.clear();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     },
@@ -63,33 +63,16 @@ function setup(): Disposable {
 }
 
 describe("open question delivery", () => {
-  const threadRef = scopeThreadRef(environmentId, ThreadId.make("question-thread"));
-  const first = questionAttachmentDraftId(environmentId, threadRef.threadId, "request-1", "q1");
-  const second = questionAttachmentDraftId(environmentId, threadRef.threadId, "request-1", "q2");
-  const request = { draftId: first, requestKeys: [first, second] };
-  const capture = {
-    id: "12345678-1234-1234-1234-123456789abc",
-    name: "window.png",
-    mimeType: "image/png" as const,
-    sizeBytes: 3,
-    dataUrl: "data:image/png;base64,AQID",
-    source: {
-      kind: "snap-shot" as const,
-      capturedAt: "2026-09-01T00:00:00.000Z",
-      appName: "Editor",
-      windowTitle: "main.ts",
-    },
-  };
-  const makeBridge = (readSnapShot: () => Promise<typeof capture> = async () => capture) => {
-    const acknowledgeSnapShot = vi.fn(async () => undefined);
-    const bridge = { readSnapShot, acknowledgeSnapShot } as unknown as DesktopBridge;
-    return { bridge, acknowledgeSnapShot };
-  };
-
   it("attaches a capture to the open question draft and leaves the thread draft alone", async () => {
     using _env = setup();
+    const threadRef = scopeThreadRef(environmentId, ThreadId.make("question-thread"));
+    const first = questionAttachmentDraftId(environmentId, threadRef.threadId, "request-1", "q1");
+    const second = questionAttachmentDraftId(environmentId, threadRef.threadId, "request-1", "q2");
     const pins = new Map();
-    const untrack = trackOpenQuestionAttachmentDraft(threadRef, request);
+    const untrack = trackOpenQuestionAttachmentDraft(threadRef, {
+      draftId: first,
+      requestKeys: [first, second],
+    });
     try {
       const { bridge, acknowledgeSnapShot } = makeBridge();
       await deliverSnapShot(bridge, capture, () =>
@@ -109,67 +92,37 @@ describe("open question delivery", () => {
 });
 
 describe("durable snapshot delivery", () => {
-  it.each([false])(
-    "retains a capture on quota failure and retries without duplicates (staged: %s)",
-    async (staged) => {
-      using _env = setup();
-      const target = scopeThreadRef(environmentId, ThreadId.make("quota-thread"));
-      const capture = {
-        id: "12345678-1234-1234-1234-123456789abc",
-        name: "window.png",
-        mimeType: "image/png" as const,
-        sizeBytes: 3,
-        dataUrl: "data:image/png;base64,AQID",
-        source: {
-          kind: "snap-shot" as const,
-          capturedAt: "2026-09-01T00:00:00.000Z",
-          appName: "Editor",
-          windowTitle: "main.ts",
-        },
-      };
-      const acknowledgeSnapShot = vi.fn(async () => undefined);
-      const bridge = {
-        readSnapShot: async () => capture,
-        acknowledgeSnapShot,
-      } as unknown as DesktopBridge;
-      const write = storage.setItem.getMockImplementation()!;
-      storage.setItem.mockImplementation(() => {
-        throw new Error("QuotaExceededError");
-      });
-      try {
-        if (staged) {
-          const store = useComposerDraftStore.getState();
-          store.addImage(target, {
-            type: "image",
-            ...capture,
-            previewUrl: capture.dataUrl,
-            file: new File([new Uint8Array([1, 2, 3])], capture.name, { type: capture.mimeType }),
-          });
-          void store.syncPersistedAttachments(target, [capture]);
-        }
-        await expect(deliverSnapShot(bridge, capture, () => target)).rejects.toThrow(
-          "could not be saved",
-        );
-        expect(acknowledgeSnapShot).not.toHaveBeenCalled();
-        expect(
-          useComposerDraftStore.getState().getComposerDraft(target)?.nonPersistedImageIds,
-        ).toContain(capture.id);
-        storage.setItem.mockImplementation(write);
-        await deliverSnapShot(bridge, capture, () => target);
-        expect(acknowledgeSnapShot).toHaveBeenCalledExactlyOnceWith(capture.id);
-        expect(useComposerDraftStore.getState().getComposerDraft(target)?.images).toHaveLength(1);
-        expect(
-          useComposerDraftStore.getState().getComposerDraft(target)?.persistedAttachments,
-        ).toHaveLength(1);
-      } finally {
-        storage.setItem.mockImplementation(write);
-      }
-    },
-  );
+  it("retains a capture on quota failure and retries without duplicates", async () => {
+    using _env = setup();
+    const target = scopeThreadRef(environmentId, ThreadId.make("quota-thread"));
+    const { bridge, acknowledgeSnapShot } = makeBridge();
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    try {
+      await expect(deliverSnapShot(bridge, capture, () => target)).rejects.toThrow(
+        "could not be saved",
+      );
+      expect(acknowledgeSnapShot).not.toHaveBeenCalled();
+      expect(
+        useComposerDraftStore.getState().getComposerDraft(target)?.nonPersistedImageIds,
+      ).toContain(capture.id);
+
+      setItem.mockRestore();
+      await deliverSnapShot(bridge, capture, () => target);
+      expect(acknowledgeSnapShot).toHaveBeenCalledExactlyOnceWith(capture.id);
+      expect(useComposerDraftStore.getState().getComposerDraft(target)?.images).toHaveLength(1);
+      expect(
+        useComposerDraftStore.getState().getComposerDraft(target)?.persistedAttachments,
+      ).toHaveLength(1);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
 });
 
 describe("snapshot destination ownership", () => {
-  it.each(["unmount"])("keeps the original environment and thread after %s", async (reason) => {
+  it("keeps the original environment and thread after unmount", async () => {
     using _env = setup();
     const original = scopeThreadRef(environmentId, ThreadId.make("original"));
     const next = scopeThreadRef(EnvironmentId.make("another-environment"), ThreadId.make("next"));
@@ -177,13 +130,9 @@ describe("snapshot destination ownership", () => {
     let current = original;
     const resolveTarget = async () => current;
     const requested = resolveSnapShotDeliveryTarget(targets, "capture", resolveTarget);
-    if (reason !== "disabled animations") {
-      beginSnapShotAnimation("capture", original);
-      if (reason === "unmount") {
-        const unmount = scheduleSnapShotAnimationDestination("capture", () => undefined);
-        unmount();
-      } else dismissAllSnapShotAnimations();
-    }
+    beginSnapShotAnimation("capture", original);
+    const unmount = scheduleSnapShotAnimationDestination("capture", () => undefined);
+    unmount();
     current = next;
     await requested;
     expect(getPendingSnapShotAnimations()).toHaveLength(0);

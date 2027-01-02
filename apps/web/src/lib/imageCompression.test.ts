@@ -10,15 +10,8 @@ import {
 
 import type { SnapShotSource } from "@cheche/contracts";
 import { hydrateImagesFromPersisted } from "../composerDraftStore";
+import * as heicDecoder from "./heicDecoder";
 import { resizeSnapShotSource } from "./snapShotSource";
-
-const mocks = vi.hoisted(() => ({
-  heicTo: vi.fn(),
-}));
-
-vi.mock("./heicDecoder", () => ({
-  loadHeicDecoder: async () => ({ heicTo: mocks.heicTo }),
-}));
 
 const originalCreateImageBitmap = globalThis.createImageBitmap;
 const originalOffscreenCanvas = globalThis.OffscreenCanvas;
@@ -137,7 +130,7 @@ function stubCanvasPipeline(
 }
 
 afterEach(() => {
-  mocks.heicTo.mockReset();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   globalThis.createImageBitmap = originalCreateImageBitmap;
   globalThis.OffscreenCanvas = originalOffscreenCanvas;
@@ -224,11 +217,14 @@ describe("HEIC attachment preparation", () => {
     });
     const { close } = stubCanvasPipeline(() => 4);
     vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
-    mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
+    const heicTo = vi.fn().mockResolvedValueOnce({ width: 4000, height: 3000, close });
+    vi.spyOn(heicDecoder, "loadHeicDecoder").mockResolvedValue({
+      heicTo,
+    } as unknown as Awaited<ReturnType<typeof heicDecoder.loadHeicDecoder>>);
 
     const result = await prepareImageForAttachment(original, 1024);
 
-    expect(mocks.heicTo).toHaveBeenCalledWith({
+    expect(heicTo).toHaveBeenCalledWith({
       blob: original,
       type: "bitmap",
     });
@@ -335,19 +331,16 @@ describe("attachment max edge", () => {
     expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
   });
 
-  it.each([{ label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" }])(
-    "passes $label through without decoding it",
-    async ({ header, type }) => {
-      const { decode } = stubDecoder({ width: 3000, height: 1040 });
-      const original = image(header, "image", type);
+  it("passes a 2000px PNG through without decoding it", async () => {
+    const { decode } = stubDecoder({ width: 3000, height: 1040 });
+    const original = image(pngHeader(2000, 1200), "image", "image/png");
 
-      const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
+    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
 
-      expect(result.ok && result.file).toBe(original);
-      expect(result.ok && result.recompressed).toBe(false);
-      expect(decode).not.toHaveBeenCalled();
-    },
-  );
+    expect(result.ok && result.file).toBe(original);
+    expect(result.ok && result.recompressed).toBe(false);
+    expect(decode).not.toHaveBeenCalled();
+  });
 });
 
 describe("snapshot coordinates after compression", () => {
@@ -377,50 +370,35 @@ describe("snapshot coordinates after compression", () => {
     },
   };
 
-  it.each(["delivery"])(
-    "rescales the source and restores it with the compressed %s image",
-    async (path) => {
-      stubCanvasPipeline(() => 100);
-      vi.stubGlobal(
-        "createImageBitmap",
-        vi.fn(async () => ({ width: 2560, height: 1600, close: vi.fn() })),
-      );
-      const original = makeFile(2000);
-      const compressed =
-        path === "stash"
-          ? await compressImageForStash(original, 1000)
-          : await compressImageToByteLimit(original, 1000);
-      expect(compressed.ok).toBe(true);
-      if (!compressed.ok) throw new Error("Compression failed");
-      const image =
-        "image" in compressed
-          ? compressed.image
-          : {
-              ...compressed,
-              mimeType: compressed.file.type,
-              sizeBytes: compressed.file.size,
-              dataUrl: `data:${compressed.file.type};base64,${Buffer.from(await compressed.file.arrayBuffer()).toString("base64")}`,
-            };
-      expect(image.imageSize).toEqual({ width: 2000, height: 1250 });
-      const resized = resizeSnapShotSource(source, image.imageSize);
-      const [restored] = hydrateImagesFromPersisted([
-        {
-          id: "capture",
-          name: "window.webp",
-          mimeType: image.mimeType,
-          sizeBytes: image.sizeBytes,
-          dataUrl: image.dataUrl,
-          source: resized,
-        },
-      ]);
-      expect(restored?.source?.accessibility).toMatchObject({
-        imageSize: { width: 2000, height: 1250 },
-        root: {
-          bounds: { x: 0, y: 0, width: 2000, height: 1250 },
-          children: [{ bounds: { x: 1875, y: 1094, width: 78, height: 78 } }, { bounds: null }],
-        },
-      });
-      expect(source.accessibility).toMatchObject({ imageSize: { width: 2560, height: 1600 } });
-    },
-  );
+  it("rescales the source and restores it with the compressed delivery image", async () => {
+    stubCanvasPipeline(() => 100);
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 2560, height: 1600, close: vi.fn() })),
+    );
+    const original = makeFile(2000);
+    const compressed = await compressImageToByteLimit(original, 1000);
+    expect(compressed.ok).toBe(true);
+    if (!compressed.ok) throw new Error("Compression failed");
+    expect(compressed.imageSize).toEqual({ width: 2000, height: 1250 });
+    const resized = resizeSnapShotSource(source, compressed.imageSize);
+    const [restored] = hydrateImagesFromPersisted([
+      {
+        id: "capture",
+        name: "window.webp",
+        mimeType: compressed.file.type,
+        sizeBytes: compressed.file.size,
+        dataUrl: `data:${compressed.file.type};base64,${Buffer.from(await compressed.file.arrayBuffer()).toString("base64")}`,
+        source: resized,
+      },
+    ]);
+    expect(restored?.source?.accessibility).toMatchObject({
+      imageSize: { width: 2000, height: 1250 },
+      root: {
+        bounds: { x: 0, y: 0, width: 2000, height: 1250 },
+        children: [{ bounds: { x: 1875, y: 1094, width: 78, height: 78 } }, { bounds: null }],
+      },
+    });
+    expect(source.accessibility).toMatchObject({ imageSize: { width: 2560, height: 1600 } });
+  });
 });

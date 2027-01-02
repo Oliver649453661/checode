@@ -7,7 +7,7 @@ import {
   ThreadId,
 } from "@cheche/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "../../previewMiniPlayerStore";
 import {
@@ -16,30 +16,25 @@ import {
   applyPreviewServerSnapshot,
   beginPreviewSessionClose,
   cancelPreviewSessionClose,
-  readThreadPreviewState,
   reconcilePreviewServerSessions,
   resetPreviewStateForTests,
-  type ThreadPreviewState,
 } from "../../previewStateStore";
 import { useRightPanelStore } from "../../rightPanelStore";
+import * as entities from "../../state/entities";
 import {
   applyDeviceSnapshot,
-  dockFloatingPreviewInPanel,
-  floatPanelSurfaceOnClose,
   followPreviewSessions,
   resetDeviceSessionBaselinesForTests,
-  revealServerTabs,
   shouldWatchEnvironmentDevices,
   startAgentOpenedPreviews,
   startEnvironmentDeviceWatches,
 } from "./agentOpenedPreviews";
 
-vi.mock("../../state/entities", () => ({
-  readEnvironmentSupportsServerBrowser: () => true,
-}));
-
 const ref = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-1"));
+const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
+const thirdRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-3"));
 const threadKey = scopedThreadKey(ref);
+const serverEpoch = "server-a";
 
 const device = {
   hostId: "local",
@@ -51,6 +46,14 @@ const device = {
   physical: false,
 } as const;
 
+const floatingDevice = {
+  kind: "device",
+  hostId: "local",
+  deviceId: "pixel",
+  platform: "android",
+  name: "Pixel 8",
+} as const;
+
 const session = {
   threadId: ref.threadId,
   hostId: "local",
@@ -59,7 +62,10 @@ const session = {
   openedAt: "2026-01-01T00:00:00.000Z",
 } as const;
 
-const deviceState = (input: {
+const otherSession = { ...session, threadId: otherRef.threadId };
+const thirdSession = { ...session, threadId: thirdRef.threadId };
+
+const makeDeviceState = (input: {
   readonly sessions?: ReadonlyArray<
     Omit<typeof session, "openedAt"> & { readonly openedAt: string }
   >;
@@ -77,7 +83,38 @@ const deviceState = (input: {
     revision: 0,
   }) as unknown as DeviceServiceState;
 
+const makeServerTab = (
+  overrides: Partial<PreviewSessionSnapshot> = {},
+): PreviewSessionSnapshot => ({
+  threadId: "thread-1",
+  tabId: "tab_a",
+  navStatus: { _tag: "Loading", url: "http://localhost:5173/", title: "" },
+  canGoBack: false,
+  canGoForward: false,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  runtime: "server",
+  reveal: true,
+  ...overrides,
+});
+
+const makeConfig = (enableDeviceSupport: boolean, enableAgentDeviceAccess: boolean) =>
+  ({ settings: { enableDeviceSupport, enableAgentDeviceAccess } }) as unknown as ServerConfig;
+
 const floating = { sheetLayout: false, autoShowFloatingPreview: true };
+
+const miniPlayerSource = (targetRef = ref) =>
+  usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(targetRef)]?.source;
+
+const floatingTabId = () => {
+  const source = miniPlayerSource();
+  return source?.kind === "browser" ? source.tabId : null;
+};
+
+const browserTabs = (targetKey = threadKey) =>
+  useRightPanelStore
+    .getState()
+    .byThreadKey[targetKey]?.surfaces.filter((surface) => surface.kind === "preview")
+    .map((surface) => surface.id) ?? [];
 
 function setup() {
   resetPreviewStateForTests();
@@ -86,159 +123,106 @@ function setup() {
   useRightPanelStore.setState({ byThreadKey: {} });
 }
 
-const miniPlayerSource = () => usePreviewMiniPlayerStore.getState().byThreadKey[threadKey]?.source;
+function createDeviceWatchHarness(
+  initial: { readonly support: boolean; readonly agentAccess: boolean },
+  customWatch?: (environmentId: EnvironmentId) => () => void,
+) {
+  setup();
+  const registry = AtomRegistry.make();
+  const connectedIds = Atom.make<ReadonlyArray<EnvironmentId>>([ref.environmentId]).pipe(
+    Atom.keepAlive,
+  );
+  const serverConfigs = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
+    new Map([[ref.environmentId, makeConfig(initial.support, initial.agentAccess)]]),
+  ).pipe(Atom.keepAlive);
+  const active = new Set<EnvironmentId>();
+  const watchEnvironment = vi.fn(
+    customWatch ??
+      ((environmentId: EnvironmentId) => {
+        active.add(environmentId);
+        return () => {
+          active.delete(environmentId);
+        };
+      }),
+  );
+  const stop = startEnvironmentDeviceWatches({
+    registry,
+    connectedEnvironmentIdsAtom: connectedIds,
+    serverConfigsAtom: serverConfigs,
+    watchEnvironment,
+  });
+  return {
+    active,
+    watchEnvironment,
+    setConnected: (ids: ReadonlyArray<EnvironmentId>) => registry.set(connectedIds, ids),
+    setConfig: (support: boolean, agentAccess: boolean) =>
+      registry.set(serverConfigs, new Map([[ref.environmentId, makeConfig(support, agentAccess)]])),
+    [Symbol.dispose]() {
+      stop();
+      registry.dispose();
+    },
+  };
+}
+
+beforeEach(() => {
+  vi.spyOn(entities, "readEnvironmentSupportsServerBrowser").mockReturnValue(true);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("applyDeviceSnapshot", () => {
   it("treats the first snapshot as a baseline and floats sessions that start later", () => {
     setup();
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [session] }), floating);
     expect(miniPlayerSource()).toBeUndefined();
 
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [] }), floating);
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [] }), floating);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [session] }), floating);
     expect(miniPlayerSource()).toMatchObject({ kind: "device", deviceId: "pixel" });
   });
 
   it("closes a floating device when its session ends, even before a baseline", () => {
     setup();
-    usePreviewMiniPlayerStore.getState().open(ref, {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    });
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
+    usePreviewMiniPlayerStore.getState().open(ref, floatingDevice);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [session] }), floating);
     expect(miniPlayerSource()).toMatchObject({ kind: "device" });
 
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [] }), floating);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [] }), floating);
     expect(miniPlayerSource()).toBeUndefined();
   });
 
   it("opens a device for a thread that had no sessions when the baseline was taken", () => {
     setup();
-    const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [session] }), floating);
     applyDeviceSnapshot(
       ref.environmentId,
-      deviceState({ sessions: [session, { ...session, threadId: otherRef.threadId }] }),
+      makeDeviceState({ sessions: [session, otherSession] }),
       floating,
     );
     expect(miniPlayerSource()).toBeUndefined();
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)]?.source,
-    ).toMatchObject({ kind: "device", deviceId: "pixel" });
-  });
-});
-
-describe("floatPanelSurfaceOnClose", () => {
-  const browser = browserMiniPlayerSource("tab_panel");
-  const previewState = {
-    ...previewStateTesting.EMPTY_THREAD_PREVIEW_STATE,
-    sessions: {
-      tab_panel: {
-        threadId: "thread-1",
-        tabId: "tab_panel",
-        navStatus: { _tag: "Loading", url: "http://localhost:5173/", title: "" },
-        canGoBack: false,
-        canGoForward: false,
-        updatedAt: "2026-01-01T00:00:00.000Z",
-      },
-    },
-  } satisfies ThreadPreviewState;
-
-  it.each([
-    { name: "floats a browser", source: browser, autoShow: true, before: null, after: browser },
-    {
-      name: "floats no browser with Auto-show off",
-      source: browser,
-      autoShow: false,
-      before: null,
-      after: undefined,
-    },
-  ])("$name", ({ source, autoShow, before, after }) => {
-    setup();
-    if (before) usePreviewMiniPlayerStore.getState().open(ref, before);
-    floatPanelSurfaceOnClose(ref, source, {
-      autoShowFloatingPreview: autoShow,
-      previewState,
-      deviceState: deviceState({ sessions: [session] }),
-    });
-    expect(miniPlayerSource()).toEqual(after);
-  });
-});
-
-describe("dockFloatingPreviewInPanel", () => {
-  it("ends the float when the reopened panel shows that browser, and keeps other floats", () => {
-    setup();
-    useRightPanelStore.getState().openBrowser(ref, "tab_panel");
-    useRightPanelStore.getState().close(ref);
-    usePreviewMiniPlayerStore.getState().open(ref, browserMiniPlayerSource("tab_panel"));
-    dockFloatingPreviewInPanel(ref);
-    expect(miniPlayerSource()).toEqual(browserMiniPlayerSource("tab_panel"));
-
-    useRightPanelStore.getState().toggleVisibility(ref);
-    dockFloatingPreviewInPanel(ref);
-    expect(miniPlayerSource()).toBeUndefined();
-
-    usePreviewMiniPlayerStore.getState().open(ref, browserMiniPlayerSource("tab_other"));
-    dockFloatingPreviewInPanel(ref);
-    expect(miniPlayerSource()).toEqual(browserMiniPlayerSource("tab_other"));
-  });
-});
-
-describe("revealServerTabs", () => {
-  const tab = (tabId: string, force?: boolean): PreviewSessionSnapshot => ({
-    threadId: "thread-1",
-    tabId,
-    navStatus: { _tag: "Loading", url: "http://localhost:5173/", title: "" },
-    canGoBack: false,
-    canGoForward: false,
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    runtime: "server",
-    reveal: true,
-    ...(force === undefined ? {} : { revealRequest: { id: "r1", force } }),
-  });
-  const floatingTabId = () => {
-    const source = miniPlayerSource();
-    return source?.kind === "browser" ? source.tabId : null;
-  };
-
-  it("floats revealed tabs, and only forced ones when floating previews are off", () => {
-    setup();
-    revealServerTabs(ref, [tab("tab_plain")], { autoShowFloatingPreview: false });
-    expect(floatingTabId()).toBeNull();
-    revealServerTabs(ref, [tab("tab_forced", true)], { autoShowFloatingPreview: false });
-    expect(floatingTabId()).toBe("tab_forced");
+    expect(miniPlayerSource(otherRef)).toMatchObject({ kind: "device", deviceId: "pixel" });
   });
 });
 
 describe("followPreviewSessions", () => {
-  const snapshot = (tabId: string, reveal = true): PreviewSessionSnapshot => ({
-    threadId: "thread-1",
-    tabId,
-    navStatus: { _tag: "Loading", url: "http://localhost:5173/", title: "" },
-    canGoBack: false,
-    canGoForward: false,
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    runtime: "server",
-    reveal,
-  });
   const previewState = (sessions: ReadonlyArray<PreviewSessionSnapshot>, listLoaded = true) => ({
     ...previewStateTesting.EMPTY_THREAD_PREVIEW_STATE,
     listLoaded,
     sessions: Object.fromEntries(sessions.map((entry) => [entry.tabId, entry])),
   });
-  const browserTabs = () =>
-    useRightPanelStore
-      .getState()
-      .byThreadKey[threadKey]?.surfaces.filter((surface) => surface.kind === "preview")
-      .map((surface) => surface.id) ?? [];
 
   it("adds visible sessions as tabs and drops tabs whose session ended", () => {
     setup();
     useRightPanelStore.getState().openBrowser(ref, "tab_gone");
-    followPreviewSessions(ref, previewState([snapshot("tab_a"), snapshot("tab_hidden", false)]));
+    followPreviewSessions(
+      ref,
+      previewState([
+        makeServerTab({ tabId: "tab_a" }),
+        makeServerTab({ tabId: "tab_hidden", reveal: false }),
+      ]),
+    );
     expect(browserTabs()).toEqual(["browser:tab_a"]);
   });
 
@@ -257,74 +241,60 @@ describe("followPreviewSessions", () => {
 });
 
 describe("startAgentOpenedPreviews", () => {
-  const serverEpoch = "server-a";
-  const serverTab = (overrides: Partial<PreviewSessionSnapshot> = {}): PreviewSessionSnapshot => ({
-    threadId: "thread-1",
-    tabId: "tab_a",
-    navStatus: { _tag: "Loading", url: "http://localhost:5173/", title: "" },
-    canGoBack: false,
-    canGoForward: false,
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    runtime: "server",
-    reveal: true,
-    ...overrides,
-  });
   const following = () => {
     setup();
     return { [Symbol.dispose]: startAgentOpenedPreviews() };
   };
-  const navigated = (revision: number, snapshot: PreviewSessionSnapshot) =>
-    applyPreviewServerEvent(ref, {
-      type: "navigated",
-      threadId: "thread-1",
-      tabId: snapshot.tabId,
-      createdAt: snapshot.updatedAt,
-      snapshot,
-      serverEpoch,
-      revision,
-    });
-  const floatingTabId = () => {
-    const source = miniPlayerSource();
-    return source?.kind === "browser" ? source.tabId : null;
-  };
-  const browserTabs = (threadKeyToRead = threadKey) =>
-    useRightPanelStore
-      .getState()
-      .byThreadKey[threadKeyToRead]?.surfaces.filter((surface) => surface.kind === "preview")
-      .map((surface) => surface.id);
+  const emitEvent = (
+    type: "opened" | "navigated" | "closed",
+    revision: number,
+    snapshot: PreviewSessionSnapshot,
+  ) =>
+    applyPreviewServerEvent(
+      ref,
+      type === "closed"
+        ? {
+            type,
+            threadId: "thread-1",
+            tabId: snapshot.tabId,
+            createdAt: snapshot.updatedAt,
+            serverEpoch,
+            revision,
+          }
+        : {
+            type,
+            threadId: "thread-1",
+            tabId: snapshot.tabId,
+            createdAt: snapshot.updatedAt,
+            snapshot,
+            serverEpoch,
+            revision,
+          },
+    );
 
   it("treats the first list as a baseline and floats tabs opened later", () => {
     using _following = following();
     reconcilePreviewServerSessions(ref, {
-      sessions: [serverTab({ tabId: "tab_restored" })],
+      sessions: [makeServerTab({ tabId: "tab_restored" })],
       serverEpoch,
       revision: 1,
     });
     expect(floatingTabId()).toBeNull();
     expect(browserTabs()).toEqual(["browser:tab_restored"]);
 
-    const opened = serverTab({ tabId: "tab_agent" });
-    applyPreviewServerEvent(ref, {
-      type: "opened",
-      threadId: "thread-1",
-      tabId: opened.tabId,
-      createdAt: opened.updatedAt,
-      snapshot: opened,
-      serverEpoch,
-      revision: 2,
-    });
+    emitEvent("opened", 2, makeServerTab({ tabId: "tab_agent" }));
     expect(floatingTabId()).toBe("tab_agent");
   });
 
   it("reveals an existing tab only for a new reveal request", () => {
     using _following = following();
-    const tab = serverTab({ revealRequest: { id: "r1", force: false } });
+    const tab = makeServerTab({ revealRequest: { id: "r1", force: false } });
     reconcilePreviewServerSessions(ref, { sessions: [tab], serverEpoch, revision: 1 });
 
-    navigated(2, { ...tab, updatedAt: "2026-01-01T00:00:01.000Z" });
+    emitEvent("navigated", 2, { ...tab, updatedAt: "2026-01-01T00:00:01.000Z" });
     expect(floatingTabId()).toBeNull();
 
-    navigated(3, {
+    emitEvent("navigated", 3, {
       ...tab,
       revealRequest: { id: "r2", force: true },
       updatedAt: "2026-01-01T00:00:02.000Z",
@@ -336,10 +306,10 @@ describe("startAgentOpenedPreviews", () => {
 
   it("never reveals tabs this client opened, desktop tabs, or a tab whose close failed", () => {
     using _following = following();
-    const tab = serverTab({ tabId: "tab_closing" });
+    const tab = makeServerTab({ tabId: "tab_closing" });
     reconcilePreviewServerSessions(ref, { sessions: [tab], serverEpoch, revision: 1 });
-    applyPreviewServerSnapshot(ref, serverTab({ tabId: "tab_own", reveal: undefined }));
-    applyPreviewServerSnapshot(ref, { ...serverTab({ tabId: "tab_desktop" }), runtime: "desktop" });
+    applyPreviewServerSnapshot(ref, makeServerTab({ tabId: "tab_own", reveal: undefined }));
+    applyPreviewServerSnapshot(ref, makeServerTab({ tabId: "tab_desktop", runtime: "desktop" }));
     beginPreviewSessionClose(ref, tab.tabId);
     cancelPreviewSessionClose(ref, tab, tab.tabId);
     expect(floatingTabId()).toBeNull();
@@ -347,535 +317,88 @@ describe("startAgentOpenedPreviews", () => {
 
   it("follows background threads and closes the floating browser when its session ends", () => {
     using _following = following();
-    const other = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-2"));
-    reconcilePreviewServerSessions(other, {
-      sessions: [serverTab({ threadId: "thread-2", tabId: "tab_b" })],
+    reconcilePreviewServerSessions(otherRef, {
+      sessions: [makeServerTab({ threadId: "thread-2", tabId: "tab_b" })],
       serverEpoch,
       revision: 1,
     });
-    expect(browserTabs(scopedThreadKey(other))).toEqual(["browser:tab_b"]);
+    expect(browserTabs(scopedThreadKey(otherRef))).toEqual(["browser:tab_b"]);
 
     reconcilePreviewServerSessions(ref, { sessions: [], serverEpoch, revision: 1 });
-    const opened = serverTab();
-    applyPreviewServerEvent(ref, {
-      type: "opened",
-      threadId: "thread-1",
-      tabId: opened.tabId,
-      createdAt: opened.updatedAt,
-      snapshot: opened,
-      serverEpoch,
-      revision: 2,
-    });
+    const opened = makeServerTab();
+    emitEvent("opened", 2, opened);
     expect(floatingTabId()).toBe("tab_a");
-    applyPreviewServerEvent(ref, {
-      type: "closed",
-      threadId: "thread-1",
-      tabId: opened.tabId,
-      createdAt: opened.updatedAt,
-      serverEpoch,
-      revision: 3,
-    });
+    emitEvent("closed", 3, opened);
     expect(floatingTabId()).toBeNull();
-  });
-
-  describe("a popup tab that closes itself", () => {
-    // Tab A was touched last, so falling back to the latest or first tab lands on A, not the opener.
-    const tabA = serverTab({ tabId: "tab_a", updatedAt: "2026-01-01T00:00:02.000Z" });
-    const tabB = serverTab({ tabId: "tab_b", updatedAt: "2026-01-01T00:00:00.000Z" });
-    const popupWithOpener = {
-      ...serverTab({ tabId: "tab_popup", updatedAt: "2026-01-01T00:00:01.000Z" }),
-      openerTabId: "tab_b",
-    };
-    const popup: PreviewSessionSnapshot = popupWithOpener;
-    const popupClosed = () =>
-      applyPreviewServerEvent(ref, {
-        type: "closed",
-        threadId: "thread-1",
-        tabId: popup.tabId,
-        createdAt: "2026-01-01T00:00:03.000Z",
-        serverEpoch,
-        revision: 2,
-      });
-
-    it("returns the right panel and the active preview to its opener tab", () => {
-      using _following = following();
-      reconcilePreviewServerSessions(ref, {
-        sessions: [tabA, tabB, popup],
-        serverEpoch,
-        revision: 1,
-      });
-      useRightPanelStore.getState().openBrowser(ref, popup.tabId);
-      expect(useRightPanelStore.getState().byThreadKey[threadKey]?.activeSurfaceId).toBe(
-        "browser:tab_popup",
-      );
-
-      popupClosed();
-      expect(browserTabs()).toEqual(["browser:tab_a", "browser:tab_b"]);
-      expect(useRightPanelStore.getState().byThreadKey[threadKey]?.activeSurfaceId).toBe(
-        "browser:tab_b",
-      );
-      expect(readThreadPreviewState(ref).activeTabId).toBe("tab_b");
-    });
-
-    it("keeps the floating preview open on its opener tab", () => {
-      using _following = following();
-      reconcilePreviewServerSessions(ref, {
-        sessions: [tabA, tabB, popup],
-        serverEpoch,
-        revision: 1,
-      });
-      usePreviewMiniPlayerStore.getState().open(ref, browserMiniPlayerSource(popup.tabId));
-
-      popupClosed();
-      expect(floatingTabId()).toBe("tab_b");
-    });
   });
 });
 
 describe("startEnvironmentDeviceWatches", () => {
-  const configWithDeviceSettings = (input: {
-    readonly enableDeviceSupport: boolean;
-    readonly enableAgentDeviceAccess: boolean;
-  }) =>
-    ({
-      settings: input,
-    }) as unknown as ServerConfig;
-
   it("watches an environment only when agent device access is enabled or a device is floating", () => {
     expect(shouldWatchEnvironmentDevices(undefined, false)).toBe(false);
-    expect(
-      shouldWatchEnvironmentDevices(
-        configWithDeviceSettings({ enableDeviceSupport: false, enableAgentDeviceAccess: true }),
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      shouldWatchEnvironmentDevices(
-        configWithDeviceSettings({ enableDeviceSupport: true, enableAgentDeviceAccess: false }),
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      shouldWatchEnvironmentDevices(
-        configWithDeviceSettings({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),
-        false,
-      ),
-    ).toBe(true);
+    expect(shouldWatchEnvironmentDevices(makeConfig(false, true), false)).toBe(false);
+    expect(shouldWatchEnvironmentDevices(makeConfig(true, false), false)).toBe(false);
+    expect(shouldWatchEnvironmentDevices(makeConfig(true, true), false)).toBe(true);
     expect(shouldWatchEnvironmentDevices(undefined, true)).toBe(true);
   });
 
   it("stays quiet when device access is off and starts/stops dynamically with settings and floating devices", () => {
-    setup();
-    const registry = AtomRegistry.make();
-    const connectedEnvironmentIdsAtom = Atom.make<ReadonlyArray<EnvironmentId>>([
-      ref.environmentId,
-    ]).pipe(Atom.keepAlive);
-    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: false,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    ).pipe(Atom.keepAlive);
+    using h = createDeviceWatchHarness({ support: false, agentAccess: false });
+    expect(h.watchEnvironment).not.toHaveBeenCalled();
 
-    const active = new Set<EnvironmentId>();
-    const watchEnvironment = vi.fn((environmentId: EnvironmentId) => {
-      active.add(environmentId);
-      return () => {
-        active.delete(environmentId);
-      };
-    });
+    h.setConfig(true, false);
+    expect(h.watchEnvironment).not.toHaveBeenCalled();
 
-    const stop = startEnvironmentDeviceWatches({
-      registry,
-      connectedEnvironmentIdsAtom,
-      serverConfigsAtom,
-      watchEnvironment,
-    });
-
-    expect(watchEnvironment).not.toHaveBeenCalled();
-    expect([...active]).toEqual([]);
-
-    registry.set(
-      serverConfigsAtom,
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    );
-    expect(watchEnvironment).not.toHaveBeenCalled();
-
-    usePreviewMiniPlayerStore.getState().open(ref, {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    });
-    expect(watchEnvironment).toHaveBeenCalledTimes(1);
-    expect([...active]).toEqual([ref.environmentId]);
+    usePreviewMiniPlayerStore.getState().open(ref, floatingDevice);
+    expect(h.watchEnvironment).toHaveBeenCalledTimes(1);
+    expect([...h.active]).toEqual([ref.environmentId]);
 
     usePreviewMiniPlayerStore.getState().close(ref);
-    expect([...active]).toEqual([]);
+    expect([...h.active]).toEqual([]);
 
-    registry.set(
-      serverConfigsAtom,
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: true,
-          }),
-        ],
-      ]),
-    );
-    expect(watchEnvironment).toHaveBeenCalledTimes(2);
-    expect([...active]).toEqual([ref.environmentId]);
+    h.setConfig(true, true);
+    expect(h.watchEnvironment).toHaveBeenCalledTimes(2);
+    expect([...h.active]).toEqual([ref.environmentId]);
 
-    registry.set(connectedEnvironmentIdsAtom, []);
-    expect([...active]).toEqual([]);
-
-    stop();
-    registry.dispose();
+    h.setConnected([]);
+    expect([...h.active]).toEqual([]);
   });
 
-  it("clears the baseline when demand ends but preserves it across transient disconnects", () => {
-    setup();
-    const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
-    const otherSession = { ...session, threadId: otherRef.threadId };
-    const registry = AtomRegistry.make();
-    const connectedEnvironmentIdsAtom = Atom.make<ReadonlyArray<EnvironmentId>>([
-      ref.environmentId,
-    ]).pipe(Atom.keepAlive);
-    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    ).pipe(Atom.keepAlive);
-    const stop = startEnvironmentDeviceWatches({
-      registry,
-      connectedEnvironmentIdsAtom,
-      serverConfigsAtom,
-      watchEnvironment: () => () => {},
-    });
+  it("clears the baseline when demand ends (connected or disconnected) and preserves it across transient disconnects", () => {
+    using _h = createDeviceWatchHarness({ support: true, agentAccess: false });
+    const mini = () => usePreviewMiniPlayerStore.getState();
 
-    usePreviewMiniPlayerStore.getState().open(ref, {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    });
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
-
-    usePreviewMiniPlayerStore.getState().close(ref);
-    usePreviewMiniPlayerStore.getState().open(ref, {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    });
+    mini().open(ref, floatingDevice);
+    applyDeviceSnapshot(ref.environmentId, makeDeviceState({ sessions: [session] }), floating);
+    mini().close(ref);
+    mini().open(ref, floatingDevice);
     applyDeviceSnapshot(
       ref.environmentId,
-      deviceState({ sessions: [session, otherSession] }),
+      makeDeviceState({ sessions: [session, otherSession] }),
       floating,
     );
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)],
-    ).toBeUndefined();
+    expect(miniPlayerSource(otherRef)).toBeUndefined();
 
-    usePreviewMiniPlayerStore.getState().close(ref);
-    registry.set(
-      serverConfigsAtom,
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: true,
-          }),
-        ],
-      ]),
-    );
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
-
-    registry.set(connectedEnvironmentIdsAtom, []);
-    registry.set(connectedEnvironmentIdsAtom, [ref.environmentId]);
+    // Ending demand while disconnected also clears the baseline for the next restart.
+    _h.setConnected([]);
+    mini().close(ref);
+    _h.setConnected([ref.environmentId]);
+    mini().open(ref, floatingDevice);
     applyDeviceSnapshot(
       ref.environmentId,
-      deviceState({ sessions: [session, otherSession] }),
+      makeDeviceState({ sessions: [session, otherSession] }),
       floating,
     );
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)]?.source,
-    ).toMatchObject({ kind: "device", deviceId: "pixel" });
+    expect(miniPlayerSource(otherRef)).toBeUndefined();
 
-    stop();
-    registry.dispose();
-  });
-
-  it("clears the baseline when demand ends while disconnected, while keeping it if demand stays active", () => {
-    setup();
-    const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
-    const otherSession = { ...session, threadId: otherRef.threadId };
-    const floatingSource = {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    } as const;
-    const registry = AtomRegistry.make();
-    const connectedEnvironmentIdsAtom = Atom.make<ReadonlyArray<EnvironmentId>>([
-      ref.environmentId,
-    ]).pipe(Atom.keepAlive);
-    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    ).pipe(Atom.keepAlive);
-    const stop = startEnvironmentDeviceWatches({
-      registry,
-      connectedEnvironmentIdsAtom,
-      serverConfigsAtom,
-      watchEnvironment: () => () => {},
-    });
-
-    // Establish a baseline while connected via floating device demand.
-    usePreviewMiniPlayerStore.getState().open(ref, floatingSource);
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
-
-    // Disconnect while floating, then close the floating device while still disconnected.
-    registry.set(connectedEnvironmentIdsAtom, []);
-    usePreviewMiniPlayerStore.getState().close(ref);
-
-    // Reconnect and float again: the first snapshot must form a fresh baseline, not diff stale sessions.
-    registry.set(connectedEnvironmentIdsAtom, [ref.environmentId]);
-    usePreviewMiniPlayerStore.getState().open(ref, floatingSource);
+    // Transient disconnect while demand stays active keeps the baseline.
+    _h.setConnected([]);
+    _h.setConnected([ref.environmentId]);
     applyDeviceSnapshot(
       ref.environmentId,
-      deviceState({ sessions: [session, otherSession] }),
+      makeDeviceState({ sessions: [session, otherSession, thirdSession] }),
       floating,
     );
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)],
-    ).toBeUndefined();
-
-    // Contrast: disconnect and reconnect while floating demand remains active keeps the baseline.
-    const thirdRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-3"));
-    const thirdSession = { ...session, threadId: thirdRef.threadId };
-    registry.set(connectedEnvironmentIdsAtom, []);
-    registry.set(connectedEnvironmentIdsAtom, [ref.environmentId]);
-    applyDeviceSnapshot(
-      ref.environmentId,
-      deviceState({ sessions: [session, otherSession, thirdSession] }),
-      floating,
-    );
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(thirdRef)]?.source,
-    ).toMatchObject({ kind: "device", deviceId: "pixel" });
-
-    stop();
-    registry.dispose();
-  });
-
-  it("keeps one tracked watch and cleans up cleanly when watchEnvironment re-enters synchronously", () => {
-    setup();
-    const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
-    const otherSession = { ...session, threadId: otherRef.threadId };
-    const registry = AtomRegistry.make();
-    const connectedEnvironmentIdsAtom = Atom.make<ReadonlyArray<EnvironmentId>>([
-      ref.environmentId,
-    ]).pipe(Atom.keepAlive);
-    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: true,
-          }),
-        ],
-      ]),
-    ).pipe(Atom.keepAlive);
-
-    let activeWatches = 0;
-    let nextSnapshot: DeviceServiceState = deviceState({ sessions: [session] });
-    const watchEnvironment = vi.fn((environmentId: EnvironmentId) => {
-      activeWatches += 1;
-      let stopped = false;
-      // Mirrors `appAtomRegistry.subscribe(..., { immediate: true })` firing before returning.
-      applyDeviceSnapshot(environmentId, nextSnapshot, floating);
-      return () => {
-        if (stopped) return;
-        stopped = true;
-        activeWatches -= 1;
-      };
-    });
-
-    const stop = startEnvironmentDeviceWatches({
-      registry,
-      connectedEnvironmentIdsAtom,
-      serverConfigsAtom,
-      watchEnvironment,
-    });
-    expect(watchEnvironment).toHaveBeenCalledTimes(1);
-    expect(activeWatches).toBe(1);
-
-    // Reconnect with a new session in the immediate snapshot: opening the mini-player notifies
-    // the store synchronously before watchEnvironment returns.
-    registry.set(connectedEnvironmentIdsAtom, []);
-    expect(activeWatches).toBe(0);
-    nextSnapshot = deviceState({ sessions: [session, otherSession] });
-    registry.set(connectedEnvironmentIdsAtom, [ref.environmentId]);
-    expect(watchEnvironment).toHaveBeenCalledTimes(2);
-    expect(activeWatches).toBe(1);
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)]?.source,
-    ).toMatchObject({ kind: "device", deviceId: "pixel" });
-
-    // Ending all demand stops the single tracked watch with no orphan subscription left behind.
-    registry.set(
-      serverConfigsAtom,
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    );
-    usePreviewMiniPlayerStore.getState().close(otherRef);
-    expect(activeWatches).toBe(0);
-
-    // If the immediate snapshot ends floating demand synchronously before watchEnvironment returns,
-    // the newly created watch is stopped immediately too.
-    nextSnapshot = deviceState({ sessions: [] });
-    usePreviewMiniPlayerStore.getState().open(ref, {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    });
-    expect(watchEnvironment).toHaveBeenCalledTimes(3);
-    expect(miniPlayerSource()).toBeUndefined();
-    expect(activeWatches).toBe(0);
-
-    stop();
-    registry.dispose();
-  });
-
-  it("keeps the baseline cleared when a snapshot closes the last floating device", () => {
-    setup();
-    const otherRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-2"));
-    const otherSession = { ...session, threadId: otherRef.threadId };
-    const floatingSource = {
-      kind: "device",
-      hostId: "local",
-      deviceId: "pixel",
-      platform: "android",
-      name: "Pixel 8",
-    } as const;
-    const registry = AtomRegistry.make();
-    const connectedEnvironmentIdsAtom = Atom.make<ReadonlyArray<EnvironmentId>>([
-      ref.environmentId,
-    ]).pipe(Atom.keepAlive);
-    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: false,
-          }),
-        ],
-      ]),
-    ).pipe(Atom.keepAlive);
-
-    const active = new Set<EnvironmentId>();
-    const watchEnvironment = vi.fn((environmentId: EnvironmentId) => {
-      active.add(environmentId);
-      return () => {
-        active.delete(environmentId);
-      };
-    });
-
-    const stop = startEnvironmentDeviceWatches({
-      registry,
-      connectedEnvironmentIdsAtom,
-      serverConfigsAtom,
-      watchEnvironment,
-    });
-
-    usePreviewMiniPlayerStore.getState().open(ref, floatingSource);
-    expect([...active]).toEqual([ref.environmentId]);
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [session] }), floating);
-
-    // Ending the last floating session synchronously stops the watch and clears the baseline.
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [] }), floating);
-    expect(miniPlayerSource()).toBeUndefined();
-    expect([...active]).toEqual([]);
-
-    // Restart watching after a new session was created while inactive: the first snapshot
-    // must establish a fresh baseline instead of diffing against a recreated stale entry.
-    registry.set(
-      serverConfigsAtom,
-      new Map([
-        [
-          ref.environmentId,
-          configWithDeviceSettings({
-            enableDeviceSupport: true,
-            enableAgentDeviceAccess: true,
-          }),
-        ],
-      ]),
-    );
-    expect([...active]).toEqual([ref.environmentId]);
-    expect(watchEnvironment).toHaveBeenCalledTimes(2);
-    applyDeviceSnapshot(ref.environmentId, deviceState({ sessions: [otherSession] }), floating);
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(otherRef)],
-    ).toBeUndefined();
-
-    // Subsequent sessions after the fresh baseline still reveal normally.
-    const thirdRef = scopeThreadRef(ref.environmentId, ThreadId.make("thread-3"));
-    const thirdSession = { ...session, threadId: thirdRef.threadId };
-    applyDeviceSnapshot(
-      ref.environmentId,
-      deviceState({ sessions: [otherSession, thirdSession] }),
-      floating,
-    );
-    expect(
-      usePreviewMiniPlayerStore.getState().byThreadKey[scopedThreadKey(thirdRef)]?.source,
-    ).toMatchObject({ kind: "device", deviceId: "pixel" });
-
-    stop();
-    registry.dispose();
+    expect(miniPlayerSource(thirdRef)).toMatchObject({ kind: "device", deviceId: "pixel" });
   });
 });

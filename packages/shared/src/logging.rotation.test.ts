@@ -1,77 +1,27 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
-import * as Schema from "effect/Schema";
-import { expect, vi } from "vite-plus/test";
+import { expect } from "vite-plus/test";
 
-import { makeAsyncRotatingFileSink, RotatingFileSink, RotatingFileSinkError } from "./logging.ts";
+import { makeAsyncRotatingFileSink, RotatingFileSink } from "./logging.ts";
 
-vi.mock("node:fs", { spy: true });
-const { renameSync, rmSync } = await vi.importActual<typeof NodeFS>("node:fs");
 const modes = ["synchronous", "asynchronous"] as const;
-const isRotatingFileSinkError = Schema.is(RotatingFileSinkError);
 
 const openSink = Effect.fnUntraced(function* (
   mode: (typeof modes)[number],
   filePath: string,
   maxBytes: number,
   maxFiles: number,
-  deny: (source: string, target: string) => boolean = () => false,
-  { throwOnError = true, denyRemove = (_path: string) => false } = {},
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const denied = (source: string) =>
-    PlatformError.systemError({
-      _tag: "PermissionDenied",
-      module: "FileSystem",
-      method: "rename",
-      pathOrDescriptor: source,
-    });
   if (mode === "synchronous") {
-    const spy = vi.mocked(NodeFS.renameSync);
-    const removeSpy = vi.mocked(NodeFS.rmSync);
-    const run = <A>(action: () => A) => {
-      try {
-        spy.mockImplementation((source, target) => {
-          if (deny(String(source), String(target))) throw denied(String(source));
-          renameSync(source, target);
-        });
-        removeSpy.mockImplementation((path, options) => {
-          if (denyRemove(String(path))) throw denied(String(path));
-          rmSync(path, options);
-        });
-        return action();
-      } finally {
-        spy.mockReset();
-        removeSpy.mockReset();
-      }
-    };
-    const sink = run(() => new RotatingFileSink({ filePath, maxBytes, maxFiles, throwOnError }));
+    const sink = new RotatingFileSink({ filePath, maxBytes, maxFiles });
     return {
-      write: (chunk: string) =>
-        Effect.try({
-          try: () => run(() => sink.write(chunk)),
-          catch: (cause) =>
-            isRotatingFileSinkError(cause)
-              ? cause
-              : new RotatingFileSinkError({ operation: "write", filePath, cause }),
-        }),
+      write: (chunk: string) => Effect.sync(() => sink.write(chunk)),
     };
   }
-  return yield* makeAsyncRotatingFileSink({ filePath, maxBytes, maxFiles }).pipe(
-    Effect.provideService(FileSystem.FileSystem, {
-      ...fs,
-      rename: (source, target) =>
-        deny(source, target) ? Effect.fail(denied(source)) : fs.rename(source, target),
-      remove: (name, options) =>
-        denyRemove(name) ? Effect.fail(denied(name)) : fs.remove(name, options),
-    }),
-  );
+  return yield* makeAsyncRotatingFileSink({ filePath, maxBytes, maxFiles });
 });
 
 effectIt.layer(NodeServices.layer)("log rotation recovery", (it) => {

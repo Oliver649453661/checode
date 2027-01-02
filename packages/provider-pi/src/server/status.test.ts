@@ -215,16 +215,7 @@ describe("PiProvider", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each([
-    {
-      label: "never answers",
-      versionDelay: "Infinity",
-      status: "error",
-      version: null,
-      message: "Pi CLI is installed but timed out while running `pi --version`.",
-      probesAfterVersion: false,
-    },
-  ] as const)("gives `pi --version` 10 s when it $label", (row) =>
+  it.effect("gives `pi --version` 10 s when it never answers", () =>
     Effect.gen(function* () {
       const spawned: Array<string> = [];
       const versionStarted = yield* Deferred.make<void>();
@@ -236,7 +227,7 @@ describe("PiProvider", () => {
             ? processHandle({
                 stdout: "pi 0.84.3\n",
                 answered: Deferred.succeed(versionStarted, undefined).pipe(
-                  Effect.andThen(Effect.sleep(row.versionDelay)),
+                  Effect.andThen(Effect.sleep("Infinity")),
                 ),
               })
             : processHandle({ stderr: "RPC startup failed", exitCode: 1 }),
@@ -249,10 +240,13 @@ describe("PiProvider", () => {
       yield* Deferred.await(versionStarted);
       yield* TestClock.adjust("10 seconds");
       const snapshot = yield* Fiber.join(fiber);
-      assert.equal(snapshot.status, row.status);
-      assert.equal(snapshot.version, row.version);
-      assert.include(snapshot.message ?? "", row.message);
-      assert.equal(spawned.length > 1, row.probesAfterVersion);
+      assert.equal(snapshot.status, "error");
+      assert.isNull(snapshot.version);
+      assert.include(
+        snapshot.message ?? "",
+        "Pi CLI is installed but timed out while running `pi --version`.",
+      );
+      assert.lengthOf(spawned, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

@@ -109,6 +109,10 @@ function selectedSettingsRowId(detail: SelectedSplitDetail | null): string | nul
     case "ScheduledTasks":
     case "ScheduledTask":
       return "scheduled-tasks";
+    case "Tools":
+    case "McpServer":
+    case "McpServerVariable":
+      return "tools";
     case "Projects":
     case "Project":
       return "projects";
@@ -155,6 +159,7 @@ function settingsSections(input: {
   readonly accountLabel: string;
   readonly accountLoaded: boolean;
   readonly noServerTargets: boolean;
+  readonly hasToolsSettings: boolean;
   readonly m: MessageResolver;
 }): ReadonlyArray<SettingsListSection> {
   const m = input.m;
@@ -380,6 +385,9 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`default permissions`,
             msg({ context: "settings search keyword" })`response streaming`,
             msg({ context: "settings search keyword" })`browser access`,
+            msg({ context: "settings search keyword" })`suggest next prompt`,
+            msg({ context: "settings search keyword" })`tab complete`,
+            msg({ context: "settings search keyword" })`autocomplete`,
             msg({ context: "settings search keyword" })`auto-settle`,
           ],
           open: serverPage("threads"),
@@ -397,6 +405,26 @@ function settingsSections(input: {
           ],
           open: openPage("ScheduledTasks"),
         },
+        ...(input.hasToolsSettings
+          ? [
+              {
+                id: "tools",
+                icon: "wrench.and.screwdriver",
+                title: m(msg("Tools")),
+                disabled: noServer,
+                terms: [
+                  "mcp",
+                  msg({ context: "settings search keyword" })`MCP servers`,
+                  msg({ context: "settings search keyword" })`sign in`,
+                  msg({ context: "settings search keyword" })`sign out`,
+                  "oauth",
+                  msg({ context: "settings search keyword" })`gateway`,
+                  msg({ context: "settings search keyword" })`connector`,
+                ],
+                open: openPage("Tools"),
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -474,6 +502,9 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`linked environments`,
             msg({ context: "settings search keyword" })`fast worktree checkout`,
             msg({ context: "settings search keyword" })`agent feedback`,
+            msg({ context: "settings search keyword" })`delete old tool calls`,
+            msg({ context: "settings search keyword" })`MCP gateway`,
+            msg("Delete old tool calls"),
           ],
           open: openPage("Labs"),
         },
@@ -544,6 +575,7 @@ export function SettingsScreen() {
           : (account.email ?? m(msg("Signed in"))),
       accountLoaded,
       noServerTargets: environmentMenu.noServerTargets,
+      hasToolsSettings: environmentMenu.hasToolsSettings,
       m,
     }),
     query,

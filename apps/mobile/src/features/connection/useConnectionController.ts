@@ -21,7 +21,7 @@ import {
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { relayManagedEnvironmentIds } from "./environmentSections";
+import { registeredEnvironmentIds } from "./environmentSections";
 
 export interface RelayEnvironmentView {
   readonly environment: RelayClientEnvironmentRecord;
@@ -31,7 +31,7 @@ export interface RelayEnvironmentView {
   readonly traceId: string | null;
 }
 
-export function useConnectionController() {
+export function useConnectionController(options?: { readonly addRelayRoute?: boolean }) {
   const messages = useMessages();
   const connectedEnvironments = useWorkspaceEnvironments();
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
@@ -55,8 +55,8 @@ export function useConnectionController() {
   );
 
   const registeredIds = useMemo(
-    () => relayManagedEnvironmentIds(connectedEnvironments),
-    [connectedEnvironments],
+    () => registeredEnvironmentIds(connectedEnvironments, options?.addRelayRoute),
+    [connectedEnvironments, options?.addRelayRoute],
   );
   const relayEnvironments = useMemo<ReadonlyArray<RelayEnvironmentView>>(
     () =>

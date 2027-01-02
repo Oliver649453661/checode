@@ -141,6 +141,9 @@ export interface CodexExecutable {
 }
 interface CodexInstallationService {
   readonly managedDirectory: string;
+  readonly localProbePath?: string;
+  readonly localDiscoveryCache?: Map<string, LocalCodexProbeCacheEntry>;
+  readonly localAppxCache?: Map<string, WindowsAppxLocationsCacheEntry>;
   readonly resolve: () => Effect.Effect<CodexExecutable, CodexInstallationError>;
   readonly acquire: () => Effect.Effect<CodexExecutable, CodexInstallationError, Scope.Scope>;
   readonly compatibility: (
@@ -945,6 +948,9 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
 
   return CodexInstallation.of({
     managedDirectory,
+    localProbePath,
+    localDiscoveryCache: localCache,
+    localAppxCache: appxCache,
     resolve,
     acquire,
     compatibility,

@@ -7,19 +7,14 @@ import * as ThreadHistoryController from "./threadHistoryController.ts";
 const ENV = "env-history" as EnvironmentId;
 const THREAD = "thread-history" as ThreadId;
 
-function handler(
-  tag: string,
-): ThreadHistoryController.ThreadHistoryHandler & { readonly tag: string; readonly calls: number } {
-  const state = { tag, calls: 0 };
+function handler(): ThreadHistoryController.ThreadHistoryHandler & { readonly calls: number } {
+  let calls = 0;
   return {
-    get tag() {
-      return state.tag;
-    },
     get calls() {
-      return state.calls;
+      return calls;
     },
     loadEarlier: () => {
-      state.calls += 1;
+      calls += 1;
       return Effect.succeed({
         _tag: "loaded",
       } satisfies ThreadHistoryController.ThreadHistoryLoadEarlierResult);
@@ -32,8 +27,8 @@ describe("ThreadHistoryController", () => {
   it.effect("does not let an older finalizer delete a newer registration", () =>
     Effect.gen(function* () {
       const controller = yield* ThreadHistoryController.ThreadHistoryController;
-      const older = handler("older");
-      const newer = handler("newer");
+      const older = handler();
+      const newer = handler();
 
       const olderRegistration = yield* controller.register(ENV, THREAD, older);
       const newerRegistration = yield* controller.register(ENV, THREAD, newer);

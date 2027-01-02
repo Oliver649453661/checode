@@ -10,6 +10,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import type * as SchemaAST from "effect/SchemaAST";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Stdio from "effect/Stdio";
@@ -23,7 +24,11 @@ import * as AcpSchema from "./schema.ts";
 import * as AcpSchemaV1 from "./_generated/schema-v1.gen.ts";
 import { CLIENT_METHODS } from "./_generated/meta.gen.ts";
 import * as AcpError from "./errors.ts";
-import { isolateNotificationHandler } from "./_internal/shared.ts";
+import {
+  groupV1SessionUpdateVariants,
+  groupV2SessionUpdateVariants,
+  isolateNotificationHandler,
+} from "./_internal/shared.ts";
 const isAcpError = Schema.is(AcpError.AcpError);
 
 export interface AcpProtocolLogEvent {
@@ -168,10 +173,11 @@ interface AcpOutgoingWriterState {
   readonly terminalError?: AcpError.AcpError;
 }
 
-const decodeSessionUpdate = Schema.decodeUnknownEffect(
-  Schema.Union([
+const sessionUpdateExtensions = [
+  {
     // Claude ACP v2 reports prompt failures on idle; alpha.3 omits that field.
-    Schema.Struct({
+    kinds: ["state_update"],
+    schema: Schema.Struct({
       ...AcpSchema.UpdateSessionNotification.fields,
       update: Schema.Struct({
         sessionUpdate: Schema.Literal("state_update"),
@@ -182,8 +188,11 @@ const decodeSessionUpdate = Schema.decodeUnknownEffect(
         _meta: AcpSchema.UpdateSessionNotification.fields._meta,
       }),
     }),
+  },
+  {
     // fx reports command cancellation outside ACP's standard tool fields.
-    Schema.Struct({
+    kinds: ["tool_call", "tool_call_update"],
+    schema: Schema.Struct({
       ...AcpSchemaV1.SessionNotification.fields,
       update: Schema.Struct({
         ...AcpSchemaV1.ToolCallUpdate.fields,
@@ -191,10 +200,96 @@ const decodeSessionUpdate = Schema.decodeUnknownEffect(
         command_result: Schema.Json,
       }),
     }),
-    AcpSchema.UpdateSessionNotification,
-    AcpSchemaV1.SessionNotification,
-  ]),
-);
+  },
+];
+const sessionUpdateUnion = Schema.Union([
+  ...sessionUpdateExtensions.map((extension) => extension.schema),
+  AcpSchema.UpdateSessionNotification,
+  AcpSchemaV1.SessionNotification,
+]);
+type DecodeSessionUpdate = (
+  payload: unknown,
+) => Effect.Effect<typeof sessionUpdateUnion.Type, Schema.SchemaError>;
+const decodeSessionUpdateFully: DecodeSessionUpdate =
+  Schema.decodeUnknownEffect(sessionUpdateUnion);
+
+// Bound NDJSON lines before joining and parsing; matches effect-codex-app-server.
+const MAX_INCOMING_MESSAGE_BYTES = 128 * 1024 * 1024;
+const frameTextDecoder = new TextDecoder();
+
+// Effect's union narrows only on top-level literals, so every streamed chunk used to fail each
+// member before it. Each kind lazily compiles the union of only the v2/v1 members that accept it.
+const v2SessionUpdateVariants = groupV2SessionUpdateVariants();
+const v1SessionUpdateVariants = groupV1SessionUpdateVariants();
+const knownSessionUpdateKinds = new Set([
+  ...v2SessionUpdateVariants.byKind.keys(),
+  ...v1SessionUpdateVariants.byKind.keys(),
+  ...sessionUpdateExtensions.flatMap((extension) => extension.kinds),
+]);
+const unionOrSingle = (variants: ReadonlyArray<SchemaAST.AST>) =>
+  variants.length === 1
+    ? Schema.make<Schema.Codec<unknown>>(variants[0]!)
+    : Schema.Union(variants.map((variant) => Schema.make<Schema.Codec<unknown>>(variant)));
+const makeSessionUpdateKindDecoder = (kind: string | undefined): DecodeSessionUpdate => {
+  const v2Variants =
+    (kind === undefined ? undefined : v2SessionUpdateVariants.byKind.get(kind)) ??
+    v2SessionUpdateVariants.catchAll;
+  const v1Variants =
+    (kind === undefined ? undefined : v1SessionUpdateVariants.byKind.get(kind)) ??
+    v1SessionUpdateVariants.catchAll;
+  const members: Array<Schema.Codec<unknown>> = sessionUpdateExtensions
+    .filter((extension) => kind !== undefined && extension.kinds.includes(kind))
+    .map((extension) => extension.schema as unknown as Schema.Codec<unknown>);
+  if (v2Variants.length > 0) {
+    members.push(
+      Schema.Struct({
+        ...AcpSchema.UpdateSessionNotification.fields,
+        update: unionOrSingle(v2Variants),
+      }) as unknown as Schema.Codec<unknown>,
+    );
+  }
+  if (v1Variants.length > 0) {
+    members.push(
+      Schema.Struct({
+        ...AcpSchemaV1.SessionNotification.fields,
+        update: unionOrSingle(v1Variants),
+      }) as unknown as Schema.Codec<unknown>,
+    );
+  }
+  if (members.length === 0) return decodeSessionUpdateFully;
+  const decode = Schema.decodeUnknownExit(
+    members.length === 1 ? members[0]! : Schema.Union(members),
+  ) as (payload: unknown) => Exit.Exit<typeof sessionUpdateUnion.Type, Schema.SchemaError>;
+  // A narrowed union reports fewer alternatives; failures keep the full union's error.
+  return (payload) => {
+    const decoded = decode(payload);
+    return Exit.isSuccess(decoded) ? decoded : decodeSessionUpdateFully(payload);
+  };
+};
+const sessionUpdateKindDecoders = new Map<string, DecodeSessionUpdate>();
+let decodeCustomSessionUpdate: DecodeSessionUpdate | undefined;
+// Per-chunk hot path; stays untraced to avoid per-notification span overhead.
+const decodeSessionUpdate: DecodeSessionUpdate = Effect.fnUntraced(function* (payload: unknown) {
+  const update =
+    typeof payload === "object" && payload !== null && "update" in payload
+      ? payload.update
+      : undefined;
+  const kind =
+    typeof update === "object" && update !== null && "sessionUpdate" in update
+      ? update.sessionUpdate
+      : undefined;
+  if (typeof kind !== "string") return yield* decodeSessionUpdateFully(payload);
+  if (!knownSessionUpdateKinds.has(kind)) {
+    decodeCustomSessionUpdate ??= makeSessionUpdateKindDecoder(undefined);
+    return yield* decodeCustomSessionUpdate(payload);
+  }
+  let decoder = sessionUpdateKindDecoders.get(kind);
+  if (decoder === undefined) {
+    decoder = makeSessionUpdateKindDecoder(kind);
+    sessionUpdateKindDecoders.set(kind, decoder);
+  }
+  return yield* decoder(payload);
+});
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
@@ -204,7 +299,8 @@ const parserFactory = RpcSerialization.ndJsonRpc();
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const remainder: Array<string> = [];
+  let remainderBytes = 0;
   const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
     codec.decode(line).map((message) => ({
       message: normalizeAcpJsonRpcError(
@@ -216,20 +312,42 @@ const makeStrictNdJsonRpcParser = () => {
     // Every message in a batch line is charged the whole line.
     decode: (bytes: Uint8Array | string): ReadonlyArray<AcpDecodedWireMessage> => {
       const chunk = typeof bytes === "string" ? bytes : decoder.decode(bytes, { stream: true });
-      const lastNewline = chunk.lastIndexOf("\n");
-      // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
-      if (lastNewline === -1) {
-        buffer += chunk;
-        return [];
+      const decoded: Array<AcpDecodedWireMessage> = [];
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf("\n", start);
+        const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
+        remainderBytes += Buffer.byteLength(fragment, "utf8");
+        if (remainderBytes > MAX_INCOMING_MESSAGE_BYTES) {
+          remainder.length = 0;
+          remainderBytes = 0;
+          throw new Error(`Incoming ACP message exceeded ${MAX_INCOMING_MESSAGE_BYTES} bytes.`);
+        }
+        if (fragment.length > 0) remainder.push(fragment);
+        if (newline === -1) break;
+        const line = remainder.length === 1 ? remainder[0]! : remainder.join("");
+        remainder.length = 0;
+        remainderBytes = 0;
+        if (line.trim() !== "") decoded.push(...decodeLine(line));
+        start = newline + 1;
       }
-      const lines = (buffer + chunk.slice(0, lastNewline)).split("\n");
-      buffer = chunk.slice(lastNewline + 1);
-      return lines.flatMap((line) => (line.trim() === "" ? [] : decodeLine(line)));
+      return decoded;
     },
     // A truncated final line is left to the exit status, which explains a crash better.
     end: (): ReadonlyArray<AcpDecodedWireMessage> => {
-      const line = buffer + decoder.decode();
-      buffer = "";
+      const tail = decoder.decode();
+      if (tail.length > 0) {
+        remainderBytes += Buffer.byteLength(tail, "utf8");
+        if (remainderBytes > MAX_INCOMING_MESSAGE_BYTES) {
+          remainder.length = 0;
+          remainderBytes = 0;
+          return [];
+        }
+        remainder.push(tail);
+      }
+      const line = remainder.length === 1 ? remainder[0]! : remainder.join("");
+      remainder.length = 0;
+      remainderBytes = 0;
       try {
         return line.trim() === "" ? [] : decodeLine(line);
       } catch {
@@ -239,7 +357,7 @@ const makeStrictNdJsonRpcParser = () => {
     encode: (response: Parameters<typeof codec.encode>[0]) => {
       const encoded = codec.encode(response);
       if (encoded === undefined) return undefined;
-      const json = typeof encoded === "string" ? encoded : new TextDecoder().decode(encoded);
+      const json = typeof encoded === "string" ? encoded : frameTextDecoder.decode(encoded);
       if (!json.includes('"_tag":"Cause"')) return `${json}\n`;
       return `${JSON.stringify(normalizeOutgoingFrame(JSON.parse(json)))}\n`;
     },
@@ -337,15 +455,30 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   options: AcpPatchedProtocolOptions,
 ): Effect.fn.Return<AcpPatchedProtocol, never, Scope.Scope> {
   const parser = makeStrictNdJsonRpcParser();
+  const incomingRawLogDecoder = new TextDecoder();
   const serverQueue = yield* Queue.unbounded<RpcMessage.FromClientEncoded>();
   const clientQueue = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
-  const rawNotifications = yield* Queue.unbounded<AcpBufferedRawNotification, Cause.Done<void>>();
-  // JSON length of the notifications still in the queue. `incoming` takes one
+  let rawNotifications: Queue.Queue<AcpBufferedRawNotification, Cause.Done<void>> | undefined;
+  let rawNotificationsEnded = false;
+  // JSON length of the notifications still buffered. `incoming` takes one
   // at a time, so a slow reader holds at most one outside this budget.
   let rawNotificationsJsonLength = 0;
+  // O(1) ring buffer avoids Effect Queue / Exit / Array.shift work until `.incoming` is read.
+  const rawNotificationRing: Array<AcpBufferedRawNotification | undefined> = Array.from(
+    { length: MAX_BUFFERED_RAW_NOTIFICATIONS },
+    () => undefined,
+  );
+  let rawNotificationRingHead = 0;
+  let rawNotificationRingCount = 0;
+  const endRawNotifications = Effect.sync(() => {
+    rawNotificationsEnded = true;
+    if (rawNotifications !== undefined) {
+      Queue.endUnsafe(rawNotifications);
+    }
+  });
   // Raw readers finish with the connection: termination ends the queue, and so
   // does closing the scope, which interrupts the reader before it terminates.
-  yield* Effect.addFinalizer(() => Queue.end(rawNotifications));
+  yield* Effect.addFinalizer(() => endRawNotifications);
   const disconnects = yield* Queue.unbounded<number>();
   const outgoing = yield* Queue.unbounded<AcpOutgoingWrite, AcpError.AcpError | Cause.Done<void>>();
   const outgoingWriterState = yield* Ref.make<AcpOutgoingWriterState>({
@@ -356,7 +489,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   const warnedDecodeFailures = new Set<string>();
   const terminationHandled = yield* Ref.make(false);
   const terminationFailure = yield* Deferred.make<never, AcpError.AcpError>();
-  const extPending = yield* Ref.make(new Map<string, AcpPendingRequest>());
+  const extPending = new Map<string, AcpPendingRequest>();
 
   const ensureActive = Ref.get(terminationHandled).pipe(
     Effect.flatMap((terminated) => (terminated ? Deferred.await(terminationFailure) : Effect.void)),
@@ -407,7 +540,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       yield* logProtocol({
         direction: "outgoing",
         stage: "raw",
-        payload: typeof encoded === "string" ? encoded : new TextDecoder().decode(encoded),
+        payload: typeof encoded === "string" ? encoded : frameTextDecoder.decode(encoded),
       });
 
       yield* ensureActive;
@@ -482,26 +615,19 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     requestId: AcpError.AcpRequestId,
     onFound: (pendingRequest: AcpPendingRequest) => Effect.Effect<void>,
   ) =>
-    Ref.modify(extPending, (pending) => {
+    Effect.suspend(() => {
       const pendingKey = acpRequestIdentity(requestId);
-      const pendingRequest = pending.get(pendingKey);
+      const pendingRequest = extPending.get(pendingKey);
       if (!pendingRequest) {
-        return [Effect.void, pending] as const;
+        return Effect.void;
       }
-      const next = new Map(pending);
-      next.delete(pendingKey);
-      return [onFound(pendingRequest), next] as const;
-    }).pipe(Effect.flatten);
+      extPending.delete(pendingKey);
+      return onFound(pendingRequest);
+    });
 
   const removeExtPending = (requestId: AcpError.AcpRequestId) =>
-    Ref.update(extPending, (pending) => {
-      const pendingKey = acpRequestIdentity(requestId);
-      if (!pending.has(pendingKey)) {
-        return pending;
-      }
-      const next = new Map(pending);
-      next.delete(pendingKey);
-      return next;
+    Effect.sync(() => {
+      extPending.delete(acpRequestIdentity(requestId));
     });
 
   const completeExtPendingFailure = (requestId: AcpError.AcpRequestId, error: AcpError.AcpError) =>
@@ -511,19 +637,21 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     resolveExtPending(requestId, ({ deferred }) => Deferred.succeed(deferred, value));
 
   const failAllExtPending = (error: AcpError.AcpError) =>
-    Ref.getAndSet(extPending, new Map()).pipe(
-      Effect.flatMap((pending) =>
-        Effect.forEach([...pending.values()], ({ deferred }) => Deferred.fail(deferred, error), {
-          discard: true,
-        }),
-      ),
-    );
+    Effect.suspend(() => {
+      if (extPending.size === 0) return Effect.void;
+      const entries = [...extPending.values()];
+      extPending.clear();
+      return Effect.forEach(entries, ({ deferred }) => Deferred.fail(deferred, error), {
+        discard: true,
+      });
+    });
 
   // Offer first so an ended queue rejects the notification without evicting the
-  // backlog readers are still draining. Offer and eviction share one sync block,
+  // backlog readers are still draining. Offer and eviction run synchronously,
   // so readers never see more than the limits allow.
-  const bufferRawNotification = (notification: AcpIncomingNotification, lineLength: number) =>
-    Effect.sync(() => {
+  const recordRawNotification = (notification: AcpIncomingNotification, lineLength: number) => {
+    if (rawNotificationsEnded) return;
+    if (rawNotifications !== undefined) {
       if (!Queue.offerUnsafe(rawNotifications, { notification, lineLength })) return;
       rawNotificationsJsonLength += lineLength;
       while (
@@ -535,19 +663,59 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         if (dropped === undefined || Exit.isFailure(dropped)) break;
         rawNotificationsJsonLength -= dropped.value.lineLength;
       }
-    });
+      return;
+    }
+    const entry: AcpBufferedRawNotification = { notification, lineLength };
+    if (rawNotificationRingCount === MAX_BUFFERED_RAW_NOTIFICATIONS) {
+      const evicted = rawNotificationRing[rawNotificationRingHead]!;
+      rawNotificationsJsonLength -= evicted.lineLength;
+      rawNotificationRing[rawNotificationRingHead] = entry;
+      rawNotificationRingHead = (rawNotificationRingHead + 1) % MAX_BUFFERED_RAW_NOTIFICATIONS;
+    } else {
+      const slot =
+        (rawNotificationRingHead + rawNotificationRingCount) % MAX_BUFFERED_RAW_NOTIFICATIONS;
+      rawNotificationRing[slot] = entry;
+      rawNotificationRingCount += 1;
+    }
+    rawNotificationsJsonLength += lineLength;
+    while (
+      rawNotificationRingCount > 1 &&
+      rawNotificationsJsonLength > MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH
+    ) {
+      const evicted = rawNotificationRing[rawNotificationRingHead]!;
+      rawNotificationRing[rawNotificationRingHead] = undefined;
+      rawNotificationRingHead = (rawNotificationRingHead + 1) % MAX_BUFFERED_RAW_NOTIFICATIONS;
+      rawNotificationRingCount -= 1;
+      rawNotificationsJsonLength -= evicted.lineLength;
+    }
+  };
 
-  const dispatchNotification = (notification: AcpIncomingNotification, lineLength: number) =>
-    bufferRawNotification(notification, lineLength).pipe(
-      Effect.andThen(
-        // A failing or dying handler must not stop the reader, or every later
-        // message on the connection goes unanswered.
-        options.onNotification
-          ? isolateNotificationHandler(options.onNotification(notification))
-          : Effect.void,
-      ),
-      Effect.asVoid,
-    );
+  const activateRawNotifications = Effect.fnUntraced(function* () {
+    if (rawNotifications !== undefined) return rawNotifications;
+    const queue = yield* Queue.unbounded<AcpBufferedRawNotification, Cause.Done<void>>();
+    for (let index = 0; index < rawNotificationRingCount; index += 1) {
+      const slot = (rawNotificationRingHead + index) % MAX_BUFFERED_RAW_NOTIFICATIONS;
+      const entry = rawNotificationRing[slot]!;
+      rawNotificationRing[slot] = undefined;
+      Queue.offerUnsafe(queue, entry);
+    }
+    rawNotificationRingHead = 0;
+    rawNotificationRingCount = 0;
+    if (rawNotificationsEnded) {
+      Queue.endUnsafe(queue);
+    }
+    rawNotifications = queue;
+    return queue;
+  });
+
+  const dispatchNotification = (notification: AcpIncomingNotification, lineLength: number) => {
+    recordRawNotification(notification, lineLength);
+    // A failing or dying handler must not stop the reader, or every later
+    // message on the connection goes unanswered.
+    return options.onNotification
+      ? isolateNotificationHandler(options.onNotification(notification))
+      : Effect.void;
+  };
 
   const emitClientProtocolError = (error: AcpError.AcpError) =>
     Queue.offer(clientQueue, {
@@ -578,7 +746,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       return [
         Effect.gen(function* () {
           yield* Queue.offer(disconnects, 0);
-          yield* Queue.end(rawNotifications);
+          yield* endRawNotifications;
           const error = yield* classify;
           yield* Deferred.fail(terminationFailure, error);
           yield* failAllExtPending(error);
@@ -771,37 +939,36 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       ? Queue.offer(clientQueue, message).pipe(Effect.asVoid)
       : Effect.void;
 
-  const handleExitEncoded = (message: RpcMessage.ResponseExitEncoded) =>
-    Ref.get(extPending).pipe(
-      Effect.flatMap((pending) => {
-        const pendingRequest = pending.get(acpRequestIdentity(message.requestId));
-        if (!pendingRequest) {
-          return forwardToRpcClient(message);
-        }
-        if (message.exit._tag === "Success") {
-          return completeExtPendingSuccess(message.requestId, message.exit.value);
-        }
-        const failure = message.exit.cause.find((entry) => entry._tag === "Fail");
-        if (failure && isProtocolError(failure.error)) {
-          return completeExtPendingFailure(
-            message.requestId,
-            AcpError.AcpRequestError.fromProtocolError(failure.error, {
-              method: pendingRequest.method,
-              requestId: message.requestId,
-              cause: message.exit.cause,
-            }),
-          );
-        }
-        return completeExtPendingFailure(
-          message.requestId,
-          AcpError.AcpRequestError.fromExtensionResponseFailure(
-            pendingRequest.method,
-            message.requestId,
-            message.exit.cause,
-          ),
-        );
-      }),
+  const handleExitEncoded = Effect.fn("handleExitEncoded")(function* (
+    message: RpcMessage.ResponseExitEncoded,
+  ) {
+    const pendingRequest = extPending.get(acpRequestIdentity(message.requestId));
+    if (!pendingRequest) {
+      return yield* forwardToRpcClient(message);
+    }
+    if (message.exit._tag === "Success") {
+      return yield* completeExtPendingSuccess(message.requestId, message.exit.value);
+    }
+    const failure = message.exit.cause.find((entry) => entry._tag === "Fail");
+    if (failure && isProtocolError(failure.error)) {
+      return yield* completeExtPendingFailure(
+        message.requestId,
+        AcpError.AcpRequestError.fromProtocolError(failure.error, {
+          method: pendingRequest.method,
+          requestId: message.requestId,
+          cause: message.exit.cause,
+        }),
+      );
+    }
+    return yield* completeExtPendingFailure(
+      message.requestId,
+      AcpError.AcpRequestError.fromExtensionResponseFailure(
+        pendingRequest.method,
+        message.requestId,
+        message.exit.cause,
+      ),
     );
+  });
 
   const routeDecodedMessage = ({
     message,
@@ -812,21 +979,18 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         return handleRequestEncoded(message, lineLength);
       case "Exit":
         return handleExitEncoded(message);
-      case "Chunk":
-        return Ref.get(extPending).pipe(
-          Effect.flatMap((pending) => {
-            const pendingRequest = pending.get(acpRequestIdentity(message.requestId));
-            return pendingRequest
-              ? completeExtPendingFailure(
-                  message.requestId,
-                  AcpError.AcpRequestError.unsupportedStreamingResponse(
-                    pendingRequest.method,
-                    message.requestId,
-                  ),
-                )
-              : forwardToRpcClient(message);
-          }),
-        );
+      case "Chunk": {
+        const pendingRequest = extPending.get(acpRequestIdentity(message.requestId));
+        return pendingRequest
+          ? completeExtPendingFailure(
+              message.requestId,
+              AcpError.AcpRequestError.unsupportedStreamingResponse(
+                pendingRequest.method,
+                message.requestId,
+              ),
+            )
+          : forwardToRpcClient(message);
+      }
       case "Defect":
       case "ClientProtocolError":
       case "Pong":
@@ -845,7 +1009,10 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
         ? logProtocol({
             direction: "incoming",
             stage: "raw",
-            payload: typeof data === "string" ? data : new TextDecoder().decode(data),
+            payload:
+              typeof data === "string"
+                ? data
+                : incomingRawLogDecoder.decode(data, { stream: true }),
           })
         : Effect.void
       ).pipe(
@@ -1123,9 +1290,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       (current) => [current, current + 1] as const,
     );
     const deferred = yield* Deferred.make<unknown, AcpError.AcpError>();
-    yield* Ref.update(extPending, (pending) =>
-      new Map(pending).set(acpRequestIdentity(requestId), { deferred, method }),
-    );
+    extPending.set(acpRequestIdentity(requestId), { deferred, method });
     yield* offerOutgoing({
       _tag: "Request",
       id: requestId,
@@ -1142,13 +1307,17 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     clientProtocol,
     serverProtocol,
     get incoming() {
-      return Stream.fromPull(
-        Effect.succeed(
-          Queue.take(rawNotifications).pipe(
-            Effect.map(({ notification, lineLength }) => {
-              rawNotificationsJsonLength -= lineLength;
-              return [notification] as const;
-            }),
+      return Stream.unwrap(
+        Effect.map(activateRawNotifications(), (queue) =>
+          Stream.fromPull(
+            Effect.succeed(
+              Queue.take(queue).pipe(
+                Effect.map(({ notification, lineLength }) => {
+                  rawNotificationsJsonLength -= lineLength;
+                  return [notification] as const;
+                }),
+              ),
+            ),
           ),
         ),
       );

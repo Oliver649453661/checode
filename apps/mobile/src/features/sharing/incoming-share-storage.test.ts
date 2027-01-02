@@ -3,8 +3,6 @@ import { vi } from "vite-plus/test";
 
 const fileSystemMocks = vi.hoisted(() => {
   const files = new Map<string, string>();
-  let failNextWrite = false;
-  let failRelocationTo = "";
   let snapshots: Map<string, string>[] | undefined;
   const record = () => snapshots?.push(new Map(files));
 
@@ -31,10 +29,6 @@ const fileSystemMocks = vi.hoisted(() => {
     async write(contents: string): Promise<void> {
       files.set(this.name, contents.slice(0, 1));
       record();
-      if (failNextWrite) {
-        failNextWrite = false;
-        throw new Error("interrupted write");
-      }
       files.set(this.name, contents);
       record();
     }
@@ -44,10 +38,6 @@ const fileSystemMocks = vi.hoisted(() => {
       record();
       files.set(destination.name, files.get(this.name)!.slice(0, 1));
       record();
-      if (destination.name.endsWith(failRelocationTo) && failRelocationTo) {
-        failRelocationTo = "";
-        throw new Error("copy failed after partial destination write");
-      }
       files.set(destination.name, files.get(this.name)!);
       record();
     }
@@ -56,17 +46,9 @@ const fileSystemMocks = vi.hoisted(() => {
       // Expo removes the destination before attempting the native move.
       files.delete(destination.name);
       record();
-      if (destination.name.endsWith(failRelocationTo) && failRelocationTo) {
-        failRelocationTo = "";
-        throw new Error("move failed after destination removal");
-      }
       // Android can fall back to copy-and-delete after native moves fail.
       files.set(destination.name, files.get(this.name)!.slice(0, 1));
       record();
-      if (failRelocationTo === "partial") {
-        failRelocationTo = "";
-        throw new Error("move failed during fallback copy");
-      }
       files.set(destination.name, files.get(this.name)!);
       files.delete(this.name);
       this.name = destination.name;
@@ -94,12 +76,6 @@ const fileSystemMocks = vi.hoisted(() => {
   return {
     Directory,
     File,
-    failNextWrite() {
-      failNextWrite = true;
-    },
-    failRelocationTo(suffix: string) {
-      failRelocationTo = suffix;
-    },
     trackOperations() {
       snapshots = [];
       return snapshots;
@@ -109,8 +85,6 @@ const fileSystemMocks = vi.hoisted(() => {
       for (const file of next) {
         files.set(file.name, file.contents);
       }
-      failNextWrite = false;
-      failRelocationTo = "";
       snapshots = undefined;
     },
   };

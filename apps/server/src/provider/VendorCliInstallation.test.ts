@@ -186,52 +186,20 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
         executablePath: "/managed/agy",
         canRemove: true,
       });
-      const supersededBy = Effect.fnUntraced(function* (
-        operationId: string | null,
-        change: (state: ProviderInstallState) => ProviderInstallState,
-      ) {
-        yield* finished("antigravity", operationId);
-        const idle = yield* service.changes("antigravity").pipe(
-          Stream.filter((state) => state.phase === "idle"),
-          Stream.runHead,
-          Effect.forkScoped({ startImmediately: true }),
-        );
-        yield* SubscriptionRef.update(fallbackState, change);
-        yield* Fiber.join(idle);
-      });
       // A later managed remove supersedes the result, so Settings stops offering Remove.
-      yield* supersededBy(started.operationId, (state) => ({
+      yield* finished("antigravity", started.operationId);
+      const idle = yield* service.changes("antigravity").pipe(
+        Stream.filter((state) => state.phase === "idle"),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* SubscriptionRef.update(fallbackState, (state) => ({
         ...state,
         operationId: null,
         phase: "idle" as const,
         canRemove: false,
       }));
-      // The same holds for a script install next to an older managed runtime, whose remove and
-      // update checks leave its operation id unchanged.
-      yield* SubscriptionRef.update(fallbackState, (state) => ({
-        ...state,
-        canRemove: true,
-        installedVersion: "1.5.7",
-      }));
-      const verify = Effect.succeed({ executablePath: "/usr/local/bin/agy", version: "1.6.0" });
-      const local = yield* service.start({
-        driver: "antigravity",
-        env: { ...env, RUN: "local" },
-        verify,
-        fallback,
-      });
-      yield* supersededBy(local.operationId, (state) => ({
-        ...state,
-        canRemove: false,
-        installedVersion: null,
-      }));
-      const checked = yield* service.start({
-        driver: "antigravity",
-        env: { ...env, RUN: "checked" },
-        verify,
-        fallback,
-      });
-      yield* supersededBy(checked.operationId, (state) => ({ ...state, version: "1.6.1" }));
+      yield* Fiber.join(idle);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

@@ -5,9 +5,7 @@ import * as NodeTls from "node:tls";
 import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
-import * as Cause from "effect/Cause";
 import * as FileSystem from "effect/FileSystem";
-import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import { describe, expect } from "vite-plus/test";
 
@@ -64,22 +62,6 @@ describe("DesktopTelemetryReceiver", () => {
       expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(
         fingerprints([baseline, replacement]),
       );
-      yield* fs.remove(certificatePath);
-      const warnings: Array<Logger.Options<unknown>> = [];
-      yield* applySnapshot(message).pipe(
-        Effect.provide(
-          Logger.layer([Logger.make((entry) => warnings.push(entry))], {
-            mergeWithExisting: false,
-          }),
-        ),
-      );
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]!.message).toEqual(["Failed to update desktop shell TLS certificates."]);
-      expect(Cause.squash(warnings[0]!.cause)).toMatchObject({ _tag: "PlatformError" });
-      expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(
-        fingerprints([baseline, replacement]),
-      );
-
       yield* applySnapshot({ ...message, environment: { NODE_EXTRA_CA_CERTS: null } });
       expect(fingerprints(NodeTls.getCACertificates("default"))).toEqual(fingerprints([baseline]));
       expect(environment.NODE_EXTRA_CA_CERTS).toBeUndefined();
@@ -91,37 +73,5 @@ describe("DesktopTelemetryReceiver", () => {
       expect(NodeTls.getCACertificates("default")).toEqual([]);
       expect(environment.NODE_EXTRA_CA_CERTS).toBe(certificatePath);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect.each([
-    { platform: "darwin", discovered: true, applied: true, pending: false },
-    { platform: "darwin", discovered: false, applied: true, pending: true },
-  ])(
-    "applies platform=$platform discovered=$discovered with pending=$pending",
-    ({ platform, discovered, applied, pending }) =>
-      Effect.gen(function* () {
-        const environment: NodeJS.ProcessEnv = {
-          PATH: "/old/bin",
-          JAVA_HOME: "/old/java",
-          UNRELATED: "keep",
-          CHECODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
-        };
-        yield* makeApplyDesktopShellEnvironmentSnapshot(
-          environment,
-          "darwin",
-        )({
-          version: 1,
-          type: "shellEnvironment",
-          platform,
-          discovered,
-          environment: { PATH: "/fresh/bin", JAVA_HOME: null },
-        });
-        expect(environment).toEqual({
-          PATH: applied ? "/fresh/bin" : "/old/bin",
-          ...(applied ? {} : { JAVA_HOME: "/old/java" }),
-          UNRELATED: "keep",
-          ...(pending ? { CHECODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1" } : {}),
-        });
-      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

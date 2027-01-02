@@ -16,6 +16,7 @@ import {
   type IssueTrackerCredential,
 } from "@cheche/source-control-core/server/IssueTracker";
 import * as IssueTrackerHost from "@cheche/source-control-core/server/IssueTrackerHost";
+import * as SourceControlRateLimit from "@cheche/source-control-core/server/SourceControlRateLimit";
 
 import type { AdfNode } from "./adf.ts";
 
@@ -24,6 +25,7 @@ const REQUEST_TIMEOUT = "30 seconds";
 const PAGE = 100;
 /** Pages read of a list that only feeds a picker; past it the list is reported truncated. */
 const MAX_PAGES = 5;
+const PROJECT_TYPE_CACHE_CAPACITY = 256;
 
 const User = Schema.Struct({
   accountId: Schema.String,
@@ -161,11 +163,6 @@ const toSite = (operation: string, credential: IssueTrackerCredential) => {
   return Effect.succeed<JiraSite>({ origin, email, token: credential.token });
 };
 
-function retryAt(value: string | undefined, now: number): number | undefined {
-  const seconds = /^\d+$/u.test(value?.trim() ?? "") ? Number(value) : Number.NaN;
-  return Number.isSafeInteger(seconds) ? now + seconds * 1_000 : undefined;
-}
-
 type Query = Readonly<Record<string, string | number | undefined>>;
 
 export class JiraApi extends Context.Service<
@@ -248,6 +245,21 @@ export class JiraApi extends Context.Service<
 export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const host = yield* IssueTrackerHost.IssueTrackerHost;
+  // Project types are static per site, so caching avoids a preflight GET before every comment.
+  const projectTypes = new Map<string, string | null>();
+  const rememberProjectType = (
+    origin: string,
+    projectKey: string,
+    projectTypeKey: string | null,
+  ) => {
+    const cacheKey = `${origin}\0${projectKey.toUpperCase()}`;
+    projectTypes.delete(cacheKey);
+    if (projectTypes.size >= PROJECT_TYPE_CACHE_CAPACITY) {
+      const oldest = projectTypes.keys().next().value;
+      if (oldest !== undefined) projectTypes.delete(oldest);
+    }
+    projectTypes.set(cacheKey, projectTypeKey);
+  };
 
   const storedSite = (operation: string) =>
     host.credentials.get(KIND).pipe(
@@ -274,7 +286,7 @@ export const make = Effect.gen(function* () {
     });
     if (response.status === 429) {
       return yield* fail(operation, "rate-limited", "Jira's rate limit was reached.", {
-        retryAt: retryAt(response.headers["retry-after"], now),
+        retryAt: SourceControlRateLimit.retryAtFromHeader(response.headers["retry-after"], now),
       });
     }
     if (response.status === 401) {
@@ -380,8 +392,9 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.map((page) => page.values)),
     ).pipe(Effect.map((page) => page.items));
 
-  const search: JiraApi["Service"]["search"] = (input) =>
-    send(
+  const search: JiraApi["Service"]["search"] = Effect.fn("JiraApi.search")(function* (input) {
+    const site = yield* storedSite("search");
+    const page = yield* send(
       "search",
       Schema.Struct({
         issues: Schema.Array(Issue),
@@ -397,12 +410,22 @@ export const make = Effect.gen(function* () {
           ...(input.pageToken === undefined ? {} : { nextPageToken: input.pageToken }),
         },
       },
-    ).pipe(
-      Effect.map((page) => ({ issues: page.issues, nextPageToken: page.nextPageToken ?? null })),
     );
+    for (const issue of page.issues) {
+      if (issue.fields.project?.projectTypeKey !== undefined) {
+        rememberProjectType(
+          site.origin,
+          issue.fields.project.key,
+          issue.fields.project.projectTypeKey,
+        );
+      }
+    }
+    return { issues: page.issues, nextPageToken: page.nextPageToken ?? null };
+  });
 
-  const getIssue: JiraApi["Service"]["getIssue"] = (key) =>
-    send("getIssue", Issue, {
+  const getIssue: JiraApi["Service"]["getIssue"] = Effect.fn("JiraApi.getIssue")(function* (key) {
+    const site = yield* storedSite("getIssue");
+    const issue = yield* send("getIssue", Issue, {
       method: "GET",
       path: `/rest/api/3/issue/${encodeURIComponent(key)}`,
       query: {
@@ -410,6 +433,15 @@ export const make = Effect.gen(function* () {
         expand: "transitions,changelog",
       },
     });
+    if (issue.fields.project?.projectTypeKey !== undefined) {
+      rememberProjectType(
+        site.origin,
+        issue.fields.project.key,
+        issue.fields.project.projectTypeKey,
+      );
+    }
+    return issue;
+  });
 
   const getComments: JiraApi["Service"]["getComments"] = (input) =>
     send("getComments", Schema.Struct({ comments: Schema.Array(Comment), total: Schema.Number }), {
@@ -486,16 +518,28 @@ export const make = Effect.gen(function* () {
 
   const addComment: JiraApi["Service"]["addComment"] = Effect.fn("JiraApi.addComment")(
     function* (key, body, audience) {
-      const issue = yield* send(
-        "addComment",
-        Schema.Struct({ fields: Schema.Struct({ project: Schema.optional(IssueProject) }) }),
-        {
-          method: "GET",
-          path: `/rest/api/3/issue/${encodeURIComponent(key)}`,
-          query: { fields: "project" },
-        },
-      );
-      const serviceDesk = issue.fields.project?.projectTypeKey === "service_desk";
+      const site = yield* storedSite("addComment");
+      const projectKey = /^([A-Z][A-Z0-9_]*)-[1-9]\d*$/i.exec(key)?.[1]?.toUpperCase();
+      const cacheKey = projectKey === undefined ? undefined : `${site.origin}\0${projectKey}`;
+      let projectTypeKey = cacheKey === undefined ? undefined : projectTypes.get(cacheKey);
+      if (projectTypeKey !== undefined && projectKey !== undefined) {
+        rememberProjectType(site.origin, projectKey, projectTypeKey);
+      } else {
+        const issue = yield* send(
+          "addComment",
+          Schema.Struct({ fields: Schema.Struct({ project: Schema.optional(IssueProject) }) }),
+          {
+            method: "GET",
+            path: `/rest/api/3/issue/${encodeURIComponent(key)}`,
+            query: { fields: "project" },
+          },
+        );
+        projectTypeKey = issue.fields.project?.projectTypeKey ?? null;
+        if (projectKey !== undefined && issue.fields.project?.key.toUpperCase() === projectKey) {
+          rememberProjectType(site.origin, issue.fields.project.key, projectTypeKey);
+        }
+      }
+      const serviceDesk = projectTypeKey === "service_desk";
       if (!serviceDesk && audience === "internal") {
         return yield* fail(
           "addComment",

@@ -15,7 +15,10 @@ import { FolderIcon } from "lucide-react";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { readLocalApi } from "../../localApi";
 import { cn } from "../../lib/utils";
-import { shouldOpenMarkdownFileLinkInEditor } from "../../markdown-links";
+import {
+  shouldOpenMarkdownFileLinkInEditor,
+  type MarkdownFileLinkMeta,
+} from "../../markdown-links";
 import type { markdownFileCopyPaths } from "../../markdownFileHostPath";
 import { documentChipKindForFileName } from "../../pierre-icons";
 import { ContextChip } from "../ContextChip";
@@ -30,71 +33,98 @@ import {
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
 import { WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
 import { focusedClipboard } from "../../threadPopoutStore";
+import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
+
+export interface MarkdownFileLinkActions {
+  readonly openApp: (meta: MarkdownFileLinkMeta) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly openInEditor: (
+    meta: MarkdownFileLinkMeta,
+  ) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly openInPanel: (
+    meta: MarkdownFileLinkMeta,
+    panelPath: string,
+    isDirectory: boolean,
+  ) => void;
+  readonly resolveDragPath: (meta: MarkdownFileLinkMeta) => Promise<string>;
+  readonly resolveCopyPaths: (
+    meta: MarkdownFileLinkMeta,
+  ) => Promise<ReturnType<typeof markdownFileCopyPaths>>;
+  readonly openInBrowser: (filePath: string) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly openMedia: (mediaPath: string, filePath: string) => void;
+  readonly reveal: (meta: MarkdownFileLinkMeta) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly download: (meta: MarkdownFileLinkMeta) => void;
+  readonly copyFile: (meta: MarkdownFileLinkMeta) => void;
+}
 
 interface MarkdownFileLinkProps {
   environmentId: EnvironmentId | null;
+  fileLinkMeta: MarkdownFileLinkMeta;
+  mediaPath: string;
   href: string;
   targetPath: string;
   iconPath: string;
   isAppBundle?: boolean;
   workspaceRelativePath: string | null;
   panelPath: string | null;
-  line?: number | undefined;
   label: string;
   /** Whether read aloud says this chip's file, rather than passing over it. */
   spoken: boolean;
   copyMarkdown: string;
   theme: "light" | "dark";
   threadRef?: ScopedThreadRef | undefined;
-  onOpen?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  onOpenInPanel: (panelPath: string, line: number | undefined) => void;
-  resolveDragPath: () => Promise<string>;
-  resolveCopyPaths: () => Promise<ReturnType<typeof markdownFileCopyPaths>>;
   openInEditorMenuLabel: string;
-  onOpenInBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
-  onOpenMedia?: (() => void) | undefined;
-  onReveal?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
   revealLabel?: string | undefined;
-  onDownload?: (() => void) | undefined;
+  canOpenApp: boolean;
+  canUseShellActions: boolean;
+  canOpenInBrowser: boolean;
+  canOpenMedia: boolean;
+  canReveal: boolean;
+  canDownload: boolean;
+  canCopyFile: boolean;
+  actions: MarkdownFileLinkActions;
 }
 
 const MARKDOWN_FILE_LINK_CLASS_NAME = "chat-markdown-file-link";
 
 export const MarkdownFileLink = memo(function MarkdownFileLink({
   environmentId,
+  fileLinkMeta,
+  mediaPath,
   href,
   targetPath,
   iconPath,
   isAppBundle = false,
   workspaceRelativePath,
   panelPath,
-  line,
   label,
   spoken,
   copyMarkdown,
   theme,
   threadRef,
-  onOpen,
-  onOpenInPanel,
   openInEditorMenuLabel,
-  onOpenInBrowser,
-  onOpenMedia,
-  onReveal,
   revealLabel,
-  onDownload,
-  resolveCopyPaths,
-  resolveDragPath,
+  canOpenApp,
+  canUseShellActions,
+  canOpenInBrowser,
+  canOpenMedia,
+  canReveal,
+  canDownload,
+  canCopyFile,
+  actions,
 }: MarkdownFileLinkProps) {
   const gt = useGT();
-  const nativeDrag = useNativeFileDrag(environmentId, resolveDragPath);
+  const nativeDrag = useNativeFileDrag(environmentId, () => actions.resolveDragPath(fileLinkMeta));
   const isDirectory = useFileMetadata(environmentId, iconPath)?.kind === "directory";
+  const canOpenInEditor = canOpenApp || canUseShellActions;
   const handleOpenInEditor = () => {
-    if (!onOpen) {
+    if (!canOpenInEditor) {
       return;
     }
     void (async () => {
       try {
-        const result = await onOpen();
+        const result = canOpenApp
+          ? await actions.openApp(fileLinkMeta)
+          : await actions.openInEditor(fileLinkMeta);
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
@@ -128,23 +158,23 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
 
   const handleOpenInFilePreview = () => {
     if (threadRef && panelPath) {
-      onOpenInPanel(panelPath, line);
+      actions.openInPanel(fileLinkMeta, panelPath, isDirectory);
       return;
     }
-    if (onOpenMedia) {
-      onOpenMedia();
+    if (canOpenMedia) {
+      actions.openMedia(mediaPath, fileLinkMeta.filePath);
       return;
     }
     handleOpenInEditor();
   };
 
   const handleOpenInBrowser = () => {
-    if (!onOpenInBrowser) {
+    if (!canOpenInBrowser) {
       return;
     }
     void (async () => {
       try {
-        const result = await onOpenInBrowser();
+        const result = await actions.openInBrowser(fileLinkMeta.filePath);
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
@@ -177,12 +207,12 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   };
 
   const handleRevealInFileManager = () => {
-    if (!onReveal) {
+    if (!canReveal) {
       return;
     }
     void (async () => {
       try {
-        const result = await onReveal();
+        const result = await actions.reveal(fileLinkMeta);
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
@@ -217,27 +247,22 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   const handleCopy = (resolveValue: () => Promise<string>, title: string) => {
     const failureTitle =
       title === "Relative path" ? gt`Failed to copy relative path` : gt`Failed to copy full path`;
-    if (typeof window === "undefined" || !focusedClipboard()?.writeText) {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: failureTitle,
-          description: gt`Clipboard API unavailable.`,
-        }),
-      );
-      return;
-    }
-
     const value = resolveValue().then((text) => formatFilePathForClipboard(text, targetPath));
+    const clipboard =
+      typeof window === "undefined" || typeof navigator === "undefined"
+        ? undefined
+        : focusedClipboard();
     // Start the write before workspace lookup finishes so Safari retains the user gesture.
-    const write =
-      typeof focusedClipboard().write === "function" && typeof ClipboardItem !== "undefined"
-        ? focusedClipboard().write([
+    const write = !clipboard?.writeText
+      ? // Plain http has no async clipboard; the helper falls back to a copy command.
+        value.then((text) => writeTextToClipboard(text))
+      : typeof clipboard.write === "function" && typeof ClipboardItem !== "undefined"
+        ? clipboard.write([
             new ClipboardItem({
               "text/plain": value.then((text) => new Blob([text], { type: "text/plain" })),
             }),
           ])
-        : value.then((text) => focusedClipboard().writeText(text));
+        : value.then((text) => clipboard.writeText(text));
     void Promise.all([write, value]).catch((error) => {
       reportMarkdownActionFailure(
         { operation: "copy-file-path", target: targetPath, copyTarget: title },
@@ -264,16 +289,19 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       const copyItems = markdownFileCopyMenuItems({ targetPath, workspaceRelativePath });
       const clicked = await api.contextMenu.show(
         [
-          ...(onOpenMedia ? ([{ id: "preview-media", label: gt`Preview media` }] as const) : []),
-          ...(onOpen ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
-          ...(onOpenInBrowser
+          ...(canOpenMedia ? ([{ id: "preview-media", label: gt`Preview media` }] as const) : []),
+          ...(canOpenInEditor ? ([{ id: "open", label: openInEditorMenuLabel }] as const) : []),
+          ...(canOpenInBrowser
             ? ([{ id: "open-in-browser", label: gt`Open in integrated browser` }] as const)
             : []),
-          ...(onReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
-          ...(onDownload && !isDirectory
+          ...(canReveal && revealLabel ? ([{ id: "reveal", label: revealLabel }] as const) : []),
+          ...(canDownload && !isDirectory
             ? ([
                 { id: "download", label: gt({ context: "verb, saves a file" })`Download` },
               ] as const)
+            : []),
+          ...(canCopyFile && !isDirectory
+            ? ([{ id: "copy-file", label: gt`Copy file` }] as const)
             : []),
           ...copyItems.map(({ id, label }) => ({ id, label })),
         ] as const,
@@ -282,7 +310,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       );
 
       if (clicked === "preview-media") {
-        onOpenMedia?.();
+        if (canOpenMedia) actions.openMedia(mediaPath, fileLinkMeta.filePath);
         return;
       }
       if (clicked === "open") {
@@ -298,15 +326,19 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
         return;
       }
       if (clicked === "download") {
-        onDownload?.();
+        if (canDownload) actions.download(fileLinkMeta);
+        return;
+      }
+      if (clicked === "copy-file") {
+        if (canCopyFile) actions.copyFile(fileLinkMeta);
         return;
       }
       if (clicked === "copy-relative" || clicked === "copy-full") {
         handleCopy(
           () =>
-            resolveCopyPaths().then((paths) =>
-              clicked === "copy-relative" ? paths.relativePath : paths.fullPath,
-            ),
+            actions
+              .resolveCopyPaths(fileLinkMeta)
+              .then((paths) => (clicked === "copy-relative" ? paths.relativePath : paths.fullPath)),
           clicked === "copy-relative" ? "Relative path" : "Full path",
         );
       }
@@ -331,14 +363,12 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     void showFileContextMenu(position, contextMenuSourceOf(event));
   };
 
-  const canOpenInEditor = onOpen !== undefined;
-  const canOpenInBrowser = onOpenInBrowser !== undefined;
   const canOpenInPanel = threadRef !== undefined && Boolean(panelPath);
   const hasPrimaryAction = hasMarkdownFilePrimaryAction({
     canOpenInEditor,
     canOpenInBrowser,
     canOpenInPanel,
-    canOpenMedia: onOpenMedia !== undefined,
+    canOpenMedia,
   });
   const useBrowserPrimaryAction = shouldUseMarkdownFileBrowserPrimaryAction({
     canOpenInEditor,
@@ -347,11 +377,11 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   });
   const chipKind = documentChipKindForFileName(iconPath) ?? "mention";
 
-  const tooltipContent = (
+  const renderTooltipContent = () => (
     <WorkspaceEntryTooltip path={iconPath} label={targetPath} environmentId={environmentId} />
   );
   const sharedTooltip = useSharedTooltip({
-    render: () => tooltipContent,
+    render: renderTooltipContent,
     contentKey: `${iconPath}\u0000${targetPath}`,
     variant: "path",
   });
@@ -367,7 +397,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       onClick={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (onOpen && shouldOpenMarkdownFileLinkInEditor(event)) {
+        if (canOpenInEditor && shouldOpenMarkdownFileLinkInEditor(event)) {
           handleOpenInEditor();
           return;
         }
@@ -424,12 +454,29 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
   return (
     <SharedTooltipTrigger
       render={chip}
-      label={tooltipContent}
+      label={renderTooltipContent()}
       variant="path"
       className="pointer-events-auto"
     />
   );
 }, areMarkdownFileLinkPropsEqual);
+
+function areFileLinkMetasEqual(
+  previous: MarkdownFileLinkMeta,
+  next: MarkdownFileLinkMeta,
+): boolean {
+  return (
+    previous === next ||
+    (previous.filePath === next.filePath &&
+      previous.targetPath === next.targetPath &&
+      previous.workspaceRelativePath === next.workspaceRelativePath &&
+      previous.workspaceLookupPath === next.workspaceLookupPath &&
+      previous.basename === next.basename &&
+      previous.line === next.line &&
+      previous.column === next.column &&
+      previous.endLine === next.endLine)
+  );
+}
 
 function areMarkdownFileLinkPropsEqual(
   previous: Readonly<MarkdownFileLinkProps>,
@@ -442,23 +489,24 @@ function areMarkdownFileLinkPropsEqual(
     previous.environmentId === next.environmentId &&
     previous.workspaceRelativePath === next.workspaceRelativePath &&
     previous.panelPath === next.panelPath &&
-    previous.line === next.line &&
     previous.label === next.label &&
     previous.spoken === next.spoken &&
     previous.copyMarkdown === next.copyMarkdown &&
     previous.theme === next.theme &&
     previous.threadRef === next.threadRef &&
     previous.isAppBundle === next.isAppBundle &&
-    previous.onOpen === next.onOpen &&
-    previous.onOpenInPanel === next.onOpenInPanel &&
+    previous.mediaPath === next.mediaPath &&
     previous.openInEditorMenuLabel === next.openInEditorMenuLabel &&
-    previous.onOpenInBrowser === next.onOpenInBrowser &&
-    previous.onOpenMedia === next.onOpenMedia &&
-    previous.onReveal === next.onReveal &&
-    previous.resolveCopyPaths === next.resolveCopyPaths &&
-    previous.resolveDragPath === next.resolveDragPath &&
     previous.revealLabel === next.revealLabel &&
-    previous.onDownload === next.onDownload
+    previous.canOpenApp === next.canOpenApp &&
+    previous.canUseShellActions === next.canUseShellActions &&
+    previous.canOpenInBrowser === next.canOpenInBrowser &&
+    previous.canOpenMedia === next.canOpenMedia &&
+    previous.canReveal === next.canReveal &&
+    previous.canDownload === next.canDownload &&
+    previous.canCopyFile === next.canCopyFile &&
+    previous.actions === next.actions &&
+    areFileLinkMetasEqual(previous.fileLinkMeta, next.fileLinkMeta)
   );
 }
 

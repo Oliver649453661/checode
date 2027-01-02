@@ -1,6 +1,7 @@
-import { SourceControlProviderKind } from "@cheche/contracts";
+import { SourceControlProviderKind, VcsProcessExitError } from "@cheche/contracts";
 import { normalizeGitRemoteUrl } from "@cheche/shared/git";
 import { refineUnknownRemoteProvider } from "@cheche/source-control-core/server/discovery";
+import type * as SourceControlHost from "@cheche/source-control-core/server/SourceControlHost";
 import { processOutput } from "@cheche/source-control-testing/TestSourceControlHost";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -14,10 +15,17 @@ import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
 import { definition } from "../shared/definition.ts";
 
-function makeProvider(gitlab: Partial<GitLabCli.GitLabCli["Service"]>) {
+function makeProvider(run?: SourceControlHost.SourceControlHost["Service"]["process"]["run"]) {
+  const host = TestSourceControlHost.layer(run === undefined ? {} : { process: { run } });
   return GitLabSourceControlProvider.make.pipe(
     Effect.provide(
-      Layer.mergeAll(Layer.mock(GitLabCli.GitLabCli)(gitlab), TestSourceControlHost.layer()),
+      Layer.merge(
+        host,
+        GitLabCli.layer.pipe(
+          Layer.provide(host),
+          Layer.provide(FileSystem.layerNoop({ readFileString: () => Effect.succeed("Body") })),
+        ),
+      ),
     ),
   );
 }
@@ -58,7 +66,7 @@ it.effect.each([
   "resolves MR numbers for %s with authenticated=%s as %s",
   ([remoteUrl, authenticated, expectedProvider, expectedAuthHost = "code.example.test"]) =>
     Effect.gen(function* () {
-      const provider = yield* makeProvider({});
+      const provider = yield* makeProvider();
       const identity = {
         canonicalKey: normalizeGitRemoteUrl(remoteUrl),
         locator: { source: "git-remote" as const, remoteName: "upstream", remoteUrl },
@@ -123,75 +131,65 @@ it.effect.each([
     }),
 );
 
-it.effect.each(["merge_requests"])(
-  "resolves %s subjects on the linked host without using the checkout",
-  (kind) =>
-    Effect.gen(function* () {
-      const provider = yield* makeProvider({
-        execute: (input) => {
-          assert.deepStrictEqual(input.args, [
-            "api",
-            "--hostname",
-            "gitlab.com",
-            `projects/group%2Fsubgroup%2Fproject/${kind}/42`,
-          ]);
-          assert.strictEqual(input.maxOutputBytes, 32_000);
-          assert.strictEqual(input.timeoutMs, 3_000);
-          return Effect.succeed({
-            exitCode: ChildProcessSpawner.ExitCode(0),
-            stdout: JSON.stringify({
-              title: "Pairing expiry",
-              description: "Preserve remote access",
-            }),
-            stderr: "",
-            stdoutTruncated: false,
-            stderrTruncated: false,
-          });
-        },
-      });
-      const lookup = provider.resolveLink?.({
-        cwd: "/unrelated",
-        url: new URL(`https://gitlab.com/group/subgroup/project/-/${kind}/42`),
-      });
-      assert.ok(lookup);
-      assert.deepStrictEqual(yield* lookup, {
-        title: "Pairing expiry",
-        body: "Preserve remote access",
-      });
-      for (const url of [
-        "https://gitlab.com/owner/repo",
-        "https://gitlab.attacker.test/team/project/-/issues/1",
-      ]) {
-        assert.strictEqual(
-          provider.resolveLink?.({ cwd: "/unrelated", url: new URL(url) }),
-          undefined,
-        );
-      }
-    }),
+it.effect("resolves merge request subjects on the linked host without using the checkout", () =>
+  Effect.gen(function* () {
+    const provider = yield* makeProvider((input) => {
+      assert.deepStrictEqual(input.args, [
+        "api",
+        "--hostname",
+        "gitlab.com",
+        "projects/group%2Fsubgroup%2Fproject/merge_requests/42",
+      ]);
+      assert.strictEqual(input.maxOutputBytes, 32_000);
+      assert.strictEqual(input.timeoutMs, 3_000);
+      return Effect.succeed(
+        processOutput(
+          JSON.stringify({
+            title: "Pairing expiry",
+            description: "Preserve remote access",
+          }),
+        ),
+      );
+    });
+    const lookup = provider.resolveLink?.({
+      cwd: "/unrelated",
+      url: new URL("https://gitlab.com/group/subgroup/project/-/merge_requests/42"),
+    });
+    assert.ok(lookup);
+    assert.deepStrictEqual(yield* lookup, {
+      title: "Pairing expiry",
+      body: "Preserve remote access",
+    });
+    for (const url of [
+      "https://gitlab.com/owner/repo",
+      "https://gitlab.attacker.test/team/project/-/issues/1",
+    ]) {
+      assert.strictEqual(
+        provider.resolveLink?.({ cwd: "/unrelated", url: new URL(url) }),
+        undefined,
+      );
+    }
+  }),
 );
 
 it.effect.each(["read", "decode"] as const)(
   "retains the %s failure without exposing its raw contents",
   (stage) =>
     Effect.gen(function* () {
-      const cause = new GitLabCli.GitLabCliCommandError({
-        command: "glab",
-        cwd: "/repo",
-        operation: "execute",
-        cause: new Error("private response text"),
-      });
-      const provider = yield* makeProvider({
-        execute: () =>
-          stage === "read"
-            ? Effect.fail(cause)
-            : Effect.succeed({
-                exitCode: ChildProcessSpawner.ExitCode(0),
-                stdout: "private response text",
-                stderr: "",
-                stdoutTruncated: false,
-                stderrTruncated: false,
+      const provider = yield* makeProvider((input) =>
+        stage === "read"
+          ? Effect.fail(
+              new VcsProcessExitError({
+                operation: input.operation,
+                command: input.command,
+                cwd: input.cwd,
+                exitCode: 1,
+                detail: "private response text",
+                failureKind: "command-failed",
               }),
-      });
+            )
+          : Effect.succeed(processOutput("private response text")),
+      );
       const lookup = provider.resolveLink?.({
         cwd: "/repo",
         url: new URL("https://gitlab.com/owner/repo/-/issues/42"),
@@ -201,60 +199,42 @@ it.effect.each(["read", "decode"] as const)(
       assert.strictEqual(error.operation, stage === "read" ? "resolveLink" : "resolveLink.decode");
       assert.strictEqual(error.detail, "The linked subject could not be read.");
       assert.notInclude(error.message, "private response text");
-      if (stage === "read") assert.strictEqual(error.cause, cause);
+      if (stage === "read") assert.propertyVal(error.cause, "_tag", "GitLabCliCommandError");
       else assert.propertyVal(error.cause, "_tag", "SchemaError");
     }),
 );
 
-it.effect.each([
-  { headSelector: "octocat:feature/fix", source: undefined, sourceProject: "octocat/checode" },
-])("creates a fork MR from $sourceProject into the current project", (testCase) =>
+it.effect("creates a fork MR from the fork project into the current project", () =>
   Effect.gen(function* () {
     const requests: ReadonlyArray<string>[] = [];
-    const host = TestSourceControlHost.layer({
-      process: {
-        run: (input) => {
-          requests.push(input.args);
-          if (input.args[1] === "projects/:fullpath") {
-            return Effect.succeed(processOutput(JSON.stringify({ id: 100, path: "checode" })));
-          }
-          assert.deepStrictEqual(input.args, [
-            "api",
-            "--method",
-            "POST",
-            `projects/${encodeURIComponent(testCase.sourceProject)}/merge_requests`,
-            "--raw-field",
-            "source_branch=feature/fix",
-            "--raw-field",
-            "target_branch=main",
-            "--raw-field",
-            "target_project_id=100",
-            "--raw-field",
-            "title=Fix remote flow",
-            "--field",
-            "description=@-",
-          ]);
-          assert.strictEqual(input.stdin, "Body");
-          return Effect.succeed(processOutput("{}"));
-        },
-      },
+    const provider = yield* makeProvider((input) => {
+      requests.push(input.args);
+      if (input.args[1] === "projects/:fullpath") {
+        return Effect.succeed(processOutput(JSON.stringify({ id: 100, path: "checode" })));
+      }
+      assert.deepStrictEqual(input.args, [
+        "api",
+        "--method",
+        "POST",
+        "projects/octocat%2Fchecode/merge_requests",
+        "--raw-field",
+        "source_branch=feature/fix",
+        "--raw-field",
+        "target_branch=main",
+        "--raw-field",
+        "target_project_id=100",
+        "--raw-field",
+        "title=Fix remote flow",
+        "--field",
+        "description=@-",
+      ]);
+      assert.strictEqual(input.stdin, "Body");
+      return Effect.succeed(processOutput("{}"));
     });
-    const provider = yield* GitLabSourceControlProvider.make.pipe(
-      Effect.provide(
-        Layer.merge(
-          host,
-          GitLabCli.layer.pipe(
-            Layer.provide(host),
-            Layer.provide(FileSystem.layerNoop({ readFileString: () => Effect.succeed("Body") })),
-          ),
-        ),
-      ),
-    );
     yield* provider.createChangeRequest({
       cwd: "/repo",
       baseRefName: "main",
-      headSelector: testCase.headSelector,
-      ...(testCase.source ? { source: testCase.source } : {}),
+      headSelector: "octocat:feature/fix",
       title: "Fix remote flow",
       bodyFile: "/tmp/body.md",
     });

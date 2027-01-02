@@ -4,7 +4,7 @@ import {
   withEmbeddedScripts,
   type EmbeddedScript,
   type SyntaxToken,
-} from "@cheche/client-runtime/work-log/embedded-scripts";
+} from "@cheche/client-runtime/work-log/embedded-script-tokens";
 
 import { useDiffThemeName } from "../../lib/diffRendering";
 import { getSyntaxHighlighterPromise } from "../../lib/syntaxHighlighting";
@@ -77,7 +77,7 @@ export function HighlightedTokens({
 }
 
 /** Restore CRLF from source; Shiki strips both line-ending forms. */
-export function keyedLines<Token extends SyntaxToken>(
+function keyedLines<Token extends SyntaxToken>(
   code: string,
   lines: ReadonlyArray<ReadonlyArray<Token>>,
 ) {

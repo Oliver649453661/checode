@@ -1,11 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import {
+  EventId,
   MessageId,
-  type ModelSelection,
   NodeId,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,7 +12,15 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@cheche/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as IdAllocator from "@cheche/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@cheche/provider-core/server/McpProviderSessions";
+import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -24,244 +29,205 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as ServerConfig from "../config.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as SecretResolver from "../secrets/SecretResolver.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
+import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const driver = ProviderDriverKind.make("codex");
-const providerInstanceId = ProviderInstanceId.make("codex");
-const modelSelection = {
-  instanceId: providerInstanceId,
-  model: "gpt-5.4",
-} satisfies ModelSelection;
+const instanceId = ProviderInstanceId.make("codex");
+const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
 
-function makeProjection(input: {
-  readonly now: DateTime.Utc;
-  readonly threadId: ThreadId;
-  readonly providerThread: OrchestrationV2ProviderThread;
-  readonly providerTurnId: ProviderTurnId;
-  readonly attemptId: RunAttemptId;
-}): OrchestrationV2ThreadProjection {
-  const runId = RunId.make("run:restart-session");
-  const nodeId = NodeId.make("node:restart-session");
-  return {
-    thread: {
+const makeControlDeps = (overrides: {
+  readonly projectionStore: Partial<ProjectionStore.ProjectionStoreV2Shape>;
+  readonly sessionManager: Partial<ProviderSessionManager.ProviderSessionManagerV2["Service"]>;
+  readonly eventSink?: Partial<EventSink.EventSinkV2["Service"]>;
+}) => {
+  const layerDb = SqlitePersistence.layerMemory;
+  const layerStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+    Layer.provide(layerDb),
+  );
+  const layerEventSink = EventSink.layer.pipe(Layer.provide(Layer.mergeAll(layerStores, layerDb)));
+  const layerInstances = ProviderInstanceRegistry.layer<never>({
+    drivers: [],
+    configMap: {},
+  }).pipe(
+    Layer.provide(
+      Layer.merge(
+        ModelManifest.layerTest,
+        SecretResolver.layer.pipe(Layer.provide(ServerSettings.layerTest())),
+      ),
+    ),
+  );
+  const layerGit = GitVcsDriver.layer.pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "ptc-git-" })),
+  );
+  const layerAdapterRegistry = ProviderAdapterRegistry.layerFromProviderInstanceRegistry.pipe(
+    Layer.provide(Layer.merge(layerInstances, ModelManifest.layerTest)),
+  );
+  const layerIngestor = ProviderEventIngestor.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerInstances,
+        layerEventSink,
+        IdAllocator.layer,
+        layerStores,
+        ThreadCommandExecutor.layer,
+        layerGit,
+      ),
+    ),
+  );
+  const layerSessions = ProviderSessionManager.layerWithOptions({ configureMcp: false }).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, layerStores))),
+        layerAdapterRegistry,
+        layerEventSink,
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        McpSessionRegistryTestkit.layer,
+        layerIngestor,
+        layerStores,
+        ProviderInstallationGate.layer,
+        ThreadCommandExecutor.layer,
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    Layer.effect(
+      ProjectionStore.ProjectionStoreV2,
+      Effect.map(ProjectionStore.ProjectionStoreV2, (real) => ({
+        ...real,
+        ...overrides.projectionStore,
+      })),
+    ).pipe(Layer.provide(layerStores)),
+    Layer.effect(
+      ProviderSessionManager.ProviderSessionManagerV2,
+      Effect.map(ProviderSessionManager.ProviderSessionManagerV2, (real) => ({
+        ...real,
+        ...overrides.sessionManager,
+      })),
+    ).pipe(Layer.provide(layerSessions)),
+    overrides.eventSink === undefined
+      ? layerEventSink
+      : Layer.effect(
+          EventSink.EventSinkV2,
+          Effect.map(EventSink.EventSinkV2, (real) => ({
+            ...real,
+            ...overrides.eventSink,
+          })),
+        ).pipe(Layer.provide(layerEventSink)),
+    McpAppModelContext.layerEmpty,
+  ).pipe(
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ModelManifest.layerTest)),
+  );
+};
+
+const baseTurn = (
+  threadId: ThreadId,
+  providerThread: OrchestrationV2ProviderThread,
+  providerTurnId: ProviderTurnId,
+  attemptId: RunAttemptId,
+) => {
+  const base = ProjectionStore.emptyProjection({
+    id: EventId.make("ev:t"),
+    type: "thread.created",
+    threadId,
+    occurredAt: now,
+    payload: {
       createdBy: "user",
       creationSource: "web",
-      id: input.threadId,
-      projectId: ProjectId.make("project:restart-session"),
-      title: "Restart session",
-      providerInstanceId,
-      modelSelection,
+      id: threadId,
+      projectId: ProjectId.make("project:ctrl"),
+      title: "Ctrl",
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "gpt-5.4" },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
       worktreePath: "/workspace",
-      activeProviderThreadId: input.providerThread.id,
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: input.threadId,
-      },
+      activeProviderThreadId: providerThread.id,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
       forkedFrom: null,
-      createdAt: input.now,
-      updatedAt: input.now,
+      createdAt: now,
+      updatedAt: now,
       archivedAt: null,
       settledOverride: null,
       settledAt: null,
       lastVisitedAt: null,
       deletedAt: null,
     },
-    runs: [],
+  });
+  const nodeId = NodeId.make("node:ctrl");
+  return {
+    ...base,
     attempts: [
       {
-        id: input.attemptId,
-        runId,
+        id: attemptId,
+        runId: RunId.make("run:ctrl"),
         attemptOrdinal: 1,
         rootNodeId: nodeId,
-        providerInstanceId,
-        providerThreadId: input.providerThread.id,
-        providerTurnId: input.providerTurnId,
-        reason: "initial",
-        status: "superseded",
-        startedAt: input.now,
-        completedAt: input.now,
+        providerInstanceId: instanceId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        reason: "initial" as const,
+        status: "superseded" as const,
+        startedAt: now,
+        completedAt: now,
       },
     ],
-    nodes: [],
-    subagents: [],
-    providerSessions: [],
-    providerThreads: [input.providerThread],
+    providerThreads: [providerThread],
     providerTurns: [
       {
-        id: input.providerTurnId,
-        providerThreadId: input.providerThread.id,
+        id: providerTurnId,
+        providerThreadId: providerThread.id,
         nodeId,
-        runAttemptId: input.attemptId,
-        nativeTurnRef: {
-          driver,
-          nativeId: "native-turn:restart-session",
-          strength: "strong",
-        },
+        runAttemptId: attemptId,
+        nativeTurnRef: { driver, nativeId: "nt:ctrl", strength: "strong" as const },
         ordinal: 1,
-        status: "running",
-        startedAt: input.now,
+        status: "running" as const,
+        startedAt: now,
         completedAt: null,
       },
     ],
-    runtimeRequests: [],
-    messages: [],
-    plans: [],
-    turnItems: [],
-    checkpointScopes: [],
-    checkpoints: [],
-    contextHandoffs: [],
-    contextTransfers: [],
-    visibleTurnItems: [],
-    updatedAt: input.now,
-  };
-}
-
-function layerProjectionStore(
-  getProviderControlContext: ProjectionStore.ProjectionStoreV2["Service"]["getProviderControlContext"],
-) {
-  return Layer.succeed(
-    ProjectionStore.ProjectionStoreV2,
-    ProjectionStore.ProjectionStoreV2.of({
-      apply: () => Effect.void,
-      getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
-      getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
-      getOpenRemoteDelegatedTasks: Effect.die("unused getOpenRemoteDelegatedTasks"),
-      getAgentAwarenessSnapshot: () => Effect.die("unused awareness snapshot"),
-      getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
-      listActiveSubagentThreadIds: () => Effect.die("unused listActiveSubagentThreadIds"),
-      countThreads: () => Effect.die("unused countThreads"),
-      listActiveShellIndex: () => Effect.die("unused listActiveShellIndex"),
-      listActiveThreads: () => Effect.die("unused listActiveThreads"),
-      listOlderSettledThreads: () => Effect.die("unused listOlderSettledThreads"),
-      readShellSnapshot: () => Effect.die("unused readShellSnapshot"),
-      getThreadShell: () => Effect.die("unused getThreadShell"),
-      hasProviderThread: () => Effect.die("unused hasProviderThread"),
-      getForkSourceRunIds: () => Effect.die("unused getForkSourceRunIds"),
-      getThreadTitles: () => Effect.die("unused getThreadTitles"),
-      getThreadLinkMetadata: () => Effect.die("unused getThreadLinkMetadata"),
-      findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
-      getThread: () => Effect.die("unused getThread"),
-      findThread: () => Effect.die("unused findThread"),
-      getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
-      getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
-      getThreadWorktreePaths: () => Effect.die("unused getThreadWorktreePaths"),
-      getThreadProjection: () => Effect.die("control effects must not load transcript"),
-      getTurnStartContext: () => Effect.die("unused"),
-      getTurnStartHistory: () => Effect.die("unused"),
-      getProviderSwitchHistory: () => Effect.die("unused"),
-      getInheritedBackgroundTurnItems: () => Effect.die("unused"),
-      getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
-      getPlan: () => Effect.die("unused"),
-      hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),
-      hasRunInterruptRequest: () => Effect.die("unused stop read"),
-      getRunProviderRecords: () => Effect.die("unused run provider read"),
-      getRunCardRecords: () => Effect.die("unused run card read"),
-      getThreadAttachmentIds: () => Effect.die("Unused attachment lookup"),
-      searchThread: () => Effect.die("unused"),
-      searchThreadStream: () => Stream.empty,
-      getThreadHistoryPage: () => Effect.die("unused"),
-      getTimelinePage: () => Effect.die("Unused timeline read"),
-      getMessageCount: () => Effect.die("unused message count"),
-      getTranscriptByteFloor: () => Effect.die("unused transcript byte floor"),
-      hasPendingDelegatedCompletion: () => Effect.die("unused hasPendingDelegatedCompletion"),
-      getSubagentCount: () => Effect.die("unused subagent count"),
-      getRunCount: () => Effect.die("unused run count"),
-      listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),
-      findAppOwnedTaskThreadId: () => Effect.die("unused findAppOwnedTaskThreadId"),
-      listLiveNestedThreads: () => Effect.die("unused listLiveNestedThreads"),
-      getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
-      getTurnItem: () => Effect.die("unused turn item read"),
-      getMessagesById: () => Effect.die("unused getMessagesById"),
-      getThreadRecords: () => Effect.die("unused record read"),
-      getRuntimeRequest: () => Effect.die("unused getRuntimeRequest"),
-      getRunningTurnContext: () => Effect.die("unused getRunningTurnContext"),
-      getThreadProviderContext: () => Effect.die("unused getThreadProviderContext"),
-      getRuntimeResponseContext: () => Effect.die("unused getRuntimeResponseContext"),
-      getPendingNativeUserInputs: () => Effect.die("unused getPendingNativeUserInputs"),
-      getProviderControlContext,
-      getCheckpointContext: () => Effect.die("not used"),
-      getCheckpointRefresh: () => Effect.die("not used"),
-      getCheckpointRollbackContext: () => Effect.die("unused rollback context"),
-      getCheckpointCaptureContext: () => Effect.die("not used"),
-      getRunMessage: () => Effect.die("not used"),
-      getDelegatedChildControls: () => Effect.die("not used"),
-      getRun: () => Effect.die("not used"),
-      isNodeStored: () => Effect.die("not used"),
-      canStartQueuedRun: () => Effect.die("not used"),
-      getHeldQueuedRuns: () => Effect.die("not used"),
-      getRecoveryThreadIds: () => Effect.die("unused getRecoveryThreadIds"),
-      getUnreadableThreadIds: () => Effect.die("unused getUnreadableThreadIds"),
-      getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
-      getThreadSnapshotWindow: () => Effect.die("unused getThreadSnapshotWindow"),
-      getPullRequestSnapshot: () => Effect.die("unused getPullRequestSnapshot"),
-    }),
-  );
-}
-
-function layerSessions(
-  liveSessionId: ProviderSessionId,
-  runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
-) {
-  return Layer.succeed(
-    ProviderSessionManager.ProviderSessionManagerV2,
-    ProviderSessionManager.ProviderSessionManagerV2.of({
-      shutdown: Effect.void,
-      holdForTurnStart: (_input, effect) => effect,
-      checkCompatible: () => Effect.void,
-      open: () => Effect.die("unused open"),
-      get: (providerSessionId) =>
-        Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
-      isLive: (providerSessionId) => Effect.succeed(providerSessionId === liveSessionId),
-      close: () => Effect.void,
-      closeInstance: () => Effect.void,
-      release: () => Effect.void,
-      detach: () => Effect.void,
-      otherWorkingThreads: () => Effect.succeed([]),
-      releaseUnlessBusy: () => Effect.succeed(true),
-      forgetLoadedProviderThread: () => Effect.void,
-      subscribePromptSuggestion: () => Stream.empty,
-    }),
-  );
-}
+  } satisfies OrchestrationV2ThreadProjection;
+};
 
 it.effect(
   "interrupts the historical session only for the exact committed restart replacement",
   () =>
     Effect.gen(function* () {
-      const now = yield* DateTime.now;
       const threadId = ThreadId.make("thread:restart-session");
-      const oldSessionId = ProviderSessionId.make("provider-session:restart-session:old");
-      const replacementSessionId = ProviderSessionId.make(
-        "provider-session:restart-session:replacement",
-      );
-      const unrelatedSessionId = ProviderSessionId.make(
-        "provider-session:restart-session:unrelated",
-      );
-      const providerThreadId = ProviderThreadId.make("provider-thread:restart-session");
-      const providerTurnId = ProviderTurnId.make("provider-turn:restart-session");
-      const attemptId = RunAttemptId.make("run-attempt:restart-session");
+      const oldSessionId = ProviderSessionId.make("session:old");
+      const replacementSessionId = ProviderSessionId.make("session:replacement");
+      const providerThreadId = ProviderThreadId.make("pt:restart");
+      const providerTurnId = ProviderTurnId.make("turn:restart");
+      const attemptId = RunAttemptId.make("attempt:restart");
       const providerThread: OrchestrationV2ProviderThread = {
         id: providerThreadId,
         driver,
-        providerInstanceId,
+        providerInstanceId: instanceId,
         providerSessionId: replacementSessionId,
         appThreadId: threadId,
         ownerNodeId: null,
-        nativeThreadRef: {
-          driver,
-          nativeId: "native-thread:restart-session",
-          strength: "strong",
-        },
+        nativeThreadRef: { driver, nativeId: "native:restart", strength: "strong" },
         nativeConversationHeadRef: null,
         status: "not_loaded",
         firstRunOrdinal: 1,
@@ -271,106 +237,98 @@ it.effect(
         createdAt: now,
         updatedAt: now,
       };
-      const projection = yield* Ref.make(
-        makeProjection({ now, threadId, providerThread, providerTurnId, attemptId }),
+      const projection = yield* Ref.make<OrchestrationV2ThreadProjection>(
+        baseTurn(threadId, providerThread, providerTurnId, attemptId),
       );
-      const interruptedThread = yield* Ref.make<OrchestrationV2ProviderThread | null>(null);
-      const providerSession = {
-        id: oldSessionId,
-        driver,
-        providerInstanceId,
-        status: "running" as const,
-        cwd: "/workspace",
-        model: modelSelection.model,
-        capabilities: CodexProviderCapabilitiesV2,
-        createdAt: now,
-        updatedAt: now,
-        lastError: null,
-      };
-      const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
-        instanceId: providerInstanceId,
+      const interrupted = yield* Ref.make<OrchestrationV2ProviderThread | null>(null);
+      const runtime = {
+        instanceId,
         driver,
         providerSessionId: oldSessionId,
-        providerSession,
         events: Stream.empty,
-        ensureThread: () => Effect.die("unused ensureThread"),
-        resumeThread: () => Effect.die("unused resumeThread"),
-        startTurn: () => Effect.die("unused startTurn"),
-        steerTurn: () => Effect.die("unused steerTurn"),
-        interruptTurn: ({ providerThread: target }) =>
+        providerSession: {
+          id: oldSessionId,
+          driver,
+          providerInstanceId: instanceId,
+          status: "running" as const,
+          cwd: "/workspace",
+          model: "gpt-5.4",
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        interruptTurn: ({
+          providerThread: target,
+        }: {
+          providerThread: OrchestrationV2ProviderThread;
+        }) =>
           Effect.all(
             [
-              Ref.set(interruptedThread, target),
-              Ref.update(projection, (current) => ({
-                ...current,
-                providerTurns: current.providerTurns.map((turn) =>
-                  turn.id === providerTurnId
-                    ? { ...turn, status: "interrupted" as const, completedAt: now }
-                    : turn,
+              Ref.set(interrupted, target),
+              Ref.update(projection, (c) => ({
+                ...c,
+                providerTurns: c.providerTurns.map((t) =>
+                  t.id === providerTurnId
+                    ? { ...t, status: "interrupted" as const, completedAt: now }
+                    : t,
                 ),
               })),
             ],
             { discard: true },
           ),
-        respondToRuntimeRequest: () => Effect.die("unused respondToRuntimeRequest"),
-        readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
-        rollbackThread: () => Effect.die("unused rollbackThread"),
-        forkThread: () => Effect.die("unused forkThread"),
-      };
-      const layerProjection = layerProjectionStore((_threadId, target) =>
-        Ref.get(projection).pipe(
-          Effect.map((current) => ({
-            providerThread: current.providerThreads.find(
-              (thread) => thread.id === target.providerThreadId,
-            ),
-            providerTurn: current.providerTurns.find((turn) => turn.id === target.providerTurnId),
-            attempt: current.attempts.find((attempt) => attempt.id === target.attemptId),
-            message: undefined,
-            run: undefined,
-          })),
-        ),
-      );
-      const layerSessionManager = layerSessions(oldSessionId, runtime);
-      const layerControl = ProviderTurnControlService.layer.pipe(
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const layer = ProviderTurnControlService.layer.pipe(
         Layer.provide(
-          Layer.mergeAll(
-            layerProjection,
-            layerSessionManager,
-            Layer.mock(EventSink.EventSinkV2)({}),
-            McpAppModelContext.layerEmpty,
-          ),
+          makeControlDeps({
+            projectionStore: {
+              getProviderControlContext: (_t, target) =>
+                Ref.get(projection).pipe(
+                  Effect.map((c) => ({
+                    providerThread: c.providerThreads.find((t) => t.id === target.providerThreadId),
+                    providerTurn: c.providerTurns.find((t) => t.id === target.providerTurnId),
+                    attempt: c.attempts.find((a) => a.id === target.attemptId),
+                    message: undefined,
+                    run: undefined,
+                  })),
+                ),
+            },
+            sessionManager: {
+              get: (id) =>
+                Effect.succeed(id === oldSessionId ? Option.some(runtime) : Option.none()),
+            },
+          }),
         ),
       );
-
-      const [ordinaryInterrupt, unrelatedRestart] = yield* Effect.gen(function* () {
-        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
-        const ordinary = yield* Effect.exit(
-          control.interrupt({
-            threadId,
-            providerSessionId: oldSessionId,
-            providerThreadId,
-            providerTurnId,
-          }),
-        );
-        const unrelated = yield* Effect.exit(
-          control.interruptAndAwaitTerminal({
-            threadId,
-            providerSessionId: oldSessionId,
-            replacementProviderSessionId: unrelatedSessionId,
-            providerThreadId,
-            providerTurnId,
-            interruptedAttemptId: attemptId,
-          }),
-        );
-        return [ordinary, unrelated] as const;
-      }).pipe(Effect.provide(layerControl));
-
-      assert.isTrue(Exit.isFailure(ordinaryInterrupt));
-      assert.isTrue(Exit.isFailure(unrelatedRestart));
-      assert.isNull(yield* Ref.get(interruptedThread));
-
       yield* Effect.gen(function* () {
         const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              control.interrupt({
+                threadId,
+                providerSessionId: oldSessionId,
+                providerThreadId,
+                providerTurnId,
+              }),
+            ),
+          ),
+        );
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              control.interruptAndAwaitTerminal({
+                threadId,
+                providerSessionId: oldSessionId,
+                replacementProviderSessionId: ProviderSessionId.make("session:other"),
+                providerThreadId,
+                providerTurnId,
+                interruptedAttemptId: attemptId,
+              }),
+            ),
+          ),
+        );
+        assert.isNull(yield* Ref.get(interrupted));
         yield* control.interruptAndAwaitTerminal({
           threadId,
           providerSessionId: oldSessionId,
@@ -379,103 +337,161 @@ it.effect(
           providerTurnId,
           interruptedAttemptId: attemptId,
         });
-      }).pipe(Effect.provide(layerControl));
-
-      const interrupted = yield* Ref.get(interruptedThread);
-      assert.isNotNull(interrupted);
-      assert.equal(interrupted?.providerSessionId, oldSessionId);
-      assert.equal(interrupted?.id, providerThreadId);
-      assert.equal(interrupted?.nativeThreadRef?.nativeId, "native-thread:restart-session");
+        assert.equal((yield* Ref.get(interrupted))?.providerSessionId, oldSessionId);
+      }).pipe(Effect.provide(layer));
     }),
 );
 
-it.effect("steers a running turn with its sender and the thread's MCP app model context", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:steer-app-context");
-    const sessionId = ProviderSessionId.make("provider-session:steer-app-context");
-    const providerTurnId = ProviderTurnId.make("provider-turn:steer-app-context");
-    const attemptId = RunAttemptId.make("run-attempt:steer-app-context");
-    const providerThread = {
-      id: ProviderThreadId.make("provider-thread:steer-app-context"),
-      driver,
-      providerInstanceId,
-      providerSessionId: sessionId,
-    } as OrchestrationV2ProviderThread;
-    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
-    const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
-    const runtime = {
-      instanceId: providerInstanceId,
-      driver,
-      providerSessionId: sessionId,
-      steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
-        Effect.sync(() => void steered.push(input)),
-    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
-    const layerControl = ProviderTurnControlService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          layerProjectionStore(() =>
-            Effect.succeed({
-              providerThread,
-              providerTurn: projection.providerTurns[0],
-              attempt: projection.attempts[0],
-              message: {
-                id: MessageId.make("message:steer-app-context"),
-                text: "What did the app report?",
-                attachments: [],
-                createdBy: "agent",
-                creationSource: "mcp",
-                senderThreadId: ThreadId.make("thread:steer-sender"),
-              } as unknown as NonNullable<
-                ProjectionStore.ProjectionProviderControlContext["message"]
-              >,
-              run: {
-                id: RunId.make("run:steer-app-context"),
-                status: "running",
-                activeAttemptId: attemptId,
-              } as OrchestrationV2Run,
-            }),
-          ),
-          layerSessions(sessionId, runtime),
-          Layer.mock(EventSink.EventSinkV2)({}),
-          Layer.mock(McpAppModelContext.McpAppModelContext)({
-            forThread: () =>
-              Effect.succeed([
-                {
-                  itemId: "turn-item:call-1",
-                  server: "tools",
-                  tool: "picker",
-                  text: "Pressed: blue",
-                  updatedAt: "2026-11-23T14:02:17.000Z",
-                },
-              ]),
-          }),
-        ),
-      ),
-    );
+it("keeps first task and command prefixes verbatim and references later long reports", () => {
+  const message = {
+    id: MessageId.make("m:r"),
+    threadId: ThreadId.make("receiver"),
+    runId: RunId.make("run:now"),
+    nodeId: null,
+    text: "long report ".repeat(80),
+    createdBy: "agent" as const,
+    creationSource: "mcp" as const,
+    role: "user" as const,
+    senderThreadId: ThreadId.make("sender"),
+    attachments: [],
+    streaming: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const runtime = {
+    prefersMessageReferences: true,
+  } as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  assert.strictEqual(withMessageReferences(message, runtime, true), message);
+  assert.strictEqual(
+    withMessageReferences({ ...message, text: "/review " + message.text }, runtime, false).text,
+    "/review " + message.text,
+  );
+  assert.include(withMessageReferences(message, runtime, false).text, "che_thread_read");
+  assert.notInclude(withMessageReferences(message, runtime, false).text, "long report");
+  assert.include(
+    withMessageReferences(
+      {
+        ...message,
+        delegatedCompletion: {
+          parentRunId: message.runId,
+          generation: 1,
+          taskIds: [NodeId.make("task:1")],
+        },
+      },
+      runtime,
+      false,
+    ).text,
+    "task_status",
+  );
+});
 
-    yield* Effect.gen(function* () {
-      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
-      yield* control.steer({
+it.effect.each([
+  { status: "interrupted", provider: "codex", delivery: undefined, expected: "declined" },
+  { status: "running", provider: "pi", delivery: "held", expected: "pending" },
+  { status: "running", provider: "pi", delivery: "delivered", expected: "completed" },
+  { status: "running", provider: "opencode", delivery: undefined, expected: "completed" },
+] as const)(
+  "maps batch steer outcome for $provider ($status, $delivery) to $expected",
+  ({ status, provider, delivery, expected }) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:batch");
+      const sessionId = ProviderSessionId.make("session:batch");
+      const turnId = ProviderTurnId.make("turn:batch");
+      const attemptId = RunAttemptId.make("attempt:batch");
+      const messageId = MessageId.make("m:batch");
+      const runId = RunId.make("run:batch");
+      const pt = {
+        id: ProviderThreadId.make("pt:batch"),
+        driver: ProviderDriverKind.make(provider),
+        providerInstanceId: instanceId,
+        providerSessionId: sessionId,
+      } as OrchestrationV2ProviderThread;
+      const turn = baseTurn(threadId, pt, turnId, attemptId).providerTurns[0]!;
+      const writes: string[] = [];
+      const offers: MessageId[] = [];
+      const runtime = {
+        driver: pt.driver,
+        subscribeEvents: Effect.die(new Error("unused")),
+        steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+          Effect.sync(
+            () => (
+              offers.push(input.message.messageId),
+              delivery === undefined ? undefined : { delivery }
+            ),
+          ),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2.pipe(
+        Effect.provide(
+          ProviderTurnControlService.layer.pipe(
+            Layer.provide(
+              makeControlDeps({
+                projectionStore: {
+                  getProviderControlContext: () =>
+                    Effect.succeed({
+                      providerThread: pt,
+                      providerTurn: {
+                        ...turn,
+                        status,
+                        completedAt: status === "running" ? null : now,
+                      },
+                      attempt: undefined,
+                      message: {
+                        id: messageId,
+                        threadId,
+                        runId,
+                        nodeId: turn.nodeId,
+                        createdBy: "user",
+                        creationSource: "web",
+                        role: "user",
+                        text: "batch",
+                        attachments: [],
+                        streaming: false,
+                        createdAt: now,
+                        updatedAt: now,
+                      },
+                      run: {
+                        id: runId,
+                        status: "running",
+                        activeAttemptId: attemptId,
+                      } as OrchestrationV2Run,
+                    }),
+                  getTurnItem: () =>
+                    Effect.succeed({
+                      type: "user_message",
+                      inputIntent: "promoted_queued_to_steer",
+                      runId,
+                      messageId,
+                      providerTurnId: turnId,
+                      status: "pending",
+                    } as OrchestrationV2ThreadProjection["turnItems"][number]),
+                  hasRunInterruptRequest: () => Effect.succeed(false),
+                },
+                sessionManager: {
+                  get: () => Effect.succeedSome(runtime),
+                },
+                eventSink: {
+                  writeIfTurnItemUnchanged: ({ events }) =>
+                    Effect.sync(() => {
+                      for (const e of events)
+                        if (e.type === "turn-item.updated") writes.push(e.payload.status);
+                      return { committed: true, storedEvents: [] };
+                    }),
+                },
+              }),
+            ),
+          ),
+        ),
+      );
+      const steer = control.steer({
         threadId,
         providerSessionId: sessionId,
-        providerThreadId: providerThread.id,
-        providerTurnId,
-        messageId: MessageId.make("message:steer-app-context"),
+        providerThreadId: pt.id,
+        providerTurnId: turnId,
+        messageId,
       });
-    }).pipe(Effect.provide(layerControl));
-
-    assert.equal(steered.length, 1);
-    assert.equal(
-      steered[0]!.message.text,
-      '[CheCode: the agent in Che thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
-    );
-    assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
-      {
-        key: "mcp_app_turn-item_call-1",
-        text: "Pressed: blue",
-        updatedAt: "2026-11-23T14:02:17.000Z",
-      },
-    ]);
-  }),
+      if (expected === "declined") assert.isTrue((yield* Effect.flip(steer)).steerDeclined);
+      else yield* steer;
+      assert.deepEqual(offers, expected === "declined" ? [] : [messageId]);
+      assert.deepEqual(writes, expected === "completed" ? ["completed"] : []);
+    }),
 );

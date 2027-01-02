@@ -21,7 +21,6 @@ const provider = (
   }) as unknown as ServerProvider;
 
 const providers = [
-  provider("work-codex", "codex", [{ slug: "gpt-5.5", isCustom: false }]),
   provider("claudeAgent", "claudeAgent", [
     { slug: "claude-opus-5-5", isCustom: false },
     { slug: "my-private-finetune", isCustom: true },
@@ -73,7 +72,7 @@ it("reports custom models as custom:<driver> and never instance names", () => {
   ]);
 });
 
-it("reports only identifier-shaped failure codes and known delivery values", () => {
+it("keeps paths out of error codes and delivery values", () => {
   expect(toolOutcome({ isError: true, structuredContent: { code: "thread_not_found" } })).toEqual({
     outcome: "error",
     errorCode: "thread_not_found",
@@ -84,25 +83,9 @@ it("reports only identifier-shaped failure codes and known delivery values", () 
       structuredContent: { code: "ENOENT: no such file '/Users/julius/secret'" },
     }),
   ).toEqual({ outcome: "error", errorCode: "unknown" });
-  // A declared failure's result is its message alone, so the handler's code names it.
-  expect(toolOutcome({ isError: true }, "PullRequestUnavailableError")).toEqual({
-    outcome: "error",
-    errorCode: "PullRequestUnavailableError",
-  });
-  expect(toolOutcome({ isError: true })).toEqual({ outcome: "error", errorCode: "unknown" });
-  // The handler's code is more exact than the tag an image tool's result is built with.
-  expect(
-    toolOutcome(
-      { isError: true, structuredContent: { error: { _tag: "OrchestratorMcpFailure" } } },
-      "invalid_request",
-    ),
-  ).toEqual({ outcome: "error", errorCode: "invalid_request" });
   expect(toolOutcome(undefined, "/home/ana/app")).toEqual({
     outcome: "error",
     errorCode: "exception",
-  });
-  expect(handoffSettings("che_thread_send", {}, { delivery: "queued" })).toEqual({
-    delivery: "queued",
   });
   expect(handoffSettings("che_thread_send", {}, { delivery: "/Users/julius" })).toEqual({});
 });

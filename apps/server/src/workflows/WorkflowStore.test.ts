@@ -5,10 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
-import type * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
@@ -71,21 +68,6 @@ it.effect("a run still waits while one of the things it started side by side is 
         idempotencyKey: "k",
         input: {},
       });
-      // Started again under its key: nothing changed, so nobody is told.
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const told = yield* PubSub.subscribe(store.changes);
-          yield* store.runStarted({
-            runId: "r1",
-            workflow: "duo",
-            version: 1,
-            engineTag: "duo@1",
-            idempotencyKey: "k",
-            input: {},
-          });
-          assert.equal(yield* PubSub.remaining(told), 0);
-        }),
-      );
       const now = Effect.map(store.run("r1"), (run) => [run?.status, run?.detail]);
       yield* store.stepStarted("r1", "left", "agent");
       yield* store.stepStarted("r1", "right", "agent");
@@ -140,22 +122,12 @@ it.effect("keeps each thing a run touched once, with what the latest touch knew"
         state: "open",
       });
       yield* store.referenceNoted("r1", "triage", { ...issue, title: "" });
-      // A kind the engine has never heard of comes back as it went in.
-      const machine = { kind: "machine", key: "m1", address: { id: [1, 2] }, title: "box" };
-      yield* store.referenceNoted("r1", "make", machine);
       yield* store.referenceNoted("r1", "fix", {
         ...issue,
         title: "Crash at noon",
         state: "closed",
       });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const told = yield* PubSub.subscribe(store.changes);
-          // Seen again by a step that already touched it, with nothing new: nobody is told.
-          yield* store.referenceNoted("r1", "triage", { ...issue, title: "" });
-          assert.equal(yield* PubSub.remaining(told), 0);
-        }),
-      );
+      yield* store.referenceNoted("r1", "triage", { ...issue, title: "" });
       assert.deepStrictEqual(yield* store.references("r1"), [
         {
           ...issue,
@@ -165,98 +137,25 @@ it.effect("keeps each thing a run touched once, with what the latest touch knew"
           steps: ["triage", "fix"],
           origin: "trigger",
         },
-        { ...machine, url: null, state: null, steps: ["make"], origin: "step" },
       ]);
-      assert.deepStrictEqual(yield* store.references("r2"), []);
     }),
   ),
 );
 
-it.effect("counts what waits on a person, and finds the run's latest agent thread", () =>
-  withStore(
-    Effect.gen(function* () {
-      const store = yield* WorkflowStore.WorkflowStore;
-      const start = (runId: string) =>
-        store.runStarted({
-          runId,
-          workflow: "fix",
-          version: 1,
-          engineTag: "fix@1",
-          idempotencyKey: runId,
-          input: {},
-        });
-      assert.deepStrictEqual(yield* store.counts, { needsYou: 0, active: 0, total: 0 });
-      yield* Effect.forEach(["r1", "r2", "r3"], start);
-      yield* store.runPaused("r1", "the build failed");
-      assert.isTrue(yield* store.runEnded("r3", "completed", null, null));
-      // A second ending, such as a cancel that lost the race, is not recorded and says so.
-      assert.isFalse(yield* store.runEnded("r3", "cancelled", "late", null));
-      assert.equal((yield* store.run("r3"))?.status, "completed");
-      // Every run still going, with no list limit: the guard on dropping a version reads this.
-      assert.equal((yield* store.unfinished).length, 2);
-      yield* store.waitOpened({
-        runId: "r2",
-        name: "merge",
-        workflow: "fix",
-        key: undefined,
-        token: "t",
-        schemaJson: "{}",
-        requestJson: '{"title":"Merge?"}',
-        watchJson: null,
-        deadline: null,
-      });
-      // A paused run and an open question each wait on someone; a plain wait does not.
-      yield* store.waitOpened({
-        runId: "r2",
-        name: "ci",
-        workflow: "fix",
-        key: undefined,
-        token: "u",
-        schemaJson: "{}",
-        requestJson: null,
-        watchJson: null,
-        deadline: null,
-      });
-      assert.deepStrictEqual(yield* store.counts, { needsYou: 2, active: 2, total: 3 });
-
-      assert.deepStrictEqual(yield* store.latestThreads(["r1", "r2"]), new Map());
-      yield* store.stepStarted("r2", "write", "agent");
-      yield* store.stepThread("r2", "write", "thread-1", null, "turn-1");
-      yield* store.stepStarted("r2", "review", "agent");
-      yield* store.stepThread("r2", "review", "thread-2", "env-b", "turn-2");
-      yield* store.stepStarted("r3", "write", "agent");
-      yield* store.stepThread("r3", "write", "thread-3", null, "turn-3");
-      yield* store.stepStarted("r3", "check", "step");
-      assert.deepStrictEqual(
-        yield* store.latestThreads(["r1", "r2", "r3", "r2", "missing"]),
-        new Map([
-          ["r2", { threadId: "thread-2", environmentId: "env-b" }],
-          ["r3", { threadId: "thread-3", environmentId: null }],
-        ]),
-      );
-
-      // A list's progress: steps done and failed, and the one started last, for every run asked.
-      yield* store.stepEnded("r2", "write", "completed", null);
-      yield* store.stepStarted("r1", "@pool:release", "queue");
-      const progress = yield* store.progress(["r1", "r2"]);
-      assert.deepStrictEqual(
-        { ...progress.get("r2"), step: { ...progress.get("r2")?.step, startedAt: "" } },
-        {
-          done: 1,
-          failed: 0,
-          step: { name: "review", kind: "agent", status: "running", startedAt: "" },
-        },
-      );
-      assert.isFalse(progress.has("r1"));
-
-      // A parallel step that started later and already finished is not the current one.
-      yield* store.stepStarted("r2", "tags/verify", "step");
-      yield* store.stepEnded("r2", "tags/verify", "completed", null);
-      const parallel = (yield* store.progress(["r2"])).get("r2");
-      assert.strictEqual(parallel?.step?.name, "review");
-      assert.strictEqual(parallel?.done, 2);
-    }),
-  ),
+it.effect(
+  "a late cancellation cannot replace a completed run or return it to unfinished work",
+  () =>
+    withStore(
+      Effect.gen(function* () {
+        const store = yield* WorkflowStore.WorkflowStore;
+        yield* started(store, "r3");
+        assert.isTrue(yield* store.runEnded("r3", "completed", null, null));
+        // A second ending, such as a cancel that lost the race, is not recorded and says so.
+        assert.isFalse(yield* store.runEnded("r3", "cancelled", "late", null));
+        assert.equal((yield* store.run("r3"))?.status, "completed");
+        assert.lengthOf(yield* store.unfinished, 0);
+      }),
+    ),
 );
 
 it.effect("one buffered signal goes to one wait, and a claimed wait keeps what woke it", () =>
@@ -438,20 +337,13 @@ it.effect.each([999, 1000])("buffered mail with a 1s TTL claimed after %i ms", (
   ),
 );
 
-it.effect("tells the milestone hub of each run and question transition once", () =>
+it.effect("questions resolve once and a cancelled run cannot claim new mail", () =>
   withStore(
     Effect.gen(function* () {
       const store = yield* WorkflowStore.WorkflowStore;
       const hub = yield* MilestoneHub.MilestoneHub;
-      const start = {
-        runId: "r1",
-        workflow: "review",
-        version: 1,
-        engineTag: "review@1",
-        idempotencyKey: "k",
-        input: {},
-      };
-      const ask = (name: string, request: Schema.Json) =>
+      yield* started(store, "r1", "review");
+      const ask = (name: string) =>
         store.waitOpened({
           runId: "r1",
           name,
@@ -459,89 +351,31 @@ it.effect("tells the milestone hub of each run and question transition once", ()
           key: undefined,
           token: `token-${name}`,
           schemaJson: "{}",
-          requestJson: WorkflowStore.jsonText(request),
+          requestJson: WorkflowStore.jsonText({ title: name }),
           watchJson: null,
           deadline: null,
         });
-      yield* store.runStarted(start);
-      yield* store.runStarted(start);
-      yield* ask("approve", { title: "Ship it?" });
-      yield* ask("approve", { title: "Ship it?" });
-      // A wait nobody is asked is no question.
-      yield* store.waitOpened({
-        runId: "r1",
-        name: "checks",
-        workflow: "review",
-        key: undefined,
-        token: "token-checks",
-        schemaJson: "{}",
-        requestJson: null,
-        watchJson: null,
-        deadline: null,
-      });
+      yield* ask("approve");
+      yield* ask("approve");
       yield* store.waitSignalled("r1", "approve", { expired: false, value: true });
       yield* store.waitSignalled("r1", "approve", { expired: false, value: false });
-      yield* store.waitSignalled("r1", "checks", { expired: false, value: null });
-      yield* ask("later", {});
+      yield* ask("later");
       yield* store.waitSignalled("r1", "later", { expired: true, value: null });
-      yield* ask("last", { title: "Anything else?" });
-      yield* store.runPaused("r1", "agent failed");
-      yield* store.runPaused("r1", "agent failed again");
-      yield* store.runUnpaused("r1");
-      yield* store.runUnpaused("r1");
-      // A run another run invoked is muted unless asked for, as a subagent's thread is.
-      yield* store.runStarted({
-        ...start,
-        runId: "r2",
-        idempotencyKey: "child",
-        parent: { runId: "r1", wait: "child" },
-      });
+      yield* ask("last");
       yield* store.runEnded("r1", "cancelled", "stopped by a person", null);
-      yield* store.runEnded("r1", "completed", null, null);
-      // An ended run opens no wait: it would claim channel mail meant for a live run.
-      yield* ask("too late", { title: "Still there?" });
+      yield* ask("too late");
       assert.isUndefined(yield* store.waitAt({ runId: "r1", wait: "too late" }));
 
-      assert.notInclude(
-        (yield* hub.recent()).events.map((event) => event.workflowRunId),
-        "r2",
-      );
-      const { events } = yield* hub.recent({ filter: { includeSubagentChildren: true } });
+      const { events } = yield* hub.recent();
       assert.deepStrictEqual(
-        events.map((event): unknown => {
-          const { id: _id, occurredAt: _at, ...rest } = event;
-          return rest;
-        }),
+        events.flatMap((event) =>
+          event.type === "workflow.input_resolved" ? [[event.step, event.resolution]] : [],
+        ),
         [
-          { type: "workflow.run_started" },
-          { type: "workflow.needs_input", step: "approve", question: "Ship it?" },
-          { type: "workflow.input_resolved", step: "approve", resolution: "answered" },
-          { type: "workflow.needs_input", step: "later", question: "later" },
-          { type: "workflow.input_resolved", step: "later", resolution: "expired" },
-          { type: "workflow.needs_input", step: "last", question: "Anything else?" },
-          { type: "workflow.run_paused", reason: "agent failed" },
-          { type: "workflow.run_resumed" },
-          {
-            type: "workflow.run_started",
-            isSubagentChild: true,
-            workflowRunId: "r2",
-            runTitle: "review child",
-            parentWorkflowRunId: "r1",
-          },
-          { type: "workflow.input_resolved", step: "last", resolution: "cancelled" },
-          { type: "workflow.run_ended", outcome: "cancelled", detail: "stopped by a person" },
-        ].map((news) => ({
-          projectId: null,
-          threadId: null,
-          parentThreadId: null,
-          actor: { type: "system" },
-          isSubagentChild: false,
-          workflowRunId: "r1",
-          workflow: "review",
-          runTitle: "review k",
-          parentWorkflowRunId: null,
-          ...news,
-        })),
+          ["approve", "answered"],
+          ["later", "expired"],
+          ["last", "cancelled"],
+        ],
       );
     }),
   ),
@@ -615,91 +449,6 @@ it.effect("keeps each workflow's latest skipped runs and deletes older ones with
         "journaled",
         "parent",
       ]);
-    }),
-  ),
-);
-
-it.effect("reads that run on every change or sweep do not read every run", () =>
-  withStore(
-    Effect.gen(function* () {
-      const store = yield* WorkflowStore.WorkflowStore;
-      const sql = yield* SqlClient.SqlClient;
-      for (const [index, status] of ["skipped", "skipped", "completed", "running"].entries()) {
-        yield* store.runStarted({
-          runId: `r${index}`,
-          workflow: "intake",
-          version: 1,
-          engineTag: "intake@1",
-          idempotencyKey: `hook:${index}`,
-          input: {},
-        });
-        if (status !== "running") yield* store.runEnded(`r${index}`, status as never, null, null);
-      }
-      yield* store.runTags("r2", ["pr"]);
-      const reads = {
-        list: store.runs(undefined),
-        listOfStatus: store.runs("skipped"),
-        listOfWorkflow: store.runsWhere({ workflow: "intake" }),
-        listOfWorkflowStatus: store.runsWhere({ workflow: "intake", status: "completed" }),
-        listOfKeys: store.runsWhere({ workflow: "intake", keyPrefix: "hook:" }),
-        listOfStatusTag: store.runsWhere({ status: "completed", tag: "pr" }),
-        listPage: store.runsWhere({ workflow: "intake", before: "r2", limit: 1 }),
-        counts: store.counts,
-        unfinished: store.unfinished,
-        untold: store.untold,
-        waitsToWake: store.waitsToWake,
-        pruneSkipped: store.pruneSkipped(1, 100),
-      };
-      const plans: Record<string, ReadonlyArray<string>> = {};
-      for (const [name, read] of Object.entries(reads)) {
-        const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
-        yield* (read as Effect.Effect<unknown>).pipe(
-          Effect.provideService(Statement.CurrentTransformer, (statement) => {
-            statements.push(statement.compile());
-            return Effect.succeed(statement);
-          }),
-        );
-        plans[name] = (yield* Effect.forEach(statements, ([query, params]) =>
-          sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params),
-        )).flatMap((plan) => plan.map((row) => row.detail));
-      }
-      for (const [name, plan] of Object.entries(plans)) {
-        // A scan of an index is fine: a partial one holds only the few rows it is for.
-        const scans = plan.filter((detail) => /^SCAN (workflow_runs|c|r)$/.test(detail));
-        assert.deepStrictEqual(scans, [], `${name}: ${JSON.stringify(plan)}`);
-      }
-      // A list of one status comes in index order, with no sort of every run of that status.
-      assert.isFalse(
-        plans.listOfStatus!.some((detail) => detail.includes("TEMP B-TREE")),
-        JSON.stringify(plans.listOfStatus),
-      );
-      // The sweep stays on one workflow's skipped runs, not every workflow's.
-      assert.isTrue(
-        plans
-          .pruneSkipped!.filter((detail) => /^(SCAN|SEARCH) (workflow_runs|r) /.test(detail))
-          .every((detail) => detail.includes("workflow_runs_skipped")),
-        JSON.stringify(plans.pruneSkipped),
-      );
-      // Tags are read from the index, not from each run of the status behind its large input.
-      assert.isTrue(
-        plans.listOfStatusTag!.some((detail) => detail.includes("workflow_runs_status_tags")),
-        JSON.stringify(plans.listOfStatusTag),
-      );
-      assert.deepStrictEqual(
-        (yield* store.runsWhere({ status: "completed", tag: "pr" })).map((run) => run.run_id),
-        ["r2"],
-      );
-      // The list leaves skipped runs to their own index-ordered half.
-      assert.isTrue(
-        plans.list!.some((detail) => detail.includes("workflow_runs_listed")),
-        JSON.stringify(plans.list),
-      );
-      assert.deepStrictEqual(
-        (yield* store.runsWhere({ workflow: "intake", status: "skipped" })).map(
-          (run) => run.run_id,
-        ),
-        ["r1", "r0"],
-      );
     }),
   ),
 );

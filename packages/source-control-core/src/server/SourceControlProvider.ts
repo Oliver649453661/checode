@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type {
+  SourceControlLinkSubject,
   RepositoryIdentity,
   ChangeRequest,
   ChangeRequestState,
@@ -12,10 +13,7 @@ import type {
   SourceControlRepositoryVisibility,
 } from "@cheche/contracts";
 
-export interface SourceControlLinkSubject {
-  readonly title: string;
-  readonly body: string | null;
-}
+export type { SourceControlLinkSubject } from "@cheche/contracts";
 
 /** Return undefined synchronously for unsupported URLs, without starting a lookup. */
 export type ResolveSourceControlLink = (input: {

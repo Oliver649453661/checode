@@ -1,6 +1,5 @@
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { createDuoControl, duoFoldState, type DuoCommand } from "./duoControl.ts";
-afterEach(() => vi.useRealTimers());
 
 it("coalesces hinge edits behind acknowledgements and lets a preset replace queued edits", () => {
   const send = vi.fn((_request: { requestId: number; command: DuoCommand }) => true);

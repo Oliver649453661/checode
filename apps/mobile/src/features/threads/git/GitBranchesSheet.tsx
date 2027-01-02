@@ -1,5 +1,5 @@
 import { trimAsciiWhitespace } from "@cheche/contracts";
-import { sanitizeFeatureBranchName } from "@cheche/shared/git";
+import { sanitizeNewRefName } from "@cheche/shared/git";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
@@ -90,6 +90,8 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
           value={newBranchName}
           onChangeText={setNewBranchName}
           placeholder="feature/mobile-polish"
+          autoCapitalize="none"
+          autoCorrect={false}
           accessibilityLabel={gt`New branch name`}
         />
         <SheetActionButton
@@ -98,7 +100,7 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
           tone="primary"
           disabled={!canChangeThreadBranch || busy || newBranchName.trim().length === 0}
           onPress={() => {
-            const branch = sanitizeFeatureBranchName(newBranchName.trim());
+            const branch = sanitizeNewRefName(newBranchName);
             if (branch.length === 0) return;
             void gitActions.onCreateSelectedThreadBranch(branch).then((result) => {
               if (result === null || !navigation.isFocused()) return;
@@ -122,6 +124,8 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
           value={worktreeBranchName}
           onChangeText={setWorktreeBranchName}
           placeholder="feature/mobile-thread"
+          autoCapitalize="none"
+          autoCorrect={false}
           accessibilityLabel={gt`Worktree branch name`}
         />
         <SheetActionButton

@@ -66,4 +66,64 @@ it.layer(layerTest)("OpenCodeRuntime inventory", (it) => {
       );
     }),
   );
+
+  it.effect(
+    "populates the catalog cache for all returned models on the first provider.list fetch",
+    () =>
+      Effect.gen(function* () {
+        let providerListFetches = 0;
+        const client = createOpencodeClient({
+          baseUrl: "http://opencode.test",
+          directory: "/workspace/project",
+          fetch: Object.assign(
+            async () => {
+              providerListFetches += 1;
+              return Response.json({
+                connected: ["openai", "anthropic"],
+                default: {},
+                all: [
+                  {
+                    id: "openai",
+                    models: {
+                      "gpt-5": {
+                        variants: { low: {}, high: {} },
+                        limit: { input: 200_000, context: 256_000 },
+                      },
+                    },
+                  },
+                  {
+                    id: "anthropic",
+                    models: {
+                      "claude-4": {
+                        variants: { max: {} },
+                        limit: { context: 1_000_000 },
+                      },
+                    },
+                  },
+                ],
+              });
+            },
+            { preconnect: () => undefined },
+          ),
+        });
+        const cache: OpenCodeRuntime.OpenCodeVariantCache = new Map();
+        const first = yield* OpenCodeRuntime.readOpenCodeCatalogModel(
+          client,
+          { providerID: "openai", modelID: "gpt-5" },
+          undefined,
+          cache,
+        );
+        const second = yield* OpenCodeRuntime.readOpenCodeCatalogModel(
+          client,
+          { providerID: "anthropic", modelID: "claude-4" },
+          undefined,
+          cache,
+        );
+        NodeAssert.equal(providerListFetches, 1);
+        NodeAssert.deepEqual([...(first?.variants ?? [])], ["low", "high"]);
+        NodeAssert.equal(first?.contextWindow, 200_000);
+        NodeAssert.deepEqual([...(second?.variants ?? [])], ["max"]);
+        NodeAssert.equal(second?.contextWindow, 1_000_000);
+      }),
+  );
 });

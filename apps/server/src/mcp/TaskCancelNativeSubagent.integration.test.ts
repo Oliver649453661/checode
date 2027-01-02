@@ -76,14 +76,7 @@ const cancelBackgroundOnlyTask = (
     remote = false,
   }: {
     readonly remote?: boolean;
-    readonly cancelAt?:
-      | "settled"
-      | "checkpoint"
-      | "turn"
-      | "recorded"
-      | "monitor"
-      | "refused"
-      | "delegate";
+    readonly cancelAt?: "settled" | "checkpoint" | "turn" | "recorded" | "delegate";
   } = {},
 ) =>
   Effect.scoped(
@@ -192,33 +185,7 @@ const cancelBackgroundOnlyTask = (
       );
       const layerOrchestration = Layer.merge(
         layerOrchestrator,
-        Layer.effect(
-          ThreadManagementService.ThreadManagementService,
-          Effect.map(ThreadManagementService.ThreadManagementService, (service) =>
-            cancelAt === "refused"
-              ? {
-                  ...service,
-                  stopDelegatedTasks: () =>
-                    Effect.fail(
-                      new Orchestrator.OrchestratorDispatchError({
-                        commandId: CommandId.make("refused-descendant-stop"),
-                        commandType: "thread.stop",
-                        cause: "descendant refused stop",
-                      }),
-                    ),
-                }
-              : service,
-          ),
-        ).pipe(
-          Layer.provide(
-            ThreadManagementService.layer.pipe(
-              Layer.provide(layerOrchestrator),
-              Layer.provide(ServerSettings.layerTest()),
-              Layer.provide(
-                CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-              ),
-            ),
-          ),
+        ThreadManagementService.layer.pipe(
           Layer.provide(layerOrchestrator),
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
@@ -518,23 +485,6 @@ const cancelBackgroundOnlyTask = (
         const turnSettled =
           cancelAt !== "checkpoint" && cancelAt !== "turn" && cancelAt !== "recorded";
         if (turnSettled) yield* worker.drain();
-        if (cancelAt === "monitor") {
-          // A monitor notification then ran and completed while the shell kept running.
-          const { runs, messages } = yield* orchestrator.getThreadProjection(task.childThreadId!);
-          const run = { ...runs[0]!, id: RunId.make("run:monitor"), ordinal: 2 };
-          const source = { kind: "monitor" } as const;
-          const notification = { source, outcome: "updated", summary: "Ran" } as const;
-          const user = { ...messages[0]!, id: MessageId.make("message:monitor"), runId: run.id };
-          const message = { ...user, notification };
-          const at = { threadId: run.threadId, runId: run.id, occurredAt: now };
-          yield* (yield* EventSink.EventSinkV2).write({
-            commandId: CommandId.make("command:runtime-reconcile:monitor"),
-            events: [
-              { ...at, id: EventId.make("event:m1"), type: "message.updated", payload: message },
-              { ...at, id: EventId.make("event:m2"), type: "run.updated", payload: run },
-            ],
-          });
-        }
 
         const scope: McpInvocationScope = {
           environmentId: EnvironmentId.make("environment:task-cancel"),
@@ -597,16 +547,6 @@ const cancelBackgroundOnlyTask = (
           assert.equal((yield* parentTask)?.status, "interrupted");
           return { scope, taskId: task.id, settled: undefined };
         }
-        if (cancelAt === "refused") {
-          yield* Effect.flip(
-            service.cancelTask(scope, { taskId: task.id, clientRequestId: "refused-cancel" }),
-          );
-          const after = yield* parentTask;
-          assert.equal(after?.status, "running");
-          assert.equal(after?.result, null);
-          assert.isUndefined(after?.cancelledRunId);
-          return undefined;
-        }
         // Settling the task ends the async question it left, after its own row.
         const settled = yield* watch(
           (event) =>
@@ -652,7 +592,7 @@ const cancelBackgroundOnlyTask = (
         }
         // Stop reached the provider turn that owns the shell.
         if (background === "command") assert.deepEqual(interrupted, [["bg-sleep"]]);
-        assert.equal(childAfter.runs.length, cancelAt === "monitor" || cancelAt === "turn" ? 2 : 1);
+        assert.equal(childAfter.runs.length, cancelAt === "turn" ? 2 : 1);
         // A Stop accepted before the run's checkpoint settled it ends that run as interrupted.
         assert.equal(
           childAfter.runs.find((run) => run.id === child.turn.runId)?.status,

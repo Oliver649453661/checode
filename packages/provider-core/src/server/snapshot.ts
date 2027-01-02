@@ -26,6 +26,8 @@ export interface ManagedServerProvider {
   /** True while getSnapshot still returns the placeholder from before the first completed check. */
   readonly isAwaitingFirstCheck?: Effect.Effect<boolean>;
   readonly refresh: Effect.Effect<ServerProvider>;
+  /** Refreshes the snapshot after callers already refreshed maintenance capabilities. */
+  readonly refreshAfterMaintenance?: Effect.Effect<ServerProvider>;
   /** `fresh` marks a user's refresh, which skips a provider's own limit on how often it reads. */
   readonly refreshUsage?: (options?: {
     readonly fresh?: boolean;

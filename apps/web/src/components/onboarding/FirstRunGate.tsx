@@ -42,7 +42,7 @@ const primaryShellLiveAtom = Atom.make((get) => {
 const workspaceEvidenceLiveAtom = Atom.make((get) => {
   const environmentIds = new Set([
     ...get(environmentProjects.projectsAtom).map((project) => project.environmentId),
-    ...get(environmentThreadShells.threadShellsAtom).map((thread) => thread.environmentId),
+    ...get(environmentThreadShells.quietThreadShellsAtom).map((thread) => thread.environmentId),
   ]);
 
   for (const environmentId of environmentIds) {
@@ -54,14 +54,13 @@ const workspaceEvidenceLiveAtom = Atom.make((get) => {
   return true;
 }).pipe(Atom.withLabel("web-onboarding-workspace-evidence-live"));
 
-// Subscribe only to thread count and the sole thread so populated-workspace shell updates cannot rerender the
-// app root.
+// Subscribe only to quiet thread count and sole thread so streaming ticks never rerender the gate.
 const threadCountAtom = Atom.make(
-  (get) => get(environmentThreadShells.threadShellsAtom).length,
+  (get) => get(environmentThreadShells.quietThreadShellsAtom).length,
 ).pipe(Atom.withLabel("web-onboarding-thread-count"));
 
 const soleThreadAtom = Atom.make((get) => {
-  const threads = get(environmentThreadShells.threadShellsAtom);
+  const threads = get(environmentThreadShells.quietThreadShellsAtom);
   return threads.length === 1 ? threads[0]! : null;
 }).pipe(Atom.withLabel("web-onboarding-sole-thread"));
 
@@ -74,11 +73,48 @@ export function FirstRunGate({
   readonly hostedStatic: boolean;
   readonly children: React.ReactNode;
 }) {
-  const navigate = useNavigate();
-  const pathname = useLocation({ select: (location) => location.pathname });
   const hydrationStatus = useClientSettingsHydrationStatus();
   const hydrated = hydrationStatus === "ready";
+  const settingsReadFailed = hydrationStatus === "failed" || hydrationStatus === "retrying";
   const onboardingCompletedAt = useClientSettings((settings) => settings.onboardingCompletedAt);
+  const bypass = (!enabled && !hostedStatic) || (hydrated && onboardingCompletedAt !== null);
+  const [unlockedByEvidence, setUnlockedByEvidence] = useState(false);
+
+  if (settingsReadFailed) {
+    return <FirstRunRecovery reason="settings" retrying={hydrationStatus === "retrying"} />;
+  }
+
+  return (
+    <>
+      {bypass ? null : (
+        <PendingFirstRunObserver
+          enabled={enabled}
+          hostedStatic={hostedStatic}
+          hydrated={hydrated}
+          onboardingCompletedAt={onboardingCompletedAt}
+          onAllowChildren={setUnlockedByEvidence}
+        />
+      )}
+      {bypass || unlockedByEvidence ? children : null}
+    </>
+  );
+}
+
+function PendingFirstRunObserver({
+  enabled,
+  hostedStatic,
+  hydrated,
+  onboardingCompletedAt,
+  onAllowChildren,
+}: {
+  readonly enabled: boolean;
+  readonly hostedStatic: boolean;
+  readonly hydrated: boolean;
+  readonly onboardingCompletedAt: string | null;
+  readonly onAllowChildren: (allowed: boolean) => void;
+}) {
+  const navigate = useNavigate();
+  const pathname = useLocation({ select: (location) => location.pathname });
   const bootstrapped = useAllEnvironmentShellsBootstrapped();
   const { isReady: environmentCatalogReady } = useEnvironments();
   const projects = useProjects();
@@ -96,7 +132,6 @@ export function FirstRunGate({
     stalled: false,
   }));
   const { decision, stalled } = gateState;
-  const settingsReadFailed = hydrationStatus === "failed" || hydrationStatus === "retrying";
   // The server's sole cwd-bootstrap project/thread still counts as fresh so npx che users see onboarding.
   const serverCwd = serverConfig?.cwd ?? null;
   const primaryEnvironmentId = serverConfig?.environment.environmentId ?? null;
@@ -169,16 +204,16 @@ export function FirstRunGate({
     }
   }, [decision, navigate, wizardOwnsRoute]);
 
-  if (settingsReadFailed) {
-    return <FirstRunRecovery reason="settings" retrying={hydrationStatus === "retrying"} />;
+  const allowChildren = decision === "app" || (decision === "wizard" && !wizardOwnsRoute);
+  // oxlint-disable-next-line checode/no-unreasoned-state-sync -- unlocks the outer app slot once first-run evidence permits rendering children
+  useEffect(() => {
+    onAllowChildren(allowChildren);
+  }, [allowChildren, onAllowChildren]);
+
+  if (allowChildren) {
+    return null;
   }
-  if (decision === "wizard" && !wizardOwnsRoute) {
-    return children;
-  }
-  if (decision !== "app") {
-    return stalled ? <FirstRunRecovery reason="connection" /> : null;
-  }
-  return children;
+  return stalled ? <FirstRunRecovery reason="connection" /> : null;
 }
 
 function FirstRunRecovery({

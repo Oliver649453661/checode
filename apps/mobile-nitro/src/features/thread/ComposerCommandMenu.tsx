@@ -109,7 +109,7 @@ type CommandItem =
       readonly id: string;
       /** Che's own commands, which the composer runs rather than sends. */
       readonly type: "command";
-      readonly command: "side" | "clear" | "usage";
+      readonly command: "side" | "clear" | "fork" | "usage";
       readonly label: string;
       readonly description: string;
     }
@@ -166,7 +166,10 @@ type CommandItem =
     };
 
 /** Replaces the trigger's range of the draft with `replacement`. */
-export type ComposerMenuEdit = (trigger: ComposerTrigger, replacement: string) => void;
+export type ComposerMenuEdit = (
+  trigger: ComposerTrigger,
+  replacement: string | { readonly command: "fork" },
+) => void;
 
 const IDLE_REFRESH = Atom.make<unknown>(null);
 const NO_PROJECT = Atom.make(null);
@@ -253,6 +256,7 @@ function slashItems(input: {
   readonly cwd: string | null;
   readonly hasThread: boolean;
   readonly local: LocalCommands;
+  readonly offersFork: boolean;
   readonly resolve: MessageResolver;
 }): CommandItem[] {
   const { resolve } = input;
@@ -269,7 +273,7 @@ function slashItems(input: {
     : [];
   const skills = input.provider ? resolveProviderSkillsForCwd(input.provider, input.cwd) : [];
   const visibleSkills = getProviderSkillsForSlashMenu(skills, true);
-  const local = (command: "side" | "clear" | "usage", description: string) => {
+  const local = (command: "side" | "clear" | "fork" | "usage", description: string) => {
     if (command.includes(query)) {
       items.push({
         id: `cmd:${command}`,
@@ -284,6 +288,9 @@ function slashItems(input: {
   if (input.trigger.rangeStart === 0 && input.local.sideChatUnavailableReason === null) {
     local("side", resolve(msg("Ask a side question in a new side chat")));
   }
+  if (input.trigger.rangeStart === 0 && input.offersFork) {
+    local("fork", resolve(msg("Fork from the last response")));
+  }
   if (input.trigger.rangeStart === 0 && input.local.offersFreshSession) {
     local("clear", resolve(msg("Start a fresh session")));
   }
@@ -293,7 +300,8 @@ function slashItems(input: {
       visibleSkills,
     );
     for (const command of commands) {
-      if (!command.name.toLowerCase().includes(query)) continue;
+      if (command.name.toLowerCase() === "fork" || !command.name.toLowerCase().includes(query))
+        continue;
       if (command.name === "clear" && input.local.offersFreshSession) continue;
       // Opens the Usage tab; sent as text, the provider would not know it.
       if (command.name === USAGE_LIMITS_COMMAND.name) {
@@ -466,8 +474,23 @@ function usePathSearch(environmentId: EnvironmentId, cwd: string | null, query: 
         })
       : NO_ENTRIES,
   );
-  const sameCheckout = settledCwd === cwd;
-  return sameCheckout ? (AsyncResult.getOrElse(result, () => null)?.entries ?? []) : [];
+  const entries = AsyncResult.getOrElse(result, () => null)?.entries ?? null;
+  // A new query keeps showing the last entries from the same checkout until its answer arrives.
+  const [answered, setAnswered] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly cwd: string;
+    readonly entries: NonNullable<typeof entries>;
+  } | null>(null);
+  if (entries !== null && settledCwd !== undefined && answered?.entries !== entries) {
+    setAnswered({ environmentId, cwd: settledCwd, entries });
+  }
+  if (!canReadFiles || settledCwd !== cwd) return [];
+  if (entries !== null) return entries;
+  return !AsyncResult.isFailure(result) &&
+    answered?.environmentId === environmentId &&
+    answered.cwd === cwd
+    ? answered.entries
+    : [];
 }
 
 /**
@@ -565,7 +588,11 @@ const SKILL_SOURCE_SYMBOL: Record<ProviderSkillSourceKind, string> = {
 
 function ItemIcon(props: { readonly item: CommandItem; readonly theme: Theme }) {
   const { item, theme } = props;
-  if (item.type === "model") return <ProviderIcon driver={item.option.driver} size={16} />;
+  if (item.type === "model") {
+    return (
+      <ProviderIcon driver={item.option.driver} iconUrl={item.option.providerIconUrl} size={16} />
+    );
+  }
   if (item.type === "pull-request") {
     const status = pullRequestStatus(item.pullRequest);
     return <Icon name={status.icon} size={14} color={toneColor(theme, status.tone)} />;
@@ -687,6 +714,7 @@ function MenuPopover(props: {
   readonly mentionsEnvironments: boolean;
   readonly projectId: ProjectId | null;
   readonly repository: string | null;
+  readonly offersFork: boolean;
   readonly onEdit: ComposerMenuEdit;
 }) {
   const theme = useTheme();
@@ -748,6 +776,7 @@ function MenuPopover(props: {
           cwd: props.cwd,
           hasThread: props.hasThread,
           local: props.local,
+          offersFork: props.offersFork,
           resolve: m,
         })
       : trigger.kind === "skill"
@@ -815,7 +844,7 @@ function MenuPopover(props: {
           ? m(msg("Loading…"))
           : m(msg("No matching pull requests."));
   if (items.length === 0 && pullRequestNotice === null) return null;
-  const label = groupLabel(trigger.kind, items, m)?.toLocaleUpperCase() ?? null;
+  const label = groupLabel(trigger.kind, items, m)?.toUpperCase() ?? null;
   // Mentions put their chip in the text and the record it names in the draft's context.
   const attach = (record: ComposerContextRecord) => {
     if (!addComposerDraftRecord(props.draftKey, record)) {
@@ -852,6 +881,10 @@ function MenuPopover(props: {
         return;
       default:
         break;
+    }
+    if (item.type === "command" && item.command === "fork") {
+      props.onEdit(trigger, { command: "fork" });
+      return;
     }
     props.onEdit(trigger, replacementFor(item));
     if (item.type === "model-picker") openModelPicker(props.threadRef);
@@ -952,6 +985,7 @@ export const ComposerCommandMenu = memo(
     /** Whether the composer is an existing thread's rather than a new-thread draft's. */
     readonly hasThread: boolean;
     /** Must keep its identity across renders. */
+    readonly offersFork: boolean;
     readonly onEdit: ComposerMenuEdit;
   }) {
     const picks = useThreadPicks(props.threadRef);
@@ -981,6 +1015,7 @@ export const ComposerCommandMenu = memo(
         mentionsEnvironments={offersLinkedEnvironments(picks.config)}
         projectId={picks.config && project ? project.id : null}
         repository={project?.repositoryIdentity?.displayName ?? null}
+        offersFork={props.offersFork}
         onEdit={props.onEdit}
       />
     );
@@ -989,6 +1024,7 @@ export const ComposerCommandMenu = memo(
     previous.trigger === next.trigger &&
     previous.hasThread === next.hasThread &&
     previous.onEdit === next.onEdit &&
+    previous.offersFork === next.offersFork &&
     previous.draftKey === next.draftKey &&
     previous.threadRef.environmentId === next.threadRef.environmentId &&
     previous.threadRef.threadId === next.threadRef.threadId,

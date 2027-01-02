@@ -114,19 +114,7 @@ const compatQuestion = {
 } as const;
 
 describe("buildPendingUserInputAnswers", () => {
-  it("returns a canonical answer map for complete prompts", () => {
-    expect(
-      buildPendingUserInputAnswers([singleSelectQuestion, compatQuestion], {
-        scope: { selectedOptionValues: ["Orchestration-first"] },
-        compat: { customAnswer: "Keep the current envelope for one release window" },
-      }),
-    ).toEqual({
-      scope: "Orchestration-first",
-      compat: "Keep the current envelope for one release window",
-    });
-  });
-
-  it("answers a multi-select question with no options checked as an empty list", () => {
+  it("maps answers canonically and answers unchecked multi-selects with an empty list", () => {
     const extrasQuestion = {
       id: "extras",
       header: "Extras",
@@ -141,6 +129,15 @@ describe("buildPendingUserInputAnswers", () => {
     );
     const scope = { selectedOptionValues: ["Node.js"] };
 
+    expect(
+      buildPendingUserInputAnswers([singleSelectQuestion, compatQuestion], {
+        scope: { selectedOptionValues: ["Orchestration-first"] },
+        compat: { customAnswer: "Keep the current envelope for one release window" },
+      }),
+    ).toEqual({
+      scope: "Orchestration-first",
+      compat: "Keep the current envelope for one release window",
+    });
     expect(buildPendingUserInputAnswers([singleSelectQuestion, extrasQuestion], { scope })).toEqual(
       { scope: "Node.js", extras: [] },
     );

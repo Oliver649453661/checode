@@ -2,7 +2,7 @@ import type { SpeakEmoji } from "@cheche/shared/read-aloud";
 
 const HAS_EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|⃣/u;
 // Presentation selectors and skin tones do not change an emoji's name.
-const VARIANT = /[️\u{1F3FB}-\u{1F3FF}]/gu;
+const VARIANT = /\uFE0F|[\u{1F3FB}-\u{1F3FF}]/gu;
 
 let names: Promise<SpeakEmoji> | null = null;
 

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { scopedThreadKey } from "@cheche/client-runtime/environment";
 import { errorDisplayMessage } from "@cheche/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
@@ -9,6 +10,8 @@ import { sourceControlClients } from "@cheche/client-runtime/source-control-clie
 import {
   AuthFilesystemReadScope,
   type OrchestrationMessageContext,
+  type ScopedThreadRef,
+  type ProjectId,
   resolveEnvironmentMachineKind,
 } from "@cheche/contracts";
 import { msg, part, select } from "gt-i18n";
@@ -20,11 +23,20 @@ import { Text, View } from "nitro-ui-renderer";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import type { DraftAttachment } from "../../state/composerAttachments.ts";
+import {
+  type DraftAttachment,
+  draftImportsPending,
+  readDraftAttachments,
+  useDraftAttachments,
+} from "../../state/composerAttachments.ts";
+import { composerDraftTextAtom, readComposerDraft } from "../../state/composerDrafts.ts";
+import { pendingReviewCommentsAtom, savedReviewDraftsAtom } from "../../state/reviewComments.ts";
+import { PendingReviewComments } from "../review/PendingReviewComments.tsx";
 import { readEnvironmentReady } from "../../state/threadOutbox.ts";
 import {
   type NewChatDraft,
   newChatDraftAtom,
+  sendNewChat,
   startNewChat,
   updateNewChat,
 } from "../../state/newChat.ts";
@@ -39,7 +51,7 @@ import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useIOSChromePosture } from "../../ui/chromePosture.ts";
 import { useTheme } from "../../ui/theme.ts";
-import { alert, dismissKeyboard } from "../../ui/uikit.ts";
+import { alert, chooseOption, dismissKeyboard } from "../../ui/uikit.ts";
 import { ENVIRONMENT_MACHINE_SYMBOLS } from "../home/ThreadListRow.tsx";
 import { changeRequestTermKind } from "../pull-requests/pullRequestPresentation.ts";
 import { Composer } from "../thread/Composer.tsx";
@@ -115,19 +127,67 @@ function WorkspaceIcon(props: { readonly worktree: boolean }) {
   );
 }
 
+/** Offer saved quotes only in their original project and never replace new work. */
+function ResumeReviewDraft({
+  threadRef,
+  projectId,
+}: {
+  threadRef: ScopedThreadRef;
+  projectId: ProjectId;
+}) {
+  const m = useMessages();
+  const key = scopedThreadKey(threadRef);
+  const hasText = useAtomValue(composerDraftTextAtom(key), (text) => text.length > 0);
+  const hasComments = useAtomValue(
+    pendingReviewCommentsAtom(threadRef),
+    (items) => items.length > 0,
+  );
+  const attachments = useDraftAttachments(key);
+  const drafts = useAtomValue(savedReviewDraftsAtom).filter(
+    ({ draft }) =>
+      draft.environmentId === threadRef.environmentId &&
+      draft.projectId === projectId &&
+      draft.threadId !== threadRef.threadId,
+  );
+  if (!drafts.length || hasText || hasComments || attachments.length) return null;
+  const title = m(msg("Resume review draft"));
+  const resume = async () => {
+    const index = await chooseOption(
+      title,
+      drafts.map(({ label }) => ({ title: label, selected: false })),
+    );
+    const target = drafts[index]?.draft;
+    const active = appAtomRegistry.get(newChatDraftAtom);
+    if (
+      !target ||
+      active?.threadId !== threadRef.threadId ||
+      active.environmentId !== threadRef.environmentId ||
+      active.projectId !== projectId ||
+      readComposerDraft(key).text ||
+      readDraftAttachments(key).length ||
+      draftImportsPending(key) ||
+      appAtomRegistry.get(pendingReviewCommentsAtom(threadRef)).length ||
+      !appAtomRegistry.get(savedReviewDraftsAtom).some(({ draft }) => draft === target)
+    )
+      return;
+    appAtomRegistry.set(newChatDraftAtom, target);
+  };
+  return <InlineControl icon="text.bubble" label={title} onPress={() => void resume()} />;
+}
+
 function NewChatContent(props: { readonly draft: NewChatDraft }) {
   const { draft } = props;
   const theme = useTheme();
   const m = useMessages();
   const insets = useSafeArea("bottom", "left", "right", "top");
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
-  const [submitting, setSubmitting] = useState(false);
   const [openingScratch, setOpeningScratch] = useState(false);
   // The Duo's keyboard (folded, or unfolded in landscape) leaves no room for the hero, so its pickers move above the draft
   // like apps/mobile. Taller screens keep the hero; the keyboard's height is not known here.
   const [focused, setFocused] = useState(false);
   const posture = useIOSChromePosture();
   const editing = focused && (posture === "duo-folded" || posture === "duo-unfolded-landscape");
+  const submittingRef = useRef(false);
   const openingScratchRef = useRef(false);
   const context = useNewChatContext(draft);
   const {
@@ -151,9 +211,14 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   // The model chip and picker read the draft's project for its default model.
   useEffect(() => {
     if (draft.projectId === null && fallbackProject !== null) {
-      updateNewChat({ projectId: fallbackProject.id });
+      updateNewChat({
+        environmentId: fallbackProject.environmentId,
+        projectId: fallbackProject.id,
+      });
+    } else if (environmentId !== null && draft.environmentId !== environmentId) {
+      updateNewChat({ environmentId, projectId: project?.id ?? null });
     }
-  }, [draft.projectId, fallbackProject]);
+  }, [draft.environmentId, draft.projectId, environmentId, fallbackProject, project?.id]);
 
   const offersNoRepositoryChoice =
     workspaceMode === "worktree" && context.repositoryChoices?.length === 0;
@@ -231,34 +296,44 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     attachments: ReadonlyArray<DraftAttachment>,
     mentions: OrchestrationMessageContext | undefined,
   ) => {
-    if (submitting) return m(msg("Starting the thread…"));
+    if (submittingRef.current) return m(msg("Starting the thread…"));
     if (cloning) return m(msg("Wait for the project clone to finish."));
     const ready = environmentId !== null && readEnvironmentReady(environmentId);
     if (ready && branchesResult._tag === "Initial" && project !== null && !isScratchDraft)
       return m(msg("Still reading the project's branches."));
-    setSubmitting(true);
-    const result = await startNewChat({
-      draft: effective,
-      text,
-      attachments,
-      mentions,
-      currentBranch,
-      isGitRepo: isScratchDraft ? false : branchList === null && !ready ? null : isGitRepo,
-      tracksGitRepositories: context.tracksGitRepositories,
-    });
-    setSubmitting(false);
-    if (result.failure !== null) return result.failure;
-    if (result.queued || environmentId === null) {
-      navigation.goBack();
-      return null;
+    submittingRef.current = true;
+    // An incoming share waits for this, so it never lands on the thread being sent.
+    try {
+      return await sendNewChat(draft.threadId, async () => {
+        const result = await startNewChat({
+          draft: effective,
+          text,
+          attachments,
+          mentions,
+          currentBranch,
+          isGitRepo: isScratchDraft ? false : branchList === null && !ready ? null : isGitRepo,
+          tracksGitRepositories: context.tracksGitRepositories,
+        });
+        if (result.failure !== null) return result.failure;
+        if (result.queued || environmentId === null) {
+          navigation.goBack();
+          return null;
+        }
+        navigation.replace("Thread", {
+          environmentId,
+          threadId: draft.threadId,
+          title: text.split("\n")[0]!.slice(0, 60) || mNow(msg("New thread")),
+          subtitle: isScratchDraft ? mNow(msg("No project")) : (project?.title ?? ""),
+        });
+        return null;
+      });
+    } catch (error) {
+      return (
+        errorDisplayMessage(error, mNow) ?? mNow(msg("The task could not be saved to the outbox."))
+      );
+    } finally {
+      submittingRef.current = false;
     }
-    navigation.replace("Thread", {
-      environmentId,
-      threadId: draft.threadId,
-      title: text.split("\n")[0]!.slice(0, 60) || mNow(msg("New thread")),
-      subtitle: isScratchDraft ? mNow(msg("No project")) : (project?.title ?? ""),
-    });
-    return null;
   };
 
   const [headingBefore = "", headingAfter = ""] = m(
@@ -398,6 +473,12 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     project === null ? null : (
       // The composer stacks this 6pt above the bar; apps/mobile leaves 4.
       <View layout={{ paddingLeft: 7, paddingRight: 7, marginBottom: -2 }}>
+        {threadRef ? (
+          <>
+            <ResumeReviewDraft threadRef={threadRef} projectId={project.id} />
+            <PendingReviewComments threadRef={threadRef} onOpenReview={openFiles} />
+          </>
+        ) : null}
         {editing ? contextControls : null}
         {isScratchDraft ? null : workspaceControls}
       </View>
@@ -528,17 +609,12 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
             paddingBottom: 8,
           }}
         >
-          <ProjectCloneBanner
-            clone={clone}
-            project={project}
-            onRemoved={() =>
-              updateNewChat({ projectId: null, baseBranch: null, repositories: null })
-            }
-          />
+          <ProjectCloneBanner clone={clone} project={project} />
         </View>
       ) : null}
       {threadRef === null || project === null ? null : (
         <Composer
+          key={scopedThreadKey(threadRef)}
           threadRef={threadRef}
           bottomInset={insets.bottom}
           placeholder={m(msg("Ask anything"))}
@@ -554,5 +630,5 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
 /** apps/mobile's new-task draft: pick where it runs, then the first message creates the thread. */
 export function NewChatScreen() {
   const draft = useAtomValue(newChatDraftAtom);
-  return draft === null ? null : <NewChatContent draft={draft} />;
+  return draft === null ? null : <NewChatContent key={draft.threadId} draft={draft} />;
 }

@@ -34,7 +34,7 @@ const dependencies = Layer.mergeAll(
   }),
   Layer.mock(Projects.ProjectService)({}),
   Layer.mock(Providers.ProviderRegistry)({}),
-  Layer.mock(ProviderAdapters.ProviderAdapterRegistryV2)({}),
+  ProviderAdapters.layerFromAdapters([]),
   Layer.mock(Threads.ThreadManagementService)({}),
   Layer.mock(Launch.ThreadLaunchService)({}),
   Layer.mock(Git.GitVcsDriver)({}),

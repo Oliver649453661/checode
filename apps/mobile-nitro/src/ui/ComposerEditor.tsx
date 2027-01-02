@@ -15,6 +15,7 @@ export type { ComposerChip, ComposerEditorState };
 
 interface NativeProps extends SharedViewProps {
   placeholder?: string;
+  placeholderHint?: string;
   textColor?: string;
   placeholderColor?: string;
   fontSize?: number;
@@ -38,6 +39,9 @@ declare module "nitro-ui-renderer" {
 
 const NativeHost = registerView("ComposerEditorView", () => new NativeComposerEditorView(), {
   ...viewPropsSetters,
+  placeholderHint: (view, value) => {
+    view.placeholderHint = value ?? "";
+  },
   placeholder: (view, value) => {
     view.placeholder = value ?? "";
   },
@@ -91,10 +95,17 @@ export interface ComposerEditorHandle {
   readonly setSelection: (start: number, end: number) => void;
   readonly focus: () => void;
   readonly blur: () => void;
+  /** What an empty draft showing this hinted placeholder at `width` reports to `onContentSizeChange`. */
+  readonly measurePlaceholder: (
+    placeholder: string,
+    hint: string,
+    width: number,
+  ) => { readonly width: number; readonly height: number };
 }
 
 export interface ComposerEditorProps extends Pick<SharedViewProps, "layout" | "style"> {
   readonly placeholder: string;
+  readonly placeholderHint?: string;
   readonly textColor: string;
   readonly placeholderColor: string;
   readonly fontSize: number;
@@ -152,6 +163,8 @@ export function ComposerEditor(props: ComposerEditorProps) {
       setSelection: (start, end) => view.setSelection(start, end),
       focus: () => view.focusEditor(),
       blur: () => view.blurEditor(),
+      measurePlaceholder: (placeholder, hint, width) =>
+        view.measurePlaceholder(placeholder, hint, width),
     });
     return () => {
       detach?.();
@@ -171,6 +184,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
       layout={props.layout}
       style={props.style}
       placeholder={props.placeholder}
+      placeholderHint={props.placeholderHint ?? ""}
       textColor={props.textColor}
       placeholderColor={props.placeholderColor}
       fontSize={props.fontSize}

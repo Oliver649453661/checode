@@ -1,15 +1,8 @@
 import type { VcsStatusResult } from "@cheche/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import { chatGitStatusAtom } from "./vcs";
-
-vi.mock("../connection/runtime", () => ({ connectionAtomRuntime: {} }));
-vi.mock("@cheche/client-runtime/state/vcs", () => ({
-  createVcsActionManager: () => ({}),
-  createVcsEnvironmentAtoms: () => ({}),
-  createVcsStatusRevalidationAtomFamily: () => () => null,
-}));
 
 const status = (changes: Partial<VcsStatusResult> = {}) =>
   AsyncResult.success({

@@ -135,6 +135,8 @@ function summarizeLimits(
     webhookTasks,
     telemetry,
     browserCookieImport,
+    browserPasswordImport,
+    browserAgentCookieAccess,
     previewTunnel,
     worktreeLayoutCommands,
     providers,
@@ -148,6 +150,8 @@ function summarizeLimits(
     ...(webhookTasks === undefined ? {} : { webhookTasks }),
     ...(telemetry === undefined ? {} : { telemetry }),
     ...(browserCookieImport === undefined ? {} : { browserCookieImport }),
+    ...(browserPasswordImport === undefined ? {} : { browserPasswordImport }),
+    ...(browserAgentCookieAccess === undefined ? {} : { browserAgentCookieAccess }),
     ...(previewTunnel === undefined ? {} : { previewTunnel }),
     ...(worktreeLayoutCommands === undefined ? {} : { worktreeLayoutCommands }),
     ...(providers?.allowedDrivers === undefined && Object.keys(lockedInstanceFields).length === 0

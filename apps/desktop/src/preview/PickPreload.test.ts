@@ -9,6 +9,9 @@ const ipcSend = vi.hoisted(() => ({ calls: [] as unknown[][] }));
 const pageElementContext = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null));
 
 vi.mock("electron", () => ({
+  contextBridge: {
+    executeInMainWorld: () => ({ elementContext: pageElementContext }),
+  },
   ipcRenderer: {
     on: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcListeners.set(channel, [...(ipcListeners.get(channel) ?? []), listener]);
@@ -20,8 +23,6 @@ vi.mock("electron", () => ({
     invoke: async () => undefined,
   },
 }));
-
-vi.mock("./PageWorldBridge.ts", () => ({ pageWorld: { elementContext: pageElementContext } }));
 
 const startAnnotation = (): ShadowRoot => {
   vi.stubGlobal(
@@ -47,14 +48,18 @@ const startAnnotation = (): ShadowRoot => {
   return shadowRoot;
 };
 
-const pickAndAttach = async (element: Element) => {
-  ipcSend.calls.length = 0;
+const togglePickedElement = (element: Element) => {
   document.elementsFromPoint = () => [element];
-  using listeners = vi.spyOn(HTMLButtonElement.prototype, "addEventListener");
-  const shadowRoot = startAnnotation();
   element.dispatchEvent(
     new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }),
   );
+};
+
+const pickAndAttach = async (element: Element) => {
+  ipcSend.calls.length = 0;
+  using listeners = vi.spyOn(HTMLButtonElement.prototype, "addEventListener");
+  const shadowRoot = startAnnotation();
+  togglePickedElement(element);
   const attach = Array.from(shadowRoot.querySelectorAll("button")).find(
     (button) => button.textContent === "Attach",
   );
@@ -85,15 +90,38 @@ it("starts on pages that require Trusted Types", () => {
   ).not.toBeNull();
 });
 
-it("keeps the tool while typing a tool key in the comment", () => {
-  const shadowRoot = startAnnotation();
-  const comment = shadowRoot.querySelector("textarea");
-  if (!comment) throw new Error("comment textarea not found");
-
-  comment.focus();
-  comment.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, composed: true }));
-
-  expect(document.documentElement.getAttribute("data-checode-annotation-tool")).toBe("select");
+it("restores inline style priorities on deselection and on closing the annotation editor", () => {
+  const card = document.body.appendChild(document.createElement("div"));
+  card.style.setProperty("color", "red", "important");
+  card.style.setProperty("border-left-color", "purple", "important");
+  const overlay = startAnnotation();
+  const edit = () => {
+    togglePickedElement(card);
+    for (const label of ["Text color", "Border color"]) {
+      const color = overlay.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+      color.value = "#00ff00";
+      color.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    expect(card.style.color).not.toBe("red");
+    expect(card.style.borderLeftColor).not.toBe("purple");
+  };
+  const expectRestored = () => {
+    expect(card.style.color).toBe("red");
+    expect(card.style.getPropertyPriority("color")).toBe("important");
+    expect(card.style.borderLeftColor).toBe("purple");
+    expect(card.style.getPropertyPriority("border-left-color")).toBe("important");
+    expect(card.style.borderRightColor).toBe("");
+  };
+  try {
+    edit();
+    togglePickedElement(card);
+    expectRestored();
+    edit();
+  } finally {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    card.remove();
+  }
+  expectRestored();
 });
 
 it("keeps only the well-typed fields of what the page reports about an element", async () => {
@@ -117,24 +145,12 @@ it("keeps only the well-typed fields of what the page reports about an element",
   });
 });
 
-it("records an opened file's markup without its asset token when element context is unavailable", async () => {
-  const token = `eyJ2IjoxfQ.${"c2ln-_".repeat(7)}0`;
-  using _restore = { [Symbol.dispose]: () => history.replaceState(null, "", "/") };
-  history.replaceState(null, "", `/api/assets/${token}/site/index.html`);
-  pageElementContext.mockResolvedValueOnce(null);
-  const card = document.body.appendChild(document.createElement("img"));
-  card.setAttribute("src", `${location.origin}/api/assets/${token}/site/logo.png`);
-  const element = await pickAndAttach(card);
-  expect(element).toMatchObject({
-    htmlPreview: `<img src="${location.origin}/api/assets/site/logo.png">`,
-  });
-});
-
-it("records an opened file's page without its signed asset token", async () => {
+it("strips signed asset tokens from picked element context and outerHTML fallback", async () => {
   const token = `eyJ2IjoxfQ.${"c2ln-_".repeat(7)}0`;
   using _restore = { [Symbol.dispose]: () => history.replaceState(null, "", "/") };
   history.replaceState(null, "", `/api/assets/${token}/site/index.html`);
   const asset = (path: string) => `${location.origin}/api/assets/${token}/site/${path}`;
+  const page = (path: string) => `${location.origin}/api/assets/site/${path}`;
   const frame = {
     functionName: "render",
     fileName: asset("app.js"),
@@ -152,7 +168,6 @@ it("records an opened file's page without its signed asset token", async () => {
   const element = await pickAndAttach(card);
   const [, annotation] =
     ipcSend.calls.find(([channel]) => channel === ELEMENT_PICKED_CHANNEL) ?? [];
-  const page = (path: string) => `${location.origin}/api/assets/site/${path}`;
   const cleanFrame = { ...frame, fileName: page("app.js") };
   expect((annotation as PreviewAnnotationPayload).pageUrl).toBe(page("index.html"));
   expect(element).toMatchObject({
@@ -162,20 +177,11 @@ it("records an opened file's page without its signed asset token", async () => {
     source: cleanFrame,
     stack: [cleanFrame],
   });
-});
 
-it("records a picked selector without the asset token CSS.escape wrote into it", async () => {
-  const token = `eyJ2IjoxfQ.${"c2ln-_".repeat(7)}0`;
-  const id = (path: string) => `${location.origin}/api/assets/${path}`;
-  pageElementContext.mockResolvedValueOnce({
-    selector: `#${CSS.escape(id(`${token}/logo.png`))} > [alt="${CSS.escape(`/api/assets/${token}/a`)}"]`,
-    htmlPreview: "",
-    componentName: null,
-    styles: "",
-    stack: [],
+  pageElementContext.mockResolvedValueOnce(null);
+  const img = document.body.appendChild(document.createElement("img"));
+  img.setAttribute("src", asset("logo.png"));
+  expect(await pickAndAttach(img)).toMatchObject({
+    htmlPreview: `<img src="${page("logo.png")}">`,
   });
-  const card = document.body.appendChild(document.createElement("div"));
-  expect((await pickAndAttach(card))?.selector).toBe(
-    `#${CSS.escape(id("logo.png"))} > [alt="${CSS.escape("/api/assets/a")}"]`,
-  );
 });

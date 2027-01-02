@@ -47,6 +47,7 @@ export class CursorSdkCatalog extends Context.Service<
     readonly read: (
       apiKey: string,
     ) => Effect.Effect<CursorSdkCatalogSnapshot, CursorSdkCatalogError>;
+    readonly invalidate?: Effect.Effect<void>;
   }
 >()("@cheche/provider-cursor/server/CursorSdkCatalog") {}
 
@@ -182,6 +183,7 @@ export const makeCursorSdkCatalog = Effect.fn("CursorSdkCatalog.make")(function*
         { concurrency: "unbounded" },
       );
     }),
+    invalidate: Cache.invalidateAll(modelCache),
   });
 });
 

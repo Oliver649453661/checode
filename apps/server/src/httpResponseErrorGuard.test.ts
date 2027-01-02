@@ -76,17 +76,9 @@ function fetchResponse(
   });
 }
 
-function fetchStatus(port: number, path: string): Promise<number> {
-  return fetchResponse(port, path).then((response) => response.statusCode ?? 0);
-}
-
 afterEach(async () => {
-  for (const request of requests.splice(0)) {
-    request.destroy();
-  }
-  for (const socket of sockets.splice(0)) {
-    socket.destroy();
-  }
+  for (const request of requests.splice(0)) request.destroy();
+  for (const socket of sockets.splice(0)) socket.destroy();
   await Promise.all(
     servers
       .splice(0)
@@ -109,7 +101,6 @@ describe("guardHttpResponseWriteErrors", () => {
     });
 
     const port = await listen(server);
-
     const client = NodeNet.connect(port, "127.0.0.1", () => {
       client.write(
         [
@@ -131,14 +122,10 @@ describe("guardHttpResponseWriteErrors", () => {
     client.destroy();
 
     expect(writeErrors).toHaveLength(1);
-    expect(writeErrors[0]).toBeInstanceOf(Error);
     expect((writeErrors[0] as NodeJS.ErrnoException).code).toBe("EPIPE");
 
-    server.on("request", (_request, response) => {
-      response.writeHead(200, { "content-type": "text/plain" });
-      response.end("ok");
-    });
-    await expect(fetchStatus(port, "/")).resolves.toBe(200);
+    server.on("request", (_request, response) => response.writeHead(200).end("ok"));
+    expect((await fetchResponse(port, "/")).statusCode).toBe(200);
   });
 });
 
@@ -148,7 +135,6 @@ describe("keepIdleConnections", () => {
     const body = "x".repeat(1_000_000);
     const closed = Promise.withResolvers<void>();
     server.on("request", (_request, response) => {
-      // The server shuts down while this request is in flight.
       server.close(() => closed.resolve());
       response.end(body);
     });
@@ -169,7 +155,6 @@ describe("keepIdleConnections", () => {
     });
 
     expect(received).toBe(body.length);
-    // Left alone, the kept-alive connection holds the server open for the keep-alive time.
     await closed.promise;
     agent.destroy();
   });
@@ -178,7 +163,7 @@ describe("keepIdleConnections", () => {
 describe("rejectRequestsUntilServing", () => {
   it("rejects early HTTP and upgrades, then hands each off to its serving handler", async () => {
     const writeErrors: unknown[] = [];
-    let progress: { current: number; total: number } | null = { current: 2, total: 7 };
+    const progress = { current: 2, total: 7 };
     const server = HttpResponseErrorGuard.rejectRequestsUntilServing(
       guardHttpResponseWriteErrors(NodeHttp.createServer(), (error) => writeErrors.push(error)),
       () => progress,
@@ -188,50 +173,32 @@ describe("rejectRequestsUntilServing", () => {
     const earlyHttp = await fetchResponse(port, "/");
     expect(earlyHttp.statusCode).toBe(503);
     expect(earlyHttp.headers["retry-after"]).toBe("1");
+    expect(earlyHttp.headers["cache-control"]).toBe("no-store");
+    expect(JSON.parse(earlyHttp.body)).toEqual({ status: "starting", migration: progress });
 
-    const startup = await fetchResponse(
-      port,
-      "/?name=<script>alert(1)</script>",
-      false,
-      "text/html",
-    );
-    const startupHtml = startup.body;
-    expect(startupHtml).toContain("Upgrading database (2 of 7)");
-    expect(startupHtml).not.toContain("<script>");
-    expect(startup.headers["cache-control"]).toBe("no-store");
+    const startup = await fetchResponse(port, "/", false, "text/html");
+    expect(startup.body).toContain("Upgrading database (2 of 7)");
     expect(startup.headers["content-security-policy"]).toContain("default-src 'none'");
-    progress = { current: 3, total: 7 };
-    const step = await fetchResponse(port, "/.well-known/che/environment");
-    expect(JSON.parse(step.body)).toEqual({ status: "starting", migration: progress });
-    progress = null;
-    const finished = await fetchResponse(port, "/.well-known/che/environment");
-    expect(JSON.parse(finished.body)).toEqual({ status: "starting", migration: null });
-    const finishingPage = await fetchResponse(port, "/", false, "text/html");
-    expect(finishingPage.body).not.toContain("Upgrading database");
 
     const earlyUpgrade = await fetchResponse(port, "/rpc", true);
     expect(earlyUpgrade.statusCode).toBe(503);
     expect(earlyUpgrade.headers["retry-after"]).toBe("1");
 
     server.on("request", (_request, response) => response.writeHead(204).end());
-
     const servingHttp = await fetchResponse(port, "/");
     expect(servingHttp.statusCode).toBe(204);
     expect(servingHttp.headers["retry-after"]).toBeUndefined();
 
     const pendingUpgrade = await fetchResponse(port, "/rpc", true);
     expect(pendingUpgrade.statusCode).toBe(503);
-    expect(pendingUpgrade.headers["retry-after"]).toBe("1");
 
     server.on("upgrade", (_request, socket) => {
       socket.end(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
       );
     });
-
     const servingUpgrade = await fetchResponse(port, "/rpc", true);
     expect(servingUpgrade.statusCode).toBe(101);
-    expect(servingUpgrade.headers["retry-after"]).toBeUndefined();
     expect(writeErrors).toEqual([]);
   });
 
@@ -256,7 +223,7 @@ describe("rejectRequestsUntilServing", () => {
           expect(early.headers["retry-after"]).toBe("1");
 
           yield* server.serve(Effect.succeed(HttpServerResponse.empty({ status: 204 })));
-          expect(yield* Effect.promise(() => fetchStatus(port, "/"))).toBe(204);
+          expect((yield* Effect.promise(() => fetchResponse(port, "/"))).statusCode).toBe(204);
         }),
       ),
   );

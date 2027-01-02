@@ -3,19 +3,33 @@ import * as Schema from "effect/Schema";
 
 import * as CodexError from "../errors.ts";
 
-export const JsonRpcId = Schema.Union([Schema.Number, Schema.String]);
+type CachedDecoder = (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
+type CachedEncoder = (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
 
-const JsonRpcError = Schema.Struct({
-  code: Schema.Number,
-  message: Schema.String,
-  data: Schema.optional(Schema.Unknown),
-});
+const decoderCache = new WeakMap<object, CachedDecoder>();
+const encoderCache = new WeakMap<object, CachedEncoder>();
 
-export const JsonRpcResponseEnvelope = Schema.Struct({
-  id: JsonRpcId,
-  result: Schema.optional(Schema.Unknown),
-  error: Schema.optional(JsonRpcError),
-});
+const getDecoder = <A, I>(
+  schema: Schema.Codec<A, I>,
+): ((input: unknown) => Effect.Effect<A, Schema.SchemaError>) => {
+  let cached = decoderCache.get(schema);
+  if (cached === undefined) {
+    cached = Schema.decodeUnknownEffect(schema) as CachedDecoder;
+    decoderCache.set(schema, cached);
+  }
+  return cached as (input: unknown) => Effect.Effect<A, Schema.SchemaError>;
+};
+
+const getEncoder = <A, I>(
+  schema: Schema.Codec<A, I>,
+): ((input: A) => Effect.Effect<I, Schema.SchemaError>) => {
+  let cached = encoderCache.get(schema);
+  if (cached === undefined) {
+    cached = Schema.encodeEffect(schema) as CachedEncoder;
+    encoderCache.set(schema, cached);
+  }
+  return cached as (input: A) => Effect.Effect<I, Schema.SchemaError>;
+};
 
 export const decodeOptionalPayload = <A, I>(
   method: string,
@@ -31,7 +45,7 @@ export const decodeOptionalPayload = <A, I>(
     );
   }
 
-  return Schema.decodeUnknownEffect(schema)(raw).pipe(
+  return getDecoder(schema)(raw).pipe(
     Effect.mapError((error) =>
       CodexError.CodexAppServerRequestError.invalidPayload(method, "decode-payload", error),
     ),
@@ -52,7 +66,7 @@ export const encodeOptionalPayload = <A, I>(
     );
   }
 
-  return Schema.encodeEffect(schema)(payload).pipe(
+  return getEncoder(schema)(payload).pipe(
     Effect.mapError((error) =>
       CodexError.CodexAppServerRequestError.invalidPayload(method, "encode-payload", error),
     ),
@@ -63,16 +77,30 @@ export const decodeNotificationPayload = <A, I>(
   method: string,
   schema: Schema.Codec<A, I> | undefined,
   raw: unknown,
-): Effect.Effect<A, CodexError.CodexAppServerProtocolParseError> =>
-  decodeOptionalPayload(method, schema, raw).pipe(
-    Effect.mapError((error) =>
+): Effect.Effect<A, CodexError.CodexAppServerProtocolParseError> => {
+  if (!schema) {
+    if (raw === undefined) {
+      return Effect.sync(() => undefined as A);
+    }
+    return Effect.fail(
       CodexError.CodexAppServerProtocolParseError.fromRequestError(
         "decode-notification-payload",
         method,
+        CodexError.CodexAppServerRequestError.unexpectedPayload(method, "decode-payload", raw),
+      ),
+    );
+  }
+
+  return getDecoder(schema)(raw).pipe(
+    Effect.mapError((error) =>
+      CodexError.CodexAppServerProtocolParseError.fromSchemaError(
+        "decode-notification-payload",
         error,
+        { method },
       ),
     ),
   );
+};
 
 export const runHandler = Effect.fnUntraced(function* <A, B>(
   handler: ((payload: A) => Effect.Effect<B, CodexError.CodexAppServerError>) | undefined,

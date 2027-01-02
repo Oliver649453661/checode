@@ -60,10 +60,13 @@ tasks.register('instrumentTokenFixture') {
   doLast {
     def source = original.text
     def decode = '      val decodedTokens = parseTokensObject(value)'
+    def check = '        if (destroyed || generation != tokensDecodeGeneration) return@post'
     def publish = '        canvasView.tokensByRowId = decodedTokens'
     assert source.count(decode) == 1
+    assert source.count(check) == 1
     assert source.count(publish) == 1
     source = source.replace(decode, '      TokenDecodeProbe.enter()\n' + decode)
+    source = source.replace(check, '        TokenDecodeProbe.decisions.incrementAndGet()\n' + check)
     source = source.replace(publish, publish + '\n        TokenDecodeProbe.publish()')
     def destination = instrumentedView.get().asFile
     destination.parentFile.mkdirs()

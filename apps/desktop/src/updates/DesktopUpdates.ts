@@ -405,9 +405,10 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
-  const policy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
+  const updatePolicy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
   // Any user can set the mock flag, so it never replaces an administrator's update source.
-  const mockUpdates = config.mockUpdates && policy.message === null;
+  const isMockUpdates = (policy: DesktopUpdatePolicy.UpdatePolicy) =>
+    config.mockUpdates && policy.message === null;
 
   const appUpdateYmlConfigRef = yield* Ref.make<Option.Option<AppUpdateYmlConfig>>(Option.none());
   const activeUpdateActionRef = yield* Ref.make<Option.Option<UpdateAction>>(Option.none());
@@ -491,15 +492,19 @@ export const make = Effect.gen(function* () {
           )
       : false;
 
-  const hasUpdateFeedConfig = Ref.get(appUpdateYmlConfigRef).pipe(
-    Effect.map(
-      (appUpdateYmlConfig) =>
-        Option.isSome(appUpdateYmlConfig) || mockUpdates || policy.feedUrl !== undefined,
-    ),
-  );
+  const hasUpdateFeedConfig = (policy: DesktopUpdatePolicy.UpdatePolicy) =>
+    Ref.get(appUpdateYmlConfigRef).pipe(
+      Effect.map(
+        (appUpdateYmlConfig) =>
+          Option.isSome(appUpdateYmlConfig) ||
+          isMockUpdates(policy) ||
+          policy.feedUrl !== undefined,
+      ),
+    );
 
   const resolveDisabledReason = Effect.gen(function* () {
-    const hasFeedConfig = yield* hasUpdateFeedConfig;
+    const policy = yield* updatePolicy.get;
+    const hasFeedConfig = yield* hasUpdateFeedConfig(policy);
     return Option.fromNullishOr(
       getAutoUpdateDisabledReason({
         policy,
@@ -510,7 +515,7 @@ export const make = Effect.gen(function* () {
         isDebPackage,
         disabledByEnv: config.disableAutoUpdate,
         disableAutoUpdateExplicit: config.disableAutoUpdateExplicit,
-        mockUpdates,
+        mockUpdates: isMockUpdates(policy),
         hasUpdateFeedConfig: hasFeedConfig,
       }),
     );
@@ -518,7 +523,10 @@ export const make = Effect.gen(function* () {
 
   // Without nightly, an install on that channel stays put until its user picks stable: moving it
   // silently would be a downgrade nobody asked for, and checking nightly would break the policy.
-  const channelBlockedReason = (channel: DesktopUpdateChannel): Option.Option<string> =>
+  const channelBlockedReason = (
+    policy: DesktopUpdatePolicy.UpdatePolicy,
+    channel: DesktopUpdateChannel,
+  ): Option.Option<string> =>
     channel === "nightly" && !policy.allowNightly
       ? Option.some(
           `${policy.message ?? "Nightly updates are turned off on this machine."} Switch to the stable channel to keep getting updates.`,
@@ -527,26 +535,29 @@ export const make = Effect.gen(function* () {
 
   // Without a release floor, a build on another track than its saved one never offers anything.
   // A track the policy blocks is never named as the one to switch to.
-  const noOfferState = (state: DesktopUpdateState, checkedAt: string) =>
-    Effect.map(Ref.get(releaseFloorRef), (floor) => {
-      const buildChannel = desktopUpdateChannelOf(environment.appVersion);
-      if (Option.isSome(floor) || buildChannel === state.channel) {
-        return reduceDesktopUpdateStateOnNoUpdate(state, checkedAt);
-      }
-      const blocked = channelBlockedReason(buildChannel);
-      if (Option.isSome(blocked)) {
-        return reduceDesktopUpdateStateOnCheckFailure(state, blocked.value, checkedAt);
-      }
-      return reduceDesktopUpdateStateOnCheckFailure(
-        state,
-        trackMismatchMessage(buildChannel, state.channel),
-        checkedAt,
-        { buildChannel },
-      );
-    });
+  const noOfferState = Effect.fnUntraced(function* (state: DesktopUpdateState, checkedAt: string) {
+    const floor = yield* Ref.get(releaseFloorRef);
+    const buildChannel = desktopUpdateChannelOf(environment.appVersion);
+    if (Option.isSome(floor) || buildChannel === state.channel) {
+      return reduceDesktopUpdateStateOnNoUpdate(state, checkedAt);
+    }
+    const policy = yield* updatePolicy.get;
+    const blocked = channelBlockedReason(policy, buildChannel);
+    if (Option.isSome(blocked)) {
+      return reduceDesktopUpdateStateOnCheckFailure(state, blocked.value, checkedAt);
+    }
+    return reduceDesktopUpdateStateOnCheckFailure(
+      state,
+      trackMismatchMessage(buildChannel, state.channel),
+      checkedAt,
+      { buildChannel },
+    );
+  });
 
-  const resolveStateDisabledReason = (channel: DesktopUpdateChannel) =>
-    resolveDisabledReason.pipe(Effect.map(Option.orElse(() => channelBlockedReason(channel))));
+  const resolveStateDisabledReason = Effect.fnUntraced(function* (channel: DesktopUpdateChannel) {
+    const policy = yield* updatePolicy.get;
+    return Option.orElse(yield* resolveDisabledReason, () => channelBlockedReason(policy, channel));
+  });
 
   const activeUpdateAction = Ref.get(activeUpdateActionRef);
 
@@ -649,7 +660,11 @@ export const make = Effect.gen(function* () {
       }
       yield* logUpdaterInfo("checking for updates", { reason });
 
-      return yield* runUpdaterCheck(allowDowngrade).pipe(
+      // The release a guarded switch cleared stays on offer until this build leaves its track.
+      const switchPending =
+        state.channel !== desktopUpdateChannelOf(environment.appVersion) &&
+        Option.isSome(yield* Ref.get(releaseFloorRef));
+      return yield* runUpdaterCheck(allowDowngrade || switchPending).pipe(
         Effect.andThen(Ref.set(lastCheckFailedRef, false)),
         Effect.as(true),
         Effect.catchTags({
@@ -879,21 +894,27 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  const baseUpdateState = (channel: DesktopUpdateChannel, disabledReason: Option.Option<string>) =>
-    Ref.get(notAppliedVersionRef).pipe(
-      Effect.map((notAppliedVersion) => ({
-        ...createBaseUpdateState(channel, disabledReason, environment),
-        // Callers fall back to the channel's reason only when nothing else turns updates off.
-        ...(Option.isSome(disabledReason) &&
-        disabledReason.value === Option.getOrUndefined(channelBlockedReason(channel))
-          ? { channelBlockedByPolicy: true as const }
-          : {}),
-        ...Option.match(notAppliedVersion, {
-          onNone: () => ({}),
-          onSome: (version) => ({ notAppliedVersion: version }),
-        }),
-      })),
-    );
+  const baseUpdateState = Effect.fnUntraced(function* (
+    channel: DesktopUpdateChannel,
+    disabledReason: Option.Option<string>,
+  ) {
+    const [notAppliedVersion, policy] = yield* Effect.all([
+      Ref.get(notAppliedVersionRef),
+      updatePolicy.get,
+    ]);
+    return {
+      ...createBaseUpdateState(channel, disabledReason, environment),
+      // Callers fall back to the channel's reason only when nothing else turns updates off.
+      ...(Option.isSome(disabledReason) &&
+      disabledReason.value === Option.getOrUndefined(channelBlockedReason(policy, channel))
+        ? { channelBlockedByPolicy: true as const }
+        : {}),
+      ...Option.match(notAppliedVersion, {
+        onNone: () => ({}),
+        onSome: (version) => ({ notAppliedVersion: version }),
+      }),
+    };
+  });
 
   const resetInstallAction = Effect.all(
     [
@@ -1078,10 +1099,38 @@ export const make = Effect.gen(function* () {
       (expectedVersion === undefined || retainedVersion === expectedVersion);
     // A cache cleaner can delete the archive; Squirrel.Mac would then fail every install attempt.
     if (retainsExpectedDownload && (yield* downloadedFileMissing)) {
+      const admission = yield* Effect.scoped(
+        admitAfterCheck(
+          Effect.gen(function* () {
+            const current = yield* Ref.get(updateStateRef);
+            if (current.downloadedVersion !== retainedVersion) {
+              return "refused" as const;
+            }
+            const activeAction = yield* Ref.get(activeUpdateActionRef);
+            if (Option.isSome(activeAction)) {
+              return activeAction.value === "check"
+                ? ("wait-for-check" as const)
+                : ("refused" as const);
+            }
+            const nextState = reduceDesktopUpdateStateOnDownloadLost(current);
+            yield* Ref.set(updateStateRef, nextState);
+            yield* PubSub.publish(stateChanges, nextState);
+            return "admitted" as const;
+          }),
+        ),
+      );
+      if (admission === "refused") {
+        return {
+          accepted: false,
+          completed: false,
+          failed: false,
+          state: yield* Ref.get(updateStateRef),
+        };
+      }
+      yield* emitState;
       yield* logUpdaterWarning("the downloaded update file is gone; downloading it again", {
         version: retainedVersion,
       });
-      yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
       const download = yield* downloadAvailableUpdate(true, retainedVersion);
       if (!download.completed) {
         return {
@@ -1204,6 +1253,7 @@ export const make = Effect.gen(function* () {
           }
           if (isOffered(state) && state.availableVersion === info.version) return;
 
+          const policy = yield* updatePolicy.get;
           const checkedAt = yield* currentIsoTimestamp;
           const { releaseNotes, omittedReleaseCount } = normalizeDesktopUpdateReleaseNotes(
             // A mirror's notes come from the offered version's own manifest, not a GitHub feed entry.
@@ -1298,10 +1348,30 @@ export const make = Effect.gen(function* () {
     yield* decodeDownloadProgressInfo(raw).pipe(
       Effect.flatMap(
         Effect.fn("desktop.updates.applyDownloadProgress")(function* (progress) {
-          const state = yield* Ref.get(updateStateRef);
           const percent = Math.floor(progress.percent);
-          if (shouldBroadcastDownloadProgress(state, progress.percent) || state.message !== null) {
-            yield* setState(reduceDesktopUpdateStateOnDownloadProgress(state, progress.percent));
+          const outcome = yield* stateMutex.withPermits(1)(
+            Effect.gen(function* () {
+              const state = yield* Ref.get(updateStateRef);
+              if (state.status !== "downloading") {
+                return "ignored" as const;
+              }
+              if (
+                !shouldBroadcastDownloadProgress(state, progress.percent) &&
+                state.message === null
+              ) {
+                return "unchanged" as const;
+              }
+              const nextState = reduceDesktopUpdateStateOnDownloadProgress(state, progress.percent);
+              yield* Ref.set(updateStateRef, nextState);
+              yield* PubSub.publish(stateChanges, nextState);
+              return "updated" as const;
+            }),
+          );
+          if (outcome === "ignored") {
+            return;
+          }
+          if (outcome === "updated") {
+            yield* emitState;
           }
           const milestone = percent - (percent % 10);
           const lastLoggedMilestone = yield* Ref.get(lastLoggedDownloadMilestoneRef);
@@ -1390,8 +1460,13 @@ export const make = Effect.gen(function* () {
         void Effect.runPromiseWith(context)(effect);
       };
 
-      const [appUpdateYmlConfig, notAppliedVersion] = yield* Effect.all(
-        [readAppUpdateYml, readNotAppliedInstallVersion],
+      const skipPackagedReads = environment.isDevelopment || !environment.isPackaged;
+      const [appUpdateYmlConfig, notAppliedVersion, policy] = yield* Effect.all(
+        [
+          skipPackagedReads ? Effect.succeed(Option.none<AppUpdateYmlConfig>()) : readAppUpdateYml,
+          skipPackagedReads ? Effect.succeed(Option.none<string>()) : readNotAppliedInstallVersion,
+          updatePolicy.get,
+        ],
         { concurrency: "unbounded" },
       );
       yield* Ref.set(appUpdateYmlConfigRef, appUpdateYmlConfig);
@@ -1403,7 +1478,20 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      if (mockUpdates) {
+      const settings = yield* desktopSettings.get;
+      const disabledReason = yield* resolveDisabledReason;
+      // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
+      yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
+      yield* setState(
+        yield* baseUpdateState(
+          settings.updateChannel,
+          Option.orElse(disabledReason, () => channelBlockedReason(policy, settings.updateChannel)),
+        ),
+      );
+      if (Option.isSome(disabledReason)) {
+        return;
+      }
+      if (isMockUpdates(policy)) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
           url: `http://localhost:${config.mockUpdateServerPort}`,
@@ -1414,20 +1502,6 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: policy.feedUrl,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      }
-
-      const settings = yield* desktopSettings.get;
-      const disabledReason = yield* resolveDisabledReason;
-      // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
-      yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
-      yield* setState(
-        yield* baseUpdateState(
-          settings.updateChannel,
-          Option.orElse(disabledReason, () => channelBlockedReason(settings.updateChannel)),
-        ),
-      );
-      if (Option.isSome(disabledReason)) {
-        return;
       }
       yield* Ref.set(updaterConfiguredRef, true);
 
@@ -1474,7 +1548,8 @@ export const make = Effect.gen(function* () {
       options?: { readonly minimumVersion?: string | undefined },
     ) {
       yield* Effect.annotateCurrentSpan({ channel: nextChannel });
-      if (Option.isSome(channelBlockedReason(nextChannel))) {
+      const policy = yield* updatePolicy.get;
+      if (Option.isSome(channelBlockedReason(policy, nextChannel))) {
         return yield* new DesktopUpdateChannelManagedError({
           channel: nextChannel,
           policyMessage: policy.message ?? "Your administrator manages CheCode updates.",

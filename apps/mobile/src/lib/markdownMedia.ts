@@ -6,6 +6,7 @@ import {
   audioMimeTypeFromExtension,
   mediaMimeTypeFromExtension,
 } from "@cheche/shared/mediaPreview";
+import { OPEN_XML_MIME_TYPES } from "@cheche/shared/filePreview";
 import { splitFilePathPosition } from "@cheche/shared/fileLinks";
 import { parseMarkdownFileLink } from "@cheche/shared/markdownLinks";
 import {
@@ -22,15 +23,13 @@ import type { MediaVideoPreviewSource } from "./videoPreviewSource";
 import type { MediaActionsSource } from "./mediaActionsSource";
 
 const DOCUMENT_MIME_TYPES: Readonly<Record<string, string>> = {
+  ...OPEN_XML_MIME_TYPES,
   ".pdf": "application/pdf",
   ".csv": "text/csv",
   ".tsv": "text/tab-separated-values",
   ".doc": "application/msword",
-  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".xls": "application/vnd.ms-excel",
-  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".ppt": "application/vnd.ms-powerpoint",
-  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
 
 export function resolveMarkdownMediaPreview(
@@ -93,6 +92,7 @@ export function resolveMarkdownMediaPreview(
           source: {
             ...common,
             uri,
+            webLink: true,
             actionsSource: {
               ...(reference ? { reference } : {}),
               uri,

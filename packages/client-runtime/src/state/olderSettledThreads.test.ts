@@ -12,7 +12,6 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -52,20 +51,13 @@ const older: OlderSettled = {
   counts: new Map([[project, 3]]),
 };
 
-const row = (
-  id: string,
-  input: {
-    readonly settledDay?: number;
-    readonly createdDay?: number;
-    readonly subagent?: boolean;
-  },
-) =>
+const row = (id: string, input: { readonly settledDay?: number; readonly createdDay?: number }) =>
   ({
     id: ThreadId.make(id),
     projectId: project,
     lineage: {
-      parentThreadId: input.subagent === true ? ThreadId.make("parent") : null,
-      relationshipToParent: input.subagent === true ? "subagent" : null,
+      parentThreadId: null,
+      relationshipToParent: null,
       rootThreadId: ThreadId.make(id),
     },
     settledOverride: input.settledDay === undefined ? null : "settled",
@@ -216,31 +208,16 @@ const makeAtoms = Effect.fn(function* () {
       >
     >();
   const requests: unknown[] = [];
-  // Each request, with a signal for when its read is stopped.
-  const requestLog = yield* Queue.unbounded<{
-    readonly input: unknown;
-    readonly stopped: Deferred.Deferred<void>;
-  }>();
   const reply = (input: unknown) =>
     Effect.gen(function* () {
       requests.push(input);
-      const stopped = yield* Deferred.make<void>();
-      yield* Queue.offer(requestLog, { input, stopped });
-      return yield* Effect.flatten(Queue.take(replies)).pipe(
-        Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
-      );
+      return yield* Effect.flatten(Queue.take(replies));
     });
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: reply,
     [ORCHESTRATION_V2_WS_METHODS.searchThreads]: reply,
   } as unknown as WsRpcProtocolClient;
-  const session = {
-    client,
-    initialConfig: Effect.succeed({} as never),
-    ready: Effect.void,
-    probe: Effect.void,
-    closed: Effect.never,
-  } as unknown as RpcSession.RpcSession;
+  const session = { client } as unknown as RpcSession.RpcSession;
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
     state: yield* SubscriptionRef.make<SupervisorConnectionState>({
@@ -285,7 +262,6 @@ const makeAtoms = Effect.fn(function* () {
   return {
     replies,
     requests,
-    requestLog,
     atoms: createOlderSettledThreadAtoms(runtime, () => shellState),
     registry,
     setShell: (state: Partial<EnvironmentShellState>) =>

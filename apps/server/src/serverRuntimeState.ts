@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Only addresses assigned to an interface qualify, never DNS aliases.
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -5,7 +8,14 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@cheche/shared/atomicWrite";
-import { formatHostForUrl, isWildcardHost } from "@cheche/shared/hostClassification";
+import {
+  formatHostForUrl,
+  isLocalLoopbackHost,
+  isWildcardHost,
+  normalizeHostname,
+} from "@cheche/shared/hostClassification";
+import { NetService } from "@cheche/shared/Net";
+import { isProcessAlive } from "@cheche/shared/shell";
 import packageJson from "../package.json" with { type: "json" };
 import type * as ServerConfig from "./config.ts";
 
@@ -128,16 +138,7 @@ export const clearPersistedServerRuntimeState = Effect.fn(
   );
 });
 
-/** Signal 0 only probes existence; EPERM still means alive. */
-export const isProcessAlive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM";
-  }
-};
+export { isProcessAlive };
 
 export const readPersistedServerRuntimeState = Effect.fn(
   "serverRuntimeState.readPersistedServerRuntimeState",
@@ -193,11 +194,7 @@ export const readPersistedServerRuntimeState = Effect.fn(
   }),
 );
 
-/**
- * The runtime record, only while its server process is alive. Read this before sending
- * credentials to the recorded origin: a killed server leaves its record behind, and
- * another process may own its port by now.
- */
+/** A live PID alone does not establish that the recorded server still owns a local listener. */
 export const readLiveServerRuntimeState = Effect.fn(
   "serverRuntimeState.readLiveServerRuntimeState",
 )((path: string) =>
@@ -205,3 +202,39 @@ export const readLiveServerRuntimeState = Effect.fn(
     Effect.map(Option.filter((state) => isProcessAlive(state.pid))),
   ),
 );
+
+/** Pin the connection to the verified numeric address so a later DNS lookup cannot redirect credentials. */
+export const localServerOrigin = Effect.fn("serverRuntimeState.localServerOrigin")(function* (
+  state: PersistedServerRuntimeState,
+) {
+  const url = URL.parse(state.origin);
+  if (
+    !url ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash ||
+    state.port < 1 ||
+    Number(url.port || (url.protocol === "https:" ? 443 : 80)) !== state.port
+  )
+    return;
+  const net = yield* NetService;
+  const host = normalizeHostname(url.hostname);
+  const candidates = host === "localhost" ? ["127.0.0.1", "::1"] : [host];
+  for (const address of candidates) {
+    if (!NodeNet.isIP(address)) return;
+    if (
+      !isLocalLoopbackHost(address) &&
+      !Object.values(NodeOS.networkInterfaces()).some((entries) =>
+        entries?.some((entry) => entry.address === address),
+      )
+    )
+      return;
+    if (yield* net.hasListenerOnHost(state.port, address)) {
+      url.hostname = formatHostForUrl(address);
+      return url;
+    }
+  }
+});

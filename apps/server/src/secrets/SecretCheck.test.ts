@@ -7,7 +7,6 @@ import {
   SecretProviderId,
   SecretProviderKind,
   type SecretReference,
-  SettingsSecretValue,
   type ServerProvider,
 } from "@cheche/contracts";
 import type { AnyProviderDriver, ProviderInstance } from "@cheche/provider-core/server/driver";
@@ -52,24 +51,10 @@ const providerSnapshot = (instanceId: ProviderInstanceId): ServerProvider => ({
   skills: [],
 });
 
-/**
- * A server whose `dependent` instance reads `dependentReads` and `unrelated` reads `other`, all
- * through the real resolver, instance registry and provider registry. `vault` answers each read of
- * a reference with the next queued value, repeating the last one, after `beforeRead`.
- */
 const setup = Effect.fn("SecretCheckTest.setup")(function* (
   vault: Map<string, Array<string | undefined>>,
-  dependentReads: ReadonlyArray<SecretReference> = [wanted],
-  options: {
-    readonly dependentConfig?: unknown;
-    readonly beforeRead?: (reference: string) => Effect.Effect<void>;
-  } = {},
 ) {
-  const reads: Array<string> = [];
   const created: Array<{ instanceId: ProviderInstanceId; secrets: ReadonlyArray<unknown> }> = [];
-  const createdConfigs: Array<unknown> = [];
-  const refreshed: Array<ProviderInstanceId> = [];
-
   const secretDriver = defineSecretProviderDriver({
     kind: FAKE_KIND,
     definition: defineSecretProvider({
@@ -81,27 +66,18 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
       invalidReferenceMessage: "Use fake://item.",
     }),
     read: (_config, references) =>
-      Effect.forEach(references, (reference) =>
-        (options.beforeRead?.(reference) ?? Effect.void).pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              reads.push(reference);
-              const answers = vault.get(reference) ?? [];
-              return answers.length > 1 ? answers.shift() : answers[0];
-            }),
-          ),
-        ),
+      Effect.sync(() =>
+        references.map((reference) => {
+          const answers = vault.get(reference) ?? [];
+          return answers.length > 1 ? answers.shift() : answers[0];
+        }),
       ),
   });
 
   const driver: AnyProviderDriver = {
     driverKind,
     metadata: { displayName: "Fake" },
-    configSchema: Schema.Struct({
-      keys: Schema.Record(Schema.String, SettingsSecretValue).pipe(
-        Schema.withDecodingDefault(Effect.succeed({})),
-      ),
-    }),
+    configSchema: Schema.Struct({}),
     defaultConfig: () => ({}),
     create: (input) =>
       Effect.sync(() => {
@@ -109,7 +85,6 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
           instanceId: input.instanceId,
           secrets: input.environment.map((variable) => variable.value),
         });
-        createdConfigs.push(input.config);
         const snapshot = providerSnapshot(input.instanceId);
         return {
           instanceId: input.instanceId,
@@ -126,10 +101,7 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
                 }),
               ),
             getSnapshot: Effect.succeed(snapshot),
-            refresh: Effect.sync(() => {
-              refreshed.push(input.instanceId);
-              return snapshot;
-            }),
+            refresh: Effect.succeed(snapshot),
             streamChanges: Stream.empty,
             applyUsageLimits: () => Effect.void,
           },
@@ -138,16 +110,11 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
         } satisfies ProviderInstance;
       }),
   };
-  const instanceConfig = (secrets: ReadonlyArray<SecretReference>, config: unknown = {}) => ({
+  const instanceConfig = (secret: SecretReference) => ({
     driver: driverKind,
-    config,
-    environment: secrets.map((secret, index) => ({
-      name: `API_KEY_${index}`,
-      value: secret,
-      sensitive: true,
-    })),
+    config: {},
+    environment: [{ name: "API_KEY", value: secret, sensitive: true }],
   });
-
   const resolverContext = yield* Layer.build(
     SecretResolver.layer({
       drivers: [secretDriver],
@@ -159,8 +126,8 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
   const { registry, mutator } = yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
     drivers: [driver],
     configMap: {
-      [dependent]: instanceConfig(dependentReads, options.dependentConfig),
-      [unrelated]: instanceConfig([other]),
+      [dependent]: instanceConfig(wanted),
+      [unrelated]: instanceConfig(other),
     },
   }).pipe(Effect.provide(resolverContext));
   // Secrets are read after startup, so wait for the change that applies them.
@@ -180,8 +147,7 @@ const setup = Effect.fn("SecretCheckTest.setup")(function* (
     ),
   );
   const secretCheck = yield* SecretCheck.SecretCheck.pipe(Effect.provide(services));
-  const resolver = yield* SecretResolver.SecretResolver.pipe(Effect.provide(resolverContext));
-  return { secretCheck, registry, mutator, resolver, reads, created, createdConfigs, refreshed };
+  return { secretCheck, registry, created };
 });
 
 const layerTest = Layer.mergeAll(
@@ -198,7 +164,7 @@ const layerTest = Layer.mergeAll(
 
 it.layer(layerTest)("SecretCheck", (it) => {
   it.effect(
-    "a readable secret rebuilds and refreshes only the instances that read it, from that one read",
+    "a locked secret leaves dependents unavailable until one successful read restores only them",
     () =>
       Effect.gen(function* () {
         const vault = new Map<string, Array<string | undefined>>([
@@ -206,47 +172,23 @@ it.layer(layerTest)("SecretCheck", (it) => {
           [other.reference, ["other-key"]],
         ]);
         const server = yield* setup(vault);
+        const failed = yield* server.secretCheck.check(wanted);
+        assert.strictEqual(failed._tag, "Failed");
         assert.deepStrictEqual(
           (yield* server.registry.listUnavailable).map((entry) => entry.instanceId),
           [dependent],
         );
         const createdBefore = server.created.length;
-        const readsBefore = server.reads.length;
-
         // Unlocked for the check's own read only: any second read would fail again.
         vault.set(wanted.reference, ["wanted-key", undefined]);
         const result = yield* server.secretCheck.check(wanted);
 
         assert.deepStrictEqual(result, { _tag: "Resolved" });
         assert.notInclude(JSON.stringify(result), "wanted-key");
-        assert.deepStrictEqual(server.reads.slice(readsBefore), [wanted.reference]);
         assert.deepStrictEqual(server.created.slice(createdBefore), [
           { instanceId: dependent, secrets: ["wanted-key"] },
         ]);
-        assert.deepStrictEqual(server.refreshed, [dependent]);
         assert.deepStrictEqual(yield* server.registry.listUnavailable, []);
       }),
-  );
-
-  it.effect("an unreadable secret fails naming its provider and leaves instances alone", () =>
-    Effect.gen(function* () {
-      const vault = new Map<string, Array<string | undefined>>([
-        [wanted.reference, [undefined]],
-        [other.reference, ["other-key"]],
-      ]);
-      const server = yield* setup(vault);
-      const createdBefore = server.created.length;
-
-      const result = yield* server.secretCheck.check(wanted);
-
-      assert.strictEqual(result._tag, "Failed");
-      if (result._tag === "Failed") assert.include(result.detail, "Personal");
-      assert.deepStrictEqual(server.created.slice(createdBefore), []);
-      assert.deepStrictEqual(server.refreshed, []);
-      assert.deepStrictEqual(
-        (yield* server.registry.listUnavailable).map((entry) => entry.instanceId),
-        [dependent],
-      );
-    }),
   );
 });

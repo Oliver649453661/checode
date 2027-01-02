@@ -26,8 +26,10 @@ import { m } from "../../i18n/messages";
 import * as Dialog from "../../components/ui/Dialog";
 import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
 import { waitForThreadShell } from "./threadForkNavigation";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 
@@ -35,9 +37,20 @@ const deviceOnly = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_O
 // Secure store keys allow only letters, digits, ".", "-" and "_".
 const secureKey = (key: string) => key.replace(/[^\w.-]/g, "_");
 const unconfirmedForks = makeUnconfirmedSideChatForks(() => ({
-  getItem: (key) => SecureStore.getItem(secureKey(key), deviceOnly),
-  setItem: (key, value) => SecureStore.setItem(secureKey(key), value, deviceOnly),
-  removeItem: (key) => void SecureStore.deleteItemAsync(secureKey(key), deviceOnly),
+  getItem: (key) => {
+    try {
+      return SecureStore.getItem(secureKey(key), deviceOnly);
+    } catch {
+      void SecureStore.deleteItemAsync(secureKey(key), deviceOnly).catch(() => {});
+      return null;
+    }
+  },
+  setItem: (key, value) => {
+    try {
+      SecureStore.setItem(secureKey(key), value, deviceOnly);
+    } catch {}
+  },
+  removeItem: (key) => void SecureStore.deleteItemAsync(secureKey(key), deviceOnly).catch(() => {}),
 }));
 
 export type SideChatMessage = Pick<
@@ -165,6 +178,13 @@ export function useStartSideChat() {
       discard();
       return false;
     }
+    armAgentAwarenessLiveActivityForLocalWork({
+      environmentId: source.environmentId,
+      threadTitle: titleSeed || sideChat.title,
+      projectTitle:
+        appAtomRegistry.get(environmentServerConfigsAtom).get(source.environmentId)?.environment
+          .label ?? "CheCode",
+    });
     openLinkedThread({ environmentId: source.environmentId, threadId: targetThreadId });
     return true;
   };

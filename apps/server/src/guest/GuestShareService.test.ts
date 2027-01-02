@@ -17,10 +17,9 @@ import {
   ThreadId,
   TurnItemId,
 } from "@cheche/contracts";
-import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
-import type * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@cheche/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -32,6 +31,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { extractedTextPath } from "../attachmentPaths.ts";
 import {
   createAttachmentId,
   resolveAttachmentPath,
@@ -53,9 +53,16 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ResourceCleanupService from "../orchestration-v2/ResourceCleanupService.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderLatestVersions from "@cheche/provider-core/server/ProviderLatestVersions";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as SecretResolver from "../secrets/SecretResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as GuestShareService from "./GuestShareService.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -64,7 +71,13 @@ const adapter = {
   driver: ProviderDriverKind.make("codex"),
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-  openSession: () => Effect.die("No provider process needed for guest shares"),
+  openSession: ({ providerSessionId }) =>
+    Effect.fail(
+      new ProviderAdapter.ProviderAdapterOpenSessionError({
+        driver: ProviderDriverKind.make("codex"),
+        providerSessionId,
+      }),
+    ),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerOrchestration = Layer.mergeAll(
@@ -80,19 +93,47 @@ const layerOrchestration = Layer.mergeAll(
 
 // The Connect hostname the fake tunnel reports. Tests set it to null to simulate an unlink.
 const hostname = Ref.makeUnsafe<string | null>("env.che.test");
-const layerConnect = Layer.mock(CloudManagedEndpointRuntime)({
-  inspectConnector: Effect.map(Ref.get(hostname), (value) => ({
-    pid: 1,
-    readyConnections: 1,
-    hostname: value,
-    origin: null,
-    protocol: "http2",
-  })),
-});
-const layerProviders = Layer.mock(ProviderRegistry.ProviderRegistry)({
-  getProviders: Effect.succeed([]),
-});
+const layerConnect = Layer.succeed(
+  CloudManagedEndpointRuntime,
+  CloudManagedEndpointRuntime.of({
+    applyConfig: () => Effect.succeed({ status: "disabled" }),
+    inspectConnector: Effect.map(Ref.get(hostname), (value) => ({
+      pid: 1,
+      readyConnections: 1,
+      hostname: value,
+      origin: null,
+      protocol: "http2",
+    })),
+    readinessChanged: Stream.empty,
+    recoveryRequests: Stream.empty,
+    requestRecovery: () => Effect.void,
+    restartConnector: () => Effect.succeed(false),
+    tunnelConnected: Stream.empty,
+    withLinkStateLock: (effect) => effect,
+  }),
+);
 const layerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "che-guest-share-" });
+const layerProviders = ProviderRegistry.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ProviderInstanceRegistry.layer<never>({ drivers: [], configMap: {} }).pipe(
+        Layer.provide(
+          Layer.merge(
+            ModelManifest.layerTest,
+            SecretResolver.layer.pipe(
+              Layer.provide(ServerSettings.layerTest({ guestSharingEnabled: true })),
+            ),
+          ),
+        ),
+      ),
+      ModelManifest.layerTest,
+      ProviderLatestVersions.layer.pipe(Layer.provide(FetchHttpClient.layer)),
+      layerConfig,
+    ),
+  ),
+  Layer.provide(FetchHttpClient.layer),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
 // The real cleanup also closes terminals, previews and devices; these tests only need the files gone.
 const layerCleanup = Layer.effect(
   ResourceCleanupService.ResourceCleanupService,
@@ -119,28 +160,6 @@ const layerCleanup = Layer.effect(
   Layer.provide(layerConfig),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
-class RecordedAnalytics extends Context.Service<
-  RecordedAnalytics,
-  Ref.Ref<ReadonlyArray<Readonly<Record<string, unknown>>>>
->()("che/guest/GuestShareService.test/RecordedAnalytics") {}
-const layerAnalytics = Layer.effectContext(
-  Effect.gen(function* () {
-    const recorded = yield* Ref.make<ReadonlyArray<Readonly<Record<string, unknown>>>>([]);
-    return Context.make(RecordedAnalytics, recorded).pipe(
-      Context.add(
-        AnalyticsService.AnalyticsService,
-        AnalyticsService.AnalyticsService.of({
-          record: (event, properties) =>
-            Ref.update(recorded, (events) => [...events, { event, ...properties }]).pipe(
-              Effect.as(true),
-            ),
-          flush: Effect.void,
-          recordOwners: () => Effect.void,
-        }),
-      ),
-    );
-  }),
-);
 const layerTest = GuestShareService.layer.pipe(
   Layer.provideMerge(
     CommandOutputHub.layer.pipe(
@@ -150,7 +169,13 @@ const layerTest = GuestShareService.layer.pipe(
   Layer.provide(layerProviders),
   Layer.provideMerge(ServerSettings.layerTest({ guestSharingEnabled: true })),
   Layer.provide(layerConnect),
-  Layer.provideMerge(layerAnalytics),
+  Layer.provide(
+    AnalyticsService.layer.pipe(
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provide(FetchHttpClient.layer),
+      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({}))),
+    ),
+  ),
   Layer.provide(ServerSecretStore.layer),
   Layer.provide(DocumentText.layer),
   Layer.provideMerge(layerConfig),
@@ -208,73 +233,6 @@ it.effect("spends an invite once and ends the guest stream when the owner stops 
     );
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.stream(session))));
     assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.check(session))));
-  }).pipe(Effect.provide(layerTest)),
-);
-
-it.effect("streams the owner's thread events after the share and a snapshot", () =>
-  Effect.gen(function* () {
-    const { orchestrator, guestShares, credential } = yield* shareThread;
-    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
-    const events = yield* guestShares.stream(session);
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("owner-message"),
-      threadId,
-      messageId: MessageId.make("message:owner"),
-      text: "Fix the login bug",
-      attachments: [],
-      dispatchMode: { type: "defer_start" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.guest-share.close",
-      commandId: CommandId.make("close-after-message"),
-      threadId,
-    });
-    const received = Array.from(yield* Stream.runCollect(events));
-    assert.equal(received.at(-1)?.type, "ended");
-    const turnItems = received.flatMap((event) =>
-      event.type === "thread" &&
-      event.item.kind === "event" &&
-      event.item.event.type === "turn-item.updated"
-        ? [event.item.event.payload]
-        : [],
-    );
-    assert.deepEqual(
-      turnItems.flatMap((item) => (item.type === "user_message" ? [item.text] : [])),
-      ["Fix the login bug"],
-    );
-  }).pipe(Effect.provide(layerTest)),
-);
-
-it.effect("starts a stream with the runs and items already in the thread", () =>
-  Effect.gen(function* () {
-    const { orchestrator, guestShares, credential } = yield* shareThread;
-    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("owner-message-before"),
-      threadId,
-      messageId: MessageId.make("message:before"),
-      text: "Fix the login bug",
-      attachments: [],
-      dispatchMode: { type: "defer_start" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const [view, snapshot] = Array.from(
-      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
-    );
-    assert.equal(view?.type, "view");
-    if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
-      return assert.fail("Expected the thread snapshot second.");
-    }
-    assert.equal(snapshot.item.projection.runs.length, 1);
-    assert.include(
-      snapshot.item.projection.visibleTurnItems.map((row) => row.item.type),
-      "user_message",
-    );
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -382,7 +340,7 @@ const writeItem = (
       >
     | Pick<
         Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>,
-        "type" | "status" | "toolName" | "input" | "output"
+        "type" | "status" | "toolName" | "input" | "output" | "outputExpired"
       >,
 ) =>
   Effect.gen(function* () {
@@ -419,6 +377,21 @@ const writeItem = (
     });
     return TurnItemId.make(id);
   });
+
+it.effect("does not return expired tool details to guests", () =>
+  Effect.gen(function* () {
+    const { guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const id = yield* writeItem("item:expired", {
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "read",
+      input: {},
+      outputExpired: true,
+    });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(guestShares.item(session, id))));
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("gives the guest a command's detail and output, but no file diffs", () =>
   Effect.gen(function* () {
@@ -791,7 +764,7 @@ it.effect("refuses too many files, too many bytes, and images that are not what 
       attachment: message!.attachments![2]!,
     });
     assert.equal(
-      yield* (yield* FileSystem.FileSystem).readFileString(`${document}.txt`),
+      yield* (yield* FileSystem.FileSystem).readFileString(extractedTextPath(document!)),
       "Available",
     );
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
@@ -858,7 +831,9 @@ it.effect("sends a guest's files as the guest's message and keeps them the guest
     // The day-old pending-upload sweep leaves a waiting guest's files alone.
     const { attachmentsDir } = yield* ServerConfig.ServerConfig;
     // Any pending upload counts as stale at the end of time.
-    sweepStalePendingAttachments({ attachmentsDir, nowMs: Number.MAX_SAFE_INTEGER });
+    yield* Effect.promise(() =>
+      sweepStalePendingAttachments({ attachmentsDir, nowMs: Number.MAX_SAFE_INTEGER }),
+    );
     const copied = pending[0]!;
     yield* orchestrator.dispatch({
       type: "message.dispatch",

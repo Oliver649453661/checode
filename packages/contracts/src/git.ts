@@ -153,6 +153,8 @@ export const VcsListRefsInput = Schema.Struct({
   query: Schema.optional(GitRefName.check(Schema.isMaxLength(4_096))),
   cursor: Schema.optional(NonNegativeInt),
   includeMatchingRemoteRefs: Schema.optional(Schema.Boolean),
+  /** A checkout must avoid occupied local branches. A worktree base can use any ref. */
+  excludeOtherWorktrees: Schema.optional(Schema.Boolean),
   refKind: Schema.optional(Schema.Literals(["all", "local", "remote"])),
   refresh: Schema.optional(Schema.Boolean),
   limit: Schema.optional(

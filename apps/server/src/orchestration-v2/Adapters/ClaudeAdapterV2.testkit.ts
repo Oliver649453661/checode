@@ -981,8 +981,10 @@ function layerClaudeAgentSdkReplay(
   );
 }
 
-/** Replays write recorded Bash output to task_started files under a scenario-owned CLAUDE_CODE_TMPDIR. */
-const writeReplayTaskOutputFiles = Effect.fn("ClaudeReplay.writeTaskOutputFiles")(function* (
+const encodeReplayMessage = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
+
+/** A replay owns both its Bash task files and the conversations the CLI would have saved before resume. */
+const prepareReplayHome = Effect.fn("ClaudeReplay.prepareHome")(function* (
   transcript: ClaudeAgentSdkReplayTranscript,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -1024,7 +1026,30 @@ const writeReplayTaskOutputFiles = Effect.fn("ClaudeReplay.writeTaskOutputFiles"
     yield* fileSystem.makeDirectory(tasks, { recursive: true });
     yield* fileSystem.writeFileString(path.join(tasks, `${String(frame.task_id)}.output`), output);
   }
-  return tmpRoot;
+  const resumed = new Set<string>();
+  for (const entry of transcript.entries) {
+    if (
+      entry.type !== "expect_outbound" ||
+      typeof entry.frame !== "object" ||
+      entry.frame === null ||
+      Reflect.get(entry.frame, "type") !== "query.open"
+    )
+      continue;
+    const sessionId = (entry.frame as ClaudeQueryOpenFrame).options.resume;
+    if (typeof sessionId === "string" && /^[a-zA-Z0-9_-]+$/.test(sessionId)) resumed.add(sessionId);
+  }
+  if (resumed.size === 0) return { tmpRoot, configDir: undefined };
+  const configDir = path.join(tmpRoot, "home");
+  const projects = path.join(configDir, "projects", "replay-project");
+  yield* fileSystem.makeDirectory(projects, { recursive: true });
+  for (const sessionId of resumed) {
+    const message = { type: "user", message: { role: "user", content: "replay" }, sessionId };
+    yield* fileSystem.writeFileString(
+      path.join(projects, sessionId + ".jsonl"),
+      (yield* encodeReplayMessage(message)) + "\n",
+    );
+  }
+  return { tmpRoot, configDir };
 });
 
 function layerClaudeProviderAdapterRegistryReplay(
@@ -1039,15 +1064,20 @@ function layerClaudeProviderAdapterRegistryReplay(
     makeReplayServerConfig(transcript.scenario).pipe(Effect.orDie),
   ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
   return Layer.unwrap(
-    writeReplayTaskOutputFiles(transcript).pipe(
+    prepareReplayHome(transcript).pipe(
       Effect.orDie,
-      Effect.map((tmpRoot) =>
+      Effect.map(({ tmpRoot, configDir }) =>
         ProviderAdapterRegistry.layerFromAdaptersEffect(
           ClaudeAdapterV2.createClaudeAdapterV2(
             {
               instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
               displayName: undefined,
-              environment: [{ name: "CLAUDE_CODE_TMPDIR", value: tmpRoot, sensitive: false }],
+              environment: [
+                { name: "CLAUDE_CODE_TMPDIR", value: tmpRoot, sensitive: false },
+                ...(configDir === undefined
+                  ? []
+                  : [{ name: "CLAUDE_CONFIG_DIR", value: configDir, sensitive: false }]),
+              ],
               enabled: true,
               config: DEFAULT_CLAUDE_SETTINGS,
             },

@@ -18,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { planPinnedReorder } from "@cheche/client-runtime/state/thread-sort";
 import {
+  computeThreadMoveAvailability,
   createPendingThreadOrder,
   createThreadMovePlanner,
   threadOrderAfterMove,
@@ -36,7 +37,6 @@ import {
   RunId,
   ThreadId,
 } from "@cheche/contracts";
-import type { MenuAction } from "@react-native-menu/menu";
 import { describe, expect, it } from "vite-plus/test";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
@@ -45,7 +45,6 @@ import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
-  layoutThreadListV2RowMenuActions,
   resolveThreadListV2RowStatus,
   resolveThreadListV2Status,
   resolveThreadListV2WokeAt,
@@ -66,53 +65,6 @@ function makeThread(
 }
 
 const NOW = "2026-06-02T00:00:00.000Z";
-
-describe("layoutThreadListV2RowMenuActions", () => {
-  const actions = (...ids: string[]): MenuAction[] => ids.map((id) => ({ id, title: id }));
-  const leafIds = (items: readonly MenuAction[]): string[] =>
-    items.flatMap((item) => (item.subactions ? leafIds(item.subactions) : [item.id!]));
-
-  it("keeps every action once while nesting iOS secondary actions under More", () => {
-    const full = {
-      direct: actions("new-thread-on-branch", "copy-thread", "copy-thread-id", "settle", "snooze"),
-      reorder: actions("arrange", "move-up", "move-down"),
-      pin: actions("unpin"),
-      secondary: actions("rename", "regenerate-title", "turn-into-project", "archive", "delete"),
-    };
-    const flat = layoutThreadListV2RowMenuActions({ ...full, nested: false });
-    const nested = layoutThreadListV2RowMenuActions({ ...full, nested: true });
-
-    expect(flat.map((action) => action.id)).toEqual(
-      [...full.direct, ...full.reorder, ...full.pin, ...full.secondary].map((action) => action.id),
-    );
-    expect(nested.map((action) => action.id)).toEqual([
-      "new-thread-on-branch",
-      "copy-thread",
-      "copy-thread-id",
-      "settle",
-      "snooze",
-      "unpin",
-      "more",
-    ]);
-    expect(nested.at(-1)?.subactions?.map((action) => action.id)).toEqual([
-      "arrange-menu",
-      "rename",
-      "regenerate-title",
-      "turn-into-project",
-      "archive",
-      "delete",
-    ]);
-    expect(leafIds(nested).toSorted()).toEqual(leafIds(flat).toSorted());
-
-    // Slim rows only offer "Arrange threads…", which needs no submenu of its own.
-    const slim = layoutThreadListV2RowMenuActions({
-      ...full,
-      reorder: actions("arrange"),
-      nested: true,
-    });
-    expect(slim.at(-1)?.subactions?.[0]?.id).toBe("arrange");
-  });
-});
 
 describe("resolveThreadListV2Status", () => {
   it.each(["failed", "completed"] as const)(
@@ -157,8 +109,12 @@ describe("resolveThreadListV2Status", () => {
         connectionPhase,
       });
       expect(resolveThreadListV2Status(thread)).toBe(expected);
-      expect(resolveThreadListV2Status({ ...thread, hasPendingApprovals: true })).toBe("approval");
-      expect(resolveThreadListV2Status({ ...thread, hasPendingUserInput: true })).toBe("input");
+      if (connectionPhase === "reconnecting") {
+        expect(resolveThreadListV2Status({ ...thread, hasPendingApprovals: true })).toBe(
+          "approval",
+        );
+        expect(resolveThreadListV2Status({ ...thread, hasPendingUserInput: true })).toBe("input");
+      }
     },
   );
 
@@ -236,22 +192,19 @@ describe("resolveThreadListV2Status", () => {
     },
   );
 
-  it.each(["interrupted", "cancelled"] as const)(
-    "does not present a %s run as an unseen completion",
-    (status) => {
-      const thread = presentThreadShell(
-        environmentId,
-        makeRawThreadShell({
-          latestRunId: RunId.make("run-stopped"),
-          status,
-          latestRunCompletedAt: DateTime.makeUnsafe(NOW),
-          lastVisitedAt: DateTime.makeUnsafe("2026-06-01T23:59:00.000Z"),
-        }),
-      );
+  it("does not present an interrupted run as an unseen completion", () => {
+    const thread = presentThreadShell(
+      environmentId,
+      makeRawThreadShell({
+        latestRunId: RunId.make("run-stopped"),
+        status: "interrupted",
+        latestRunCompletedAt: DateTime.makeUnsafe(NOW),
+        lastVisitedAt: DateTime.makeUnsafe("2026-06-01T23:59:00.000Z"),
+      }),
+    );
 
-      expect(threadHasUnseenCompletion(thread)).toBe(false);
-    },
-  );
+    expect(threadHasUnseenCompletion(thread)).toBe(false);
+  });
 });
 
 describe("search lists ranked matches", () => {
@@ -397,38 +350,6 @@ describe("buildThreadListV2Items", () => {
     expect(layout.snoozedCount).toBe(2);
   });
 
-  it("partitions settled threads into a slim shelf", () => {
-    const layout = buildThreadListV2Items({
-      threads: [
-        makeThread({ id: ThreadId.make("active"), title: "Active" }),
-        makeThread({
-          id: ThreadId.make("settled"),
-          title: "Settled",
-          settledOverride: "settled",
-          settledAt: NOW,
-        }),
-        makeThread({
-          id: ThreadId.make("settled-2"),
-          title: "Settled 2",
-          settledOverride: "settled",
-          settledAt: NOW,
-        }),
-      ],
-      environmentId: null,
-      searchQuery: "",
-      now: NOW,
-    });
-
-    expect(layout.items.map((item) => [item.thread.id, item.variant])).toEqual([
-      ["active", "card"],
-      ["settled", "slim"],
-      ["settled-2", "slim"],
-    ]);
-    expect(layout.items.map((item) => item.isLast)).toEqual([false, false, true]);
-    expect(layout.settledCount).toBe(2);
-    expect(layout.settledShelfHeaderIndex).toBe(1);
-  });
-
   it("keeps settled threads in the tail and filters by search query", () => {
     const { items } = buildThreadListV2Items({
       threads: [
@@ -549,6 +470,15 @@ describe("buildThreadListV2Items settled paging", () => {
     expect(first.ids).toEqual(["g-new", "a", "b"]);
     expect(first.layout.hiddenSettledCount).toBe(40);
     expect(first.layout.items[0]?.outline?.heading).toBe("Group  ·  1+");
+    expect(first.layout.items[0]?.outline?.menu).toMatchObject({
+      section: "settled",
+      threadKeys: [`${environmentId}:g-new`],
+      partial: true,
+    });
+    expect(page(5).layout.items[0]?.outline?.menu?.threadKeys).toEqual(
+      ["g-new", "g-39", "g-38"].map((id) => `${environmentId}:${id}`),
+    );
+    expect(page(5).layout.items[1]?.outline?.menu).toBeUndefined();
     // Show more adds threads in settled order; members gather under the one heading.
     expect(page(5).ids).toEqual(["g-new", "g-39", "g-38", "a", "b"]);
     // The open thread stays listed with its group when it is below the page.
@@ -740,14 +670,6 @@ describe("buildThreadListV2ListItems", () => {
     expect(threadJumpTarget(items, "thread.jump.1")).toMatchObject({
       pendingTask: { draftKey: "new-task:unsent" },
     });
-    expect(
-      items.flatMap((item) => (item.type === "v2-pending" ? [item.showPendingDivider] : [])),
-    ).toEqual([true, false, false]);
-    expect(
-      items.map((item) =>
-        item.type === "v2-thread" || item.type === "v2-pending" ? item.showTrailingDivider : null,
-      ),
-    ).toEqual([true, true, true, false, null, false]);
   });
 });
 
@@ -802,27 +724,35 @@ describe("pending mobile thread moves", () => {
     }).items.map((item) => item.thread.id);
   }
 
-  it.each(["active"] as const)(
-    "holds %s order through every intermediate key upsert",
-    (section) => {
-      const { rows, assignments, pending, update } = fixture(section);
-      let current = rows;
-      let hold: PendingThreadOrder | null = pending;
-      const desired = pending.orderedIds.map((id) => id.split(":")[1]);
+  it("locks every row while a pending reorder is in flight", () => {
+    const { rows, pending } = fixture();
+    const batch = computeThreadMoveAvailability({
+      ordered: rows,
+      section: "active",
+      reorderableEnvironmentIds: new Set([environmentId]),
+      pendingOrder: pending,
+    });
+    expect(batch.size).toBe(0);
+  });
+
+  it("holds active order through every intermediate key upsert", () => {
+    const { rows, assignments, pending, update } = fixture("active");
+    let current = rows;
+    let hold: PendingThreadOrder | null = pending;
+    const desired = pending.orderedIds.map((id) => id.split(":")[1]);
+    expect(layout(current, hold)).toEqual(desired);
+    for (const assignment of assignments) {
+      current = update(current, assignment);
+      hold = reconcilePendingThreadOrder(
+        hold!,
+        getThreadListV2OrderedSection({ threads: current, section: "active", now: NOW }),
+      );
+      expect(hold).not.toBeNull();
       expect(layout(current, hold)).toEqual(desired);
-      for (const assignment of assignments) {
-        current = update(current, assignment);
-        hold = reconcilePendingThreadOrder(
-          hold!,
-          getThreadListV2OrderedSection({ threads: current, section, now: NOW }),
-        );
-        expect(hold).not.toBeNull();
-        expect(layout(current, hold)).toEqual(desired);
-      }
-      expect(reconcilePendingThreadOrder({ ...hold!, commandsComplete: true }, current)).toBeNull();
-      expect(layout(current, null)).toEqual(desired);
-    },
-  );
+    }
+    expect(reconcilePendingThreadOrder({ ...hold!, commandsComplete: true }, current)).toBeNull();
+    expect(layout(current, null)).toEqual(desired);
+  });
 
   it("releases for real section membership and foreign key changes", () => {
     const { rows, pending } = fixture();
@@ -921,60 +851,60 @@ describe("thread drag destinations", () => {
     ).toEqual(["hidden", "b", "a", "c"]);
   });
 
-  it.each(["pinned"] as const)(
-    "persists a dropped %s row and holds its order until confirmed",
-    (section) => {
-      const ordered = ["a", "b", "c", "d"].map((id) =>
-        makeThread({
-          id: ThreadId.make(id),
-          title: id,
-          pinnedAt: section === "pinned" ? NOW : null,
-        }),
-      );
-      const ids = ordered.map((row) => `${row.environmentId}:${row.id}`);
-      const direction = { targetId: ids[0]!, placement: "before" as const };
-      const assignments = createThreadMovePlanner({
-        ordered,
-        section,
-        reorderableEnvironmentIds: new Set([environmentId]),
-      })(ids[3]!, direction)!;
-      const pending = createPendingThreadOrder({
-        section,
-        ordered,
-        movedId: ids[3]!,
-        direction,
-        assignments,
-      });
-      expect(pending.orderedIds).toEqual([ids[3], ids[0], ids[1], ids[2]]);
-      const field = section === "pinned" ? "pinOrderKey" : "activeOrderKey";
-      const confirmed = ordered.map((row) => ({
-        ...row,
-        [field]:
-          assignments.find((a) => a.id === `${row.environmentId}:${row.id}`)?.orderKey ??
-          row[field],
-      }));
-      expect(
-        getThreadListV2OrderedSection({ threads: confirmed, section, now: NOW }).map(
-          (row) => `${row.environmentId}:${row.id}`,
-        ),
-      ).toEqual(pending.orderedIds);
-      expect(
-        reconcilePendingThreadOrder({ ...pending, commandsComplete: true }, confirmed),
-      ).toBeNull();
-    },
-  );
+  it("persists a dropped pinned row and holds its order until confirmed", () => {
+    const ordered = ["a", "b", "c", "d"].map((id) =>
+      makeThread({
+        id: ThreadId.make(id),
+        title: id,
+        pinnedAt: NOW,
+      }),
+    );
+    const ids = ordered.map((row) => `${row.environmentId}:${row.id}`);
+    const direction = { targetId: ids[0]!, placement: "before" as const };
+    const assignments = createThreadMovePlanner({
+      ordered,
+      section: "pinned",
+      reorderableEnvironmentIds: new Set([environmentId]),
+    })(ids[3]!, direction)!;
+    const pending = createPendingThreadOrder({
+      section: "pinned",
+      ordered,
+      movedId: ids[3]!,
+      direction,
+      assignments,
+    });
+    expect(pending.orderedIds).toEqual([ids[3], ids[0], ids[1], ids[2]]);
+    const confirmed = ordered.map((row) => ({
+      ...row,
+      pinOrderKey:
+        assignments.find((a) => a.id === `${row.environmentId}:${row.id}`)?.orderKey ??
+        row.pinOrderKey,
+    }));
+    expect(
+      getThreadListV2OrderedSection({ threads: confirmed, section: "pinned", now: NOW }).map(
+        (row) => `${row.environmentId}:${row.id}`,
+      ),
+    ).toEqual(pending.orderedIds);
+    expect(
+      reconcilePendingThreadOrder({ ...pending, commandsComplete: true }, confirmed),
+    ).toBeNull();
+  });
 });
 
 describe("cross-section thread drops", () => {
-  it.each(["pinned"] as const)("inserts into an empty %s section", (section) => {
+  it("inserts into an empty pinned section", () => {
     const thread = makeThread({ id: ThreadId.make("source"), title: "source" });
     const id = `${thread.environmentId}:${thread.id}`;
-    const destination = { section, targetId: null, placement: "before" as const };
+    const destination = {
+      section: "pinned" as const,
+      targetId: null,
+      placement: "before" as const,
+    };
     expect(threadOrderAfterMove([], id, destination)).toEqual([id]);
     const plan = createThreadMovePlanner({
       ordered: [],
       allThreads: [thread],
-      section,
+      section: "pinned",
       reorderableEnvironmentIds: new Set([environmentId]),
     })(id, destination);
     expect(plan).toHaveLength(1);

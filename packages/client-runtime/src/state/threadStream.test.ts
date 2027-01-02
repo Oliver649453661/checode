@@ -32,6 +32,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.ts";
 import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
@@ -98,39 +99,43 @@ function streamingProjection(text: string, streaming = true): OrchestrationV2Thr
   };
 }
 
+const textDelta = (
+  sequence: number,
+  offset: number,
+  chunk: string,
+  extra: { readonly occurredAt?: DateTime.Utc; readonly done?: true } = {},
+): OrchestrationV2ThreadStreamItem => ({
+  kind: "text-delta",
+  sequence,
+  target: "message",
+  id: MESSAGE_ID,
+  mirrorItemId: ITEM_ID,
+  offset,
+  chunk,
+  occurredAt: extra.occurredAt ?? LATER,
+  ...(extra.done === undefined ? {} : { done: extra.done }),
+});
+
+const badDelta = (sequence: number) => textDelta(sequence, 99, "CORRUPT");
+
+const snapshotItem = (
+  snapshotSequence: number,
+  text: string,
+  streaming = false,
+): OrchestrationV2ThreadStreamItem => ({
+  kind: "snapshot",
+  snapshotSequence,
+  projection: streamingProjection(text, streaming),
+});
+
 describe("applyThreadStreamItem text-delta", () => {
   it("applies matching text-deltas and leaves state intact on mismatch", () => {
-    const seeded = applyThreadStreamItem(initialThreadStreamState, {
-      kind: "snapshot",
-      snapshotSequence: 10,
-      projection: streamingProjection("Hel"),
-    });
-    const updated = applyThreadStreamItem(seeded, {
-      kind: "text-delta",
-      sequence: 11,
-      target: "message",
-      id: MESSAGE_ID,
-      mirrorItemId: ITEM_ID,
-      offset: 3,
-      chunk: "lo",
-      occurredAt: LATER,
-    });
+    const seeded = applyThreadStreamItem(initialThreadStreamState, snapshotItem(10, "Hel", true));
+    const updated = applyThreadStreamItem(seeded, textDelta(11, 3, "lo"));
     expect(updated.sequence).toBe(11);
     expect(updated.projection?.messages[0]?.text).toBe("Hello");
     expect(updated.projection?.turnItems[0]).toMatchObject({ text: "Hello" });
-
-    // Mismatched offset must not corrupt text or advance sequence.
-    const mismatched = applyThreadStreamItem(updated, {
-      kind: "text-delta",
-      sequence: 12,
-      target: "message",
-      id: MESSAGE_ID,
-      mirrorItemId: ITEM_ID,
-      offset: 99,
-      chunk: "!",
-      occurredAt: LATER,
-    });
-    expect(mismatched).toBe(updated);
+    expect(applyThreadStreamItem(updated, badDelta(12))).toBe(updated);
   });
 
   it("restores pruned messages via applyThreadHistoryPage without overwriting live records", () => {
@@ -222,7 +227,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
       input: OrchestrationV2SubscribeThreadInput,
     ) => Stream.Stream<OrchestrationV2ThreadStreamItem>,
     options?: {
-      readonly initialText?: string;
       readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
       readonly initialConfig?: (call: number) => Effect.Effect<ServerConfig>;
       readonly onObserved?: (value: EnvironmentThreadState) => Effect.Effect<void>;
@@ -279,36 +283,25 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         };
       };
 
-      const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>({
-        ...AVAILABLE_CONNECTION_STATE,
-        desired: true,
-        network: "online",
-        phase: "connected",
-      });
-      const activeSession = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
-        Option.some(makeSession()),
-      );
-      const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
-        Option.none(),
-      );
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target: TARGET,
-        state: supervisorState,
-        session: activeSession,
-        prepared,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          network: "online",
+          phase: "connected",
+        }),
+        session: yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.some(makeSession())),
+        prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
         connect: Effect.void,
         disconnect: Effect.void,
         retryNow: Effect.void,
       });
-
       const cache = Persistence.EnvironmentCacheStore.of({
         loadShell: () => Effect.succeedNone,
         saveShell: () => Effect.void,
         loadThread: () =>
-          Effect.succeedSome({
-            snapshotSequence: 10,
-            projection: streamingProjection(options?.initialText ?? "Hel"),
-          }),
+          Effect.succeedSome({ snapshotSequence: 10, projection: streamingProjection("Hel") }),
         saveThread: () => Effect.void,
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeedNone,
@@ -319,7 +312,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         clearVcsRefs: () => Effect.void,
         clear: () => Effect.void,
       });
-
       const snapshotLoader = ThreadSnapshotLoader.ThreadSnapshotLoader.of({
         load: () => Effect.succeed({ _tag: "unavailable" }),
       });
@@ -347,14 +339,11 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
-
       const waitForSubscription = (count: number) =>
         SubscriptionRef.changes(subscriptionCount).pipe(
           Stream.filter((value) => value >= count),
           Stream.runHead,
         );
-
-      const replaceSession = SubscriptionRef.set(activeSession, Option.some(makeSession()));
 
       return {
         inputs,
@@ -364,7 +353,7 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         threadState,
         waitForState,
         waitForSubscription,
-        replaceSession,
+        replaceSession: SubscriptionRef.set(supervisor.session, Option.some(makeSession())),
       };
     });
 
@@ -376,21 +365,7 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         Stream.fromQueue(attempt === 1 ? firstStream : secondStream),
       );
 
-      // First attempt resumes from cached seq 10, receives synchronized + valid text-delta.
-      yield* Queue.offerAll(firstStream, [
-        { kind: "synchronized" },
-        {
-          kind: "text-delta",
-          sequence: 11,
-          target: "message",
-          id: MESSAGE_ID,
-          mirrorItemId: ITEM_ID,
-          offset: 3,
-          chunk: "lo",
-          occurredAt: LATER,
-        },
-      ]);
-
+      yield* Queue.offerAll(firstStream, [{ kind: "synchronized" }, textDelta(11, 3, "lo")]);
       const afterValid = yield* harness.waitForState(
         (value) => value.sequence === 11 && value.status === "live",
       );
@@ -402,18 +377,7 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
       expect(Option.getOrNull(afterValid.data)?.messages[0]?.text).toBe("Hello");
       expect(Option.getOrNull(afterValid.data)?.turnItems[0]).toMatchObject({ text: "Hello" });
 
-      // Send a mismatched offset delta: must NOT corrupt "Hello", must force a snapshot resubscribe.
-      yield* Queue.offer(firstStream, {
-        kind: "text-delta",
-        sequence: 12,
-        target: "message",
-        id: MESSAGE_ID,
-        mirrorItemId: ITEM_ID,
-        offset: 99,
-        chunk: "CORRUPT",
-        occurredAt: LATER,
-      });
-
+      yield* Queue.offer(firstStream, badDelta(12));
       yield* harness.waitForSubscription(2);
       expect(harness.inputs).toHaveLength(2);
       expect(harness.inputs[1]).toMatchObject({ threadId: v2ThreadId, acceptTextDeltas: true });
@@ -423,16 +387,10 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
       expect(Option.getOrNull(beforeHeal.data)?.messages[0]?.text).toBe("Hello");
       expect(beforeHeal.sequence).toBe(11);
 
-      // Authoritative snapshot heals the thread cleanly back to live.
       yield* Queue.offerAll(secondStream, [
-        {
-          kind: "snapshot",
-          snapshotSequence: 15,
-          projection: streamingProjection("Hello recovered!", false),
-        },
+        snapshotItem(15, "Hello recovered!"),
         { kind: "synchronized" },
       ]);
-
       const healed = yield* harness.waitForState(
         (value) => value.sequence === 15 && value.status === "live",
       );
@@ -442,6 +400,20 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         streaming: false,
         status: "completed",
       });
+
+      yield* Queue.offer(secondStream, snapshotItem(20, "Hel", true));
+      const before = Option.getOrThrow(
+        (yield* harness.waitForState((s) => s.sequence === 20)).data,
+      );
+      yield* Queue.offerAll(secondStream, [
+        textDelta(21, 3, "l"),
+        { kind: "unknown-event", sequence: 22, eventType: "x" },
+        textDelta(23, 4, "o"),
+      ]);
+      const after = Option.getOrThrow((yield* harness.waitForState((s) => s.sequence === 23)).data);
+      for (const key of ["messages", "turnItems", "visibleTurnItems"] as const) {
+        expect(getProjectionArrayReplacementIndex(before[key], after[key])).toBe(0);
+      }
     }).pipe(Effect.scoped),
   );
 
@@ -452,35 +424,14 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         const secondStream = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
         const observedBatch = yield* Deferred.make<void>();
         const harness = yield* makeDeltaHarness(
-          (attempt) => {
-            if (attempt === 1) {
-              // Single replay chunk: valid prefix + mismatched delta + synchronized marker.
-              return Stream.fromArray<OrchestrationV2ThreadStreamItem>([
-                {
-                  kind: "text-delta",
-                  sequence: 11,
-                  target: "message",
-                  id: MESSAGE_ID,
-                  mirrorItemId: ITEM_ID,
-                  offset: 3,
-                  chunk: "lo",
-                  occurredAt: LATER,
-                },
-                {
-                  kind: "text-delta",
-                  sequence: 12,
-                  target: "message",
-                  id: MESSAGE_ID,
-                  mirrorItemId: ITEM_ID,
-                  offset: 99,
-                  chunk: "CORRUPT",
-                  occurredAt: LATER,
-                },
-                { kind: "synchronized" },
-              ]);
-            }
-            return Stream.fromQueue(secondStream);
-          },
+          (attempt) =>
+            attempt === 1
+              ? Stream.fromArray<OrchestrationV2ThreadStreamItem>([
+                  textDelta(11, 3, "lo"),
+                  badDelta(12),
+                  { kind: "synchronized" },
+                ])
+              : Stream.fromQueue(secondStream),
           {
             onObserved: (value) =>
               value.sequence === 11 && value.status === "synchronizing"
@@ -491,7 +442,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
 
         yield* harness.waitForSubscription(2);
         yield* Deferred.await(observedBatch);
-        expect(harness.inputs).toHaveLength(2);
         expect(harness.inputs[0]).toMatchObject({ afterSequence: 10, acceptTextDeltas: true });
         expect("afterSequence" in harness.inputs[1]!).toBe(false);
         expect(harness.observedStatuses).not.toContain("live");
@@ -502,14 +452,9 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         expect(Option.getOrNull(beforeRepair.data)?.messages[0]?.text).toBe("Hello");
 
         yield* Queue.offerAll(secondStream, [
-          {
-            kind: "snapshot",
-            snapshotSequence: 15,
-            projection: streamingProjection("Hello repaired!", false),
-          },
+          snapshotItem(15, "Hello repaired!"),
           { kind: "synchronized" },
         ]);
-
         const repaired = yield* harness.waitForState(
           (value) => value.sequence === 15 && value.status === "live",
         );
@@ -522,17 +467,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
     () =>
       Effect.gen(function* () {
         const fourthStream = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
-        const badDelta = (sequence: number): OrchestrationV2ThreadStreamItem => ({
-          kind: "text-delta",
-          sequence,
-          target: "message",
-          id: MESSAGE_ID,
-          mirrorItemId: ITEM_ID,
-          offset: 99,
-          chunk: "CORRUPT",
-          occurredAt: LATER,
-        });
-
         const harness = yield* makeDeltaHarness((attempt) => {
           if (attempt === 1) {
             return Stream.fromArray<OrchestrationV2ThreadStreamItem>([
@@ -542,23 +476,14 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
           }
           if (attempt === 2) {
             return Stream.fromArray<OrchestrationV2ThreadStreamItem>([
-              {
-                kind: "snapshot",
-                snapshotSequence: 12,
-                projection: streamingProjection("Hel"),
-              },
+              snapshotItem(12, "Hel", true),
               badDelta(13),
               { kind: "synchronized" },
             ]);
           }
           if (attempt === 3) {
-            // Simulate a non-compliant server still emitting a mismatched delta after opt-out.
             return Stream.fromArray<OrchestrationV2ThreadStreamItem>([
-              {
-                kind: "snapshot",
-                snapshotSequence: 14,
-                projection: streamingProjection("Hel"),
-              },
+              snapshotItem(14, "Hel", true),
               badDelta(15),
               { kind: "synchronized" },
             ]);
@@ -566,7 +491,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
           return Stream.fromQueue(fourthStream);
         });
 
-        // Mismatch #1 retries once with deltas; mismatch #2 immediately falls back to full events.
         yield* harness.waitForSubscription(3);
         expect(harness.inputs[0]).toMatchObject({ afterSequence: 10, acceptTextDeltas: true });
         expect(harness.inputs[1]).toMatchObject({ acceptTextDeltas: true });
@@ -574,25 +498,19 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         expect("afterSequence" in harness.inputs[2]!).toBe(false);
         expect("acceptTextDeltas" in harness.inputs[2]!).toBe(false);
 
-        // Mismatch #3 (after opt-out) backs off instead of spinning tightly.
         const errored = yield* harness.waitForState((value) => Option.isSome(value.error));
         expect(errored.status).toBe("cached");
         expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(3);
 
         yield* TestClock.adjust("249 millis");
         expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(3);
-
         yield* TestClock.adjust("1 millis");
         yield* harness.waitForSubscription(4);
         expect("afterSequence" in harness.inputs[3]!).toBe(false);
         expect("acceptTextDeltas" in harness.inputs[3]!).toBe(false);
 
         yield* Queue.offerAll(fourthStream, [
-          {
-            kind: "snapshot",
-            snapshotSequence: 16,
-            projection: streamingProjection("Hello fallback!", false),
-          },
+          snapshotItem(16, "Hello fallback!"),
           { kind: "synchronized" },
         ]);
         const healed = yield* harness.waitForState(
@@ -610,29 +528,14 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         const firstStream = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
         const secondStream = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
         const t2 = DateTime.makeUnsafe("2026-06-20T00:00:02.000Z");
-        const che = DateTime.makeUnsafe("2026-06-20T00:00:03.000Z");
-
+        const t3 = DateTime.makeUnsafe("2026-06-20T00:00:03.000Z");
         const harness = yield* makeDeltaHarness((attempt) =>
           Stream.fromQueue(attempt === 1 ? firstStream : secondStream),
         );
 
-        // Pre-drop: live delta advances sequence from 10 to 11.
-        yield* Queue.offerAll(firstStream, [
-          { kind: "synchronized" },
-          {
-            kind: "text-delta",
-            sequence: 11,
-            target: "message",
-            id: MESSAGE_ID,
-            mirrorItemId: ITEM_ID,
-            offset: 3,
-            chunk: "lo",
-            occurredAt: LATER,
-          },
-        ]);
+        yield* Queue.offerAll(firstStream, [{ kind: "synchronized" }, textDelta(11, 3, "lo")]);
         yield* harness.waitForState((value) => value.sequence === 11 && value.status === "live");
 
-        // Mid-turn socket drop: replacement session must resume from seq 11 with deltas enabled.
         yield* harness.replaceSession;
         yield* harness.waitForSubscription(2);
         expect(harness.inputs[1]).toMatchObject({
@@ -641,12 +544,10 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
           acceptTextDeltas: true,
         });
 
-        const midProjection = streamingProjection("Hello, world", true);
-        const midMessage = { ...midProjection.messages[0]!, updatedAt: t2 };
-        const midItem = { ...midProjection.turnItems[0]!, updatedAt: t2 };
-
-        // Resumed replay re-seeds the fresh stream with full events, then live tail finishes via delta.
-        yield* Queue.offerAll(secondStream, [
+        const mid = streamingProjection("Hello, world", true);
+        const midMessage = { ...mid.messages[0]!, updatedAt: t2 };
+        const midItem = { ...mid.turnItems[0]!, updatedAt: t2 };
+        const midEvents: ReadonlyArray<OrchestrationV2ThreadStreamItem> = [
           {
             kind: "event",
             sequence: 12,
@@ -669,60 +570,21 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
               payload: midItem,
             },
           },
-          { kind: "synchronized" },
-          {
-            kind: "text-delta",
-            sequence: 14,
-            target: "message",
-            id: MESSAGE_ID,
-            mirrorItemId: ITEM_ID,
-            offset: 12,
-            chunk: "!",
-            occurredAt: che,
-            done: true,
-          },
-        ]);
+        ];
 
+        yield* Queue.offerAll(secondStream, [
+          ...midEvents,
+          { kind: "synchronized" },
+          textDelta(14, 12, "!", { occurredAt: t3, done: true }),
+        ]);
         const finalState = yield* harness.waitForState(
           (value) => value.sequence === 14 && value.status === "live",
         );
 
-        // Compare against applying the equivalent legacy non-delta events to the same starting snapshot.
-        const finalProjection = streamingProjection("Hello, world!", false);
-        const finalMessage = { ...finalProjection.messages[0]!, updatedAt: che };
-        const finalItem = {
-          ...finalProjection.turnItems[0]!,
-          completedAt: che,
-          updatedAt: che,
-        };
+        const done = streamingProjection("Hello, world!", false);
         const legacyItems: ReadonlyArray<OrchestrationV2ThreadStreamItem> = [
-          {
-            kind: "snapshot",
-            snapshotSequence: 10,
-            projection: streamingProjection("Hel"),
-          },
-          {
-            kind: "event",
-            sequence: 12,
-            event: {
-              id: EventId.make("evt-legacy-msg-mid"),
-              threadId: v2ThreadId,
-              type: "message.updated",
-              occurredAt: t2,
-              payload: midMessage,
-            },
-          },
-          {
-            kind: "event",
-            sequence: 13,
-            event: {
-              id: EventId.make("evt-legacy-item-mid"),
-              threadId: v2ThreadId,
-              type: "turn-item.updated",
-              occurredAt: t2,
-              payload: midItem,
-            },
-          },
+          snapshotItem(10, "Hel", true),
+          ...midEvents,
           {
             kind: "event",
             sequence: 14,
@@ -730,8 +592,8 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
               id: EventId.make("evt-legacy-msg-final"),
               threadId: v2ThreadId,
               type: "message.updated",
-              occurredAt: che,
-              payload: finalMessage,
+              occurredAt: t3,
+              payload: { ...done.messages[0]!, updatedAt: t3 },
             },
           },
           {
@@ -741,14 +603,14 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
               id: EventId.make("evt-legacy-item-final"),
               threadId: v2ThreadId,
               type: "turn-item.updated",
-              occurredAt: che,
-              payload: finalItem,
+              occurredAt: t3,
+              payload: { ...done.turnItems[0]!, completedAt: t3, updatedAt: t3 },
             },
           },
         ];
-        const legacyState = legacyItems.reduce(applyThreadStreamItem, initialThreadStreamState);
-
-        expect(Option.getOrNull(finalState.data)).toEqual(legacyState.projection);
+        expect(Option.getOrNull(finalState.data)).toEqual(
+          legacyItems.reduce(applyThreadStreamItem, initialThreadStreamState).projection,
+        );
       }).pipe(Effect.scoped),
   );
 
@@ -763,7 +625,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         let postDropLiveCount = 0;
         let sawSynchronizing = false;
 
-        // Seed a retained-live resume cache so attempt 1 keeps status "live" across makeSubscribeInput.
         const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
           owner: undefined,
           snapshot: {
@@ -779,25 +640,13 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         };
 
         const harness = yield* makeDeltaHarness(
-          (attempt) => {
-            if (attempt === 1) {
-              // Same-chunk replay + synchronized marker (batched sync framing).
-              return Stream.fromArray<OrchestrationV2ThreadStreamItem>([
-                {
-                  kind: "text-delta",
-                  sequence: 12,
-                  target: "message",
-                  id: MESSAGE_ID,
-                  mirrorItemId: ITEM_ID,
-                  offset: 99,
-                  chunk: "CORRUPT",
-                  occurredAt: LATER,
-                },
-                { kind: "synchronized" },
-              ]);
-            }
-            return Stream.fromQueue(secondStream);
-          },
+          (attempt) =>
+            attempt === 1
+              ? Stream.fromArray<OrchestrationV2ThreadStreamItem>([
+                  badDelta(12),
+                  { kind: "synchronized" },
+                ])
+              : Stream.fromQueue(secondStream),
           {
             resumeCache,
             initialConfig: (call) =>
@@ -819,8 +668,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
           },
         );
 
-        // Attempt 2 pauses inside initialConfig before markSynchronizing runs, proving the
-        // mismatched batch itself transitioned retained "live" to "synchronizing".
         yield* Deferred.await(repairRequested);
         expect(harness.statusesAtSubscribe[0]).toBe("live");
         const beforeRepair = yield* SubscriptionRef.get(harness.threadState);
@@ -832,7 +679,6 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
 
         yield* Deferred.succeed(allowRepairSubscribe, undefined);
         yield* harness.waitForSubscription(2);
-
         expect(postDropLiveCount).toBe(0);
         expect(harness.inputs[0]).toMatchObject({
           threadId: v2ThreadId,
@@ -842,13 +688,8 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
         expect("afterSequence" in harness.inputs[1]!).toBe(false);
         expect(harness.inputs[1]).toMatchObject({ threadId: v2ThreadId, acceptTextDeltas: true });
 
-        // Same-chunk snapshot + synchronized heals cleanly back to live.
         yield* Queue.offerAll(secondStream, [
-          {
-            kind: "snapshot",
-            snapshotSequence: 15,
-            projection: streamingProjection("Hello warm-healed!", false),
-          },
+          snapshotItem(15, "Hello warm-healed!"),
           { kind: "synchronized" },
         ]);
         const healed = yield* harness.waitForState(

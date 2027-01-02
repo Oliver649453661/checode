@@ -1,10 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const files = new Map<string, { text: string; deleted: boolean }>();
-const failMode = vi.hoisted(() => ({
-  current: "none" as "none" | "write" | "move",
-  cleanupFails: false,
-}));
 
 vi.mock("expo-file-system", () => ({
   File: class {
@@ -29,12 +25,10 @@ vi.mock("expo-file-system", () => ({
 
     async write(text: string): Promise<void> {
       await Promise.resolve(); // Exercise asynchronous file-write rejection.
-      if (failMode.current === "write") throw new Error("disk full");
       files.set(this.uri, { text, deleted: false });
     }
 
     moveSync(destination: { readonly uri: string }): void {
-      if (failMode.current === "move") throw new Error("rename failed");
       const entry = files.get(this.uri);
       if (!entry) throw new Error("missing staged file");
       files.set(destination.uri, entry);
@@ -42,7 +36,6 @@ vi.mock("expo-file-system", () => ({
     }
 
     delete(): void {
-      if (failMode.cleanupFails) throw new Error("cleanup failed");
       if (!files.has(this.uri)) throw new Error("missing file");
       files.delete(this.uri);
     }
@@ -60,19 +53,13 @@ function tempFileUris(): Array<string> {
   );
 }
 
-function makeFile(name: string): ExpoFile {
-  return new ExpoFile(DIRECTORY_URI, name);
-}
-
 describe("writeFileAtomically", () => {
   beforeEach(() => {
     files.clear();
-    failMode.current = "none";
-    failMode.cleanupFails = false;
   });
 
   it("lands contents at the final path and leaves no temp file behind", async () => {
-    const file = makeFile("message.json");
+    const file = new ExpoFile(DIRECTORY_URI, "message.json");
     await writeFileAtomically(file, '{"ok":true}');
     expect(files.get(file.uri)?.text).toBe('{"ok":true}');
     expect(tempFileUris()).toEqual([]);

@@ -124,9 +124,7 @@ function getProviderFailedUpdateTitle(
     : resolve(msg`${{ provider: providerName }} update failed`);
 }
 
-export function isProviderUpdateCandidate(
-  provider: ServerProvider,
-): provider is ProviderUpdateCandidate {
+function isProviderUpdateCandidate(provider: ServerProvider): provider is ProviderUpdateCandidate {
   return (
     provider.enabled &&
     provider.compatibilityAdvisory?.latestVersionStatus !== "broken" &&

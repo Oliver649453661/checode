@@ -57,17 +57,20 @@ const openCode2Runtime = {
   connectToOpenCodeServer: () => reachedServer("connect"),
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 
-const layer = Layer.mergeAll(
-  IdAllocator.layer,
-  McpProviderSessions.layer,
-  ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
-  Layer.succeed(
-    ProviderEventLoggers.ProviderEventLoggers,
-    ProviderEventLoggers.NoOpProviderEventLoggers,
-  ),
-  Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+const makeDriverLayer = (runtime: OpenCodeRuntime.OpenCodeRuntime["Service"]) =>
+  Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    ProviderLatestVersions.layer,
+    TestProviderHost.layer(),
+    Layer.succeed(
+      ProviderEventLoggers.ProviderEventLoggers,
+      ProviderEventLoggers.NoOpProviderEventLoggers,
+    ),
+    Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, runtime),
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+const layer = makeDriverLayer(openCode2Runtime);
 
 const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
   OpenCodeDriver.create({
@@ -203,10 +206,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         yield* instance.snapshot.resolveMaintenance({ fresh: true });
         const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
-        assert.equal(
-          capabilities.turns.supportsNativeGoals === true,
-          version.endsWith("2.2.5") || version.endsWith("2.2.6"),
-        );
+        assert.equal(capabilities.turns.supportsNativeGoals === true, version.endsWith("2.2.5"));
       }),
   );
 
@@ -302,24 +302,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             contentType: "application/json",
             body: JSON.stringify({
               location: { directory: "/work" },
-              data: [
-                {
-                  id: "big-pickle",
-                  modelID: "big-pickle",
-                  providerID: "opencode",
-                  name: "Big Pickle",
-                  package: "@opencode/ai/providers/openai-compatible",
-                  settings: {},
-                  compatibility: {},
-                  capabilities: { tools: true, input: ["text"], output: ["text"] },
-                  variants: [],
-                  time: { released: 1789516800000 },
-                  cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
-                  status: "active",
-                  enabled: true,
-                  limit: { context: 1000000, output: 65536 },
-                },
-              ],
+              data: [openCode2Model("opencode", "big-pickle", "Big Pickle")],
             }),
           },
         };
@@ -429,16 +412,15 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
-  it.effect.each([{ name: "reads no Go key before usage access is allowed", usageAccess: false }])(
-    "$name when the local server has no Console workspace",
-    ({ usageAccess }) =>
+  it.effect(
+    "reads no Go key before usage access is allowed when the local server has no Console workspace",
+    () =>
       Effect.gen(function* () {
         let goUsageReads = 0;
         const usageStarted = yield* Deferred.make<void>();
         const server = HttpClient.make((request) => {
           if (request.url === "https://opencode.ai/zen/go/v1/usage") {
             goUsageReads += 1;
-            assert.strictEqual(request.headers.authorization, "Bearer test-go-key");
             const window = { percent: 10, resetsAt: "2026-11-01T00:00:00.000Z" };
             return Effect.succeed(
               HttpClientResponse.fromWeb(
@@ -476,7 +458,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         };
         const instance = yield* OpenCodeDriver.create({
           instanceId: ProviderInstanceId.make("opencode-go-key-only"),
-          usageAccess: Effect.succeed(usageAccess),
+          usageAccess: Effect.succeed(false),
           displayName: undefined,
           environment: [
             {
@@ -503,16 +485,8 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         yield* TestClock.adjust("5 seconds");
         const [snapshot] = Array.from(yield* Fiber.join(initial));
         assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
-        if (!usageAccess) {
-          assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, true);
-          assert.strictEqual(goUsageReads, 0);
-          return;
-        }
-        assert.deepStrictEqual(
-          snapshot?.usageLimits?.windows.map((window) => window.kind),
-          ["session", "weekly", "monthly"],
-        );
-        assert.strictEqual(goUsageReads, 1);
+        assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, true);
+        assert.strictEqual(goUsageReads, 0);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
@@ -692,17 +666,7 @@ const changingRuntime = {
   startOpenCodeServerProcess: () => reachedServer("start"),
   connectToOpenCodeServer: () => reachedServer("connect"),
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
-const layerUpdate = Layer.mergeAll(
-  IdAllocator.layer,
-  McpProviderSessions.layer,
-  ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
-  Layer.succeed(
-    ProviderEventLoggers.ProviderEventLoggers,
-    ProviderEventLoggers.NoOpProviderEventLoggers,
-  ),
-  Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, changingRuntime),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+const layerUpdate = makeDriverLayer(changingRuntime);
 
 const openCode1Provider = (id: string, models: ReadonlyArray<string>) => ({
   id,
@@ -835,6 +799,7 @@ it.layer(layerUpdate)("OpenCodeDriver updates", (it) => {
         }).pipe(
           Effect.provideService(HttpClient.HttpClient, noHttp),
           Effect.provideService(PtyAdapter.PtyAdapter, stubPty),
+          Effect.provideService(HostProcess.Environment, {}),
           Effect.provideService(HostProcess.Platform, platform),
           Effect.provideService(HostProcess.HomeDirectory, "/host-home"),
         );

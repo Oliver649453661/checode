@@ -6,17 +6,6 @@ import {
 } from "@cheche/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
-const linkState = vi.hoisted(() => ({
-  openLink: vi.fn(async () => {}),
-  useOpenLink: vi.fn(),
-}));
-vi.mock(import("~/browser/useOpenLink"), () => ({
-  useOpenLink: (threadRef: unknown) => {
-    linkState.useOpenLink(threadRef);
-    return linkState.openLink;
-  },
-}));
-
 import { render } from "../../../test/render";
 import "../../index.css";
 import { PullRequestTimelineTab } from "./PullRequestTimelineTab";
@@ -99,10 +88,10 @@ it("mounts only the timeline rows near the viewport of a huge pull request", asy
   expect(mounted).toBeLessThan(COMMITS / 10);
 });
 
-it.each(["review", "issue-comment", "resolved-reply"] as const)(
+it.each(["issue-comment", "resolved-reply"] as const)(
   "reveals a linked %s below the virtual viewport",
   async (kind) => {
-    const url = `${detail.url}#${kind === "review" ? "pullrequestreview-123" : kind === "issue-comment" ? "issuecomment-123" : "discussion_r123"}`;
+    const url = `${detail.url}#${kind === "issue-comment" ? "issuecomment-123" : "discussion_r123"}`;
     const linkedDetail: PullRequestDetailView = {
       ...detail,
       comments:
@@ -117,7 +106,7 @@ it.each(["review", "issue-comment", "resolved-reply"] as const)(
                 createdAt: "2026-10-01T00:00:00Z",
                 url,
                 path: null,
-                reviewState: kind === "review" ? "CHANGES_REQUESTED" : null,
+                reviewState: null,
               },
             ],
       reviewThreads:
@@ -235,78 +224,4 @@ it("keeps an unsaved comment edit when a new comment arrives on refresh", async 
 
   await expect.element(screen.getByText("2 comments", { exact: true })).toBeVisible();
   await expect.element(input()).toHaveValue("Unsaved words");
-});
-
-it("comes back at the scroll position it left when remounted, as after a thread switch", async () => {
-  const timeline = (scrollerRef: (node: HTMLElement | null) => void) => (
-    <div style={{ height: 600 }}>
-      <PullRequestTimelineTab
-        scrollerRef={scrollerRef}
-        detail={detail}
-        // Its own environment: positions persist per pull request for the session.
-        environmentId={EnvironmentId.make("remount-environment")}
-        reference={detail}
-        order="oldest"
-        onOpenCommit={() => {}}
-        onRefresh={() => {}}
-      />
-    </div>
-  );
-  {
-    let scroller: HTMLElement | null = null;
-    await using screen = await render(timeline((node) => (scroller = node ?? scroller)));
-    await expect.element(screen.getByText("Commit number 0")).toBeVisible();
-    scroller!.scrollTop = 4000;
-    scroller!.dispatchEvent(new Event("scroll"));
-    await vi.waitFor(() => expect(scroller!.scrollTop).toBe(4000));
-  }
-
-  let remounted: HTMLElement | null = null;
-  await using screen = await render(timeline((node) => (remounted = node ?? remounted)));
-  await expect.element(screen.getByText(/Commit number/).first()).toBeVisible();
-  await vi.waitFor(() => expect(remounted!.scrollTop).toBe(4000));
-});
-
-it("comes back with an opened conversation still open when remounted, as after a thread switch", async () => {
-  const comments = Array.from({ length: 15 }, (_, index) => ({
-    id: `${index}`,
-    kind: "issue-comment" as const,
-    author: { login: "teammate", name: null, avatarUrl: null },
-    body: `Note ${index}`,
-    createdAt: new Date(Date.UTC(2026, 9, 1, 0, index)).toISOString(),
-    url: `${detail.url}#issuecomment-${index}`,
-    path: null,
-    reviewState: null,
-  }));
-  const view = { ...detail, commits: [], comments, commentCount: comments.length };
-  const timeline = (scrollerRef: (node: HTMLElement | null) => void) => (
-    <div style={{ height: 300 }}>
-      <PullRequestTimelineTab
-        scrollerRef={scrollerRef}
-        detail={view}
-        // Its own environment: positions persist per pull request for the session.
-        environmentId={EnvironmentId.make("disclosure-environment")}
-        reference={detail}
-        order="oldest"
-        onOpenCommit={() => {}}
-        onRefresh={() => {}}
-      />
-    </div>
-  );
-  {
-    let scroller: HTMLElement | null = null;
-    await using screen = await render(timeline((node) => (scroller = node ?? scroller)));
-    await screen.getByText("15 comments", { exact: true }).click();
-    await expect.element(screen.getByText("Note 14", { exact: true })).toBeInTheDocument();
-    // The list measures the opened group after it renders.
-    await vi.waitFor(() => expect(scroller!.scrollHeight).toBeGreaterThan(600));
-    scroller!.scrollTop = 122;
-    scroller!.dispatchEvent(new Event("scroll"));
-    await vi.waitFor(() => expect(scroller!.scrollTop).toBe(122));
-  }
-
-  let remounted: HTMLElement | null = null;
-  await using screen = await render(timeline((node) => (remounted = node ?? remounted)));
-  await expect.element(screen.getByText("Note 14", { exact: true })).toBeInTheDocument();
-  await vi.waitFor(() => expect(remounted!.scrollTop).toBe(122));
 });

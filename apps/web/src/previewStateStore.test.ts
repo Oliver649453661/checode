@@ -34,6 +34,25 @@ const makeSnapshot = (overrides: Partial<PreviewSessionSnapshot> = {}): PreviewS
   ...overrides,
 });
 
+const makeDesktopOverlay = (
+  overrides: Partial<NonNullable<Parameters<typeof applyPreviewDesktopState>[2]>> = {},
+): NonNullable<Parameters<typeof applyPreviewDesktopState>[2]> => ({
+  hasWebContents: true,
+  navStatus: { _tag: "Idle" },
+  canGoBack: false,
+  canGoForward: false,
+  loading: false,
+  zoomFactor: 1,
+  pictureInPicture: false,
+  colorScheme: "system",
+  audioMuted: false,
+  audible: false,
+  controller: "none",
+  viewerSize: null,
+  favicon: null,
+  ...overrides,
+});
+
 type PreviewEventDraft = PreviewEvent extends infer Event
   ? Event extends { readonly revision: number }
     ? Omit<Event, "revision" | "serverEpoch">
@@ -57,6 +76,29 @@ beforeEach(() => {
 });
 
 describe("previewStateStore (single-tab)", () => {
+  it("forgets the previous document's sign-in hint on a failed navigation", () => {
+    const tab = makeSnapshot({
+      runtime: "server",
+      navStatus: { _tag: "Success", url: "https://example.test/login", title: "Login" },
+      httpStatus: 403,
+      authNotice: { kind: "http-auth-error", profileId: "work", profileLabel: "Work" },
+    });
+    applyPreviewServerSnapshot(ref, tab);
+    applyPreviewServerEvent(ref, {
+      type: "failed",
+      threadId: tab.threadId,
+      tabId: tab.tabId,
+      createdAt: tab.updatedAt,
+      url: "https://example.test/next",
+      title: "",
+      code: -105,
+      description: "Unreachable",
+    });
+    const current = readThreadPreviewState(ref).snapshot;
+    expect(current).not.toHaveProperty("httpStatus");
+    expect(current).not.toHaveProperty("authNotice");
+  });
+
   it("resized event updates tab viewport without changing the active tab", () => {
     const active = makeSnapshot({ tabId: "tab_a" });
     const background = makeSnapshot({ tabId: "tab_b" });
@@ -117,32 +159,19 @@ describe("previewStateStore (single-tab)", () => {
   it("does not publish duplicate desktop browser state", () => {
     const snapshot = makeSnapshot();
     applyPreviewServerSnapshot(ref, snapshot);
-    const overlay = {
-      hasWebContents: true,
-      navStatus: { _tag: "Idle" as const },
-      canGoBack: true,
-      canGoForward: false,
-      loading: false,
-      zoomFactor: 1,
-      pictureInPicture: false,
-      colorScheme: "system" as const,
-      audioMuted: false,
-      audible: false,
-      controller: "none" as const,
-      viewerSize: null,
-      favicon: {
-        dataUrl: "data:image/png;base64,AA==",
-        pageUrl: "https://example.com",
-        capturedAt: 1,
-      },
+    const favicon = {
+      dataUrl: "data:image/png;base64,AA==",
+      pageUrl: "https://example.com",
+      capturedAt: 1,
     };
+    const overlay = makeDesktopOverlay({ canGoBack: true, favicon });
     let updateCount = 0;
     const unsubscribe = appAtomRegistry.subscribe(previewStateAtom(scopedThreadKey(ref)), () => {
       updateCount += 1;
     });
 
     applyPreviewDesktopState(ref, snapshot.tabId, overlay);
-    applyPreviewDesktopState(ref, snapshot.tabId, { ...overlay, favicon: { ...overlay.favicon } });
+    applyPreviewDesktopState(ref, snapshot.tabId, { ...overlay, favicon: { ...favicon } });
     applyPreviewDesktopState(ref, snapshot.tabId, {
       ...overlay,
       viewerSize: { width: 1200, height: 900 },
@@ -174,21 +203,7 @@ describe("previewStateStore (single-tab)", () => {
     const second = { ...makeSnapshot(), tabId: "tab_2", updatedAt: "2026-01-02T00:00:00.000Z" };
     applyPreviewServerSnapshot(ref, first);
     applyPreviewServerSnapshot(ref, second);
-    applyPreviewDesktopState(ref, first.tabId, {
-      hasWebContents: true,
-      navStatus: { _tag: "Idle" as const },
-      canGoBack: true,
-      canGoForward: false,
-      loading: false,
-      zoomFactor: 1,
-      pictureInPicture: false,
-      colorScheme: "system",
-      audioMuted: false,
-      audible: false,
-      controller: "none",
-      viewerSize: null,
-      favicon: null,
-    });
+    applyPreviewDesktopState(ref, first.tabId, makeDesktopOverlay({ canGoBack: true }));
     setActivePreviewTab(ref, first.tabId);
 
     const state = readThreadPreviewState(ref);
@@ -205,21 +220,7 @@ describe("previewStateStore (single-tab)", () => {
     });
     applyPreviewServerSnapshot(ref, stale);
     applyPreviewServerSnapshot(ref, active);
-    applyPreviewDesktopState(ref, stale.tabId, {
-      hasWebContents: true,
-      navStatus: { _tag: "Idle" as const },
-      canGoBack: false,
-      canGoForward: false,
-      loading: false,
-      zoomFactor: 1,
-      pictureInPicture: false,
-      colorScheme: "system",
-      audioMuted: false,
-      audible: false,
-      controller: "none",
-      viewerSize: null,
-      favicon: null,
-    });
+    applyPreviewDesktopState(ref, stale.tabId, makeDesktopOverlay());
 
     reconcilePreviewServerSessions(ref, { sessions: [active], serverEpoch, revision: 1 });
 

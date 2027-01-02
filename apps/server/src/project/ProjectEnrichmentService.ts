@@ -22,7 +22,8 @@ const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_SUCCESS_TTL = Duration.minutes(1);
 // Frequent shell reads scan ~20 files per project; icons change rarely, so cache longer than identities.
 const DEFAULT_FAVICON_TTL = Duration.minutes(15);
-const DEFAULT_FAILURE_TTL = Duration.seconds(5);
+const FAILURE_BASE_TTL = Duration.seconds(5);
+const FAILURE_MAX_TTL = Duration.minutes(15);
 
 export interface ProjectEnrichment {
   readonly repositoryIdentity: RepositoryIdentity | null;
@@ -80,12 +81,35 @@ function isSuccessfullyResolved<A, E>(cached: Option.Option<Exit.Exit<A, E>>): b
   });
 }
 
+// A folder on a dead or disconnected drive fails every lookup, so each failure in a row doubles
+// the wait before the next one.
+const makeLookupTtl = (successTtl: Duration.Duration, capacity: number) => {
+  const retryDelays = new Map<string, Duration.Duration>();
+  return {
+    timeToLive: <A, E>(exit: Exit.Exit<Exit.Exit<A, E>>, workspaceRoot: string) => {
+      if (Exit.isSuccess(exit) && Exit.isSuccess(exit.value)) {
+        retryDelays.delete(workspaceRoot);
+        return successTtl;
+      }
+      const delay = retryDelays.get(workspaceRoot) ?? FAILURE_BASE_TTL;
+      retryDelays.delete(workspaceRoot);
+      if (retryDelays.size >= capacity) {
+        const oldest = retryDelays.keys().next().value;
+        if (oldest !== undefined) retryDelays.delete(oldest);
+      }
+      retryDelays.set(workspaceRoot, Duration.min(Duration.times(delay, 2), FAILURE_MAX_TTL));
+      return delay;
+    },
+    reset: (workspaceRoot: string) => retryDelays.delete(workspaceRoot),
+  };
+};
+
 interface EnrichmentWorkLane {
   readonly pendingRoots: Ref.Ref<ReadonlySet<string>>;
   readonly queue: Queue.Queue<string>;
 }
 
-export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
+const make = Effect.fn("ProjectEnrichmentService.make")(function* (
   options: ProjectEnrichmentServiceOptions = {},
 ) {
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
@@ -111,6 +135,7 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
     lastRepositoryIdentities.set(workspaceRoot, repositoryIdentity);
   };
 
+  const repositoryIdentityTtl = makeLookupTtl(DEFAULT_SUCCESS_TTL, cacheCapacity);
   const repositoryIdentityCache = yield* Cache.makeWith(
     (workspaceRoot: string) =>
       Effect.suspend(() => {
@@ -134,20 +159,24 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
       }),
     {
       capacity: cacheCapacity,
-      timeToLive: Exit.match({
-        onFailure: () => DEFAULT_FAILURE_TTL,
-        onSuccess: (result) => (Exit.isSuccess(result) ? DEFAULT_SUCCESS_TTL : DEFAULT_FAILURE_TTL),
-      }),
+      timeToLive: repositoryIdentityTtl.timeToLive,
     },
   );
+  const faviconTtl = makeLookupTtl(DEFAULT_FAVICON_TTL, cacheCapacity);
   const faviconCache = yield* Cache.makeWith(
     (workspaceRoot: string) => Effect.exit(faviconResolver.resolvePath(workspaceRoot)),
     {
       capacity: cacheCapacity,
-      timeToLive: Exit.match({
-        onFailure: () => DEFAULT_FAILURE_TTL,
-        onSuccess: (result) => (Exit.isSuccess(result) ? DEFAULT_FAVICON_TTL : DEFAULT_FAILURE_TTL),
-      }),
+      // A missing folder answers at once, so it needs no backoff and shows its icon soon after
+      // its drive is back.
+      timeToLive: (exit, workspaceRoot) =>
+        Exit.isSuccess(exit) &&
+        Option.exists(
+          Exit.findErrorOption(exit.value),
+          ProjectFaviconResolver.isMissingWorkspaceRoot,
+        )
+          ? FAILURE_BASE_TTL
+          : faviconTtl.timeToLive(exit, workspaceRoot),
     },
   );
   const makeWorkLane = Effect.gen(function* () {
@@ -333,6 +362,8 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
             Effect.sync(() => {
               lookupsInFlight.delete(workspaceRoot);
               lastRepositoryIdentities.delete(workspaceRoot);
+              repositoryIdentityTtl.reset(workspaceRoot);
+              faviconTtl.reset(workspaceRoot);
             }),
             Cache.invalidate(faviconCache, workspaceRoot),
             // The resolver keeps its own misses, which would outlive a clone filling the folder.

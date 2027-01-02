@@ -23,23 +23,61 @@ export function withWholeMissingGlyphs(
 
   if (!regions.some((primitives) => primitives?.some(missing))) return page;
 
-  const join = (primitives: readonly DisplayPrimitive[]) =>
-    primitives
-      .reduce<DisplayPrimitive[]>((joined, primitive) => {
-        const previous = joined.at(-1);
+  const encoder = new TextEncoder();
+  const join = (primitives: readonly DisplayPrimitive[]) => {
+    const joined: DisplayPrimitive[] = [];
+    let previous: GlyphRunPrimitive | undefined;
+    let active: GlyphRunPrimitive | undefined;
+    let bytes = 0;
 
-        if (missing(previous) && missing(primitive) && continues(previous, primitive))
-          joined[joined.length - 1] = {
-            ...previous,
-            text: previous.text + primitive.text,
-            glyphs: [...previous.glyphs, ...shifted(primitive.glyphs, previous.text)],
-            ...(primitive.docEnd === undefined ? {} : { docEnd: primitive.docEnd }),
-          };
-        else joined.push(primitive);
+    for (const primitive of primitives) {
+      if (missing(primitive)) {
+        if (previous && continues(previous, primitive)) {
+          if (!active) {
+            active = { ...previous, glyphs: [...previous.glyphs] };
+            joined[joined.length - 1] = active;
+            bytes = encoder.encode(previous.text).length;
+          }
 
-        return joined;
-      }, [])
-      .map((primitive) => (missing(primitive) ? fitted(primitive, measure) : primitive));
+          // A split surrogate pair encodes as four bytes together, six as two replacement characters.
+          const splitPair =
+            /^[\uDC00-\uDFFF]/u.test(primitive.text) && /[\uD800-\uDBFF]$/u.test(active.text);
+          for (const glyph of primitive.glyphs) {
+            const cluster = splitPair
+              ? glyph.cluster === 0
+                ? bytes - 3
+                : glyph.cluster + bytes - 2
+              : glyph.cluster + bytes;
+            active.glyphs.push({ ...glyph, cluster });
+          }
+          bytes += encoder.encode(primitive.text).length - (splitPair ? 2 : 0);
+          active.text += primitive.text;
+          if (primitive.docEnd !== undefined) active.docEnd = primitive.docEnd;
+          previous = active;
+        } else {
+          if (previous) {
+            joined[joined.length - 1] = fitted(previous, measure);
+          }
+          previous = primitive;
+          active = undefined;
+          joined.push(primitive);
+        }
+      } else {
+        if (previous) {
+          joined[joined.length - 1] = fitted(previous, measure);
+          previous = undefined;
+          active = undefined;
+        }
+        joined.push(primitive);
+      }
+    }
+
+    if (previous) {
+      joined[joined.length - 1] = fitted(previous, measure);
+    }
+
+    return joined;
+  };
 
   // Watermark primitives lead the body and count apart, so they join apart.
   const marks = join(page.primitives.slice(0, page.watermarkPrimitiveCount ?? 0));
@@ -72,32 +110,68 @@ function missing(primitive: DisplayPrimitive | undefined): primitive is GlyphRun
   );
 }
 
+const IGNORED_STYLE_KEYS = new Set(["text", "glyphs", "docStart", "docEnd", "logicalOrder"]);
+
 /** Neighbours in the document on one baseline whose runs differ only in their text and where it sits. */
 function continues(previous: GlyphRunPrimitive, next: GlyphRunPrimitive) {
   return (
     previous.docEnd !== undefined &&
     previous.docEnd === next.docStart &&
     previous.glyphs[0]?.y === next.glyphs[0]?.y &&
-    style(previous) === style(next)
+    sameStyle(previous, next)
   );
 }
 
-function style(run: GlyphRunPrimitive) {
-  return JSON.stringify({
-    ...run,
-    text: undefined,
-    glyphs: undefined,
-    docStart: undefined,
-    docEnd: undefined,
-    logicalOrder: undefined,
-  });
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || left === null || typeof right !== "object" || right === null) {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!sameValue(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  for (const key in leftRecord) {
+    if (!Object.hasOwn(leftRecord, key)) continue;
+    const value = leftRecord[key];
+    if (value !== undefined && !sameValue(value, rightRecord[key])) return false;
+  }
+  for (const key in rightRecord) {
+    if (!Object.hasOwn(rightRecord, key)) continue;
+    if (rightRecord[key] !== undefined && leftRecord[key] === undefined) return false;
+  }
+  return true;
 }
 
-/** Glyphs whose clusters, UTF-8 offsets into their run's text, now follow `before`. */
-function shifted(glyphs: GlyphRunPrimitive["glyphs"], before: string) {
-  const offset = new TextEncoder().encode(before).length;
-
-  return glyphs.map((glyph) => ({ ...glyph, cluster: glyph.cluster + offset }));
+function sameStyle(previous: GlyphRunPrimitive, next: GlyphRunPrimitive): boolean {
+  if (
+    previous.fontId !== next.fontId ||
+    previous.size !== next.size ||
+    previous.color !== next.color ||
+    previous.fallbackFont !== next.fallbackFont ||
+    previous.blockId !== next.blockId ||
+    previous.paraId !== next.paraId ||
+    previous.href !== next.href
+  ) {
+    return false;
+  }
+  const left = previous as unknown as Record<string, unknown>;
+  const right = next as unknown as Record<string, unknown>;
+  for (const key in left) {
+    if (IGNORED_STYLE_KEYS.has(key) || !Object.hasOwn(left, key)) continue;
+    const value = left[key];
+    if (value !== undefined && !sameValue(value, right[key])) return false;
+  }
+  for (const key in right) {
+    if (IGNORED_STYLE_KEYS.has(key) || !Object.hasOwn(right, key)) continue;
+    if (right[key] !== undefined && left[key] === undefined) return false;
+  }
+  return true;
 }
 
 function fitted(run: GlyphRunPrimitive, measure: OffscreenCanvasRenderingContext2D) {

@@ -159,38 +159,28 @@ describe("pending user input question progress", () => {
   });
 });
 
-describe("carryDisplacedCustomAnswerIntoPrompt", () => {
+describe("carry and withdraw displaced custom answers", () => {
   // regression: #12577 clicking a question option discarded typed text
-  it("moves the typed answer into an empty thread draft", () => {
-    expect(carryDisplacedCustomAnswerIntoPrompt("", "also rename the flag ")).toBe(
-      "also rename the flag",
-    );
-  });
-
-  it("appends the typed answer after an existing thread draft", () => {
-    expect(carryDisplacedCustomAnswerIntoPrompt("first half\n", "second half")).toBe(
-      "first half\n\nsecond half",
-    );
-  });
-});
-
-describe("withdrawDisplacedCustomAnswerFromPrompt", () => {
   // regression: #35205 an answer restored with undo stayed in the thread draft and was sent twice
-  it("takes set-aside text back out of the thread draft and leaves the rest", () => {
-    const setAside = carryDisplacedCustomAnswerIntoPrompt("", "first answer ");
-    expect(withdrawDisplacedCustomAnswerFromPrompt(setAside, "first answer ")).toBe("");
+  it("moves typed answers into the thread draft and takes them back out on undo", () => {
+    const setAside = carryDisplacedCustomAnswerIntoPrompt("", "also rename the flag ");
+    expect(setAside).toBe("also rename the flag");
+    expect(withdrawDisplacedCustomAnswerFromPrompt(setAside, "also rename the flag ")).toBe("");
 
-    const afterDraft = carryDisplacedCustomAnswerIntoPrompt("draft", "first answer");
-    expect(withdrawDisplacedCustomAnswerFromPrompt(afterDraft, "first answer")).toBe("draft");
+    const afterDraft = carryDisplacedCustomAnswerIntoPrompt("first half\n", "second half");
+    expect(afterDraft).toBe("first half\n\nsecond half");
+    expect(withdrawDisplacedCustomAnswerFromPrompt(afterDraft, "second half")).toBe("first half");
 
     const beforeSecond = carryDisplacedCustomAnswerIntoPrompt(setAside, "second answer");
     expect(
-      withdrawDisplacedCustomAnswerFromPrompt(beforeSecond, "first answer", ["second answer"]),
+      withdrawDisplacedCustomAnswerFromPrompt(beforeSecond, "also rename the flag", [
+        "second answer",
+      ]),
     ).toBe("second answer");
 
-    const between = carryDisplacedCustomAnswerIntoPrompt(afterDraft, "second answer");
-    expect(
-      withdrawDisplacedCustomAnswerFromPrompt(between, "first answer", ["second answer"]),
-    ).toBe("draft\n\nsecond answer");
+    const between = carryDisplacedCustomAnswerIntoPrompt(afterDraft, "third answer");
+    expect(withdrawDisplacedCustomAnswerFromPrompt(between, "second half", ["third answer"])).toBe(
+      "first half\n\nthird answer",
+    );
   });
 });

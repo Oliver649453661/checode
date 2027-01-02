@@ -16,7 +16,7 @@ export function ComposerQueuedEditBanner(props: {
   const gt = useGT();
   return (
     <View className="flex-row items-center gap-2 px-4 pb-2">
-      <SymbolView name="pencil" size={12} tintColorClassName="accent-foreground-muted" />
+      <SymbolView name="pencil" size={15} tintColorClassName="accent-foreground-muted" />
       <Text className="min-w-0 flex-1 text-xs text-foreground-muted" numberOfLines={1}>
         <T>Editing queued message</T>
       </Text>

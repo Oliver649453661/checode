@@ -6,16 +6,16 @@ import { ImageLoader } from "nitro-ui-renderer/hybrids";
 
 import { useMessages } from "../../i18n/messages.ts";
 import { chePlatform } from "../../platform/native.ts";
-import { useAssetUrl } from "../../state/assets.ts";
+import { useImageAssetUrlState } from "../../state/assets.ts";
 import {
   type DraftAttachment,
   retryAttachmentUpload,
   useAttachmentUploadStatus,
 } from "../../state/composerAttachments.ts";
+import { useAssetImageLoader } from "../../ui/assetImages.ts";
 import { Icon } from "../../ui/Icon.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
-import { imageLoaderFor } from "../../ui/RemoteImage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 
 // apps/mobile's ComposerAttachmentStrip: 72 pt tiles, 16 pt corners, a 22 pt remove button.
@@ -237,22 +237,24 @@ function QueuedTile(props: {
   const theme = useTheme();
   const { attachment } = props;
   const isImage = attachment.type === "image" || attachment.mimeType.startsWith("image/");
-  const url = useAssetUrl(props.environmentId, {
+  const resource = {
     _tag: "attachment",
     attachmentId: attachment.id,
     fileName: attachment.name,
     mimeType: attachment.mimeType,
     disposition: "inline",
-  });
+  } as const;
+  const state = useImageAssetUrlState(props.environmentId, isImage ? resource : null);
+  const loader = useAssetImageLoader(props.environmentId, resource, state);
   if (!isImage) return <FileTile name={attachment.name} />;
-  return url === null ? (
+  return loader === null ? (
     <View
       layout={{ width: TILE, height: TILE }}
       style={{ background: theme.subtle, cornerRadius: RADIUS }}
     />
   ) : (
     <Image
-      image={imageLoaderFor(url)}
+      image={loader}
       resizeMode="cover"
       layout={{ width: TILE, height: TILE, overflow: "hidden" }}
       style={{ background: theme.subtle, cornerRadius: RADIUS }}

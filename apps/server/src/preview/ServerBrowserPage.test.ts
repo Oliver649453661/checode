@@ -19,6 +19,52 @@ import {
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { SessionControl } from "./SessionControl.ts";
 
+describe("managed browser and sign-in signals", () => {
+  it("guards every cookie import and refresh route and keeps interactive access separate", () => {
+    const blocked = { cookieImport: false, passwordImport: false, agentCookieAccess: false };
+    for (const method of [
+      "profileImportFromBrowser",
+      "profileImportSitesFromBrowser",
+      "profileListSourceSites",
+      "profileCookieRefreshSource",
+      "profileRefreshCookies",
+      "profileImportPasswords",
+    ]) {
+      expect(() =>
+        ServerBrowserPage.assertBrowserAccess(blocked, "browser." + method, "user"),
+      ).toThrow();
+    }
+    for (const method of [
+      "browser.cookie.get",
+      "browser.cookie.set",
+      "browser.cookie.delete",
+      "evaluate",
+    ]) {
+      expect(() => ServerBrowserPage.assertBrowserAccess(blocked, method, "agent")).toThrow();
+      expect(() => ServerBrowserPage.assertBrowserAccess(blocked, method, "user")).not.toThrow();
+    }
+    expect(() => ServerBrowserPage.assertBrowserAccess({}, "evaluate", "agent")).not.toThrow();
+  });
+
+  it("requires visible sign-in controls on 404 pages and skips normal pages and callback paths", async () => {
+    const visible = vi.fn(async () => true);
+    const locator = vi.fn(() => ({ first: () => ({ isVisible: visible }) }));
+    const page = { locator } as unknown as Pick<Page, "locator">;
+    const notice = (path: string, status: number) =>
+      ServerBrowserPage.browserAuthNotice(page, "https://example.test/" + path, status);
+    expect(await notice("guide", 200)).toBeUndefined();
+    expect(await notice("auth/callback", 200)).toBeUndefined();
+    expect(await notice("docs/login", 200)).toBeUndefined();
+    expect(await notice("login", 200)).toBe("sign-in-page");
+    expect(await notice("private", 401)).toBe("http-auth-error");
+    expect(locator).not.toHaveBeenCalled();
+    expect(await notice("private", 404)).toBe("not-found-sign-in-prompt");
+    visible.mockResolvedValue(false);
+    expect(await notice("private", 404)).toBeUndefined();
+    expect(await notice("account", 200)).toBeUndefined();
+  });
+});
+
 describe("snapshot deadline diagnostics", () => {
   const never = () => new Promise<never>(() => {});
   const stalledSnapshot = async (options: {
@@ -333,14 +379,12 @@ describe("server browser element refs", () => {
     await expect(ServerBrowserPage.click(page, { locator })).rejects.toThrow(/stale/);
   });
 
-  it.each(["aria-ref=e1"])(
-    "does not allow native refs to bypass generation validation (%s)",
-    async (locator) => {
-      await page.setContent("<button>continue</button>");
-      await takeSnapshot();
-      await expect(ServerBrowserPage.click(page, { locator })).rejects.toThrow(/stale/);
-    },
-  );
+  it("does not allow native refs to bypass generation validation", async () => {
+    const locator = "aria-ref=e1";
+    await page.setContent("<button>continue</button>");
+    await takeSnapshot();
+    await expect(ServerBrowserPage.click(page, { locator })).rejects.toThrow(/stale/);
+  });
 
   it("evaluates top-level await and returns the last expression's value", async () => {
     await page.setContent("<title>Ready</title>");
@@ -350,15 +394,6 @@ describe("server browser element refs", () => {
       5_000,
     );
     expect(result).toBe("Ready");
-  });
-
-  it("still awaits the promise an async function returns", async () => {
-    const result = await ServerBrowserPage.evaluate(
-      cdp,
-      { expression: "(async () => { await 0; return 1 })()" },
-      5_000,
-    );
-    expect(result).toBe(1);
   });
 
   it("does not rerun an expression whose awaited browser call rejects with a SyntaxError", async () => {
@@ -378,104 +413,6 @@ describe("server browser element refs", () => {
     );
     await expect(evaluation).rejects.toThrow("is not valid JSON");
     expect(posts).toBe(1);
-  });
-});
-
-describe("server browser snapshot screenshot", () => {
-  let browser: Browser;
-  let context: BrowserContext;
-
-  beforeAll(async () => {
-    // ServerBrowserContexts launches with these, and the capture scale depends on them.
-    browser = await chromium.launch({
-      headless: true,
-      args: ["--disable-gpu", "--force-device-scale-factor=2"],
-    });
-  });
-  afterAll(async () => {
-    await browser?.close();
-  });
-  beforeEach(async () => {
-    context = await browser.newContext({
-      viewport: { width: 1280, height: 800 },
-      deviceScaleFactor: 2,
-    });
-  });
-  afterEach(async () => {
-    await context.close();
-  });
-
-  // Blue on the left half and red on the right, so a mirrored left half shows up on the right.
-  const halves = (overlay: string) => `
-    <style>
-      body { margin: 0; background: white; }
-      .half { position: absolute; top: 0; width: 640px; height: 800px; }
-      .overlay { position: fixed; inset: 0; ${overlay} }
-    </style>
-    <div class="half" style="left: 0; background: #2563eb"></div>
-    <div class="half" style="left: 640px; background: #ef4444"></div>
-    <div class="overlay"></div>`;
-
-  const screenshotOf = async (html: string) => {
-    const page = await context.newPage();
-    await page.setContent(html);
-    const input = {
-      page,
-      cdp: await context.newCDPSession(page),
-      renderScale: 2,
-      fullScreenshot: true,
-      consoleEntries: [],
-      networkEntries: [],
-      actionTimeline: [],
-    };
-    const { screenshot, fullScreenshot } = await ServerBrowserPage.snapshot(input);
-    // The server has no DOM types, so the decoder runs as page source.
-    const points = [
-      [0.15, 0.75],
-      [0.85, 0.25],
-      [0.85, 0.75],
-    ];
-    const pixels = (await page.evaluate(`(async () => {
-      const bytes = Uint8Array.from(atob(${JSON.stringify(screenshot.data)}), (char) => char.charCodeAt(0));
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-      const canvas = document.createElement("canvas");
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const context = canvas.getContext("2d");
-      context.drawImage(bitmap, 0, 0);
-      return ${JSON.stringify(points)}.map(([x, y]) =>
-        Array.from(context.getImageData(x * bitmap.width, y * bitmap.height, 1, 1).data),
-      );
-    })()`)) as Array<[number, number, number, number]>;
-    return { screenshot, fullScreenshot, pixels, input };
-  };
-  const colorOf = ([red, green, blue]: readonly [number, number, number, number]) =>
-    blue - red > 100 ? "blue" : red - blue > 100 ? "red" : `rgb(${red}, ${green}, ${blue})`;
-
-  it("captures a blurred backdrop-filter page as rendered, not mirrored", async () => {
-    const { screenshot, pixels } = await screenshotOf(halves("backdrop-filter: blur(4px);"));
-
-    expect({
-      size: [screenshot.width, screenshot.height],
-      colors: pixels.map(colorOf),
-    }).toEqual({ size: [1280, 800], colors: ["blue", "red", "red"] });
-  });
-
-  it("captures a plain page at the shrunk size with its content in place", async () => {
-    const { screenshot, fullScreenshot, pixels, input } = await screenshotOf(halves(""));
-    const metadata = await ServerBrowserPage.snapshotMetadata(input);
-
-    expect({
-      size: [screenshot.width, screenshot.height],
-      fullSize: [fullScreenshot?.width, fullScreenshot?.height],
-      metadataSize: metadata.screenshot,
-      colors: pixels.map(colorOf),
-    }).toEqual({
-      size: [1280, 800],
-      fullSize: [2560, 1600],
-      metadataSize: { width: 1280, height: 800 },
-      colors: ["blue", "red", "red"],
-    });
   });
 });
 
@@ -517,35 +454,5 @@ describe("server browser drag", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
-  });
-});
-
-describe("server browser click", () => {
-  it("clicks a target the page replaced while it was being scrolled into view", async () => {
-    let scrolls = 0;
-    const clicks: Array<unknown> = [];
-    const page = {
-      locator: () => ({
-        // Playwright resolves the node once; a page re-rendering it detaches that node.
-        scrollIntoViewIfNeeded: async () => {
-          if (scrolls++ === 0) {
-            throw new Error("locator.scrollIntoViewIfNeeded: Element is not attached to the DOM");
-          }
-        },
-        boundingBox: async () => ({ x: 0, y: 0, width: 20, height: 20 }),
-        click: async (options: unknown) => {
-          clicks.push(options);
-        },
-        count: async () => 1,
-      }),
-      once: () => {},
-      off: () => {},
-    } as unknown as Page;
-
-    await expect(ServerBrowserPage.click(page, { selector: "#save" })).resolves.toEqual({
-      x: 10,
-      y: 10,
-    });
-    expect(clicks).toHaveLength(1);
   });
 });

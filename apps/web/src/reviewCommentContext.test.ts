@@ -13,10 +13,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildAskAboutGuideStopHandoff,
-  buildPullRequestCommentContext,
   buildPullRequestContext,
   buildPullRequestReferenceContext,
 } from "./components/pullRequest/pullRequestDetail.logic";
+import { buildPullRequestCommentContext } from "./components/pullRequest/pullRequestDetailMarkdown.logic";
 import {
   reviewCommentContextLabel,
   reviewCommentContextRecord,
@@ -28,9 +28,25 @@ import {
   buildReviewCommentRenderablePatch,
   diffReviewSelectionId,
   formatReviewCommentFence,
+  restoreDiffReviewCommentRange,
   resolveDiffReviewAnchor,
   resolveDiffReviewPosition,
 } from "./reviewCommentContext";
+
+const parseDiff = (filePath: string, body: ReadonlyArray<string>, cacheKeyPrefix: string) =>
+  parsePatchFiles(
+    [
+      `diff --git a/${filePath} b/${filePath}`,
+      `--- a/${filePath}`,
+      `+++ b/${filePath}`,
+      ...body,
+    ].join("\n"),
+    {
+      cacheKeyPrefix,
+    },
+  )[0]!.files[0]!;
+
+const APP_DIFF_BODY = ["@@ -1,4 +1,4 @@", " one", "-two", "+TWO", " three", " four"] as const;
 
 describe("review comment context parsing", () => {
   it("keeps attribute-like and closing-block text as data in file comments", () => {
@@ -78,27 +94,14 @@ describe("review comment context parsing", () => {
     expect(buildReviewCommentRenderablePatch(comment)).toBe("");
   });
   it("formats mixed diff-side selections with the mobile review-comment contract", () => {
-    const [fileDiff] = parsePatchFiles(
-      [
-        "diff --git a/src/app.ts b/src/app.ts",
-        "--- a/src/app.ts",
-        "+++ b/src/app.ts",
-        "@@ -1,4 +1,4 @@",
-        " one",
-        "-two",
-        "+TWO",
-        " three",
-        " four",
-      ].join("\n"),
-      { cacheKeyPrefix: "review-comment-test" },
-    )[0]!.files;
+    const fileDiff = parseDiff("src/app.ts", APP_DIFF_BODY, "review-comment-test");
 
     const comment = buildDiffReviewComment({
       id: "comment-2",
       sectionId: "turn:2",
       sectionTitle: "Turn 2",
       filePath: "src/app.ts",
-      fileDiff: fileDiff!,
+      fileDiff,
       range: {
         start: 2,
         side: "deletions",
@@ -121,6 +124,12 @@ describe("review comment context parsing", () => {
         fenceLanguage: "diff",
       }),
     );
+    const range = restoreDiffReviewCommentRange(fileDiff, comment!);
+    expect(range).not.toBeNull();
+    expect(restoreDiffReviewCommentRange({ ...fileDiff }, comment!)).toBe(range);
+    expect(
+      restoreDiffReviewCommentRange({ ...fileDiff, additionLines: ["changed"] }, comment!),
+    ).toBeNull();
     const ids = (
       [
         { start: 2, end: 2, side: "deletions" },
@@ -132,27 +141,14 @@ describe("review comment context parsing", () => {
   });
 
   it("labels a comment on an unchanged diff line with its line number, as for changed lines", () => {
-    const [fileDiff] = parsePatchFiles(
-      [
-        "diff --git a/src/app.ts b/src/app.ts",
-        "--- a/src/app.ts",
-        "+++ b/src/app.ts",
-        "@@ -1,4 +1,4 @@",
-        " one",
-        "-two",
-        "+TWO",
-        " three",
-        " four",
-      ].join("\n"),
-      { cacheKeyPrefix: "review-comment-context-line-label" },
-    )[0]!.files;
+    const fileDiff = parseDiff("src/app.ts", APP_DIFF_BODY, "review-comment-context-line-label");
     const label = (start: number, end: number) => {
       const comment = buildDiffReviewComment({
         id: `comment-${start}-${end}`,
         sectionId: "turn:2",
         sectionTitle: "Turn 2",
         filePath: "src/app.ts",
-        fileDiff: fileDiff!,
+        fileDiff,
         range: { start, side: "additions", end, endSide: "additions" },
         text: "Check this.",
       });
@@ -173,11 +169,9 @@ describe("review comment context parsing", () => {
     ].map((line) => (line === "line 25\n" ? "line twenty-five\n" : line));
     // What the host returns: new lines 4 to 19 and 32 to 38. The insertion shifts the new side,
     // so new line 25 (old line 15) sits between the hunks while old line 25 is inside one.
-    const fileDiff = parsePatchFiles(
+    const fileDiff = parseDiff(
+      "src/app.ts",
       [
-        "diff --git a/src/app.ts b/src/app.ts",
-        "--- a/src/app.ts",
-        "+++ b/src/app.ts",
         "@@ -4,6 +4,16 @@",
         " line 4",
         " line 5",
@@ -195,9 +189,9 @@ describe("review comment context parsing", () => {
         " line 26",
         " line 27",
         " line 28",
-      ].join("\n"),
-      { cacheKeyPrefix: "review-position-hunks" },
-    )[0]!.files[0]!;
+      ],
+      "review-position-hunks",
+    );
     // The Code tab tries the original partial patch before the hydrated viewer file.
     expect(resolveDiffReviewPosition(fileDiff, 25, "additions")).toBeNull();
     expect(resolveDiffReviewPosition(fileDiff, 23, "additions")).toBeNull();
@@ -239,11 +233,9 @@ describe("review comment context parsing", () => {
   });
 
   it("keeps a selection's first line only for a ranged host and within one hunk", () => {
-    const fileDiff = parsePatchFiles(
+    const fileDiff = parseDiff(
+      "src/app.ts",
       [
-        "diff --git a/src/app.ts b/src/app.ts",
-        "--- a/src/app.ts",
-        "+++ b/src/app.ts",
         "@@ -1,3 +1,4 @@",
         " one",
         "+two",
@@ -253,9 +245,9 @@ describe("review comment context parsing", () => {
         " twenty",
         "+twenty-one",
         " twenty-two",
-      ].join("\n"),
-      { cacheKeyPrefix: "review-anchor-range" },
-    )[0]!.files[0]!;
+      ],
+      "review-anchor-range",
+    );
     const upward = { start: 3, side: "additions", end: 1, endSide: "additions" } as const;
 
     expect(resolveDiffReviewAnchor(fileDiff, upward, false)).toEqual({
@@ -271,17 +263,11 @@ describe("review comment context parsing", () => {
   });
 
   it("distinguishes user-typed PR Code-tab comments from generated PR context and imported findings", () => {
-    const [fileDiff] = parsePatchFiles(
-      [
-        "diff --git a/src/math.ts b/src/math.ts",
-        "--- a/src/math.ts",
-        "+++ b/src/math.ts",
-        "@@ -1,1 +1,1 @@",
-        "-const formula = '$x$';",
-        "+const formula = '$x^2$';",
-      ].join("\n"),
-      { cacheKeyPrefix: "review-user-authored-test" },
-    )[0]!.files;
+    const fileDiff = parseDiff(
+      "src/math.ts",
+      ["@@ -1,1 +1,1 @@", "-const formula = '$x$';", "+const formula = '$x^2$';"],
+      "review-user-authored-test",
+    );
 
     const typedPrSelection = buildDiffReviewComment({
       id: `pull-request-selection:${diffReviewSelectionId("src/math.ts", {
@@ -292,7 +278,7 @@ describe("review comment context parsing", () => {
       sectionId: "pull-request:42",
       sectionTitle: "PR #42 review",
       filePath: "src/math.ts",
-      fileDiff: fileDiff!,
+      fileDiff,
       range: { start: 1, side: "additions", end: 1 },
       text: "Keep `$x^2$` literal: $x^2$",
     })!;

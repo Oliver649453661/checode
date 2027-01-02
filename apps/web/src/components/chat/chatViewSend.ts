@@ -31,10 +31,12 @@ import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   type ComposerThreadTarget,
+  type PersistedComposerImageAttachment,
   resolveLiveComposerDraftTarget,
   useComposerDraftStore,
   DraftId,
 } from "../../composerDraftStore";
+import { serializeComposerImages } from "./composerImagePersistence";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@cheche/shared/composerContextReferences";
 import { createModelSelection } from "@cheche/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -367,7 +369,9 @@ function withRestored<T>(
  */
 export function restoreComposerDraft(
   draftTarget: ScopedThreadRef | DraftId,
-  snapshot: ComposerSendSnapshot,
+  snapshot: ComposerSendSnapshot & {
+    readonly persistedAttachments?: ReadonlyArray<PersistedComposerImageAttachment>;
+  },
 ): ComposerImageAttachment[] {
   const store = useComposerDraftStore.getState();
   const current = store.getComposerDraft(draftTarget);
@@ -377,7 +381,29 @@ export function restoreComposerDraft(
     current?.prompt.trim() ? `${current.prompt}\n\n${snapshot.draftText}` : snapshot.draftText,
   );
   store.setReplyTo(draftTarget, current?.replyTo ?? snapshot.replyTo);
-  store.addImages(draftTarget, images);
+  const acceptedIds = new Set(store.addImages(draftTarget, images));
+  const acceptedImages = images.filter((image) => acceptedIds.has(image.id));
+  if (acceptedImages.length > 0) {
+    // Only a mounted composer re-serializes images; carry saved copies so a reload before
+    // returning to this thread keeps the restored images.
+    const saved = (snapshot.persistedAttachments ?? []).filter((attachment) =>
+      acceptedIds.has(attachment.id),
+    );
+    if (saved.length > 0) {
+      void store.appendPersistedAttachments(draftTarget, acceptedImages, saved);
+    }
+    const savedIds = new Set(saved.map((attachment) => attachment.id));
+    const missingImages = acceptedImages.filter((image) => !savedIds.has(image.id));
+    if (missingImages.length > 0) {
+      void serializeComposerImages(missingImages, []).then((serialized) => {
+        if (serialized.length > 0) {
+          void useComposerDraftStore
+            .getState()
+            .appendPersistedAttachments(draftTarget, missingImages, serialized);
+        }
+      });
+    }
+  }
   store.addFiles(draftTarget, snapshot.files);
   store.setTerminalContexts(
     draftTarget,
@@ -403,7 +429,7 @@ export function restoreComposerDraft(
       (record) => record.contextId,
     ),
   );
-  return images;
+  return acceptedImages;
 }
 
 export interface MultipleModelTarget {

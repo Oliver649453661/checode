@@ -36,6 +36,7 @@ import {
   createLocalKeepAliveEnvironmentIdsAtom,
   createRunningThreadKeepAliveAtom,
   localKeepAliveEnvironmentIds,
+  MAX_KEEPALIVE_RUNNING_THREADS,
 } from "./threads";
 
 const LOCAL = EnvironmentId.make("local");
@@ -418,5 +419,35 @@ describe("createRunningThreadKeepAliveAtom", () => {
       request: "input",
       requestId: "req-input",
     });
+  });
+
+  it("excludes non-listed subagent/child lineages, excludes queued threads, and caps concurrent mounts to 4", () => {
+    const h = makeHarness();
+    const rootId = ThreadId.make("root");
+    const subagentShell: OrchestrationV2ThreadShell = {
+      ...fullShell("sub-1", "running"),
+      lineage: {
+        rootThreadId: rootId,
+        parentThreadId: rootId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const queuedShell = fullShell("queued-1", "queued");
+    const topRunning = ["t1", "t2", "t3", "t4", "t5", "t6"].map((id) => fullShell(id, "running"));
+
+    h.registry.set(h.threads(LOCAL), [subagentShell, queuedShell, ...topRunning]);
+    const initialOpen = h.openStreams();
+    expect(initialOpen).toHaveLength(MAX_KEEPALIVE_RUNNING_THREADS);
+    expect(initialOpen).toEqual(["local:t1", "local:t2", "local:t3", "local:t4"]);
+
+    // Once t1 finishes, t5 takes its freed keep-alive slot without exceeding the cap of 4.
+    h.registry.set(h.stateAtom(LOCAL, "t1"), detail("t1", "idle"));
+    h.registry.set(h.threads(LOCAL), [
+      subagentShell,
+      queuedShell,
+      fullShell("t1", "idle"),
+      ...topRunning.slice(1),
+    ]);
+    expect(h.openStreams()).toEqual(["local:t2", "local:t3", "local:t4", "local:t5"]);
   });
 });

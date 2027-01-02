@@ -74,6 +74,7 @@ const LINK_PATTERNS = [
   String.raw`(?<![A-Za-z0-9%/?#=&@+-])(?<bare>${HOSTED_LINK})(?!\.*[\w%/?#-])`,
 ].join("|");
 const THREAD_LINK = new RegExp(`${ESCAPED_CHARACTER}|${LINK_PATTERNS}`, "gm");
+const THREAD_LINK_WITH_PARSED_LABELS = new RegExp(String.raw`${THREAD_LINK.source}|\[`, "gm");
 const THREAD_LINK_OUTSIDE_CODE = new RegExp(
   [
     ESCAPED_CHARACTER,
@@ -84,6 +85,11 @@ const THREAD_LINK_OUTSIDE_CODE = new RegExp(
   ].join("|"),
   "gm",
 );
+const THREAD_LINK_OUTSIDE_CODE_WITH_PARSED_LABELS = new RegExp(
+  String.raw`${THREAD_LINK_OUTSIDE_CODE.source}|\[`,
+  "gm",
+);
+const HTML_CODE_SPAN_TICKS = new RegExp(String.raw`${ESCAPED_CHARACTER}|\`+`, "g");
 
 function codeSpanLines(markdown: string) {
   const lines: Array<{ start: number; depth: number; breaksSpan: boolean }> = [];
@@ -392,15 +398,19 @@ const LIST_ITEM_LINE = /^[ \t>]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|\r?$)/m;
 
 function mayHaveComplexLabel(markdown: string) {
   if (!markdown.includes("](")) return false;
-  const markers = new RegExp(LABEL_MARKER);
+  LABEL_MARKER.lastIndex = 0;
   let previousBracket: string | undefined;
   let complex = false;
-  for (let match = markers.exec(markdown); match !== null; match = markers.exec(markdown)) {
+  for (
+    let match = LABEL_MARKER.exec(markdown);
+    match !== null;
+    match = LABEL_MARKER.exec(markdown)
+  ) {
     const marker = match[0];
     if (marker.length !== 1) continue;
     if (marker === "[" || marker === "]") {
       if (marker === previousBracket) return true;
-      if (marker === "]" && markdown[markers.lastIndex] === "(") {
+      if (marker === "]" && markdown[LABEL_MARKER.lastIndex] === "(") {
         if (complex) return true;
         previousBracket = undefined;
         continue;
@@ -438,22 +448,26 @@ const HTML_TAG_SCAN = new RegExp(
 // bare URL touching a masked tag still matches.
 function maskHtmlTags(markdown: string) {
   if (!/<[A-Za-z][A-Za-z0-9-]*\s/.test(markdown)) return markdown;
-  const pattern = new RegExp(HTML_TAG_SCAN);
+  HTML_TAG_SCAN.lastIndex = 0;
   let lines: ReturnType<typeof codeSpanLines> | undefined;
   let lineIndex = 0;
   let masked = "";
   let cursor = 0;
-  for (let match = pattern.exec(markdown); match !== null; match = pattern.exec(markdown)) {
+  for (
+    let match = HTML_TAG_SCAN.exec(markdown);
+    match !== null;
+    match = HTML_TAG_SCAN.exec(markdown)
+  ) {
     const ticks = match.groups?.ticks;
     if (ticks !== undefined) {
       lines ??= codeSpanLines(markdown);
       while (lineIndex + 1 < lines.length && lines[lineIndex + 1]!.start <= match.index)
         lineIndex++;
       const spanEnd = findCodeSpanEnd(markdown, match.index, ticks.length, lines, lineIndex);
-      if (spanEnd !== -1) pattern.lastIndex = spanEnd;
+      if (spanEnd !== -1) HTML_TAG_SCAN.lastIndex = spanEnd;
     } else if (match[0].startsWith("<") && (match[0].includes("`") || hasThreadLinks(match[0]))) {
       masked += markdown.slice(cursor, match.index) + match[0].replace(/[^\r\n]/g, ";");
-      cursor = pattern.lastIndex;
+      cursor = HTML_TAG_SCAN.lastIndex;
     }
   }
   return masked + markdown.slice(cursor);
@@ -499,16 +513,19 @@ function parsedLinkSource(markdown: string) {
       lines ??= codeSpanLines(text);
       // Bounded to the node: a span never leaves its block, and later blocks are not rescanned.
       const block = text.slice(0, end);
-      const ticks = new RegExp(String.raw`${ESCAPED_CHARACTER}|\`+`, "g");
-      ticks.lastIndex = start;
-      for (let match = ticks.exec(block); match; match = ticks.exec(block)) {
+      HTML_CODE_SPAN_TICKS.lastIndex = start;
+      for (
+        let match = HTML_CODE_SPAN_TICKS.exec(block);
+        match;
+        match = HTML_CODE_SPAN_TICKS.exec(block)
+      ) {
         if (match[0][0] !== "`") continue;
         while (lineIndex + 1 < lines.length && lines[lineIndex + 1]!.start <= match.index)
           lineIndex++;
         const spanEnd = findCodeSpanEnd(block, match.index, match[0].length, lines, lineIndex);
         if (spanEnd === -1) continue;
         skippedRanges.push({ start: match.index, end: spanEnd });
-        ticks.lastIndex = spanEnd;
+        HTML_CODE_SPAN_TICKS.lastIndex = spanEnd;
       }
       continue;
     }
@@ -580,23 +597,33 @@ export function replaceThreadLinks(
     return `\uFEFF${replaceThreadLinks(markdown.slice(1), replace)}`;
   // Hermes' matchAll yields matches without `groups`; exec keeps them.
   const { text, source, links, skippedRanges } = parsedLinkSource(markdown);
-  const basePattern = skippedRanges ? THREAD_LINK : THREAD_LINK_OUTSIDE_CODE;
-  const pattern = new RegExp(
-    links.size ? String.raw`${basePattern.source}|\[` : basePattern.source,
-    "gm",
-  );
+  const pattern = skippedRanges
+    ? links.size
+      ? THREAD_LINK_WITH_PARSED_LABELS
+      : THREAD_LINK
+    : links.size
+      ? THREAD_LINK_OUTSIDE_CODE_WITH_PARSED_LABELS
+      : THREAD_LINK_OUTSIDE_CODE;
   let result = "";
   let cursor = 0;
   let lines: ReturnType<typeof codeSpanLines> | undefined;
   let lineIndex = 0;
   let rangeIndex = 0;
-  for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
-    while (skippedRanges?.[rangeIndex] && skippedRanges[rangeIndex]!.end <= match.index) {
-      rangeIndex++;
+  let nextIndex = 0;
+  for (;;) {
+    // Re-apply lastIndex before exec so re-entrant calls inside `replace` keep independent cursors.
+    pattern.lastIndex = nextIndex;
+    const match = pattern.exec(source);
+    if (match === null) break;
+    nextIndex = pattern.lastIndex;
+    if (skippedRanges) {
+      while (skippedRanges[rangeIndex] && skippedRanges[rangeIndex]!.end <= match.index) {
+        rangeIndex++;
+      }
     }
     const range = skippedRanges?.[rangeIndex];
     if (range && range.start <= match.index) {
-      pattern.lastIndex = range.end;
+      nextIndex = range.end;
       continue;
     }
     const spanTicks = match.groups?.spanTicks;
@@ -605,17 +632,16 @@ export function replaceThreadLinks(
       while (lineIndex + 1 < lines.length && lines[lineIndex + 1]!.start <= match.index)
         lineIndex++;
       const spanEnd = findCodeSpanEnd(text, match.index, spanTicks.length, lines, lineIndex);
-      if (spanEnd !== -1) pattern.lastIndex = spanEnd;
+      if (spanEnd !== -1) nextIndex = spanEnd;
       continue;
     }
     const parsed = links.get(match.index);
     let href =
       match.groups?.angleHref ?? match.groups?.href ?? match.groups?.autolink ?? match.groups?.bare;
-    if (parsed) ({ href, end: pattern.lastIndex } = parsed);
+    if (parsed) ({ href, end: nextIndex } = parsed);
     else if (match.groups?.customHref)
-      ({ href, end: pattern.lastIndex } = readDestination(markdown, match));
-    else if (match.groups?.siteHref !== undefined)
-      pattern.lastIndex = readDestination(markdown, match).end;
+      ({ href, end: nextIndex } = readDestination(markdown, match));
+    else if (match.groups?.siteHref !== undefined) nextIndex = readDestination(markdown, match).end;
     const link = href === undefined ? null : parseThreadLinkHref(href);
     const flatLabel = match.groups?.label;
     const label =
@@ -624,7 +650,7 @@ export function replaceThreadLinks(
     const rewritten = link === null ? undefined : replace(link, label);
     if (rewritten === undefined) continue;
     result += markdown.slice(cursor, match.index) + rewritten;
-    cursor = pattern.lastIndex;
+    cursor = nextIndex;
   }
   return cursor === 0 ? markdown : result + markdown.slice(cursor);
 }
